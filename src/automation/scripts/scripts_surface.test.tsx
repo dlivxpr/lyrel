@@ -294,8 +294,24 @@ test("Desktop (windows): WorkspaceScriptsPanel separates scripts vs services, co
   await app.waitFor("text:Unhealthy");
   expect(textOf(app, "id:service-health-detail-api")).toContain("500ms");
 
-  // Bounded output preview drawer with honest streaming note.
+  // Bounded output preview drawer with honest streaming note + 3x toggle 0px layout stability + copy logs.
   await app.press("id:fixture-append-output");
+  const toggleLayout0 = app.layout("id:script-output-toggle-api");
+  const startLayout0 = app.layout("id:script-start-api");
+
+  // 3x consecutive toggles: open -> close -> open
+  await app.press("id:script-output-toggle-api");
+  await app.waitFor("id:script-output-panel-api");
+  const toggleLayout1 = app.layout("id:script-output-toggle-api");
+  expect(toggleLayout1?.width).toBe(toggleLayout0?.width);
+  expect(toggleLayout1?.x).toBe(toggleLayout0?.x);
+
+  await app.press("id:script-output-toggle-api");
+  await app.waitUntil(() => !app.shows("id:script-output-panel-api"));
+  const toggleLayout2 = app.layout("id:script-output-toggle-api");
+  expect(toggleLayout2?.width).toBe(toggleLayout0?.width);
+  expect(app.layout("id:script-start-api")?.y).toBe(startLayout0?.y);
+
   await app.press("id:script-output-toggle-api");
   await app.waitFor("id:script-output-panel-api");
   expect(textOf(app, "id:script-output-panel-api")).toContain(
@@ -305,6 +321,11 @@ test("Desktop (windows): WorkspaceScriptsPanel separates scripts vs services, co
     "Raw Daemon log snapshot RPC is not exposed yet.",
   );
   expect(textOf(app, "id:script-output-terminal-api")).toContain("term_api");
+
+  await app.press("id:script-output-copy-api");
+  await app.waitUntil(() =>
+    textOf(app, "id:fixture-copied-audit").includes("Listening on http://127.0.0.1:8080"),
+  );
 
   // Start finite script -> updates lifecycle pill to Running.
   await app.press("id:script-start-build");

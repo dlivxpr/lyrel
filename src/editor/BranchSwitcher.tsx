@@ -17,6 +17,12 @@ import {
   Surface,
 } from "../ui";
 import {
+  GitActionsSplitButton,
+  buildGitActions,
+  type GitActionId,
+  type GitPolicySnapshot,
+} from "../git";
+import {
   buildMergeConflictAttachment,
   findMergeConflicts,
 } from "./file_routing";
@@ -47,6 +53,12 @@ export interface BranchSwitcherProps {
   onConflictInjected?: (attachment: ComposerDraftAttachment) => void;
   /** Callback fired after a branch switch or Git write completes. */
   onGitChanged?: (status: CheckoutStatusSummary) => void;
+  /** Whether the workspace is a managed Lyrel worktree (enables worktree archive policy action). */
+  managedWorktree?: boolean;
+  /** Optional handler to open/create a pull request from the Git split action menu. */
+  onOpenPullRequest?: () => void | Promise<void>;
+  /** Optional handler to archive the managed worktree from the Git split action menu. */
+  onArchiveWorkspace?: () => void | Promise<void>;
   /** Optional reduced-motion override for tests and previews. */
   reducedMotion?: boolean;
   /** Stable test identifier for the root container. */
@@ -72,6 +84,7 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
   const stashes = signal<readonly StashEntrySummary[]>([]);
   const loading = signal(false);
   const busyOp = signal<string | null>(null);
+  const pendingSplitActionId = signal<GitActionId | null>(null);
 
   const branchQuery = signal("");
   const newBranchName = signal("");
@@ -208,7 +221,10 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
         );
       }
     } finally {
-      if (!disposed) busyOp.set(null);
+      if (!disposed) {
+        busyOp.set(null);
+        pendingSplitActionId.set(null);
+      }
       api.dispose();
     }
   };
@@ -252,7 +268,10 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
         );
       }
     } finally {
-      if (!disposed) busyOp.set(null);
+      if (!disposed) {
+        busyOp.set(null);
+        pendingSplitActionId.set(null);
+      }
       api.dispose();
     }
   };
@@ -287,7 +306,10 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
         );
       }
     } finally {
-      if (!disposed) busyOp.set(null);
+      if (!disposed) {
+        busyOp.set(null);
+        pendingSplitActionId.set(null);
+      }
       api.dispose();
     }
   };
@@ -332,7 +354,10 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
         );
       }
     } finally {
-      if (!disposed) busyOp.set(null);
+      if (!disposed) {
+        busyOp.set(null);
+        pendingSplitActionId.set(null);
+      }
       api.dispose();
     }
   };
@@ -373,9 +398,98 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
         );
       }
     } finally {
-      if (!disposed) busyOp.set(null);
+      if (!disposed) {
+        busyOp.set(null);
+        pendingSplitActionId.set(null);
+      }
       api.dispose();
     }
+  };
+
+  const runPullAndPush = async (): Promise<void> => {
+    if (busyOp()) return;
+    busyOp.set("pull");
+    pendingSplitActionId.set("pull-and-push");
+    const api = HostRuntime.getApi(props.hostId);
+    try {
+      const pullRes = await api.checkoutPull(props.cwd);
+      if (disposed) return;
+      const pushRes = await api.checkoutPush(props.cwd);
+      if (disposed) return;
+      const maybeStatus = parseCheckoutStatus(pushRes ?? pullRes);
+      if (maybeStatus.isGit) {
+        applyStatus(pushRes ?? pullRes);
+        props.onGitChanged?.(maybeStatus);
+      } else {
+        await refreshAll(true);
+      }
+      showFeedback(t("workspace.git.actions.sync.success"));
+    } catch (err) {
+      if (!disposed) {
+        showFeedback(
+          t("editorPanel.branchSwitcher.gitOpErrorPrefix", {
+            op: t("workspace.git.actions.sync.label"),
+            error: String(err),
+          }),
+          true,
+        );
+      }
+    } finally {
+      if (!disposed) {
+        busyOp.set(null);
+        pendingSplitActionId.set(null);
+      }
+      api.dispose();
+    }
+  };
+
+  const buildPolicyActions = () => {
+    const st = status();
+    const snapshot: GitPolicySnapshot = {
+      dirty: st.isDirty,
+      staged: st.staged.length > 0,
+      ahead: st.aheadOfOrigin ?? 0,
+      behind: st.behindOfOrigin ?? 0,
+      hasUpstream: Boolean(st.upstream),
+      managedWorktree: Boolean(props.managedWorktree),
+      pullRequest: "none",
+      autoMerge: "off",
+    };
+    return buildGitActions(snapshot, {
+      commit: () => {
+        pendingSplitActionId.set("commit");
+        return handleCommit(false).finally(() => {
+          if (!disposed) pendingSplitActionId.set(null);
+        });
+      },
+      pull: () => {
+        pendingSplitActionId.set("pull");
+        return runGitSimpleOp(
+          "pull",
+          t("editorPanel.branchSwitcher.pullButton"),
+          (api) => api.checkoutPull(props.cwd),
+        ).finally(() => {
+          if (!disposed) pendingSplitActionId.set(null);
+        });
+      },
+      push: () => {
+        pendingSplitActionId.set("push");
+        return runGitSimpleOp(
+          "push",
+          t("editorPanel.branchSwitcher.pushButton"),
+          (api) => api.checkoutPush(props.cwd),
+        ).finally(() => {
+          if (!disposed) pendingSplitActionId.set(null);
+        });
+      },
+      "pull-and-push": () => runPullAndPush(),
+      pr: props.onOpenPullRequest
+        ? () => props.onOpenPullRequest?.()
+        : undefined,
+      "archive-workspace": props.onArchiveWorkspace
+        ? () => props.onArchiveWorkspace?.()
+        : undefined,
+    });
   };
 
   const resolveConflictFileWithAgent = async (relPath: string): Promise<void> => {
@@ -462,59 +576,100 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
             </View>
           </View>
 
-          <Text testID="branch-status-counts" class="font-mono text-xs text-muted-foreground tabular-nums">
-            {t("editorPanel.branchSwitcher.statusCounts", {
-              staged: status().staged.length,
-              unstaged: status().unstaged.length,
-              untracked: status().untracked.length,
-            })}
-          </Text>
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text testID="branch-status-counts" class="font-mono text-xs text-muted-foreground tabular-nums">
+              {t("editorPanel.branchSwitcher.statusCounts", {
+                staged: status().staged.length,
+                unstaged: status().unstaged.length,
+                untracked: status().untracked.length,
+              })}
+            </Text>
+            {() => {
+              const st = status();
+              if (!st.isGit) return null;
+              if (st.detached) {
+                return (
+                  <Text testID="branch-remote-status" class="text-xs text-muted-foreground">
+                    {t("workspace.git.branch.detached")}
+                  </Text>
+                );
+              }
+              if (!st.upstream) {
+                return (
+                  <Text testID="branch-remote-status" class="text-xs text-muted-foreground">
+                    {t("workspace.git.branch.notPublished")}
+                  </Text>
+                );
+              }
+              const ahead = st.aheadOfOrigin ?? 0;
+              const behind = st.behindOfOrigin ?? 0;
+              return (
+                <Text testID="branch-remote-status" class="font-mono text-xs text-muted-foreground tabular-nums">
+                  {ahead > 0 || behind > 0
+                    ? `↓${behind} ↑${ahead} · ${st.upstream}`
+                    : st.upstream}
+                </Text>
+              );
+            }}
+          </View>
 
-          <View class="flex-row flex-wrap items-center gap-1.5 pt-1">
-            <Button
-              testID="git-refresh-btn"
-              size="sm"
-              variant="outline"
-              loading={loading()}
-              reducedMotion={reduced()}
-              onPress={() => void refreshAll(true)}
-            >
-              {t("editorPanel.branchSwitcher.fetchRefreshButton")}
-            </Button>
-            <Button
-              testID="git-pull-btn"
-              size="sm"
-              variant="outline"
-              loading={busyOp() === "pull"}
-              disabled={Boolean(busyOp())}
-              reducedMotion={reduced()}
-              onPress={() =>
-                void runGitSimpleOp(
-                  "pull",
-                  t("editorPanel.branchSwitcher.pullButton"),
-                  (api) => api.checkoutPull(props.cwd),
-                )
-              }
-            >
-              {t("editorPanel.branchSwitcher.pullButton")}
-            </Button>
-            <Button
-              testID="git-push-btn"
-              size="sm"
-              variant="outline"
-              loading={busyOp() === "push"}
-              disabled={Boolean(busyOp())}
-              reducedMotion={reduced()}
-              onPress={() =>
-                void runGitSimpleOp(
-                  "push",
-                  t("editorPanel.branchSwitcher.pushButton"),
-                  (api) => api.checkoutPush(props.cwd),
-                )
-              }
-            >
-              {t("editorPanel.branchSwitcher.pushButton")}
-            </Button>
+          <View class="flex-row flex-wrap items-center justify-between gap-1.5 pt-1">
+            <View class="flex-row flex-wrap items-center gap-1.5">
+              <Button
+                testID="git-refresh-btn"
+                size="sm"
+                variant="outline"
+                loading={loading()}
+                reducedMotion={reduced()}
+                onPress={() => void refreshAll(true)}
+              >
+                {t("editorPanel.branchSwitcher.fetchRefreshButton")}
+              </Button>
+              <Button
+                testID="git-pull-btn"
+                size="sm"
+                variant="outline"
+                loading={busyOp() === "pull"}
+                disabled={Boolean(busyOp())}
+                reducedMotion={reduced()}
+                onPress={() =>
+                  void runGitSimpleOp(
+                    "pull",
+                    t("editorPanel.branchSwitcher.pullButton"),
+                    (api) => api.checkoutPull(props.cwd),
+                  )
+                }
+              >
+                {t("editorPanel.branchSwitcher.pullButton")}
+              </Button>
+              <Button
+                testID="git-push-btn"
+                size="sm"
+                variant="outline"
+                loading={busyOp() === "push"}
+                disabled={Boolean(busyOp())}
+                reducedMotion={reduced()}
+                onPress={() =>
+                  void runGitSimpleOp(
+                    "push",
+                    t("editorPanel.branchSwitcher.pushButton"),
+                    (api) => api.checkoutPush(props.cwd),
+                  )
+                }
+              >
+                {t("editorPanel.branchSwitcher.pushButton")}
+              </Button>
+            </View>
+            {() => (
+              <GitActionsSplitButton
+                testID="git-split-actions"
+                actions={buildPolicyActions()}
+                pendingActionId={pendingSplitActionId()}
+                disabled={Boolean(busyOp()) || loading()}
+                baseRef={status().defaultBranch}
+                reducedMotion={reduced()}
+              />
+            )}
           </View>
         </Surface>
 

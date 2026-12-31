@@ -120,7 +120,11 @@ test("Desktop E2E: multi-tab Editor save, live fs.file.update silent refresh, an
     });
     await app.waitFor("id:editor-code-view");
 
-    // 1. Verify syntax/toolbar controls: soft wrap, read-only toggle, find & replace bar.
+    // 1. Verify syntax/toolbar controls, size/line/cursor badges, external menu, and find bar.
+    await app.waitFor("id:editor-file-size");
+    await app.waitFor("id:editor-line-count");
+    await app.waitFor("id:editor-cursor-pos");
+    await app.waitFor("id:editor-external-menu");
     await app.press("id:editor-wrap-toggle");
     await app.press("id:editor-find-toggle");
     await app.waitFor("id:editor-find-bar");
@@ -211,6 +215,14 @@ test("Desktop E2E: multi-tab Editor save, live fs.file.update silent refresh, an
     });
     await app.press("id:editor-tab-close-notes.txt");
     await app.waitUntil(() => !app.shows("id:editor-tab-notes.txt"), { timeout: 10_000 });
+
+    // 6. Remount EditorPanel (simulating Settings navigation return) + hideTabBar:
+    // persisted active tab (`main.ts`) MUST auto-hydrate instead of showing stale `editor-empty`.
+    await app.press("id:fixture-toggle-hide-tabs-btn");
+    await app.press("id:fixture-remount-editor-btn");
+    await app.waitFor("id:editor-code-view", { timeout: 10_000 });
+    expect(app.shows("id:editor-empty")).toBe(false);
+    expect(app.shows("id:editor-tabs")).toBe(false);
   } finally {
     await ctx.cleanup();
   }
@@ -340,6 +352,8 @@ test("Desktop E2E: BranchSwitcher (live validateBranch, create/switch, AI commit
       () => (app.texts("id:branch-current-badge")[0] ?? "").includes(baseBranch),
       { timeout: 10_000 },
     );
+    await app.waitFor("id:branch-remote-status");
+    expect(app.texts("id:branch-remote-status")[0]).toBe("Not published");
 
     // 1. Live branch validation rejects invalid name, accepts valid name, creates & switches branch.
     await app.type("id:branch-create-input", "bad..branch name");
@@ -360,8 +374,14 @@ test("Desktop E2E: BranchSwitcher (live validateBranch, create/switch, AI commit
       { timeout: 10_000 },
     );
 
-    // 2. Modify file -> Stash save -> Stash pop round-trip!
+    // 2. Modify file -> verify GitActionsSplitButton surfaces Commit primary CTA -> Stash save -> Stash pop!
     TestGitFixture.writeFile(`${ctx.cwd}${sep()}shared.txt`, "line one\nfeature change\n");
+    await app.press("id:git-refresh-btn");
+    await app.waitFor("id:git-split-actions", { timeout: 10_000 });
+    await app.waitFor("id:git-split-actions-primary", { timeout: 10_000 });
+    await app.press("id:git-split-actions-caret");
+    await app.waitFor("id:git-split-actions-item-commit");
+    await app.keyboard.press("escape");
     await app.type("id:stash-message-input", "wip feature");
     await app.waitUntil(() => app.enabled("id:stash-save-btn"), { timeout: 10_000 });
     await app.press("id:stash-save-btn");

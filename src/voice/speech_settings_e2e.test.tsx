@@ -160,7 +160,7 @@ test("i18n parity: every voice.settings.* key resolves cleanly in en and zh-CN w
   }
 });
 
-test("Desktop (windows): loading state, toggles, and provider hot-switching", async () => {
+test("Desktop (windows): loading state, toggles, muteAudioWhileDictating, and SpeechProviderSheet hot-switching", async () => {
   const loadingApp = await open("./SpeechSettingsTestFixture.tsx", {
     platform: "windows",
     width: 1280,
@@ -175,33 +175,47 @@ test("Desktop (windows): loading state, toggles, and provider hot-switching", as
     height: 900,
   });
   await app.waitFor("id:speech-dictation-enabled-switch");
-  await app.waitFor("id:speech-model-row-parakeet-stt");
-  await app.waitFor("id:speech-model-row-sherpa-tts");
-  await app.waitFor("id:speech-model-row-silero-vad");
+  await app.waitFor("id:speech-mute-audio-switch");
+  await app.waitFor("id:speech-site-dictation-stt");
+  await app.waitFor("id:speech-voice-enabled-switch");
+  await app.waitFor("id:speech-site-voice-stt");
+  await app.waitFor("id:speech-site-voice-tts");
+  // No outer refresh button or inline model list on the main settings card
+  expect(app.shows("id:speech-settings-refresh-btn")).toBe(false);
+  expect(app.shows("id:speech-model-row-parakeet-stt")).toBe(false);
+  expect(textOf(app, "id:speech-site-dictation-stt")).toContain("Local · Parakeet STT");
 
-  // Toggle Dictation off and Voice mode on.
+  // Toggle Dictation off, Mute audio while dictating off, and Voice mode on.
   await app.press("id:speech-dictation-enabled-switch");
   await app.waitUntil(() =>
     textOf(app, "id:audit-updates").includes('"dictationEnabled":false'),
   );
+
+  await app.press("id:speech-mute-audio-switch");
 
   await app.press("id:speech-voice-enabled-switch");
   await app.waitUntil(() =>
     textOf(app, "id:audit-updates").includes('"voiceEnabled":true'),
   );
 
-  // Hot-switch Dictation provider from local -> openai.
-  await app.press("id:speech-dictation-provider-select");
+  // Hot-switch Dictation provider from local -> openai via SpeechProviderSheet.
+  await app.press("id:speech-site-dictation-stt");
+  await app.waitFor("id:speech-model-row-parakeet-stt");
   await app.waitFor("OpenAI");
   await app.press("OpenAI");
+  await app.waitFor("id:speech-openai-base-url-input");
+  await app.press("id:speech-openai-save-btn");
   await app.waitUntil(() =>
     textOf(app, "id:audit-updates").includes('"dictationProvider":"openai"'),
   );
+  await app.waitUntil(() => !app.shows("id:speech-openai-base-url-input"));
 
-  // Hot-switch Voice STT provider from local -> openai.
-  await app.press("id:speech-voice-stt-select");
+  // Hot-switch Voice STT provider from local -> openai via Listening sheet.
+  await app.press("id:speech-site-voice-stt");
   await app.waitFor("OpenAI");
   await app.press("OpenAI");
+  await app.waitFor("id:speech-openai-base-url-input");
+  await app.press("id:speech-openai-save-btn");
   await app.waitUntil(() =>
     textOf(app, "id:audit-updates").includes('"voiceStt":"openai"'),
   );
@@ -229,6 +243,10 @@ test("Desktop (windows): OpenAI validation, write-only API key save, and clear A
     width: 1280,
     height: 900,
   });
+  await app.waitFor("id:speech-site-dictation-stt");
+  await app.press("id:speech-site-dictation-stt");
+  await app.waitFor("id:speech-dictation-provider-select");
+  await app.press("OpenAI");
   await app.waitFor("id:speech-openai-base-url-input");
   await app.waitFor("text:No API key configured");
 
@@ -246,17 +264,17 @@ test("Desktop (windows): OpenAI validation, write-only API key save, and clear A
   await app.type("id:speech-openai-api-key-input", secretKey);
   await app.press("id:speech-openai-save-btn");
   await app.waitUntil(() => textOf(app, "id:audit-key-configured").includes("KEY_CFG=true"));
-  await app.waitFor("text:API key configured");
   // Secret key must never appear anywhere in visible settings copy.
   expect(textOf(app, "id:speech-settings-section")).not.toContain(secretKey);
 
-  // Clear API key sends explicit clearOpenaiApiKey: true.
+  // Re-open sheet -> verify badge updated and Clear API key sends explicit clearOpenaiApiKey: true.
+  await app.press("id:speech-site-dictation-stt");
+  await app.waitFor("text:API key configured");
   await app.press("id:speech-openai-clear-key-btn");
   await app.waitUntil(() =>
     textOf(app, "id:audit-updates").includes('"clearOpenaiApiKey":true'),
   );
   await app.waitFor("text:OpenAI API key cleared.");
-  await app.waitFor("text:No API key configured");
 });
 
 test("Desktop (windows): fetch retry, redacted inline update error, and COMPAT(speechSettings)", async () => {
@@ -282,7 +300,7 @@ test("Desktop (windows): fetch retry, redacted inline update error, and COMPAT(s
   expect(textOf(errApp, "id:speech-save-error")).toContain("[redacted]");
   expect(textOf(errApp, "id:speech-save-error")).not.toContain("sk-testsecretkey1234567890");
 
-  // COMPAT(speechSettings): false disables config controls while keeping models visible.
+  // COMPAT(speechSettings): false disables config controls while keeping disclosure summary rows disabled cleanly.
   const legacyApp = await open("./SpeechSettingsTestFixture.tsx", {
     platform: "windows",
     width: 1280,
@@ -290,7 +308,6 @@ test("Desktop (windows): fetch retry, redacted inline update error, and COMPAT(s
     storage: { [SPEECH_FIXTURE_MODE_KEY]: "legacy_host" },
   });
   await legacyApp.waitFor("id:speech-unsupported-note");
-  await legacyApp.waitFor("id:speech-model-row-parakeet-stt");
   await legacyApp.press("id:speech-dictation-enabled-switch").catch(() => {});
   expect(textOf(legacyApp, "id:audit-updates")).toContain("COUNT=0");
 });
@@ -301,8 +318,10 @@ test("Desktop (windows): local models status/progress, download, delete AlertDia
     width: 1280,
     height: 900,
   });
-  await app.waitFor("id:speech-model-row-sherpa-tts");
-  expect(textOf(app, "id:speech-model-progress-sherpa-tts")).toContain("45%");
+  await app.waitFor("id:speech-site-dictation-stt");
+  await app.press("id:speech-site-dictation-stt");
+  await app.waitFor("id:speech-model-row-parakeet-stt");
+  await app.waitFor("id:speech-model-row-silero-vad");
   expect(textOf(app, "id:speech-model-size-silero-vad")).toContain("2.0 MB");
 
   // Download parakeet-stt.
@@ -331,6 +350,12 @@ test("Desktop (windows): local models status/progress, download, delete AlertDia
   await app.waitFor("text:Deleted Silero VAD.");
   expect(textOf(app, "id:speech-model-status-silero-vad")).toContain("Not downloaded");
 
+  // Verify TTS sheet displays sherpa-tts download progress cleanly.
+  await app.press("id:speech-provider-cancel-btn");
+  await app.press("id:speech-site-voice-tts");
+  await app.waitFor("id:speech-model-row-sherpa-tts");
+  expect(textOf(app, "id:speech-model-progress-sherpa-tts")).toContain("45%");
+
   // Transient download failure displays Retry button and succeeds on retry.
   const retryApp = await open("./SpeechSettingsTestFixture.tsx", {
     platform: "windows",
@@ -338,6 +363,8 @@ test("Desktop (windows): local models status/progress, download, delete AlertDia
     height: 900,
     storage: { [SPEECH_FIXTURE_MODE_KEY]: "model_error_then_ok" },
   });
+  await retryApp.waitFor("id:speech-site-dictation-stt");
+  await retryApp.press("id:speech-site-dictation-stt");
   await retryApp.waitFor("id:speech-model-download-parakeet-stt");
   await retryApp.press("id:speech-model-download-parakeet-stt");
   await retryApp.waitFor("id:speech-model-retry-parakeet-stt");
@@ -352,6 +379,8 @@ test("Desktop (windows): DaemonManage permission denied guidance and disabled ac
     height: 900,
     storage: { [SPEECH_FIXTURE_MODE_KEY]: "permission_denied" },
   });
+  await app.waitFor("id:speech-site-dictation-stt");
+  await app.press("id:speech-site-dictation-stt");
   await app.waitFor("id:speech-model-download-parakeet-stt");
   await app.press("id:speech-model-download-parakeet-stt");
   await app.waitFor("id:speech-permission-denied-banner");
@@ -374,9 +403,11 @@ test("Mobile (ios & android): responsive toggles, Sheet Select, download, and de
   await iosApp.waitUntil(() =>
     textOf(iosApp, "id:audit-updates").includes('"voiceEnabled":true'),
   );
-  await iosApp.press("id:speech-dictation-provider-select");
-  await iosApp.waitFor("OpenAI");
+  await iosApp.press("id:speech-site-dictation-stt");
+  await iosApp.waitFor("id:speech-dictation-provider-select");
   await iosApp.press("OpenAI");
+  await iosApp.waitFor("id:speech-openai-save-btn");
+  await iosApp.press("id:speech-openai-save-btn");
   await iosApp.waitUntil(() =>
     textOf(iosApp, "id:audit-updates").includes('"dictationProvider":"openai"'),
   );
@@ -386,6 +417,8 @@ test("Mobile (ios & android): responsive toggles, Sheet Select, download, and de
     width: 412,
     height: 915,
   });
+  await androidApp.waitFor("id:speech-site-dictation-stt");
+  await androidApp.press("id:speech-site-dictation-stt");
   await androidApp.waitFor("id:speech-model-download-parakeet-stt");
   await androidApp.press("id:speech-model-download-parakeet-stt");
   await androidApp.waitFor("text:Downloaded Parakeet STT.");

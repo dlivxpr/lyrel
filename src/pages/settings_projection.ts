@@ -77,6 +77,11 @@ export function resolveSettingsLayout(width: number): SettingsLayout {
   return width >= 1280 ? "triple" : "split";
 }
 
+/** Whether a settings section uses the 3-column `SettingsListAndItem` master/detail shell. */
+export function isMasterDetailSettingsSection(section: SettingsSectionId): boolean {
+  return section === "projects" || section === "providers" || section === "agent-profiles";
+}
+
 /** Normalizes aliases and rejects unknown deep-link sections. */
 export function normalizeSettingsSection(raw: string | undefined): SettingsSectionId {
   if (!raw) return "general";

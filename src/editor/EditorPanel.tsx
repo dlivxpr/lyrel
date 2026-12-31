@@ -34,9 +34,12 @@ import {
   DiffView,
   Editor,
   Empty,
+  FileIcon,
   Icon,
   IconButton,
   Input,
+  Menu,
+  MenuItem,
   Separator,
   Spinner,
   Surface,
@@ -47,6 +50,7 @@ import {
   type EditorSearch,
   type EditorSearchResult,
 } from "../ui";
+import { readExternalTargetProjection } from "./external_targets";
 import {
   buildImageDataUri,
   buildMergeConflictAttachment,
@@ -116,6 +120,8 @@ export interface EditorPanelProps {
   openFilePath?: string | null;
   /** Optional 0-based line to jump to once active file is ready. */
   jumpToLine?: number | null;
+  /** Hides the internal editor tab bar when hosted inside an outer DockArea that owns tabs. */
+  hideTabBar?: boolean;
   /** Optional OS opener override (defaults to `HostApi.openPath`). */
   onOpenPath?: (absPath: string) => Promise<boolean>;
   /** Optional OS reveal override (defaults to `HostApi.revealPath`). */
@@ -201,6 +207,9 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
   const searchResult = signal<EditorSearchResult>({ count: 0, current: null });
   const replaceNotice = signal<string | null>(null);
   const activeConflictIndex = signal(0);
+  const cursorPos = signal<{ line: number; column: number }>({ line: 1, column: 1 });
+  let stopFindKey: (() => void) | null = null;
+  let stopFindEscapeKey: (() => void) | null = null;
 
   const reduced = () => Boolean(props.reducedMotion ?? reduceMotion());
 
@@ -812,12 +821,23 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
       return;
     }
     const norm = normalizeRelPath(requested);
-    if (norm && norm !== lastRequestedOpenPath.value) {
+    if (norm && (norm !== lastRequestedOpenPath.value || !buffers()[norm])) {
       lastRequestedOpenPath.value = norm;
       void Promise.resolve().then(() => {
         if (!disposed) openFile(norm, true);
       });
     }
+  });
+
+  // Auto-hydrate persisted active workspace file tab if EditorPanel remounted (e.g., returning from Settings).
+  effect(() => {
+    const p = activePath();
+    if (!p || buffers()[p]) return;
+    void Promise.resolve().then(() => {
+      if (!disposed && !buffers()[p]) {
+        void loadFile(p);
+      }
+    });
   });
 
   // Reactively jump to requested line once active file finishes loading.
@@ -844,6 +864,10 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
     disposed = true;
     stopSaveKey?.();
     stopSaveKey = null;
+    stopFindKey?.();
+    stopFindKey = null;
+    stopFindEscapeKey?.();
+    stopFindEscapeKey = null;
     unlistenRuntime?.();
     const paths = Array.from(subscribedByPath.keys());
     for (const p of paths) {
@@ -890,7 +914,9 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
       accessibilityLabel={t("editorPanel.accessibilityLabel")}
       class="flex-1 bg-background"
     >
-      {/* Tab Bar */}
+      {/* Tab Bar (hidden when embedded in DockArea via `hideTabBar`) */}
+      {() =>
+        props.hideTabBar ? null : (
       <View class="flex-row items-center border-b border-border bg-card px-2 py-1">
         <Scroll horizontal class="flex-1">
           <Tabs
@@ -954,6 +980,8 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
           </Tabs>
         </Scroll>
       </View>
+        )
+      }
 
       {/* Active Surface (fine-grained reactive regions keep <Editor> mounted across edits) */}
       {() =>
@@ -967,9 +995,27 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
           />
         ) : (
           <View class="flex-1">
-            {/* Toolbar */}
-            <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-3 py-1.5">
-              <View class="flex-row flex-wrap items-center gap-2">
+            {/* Toolbar: sleek single Paseo metadata + compact actions row */}
+            <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-3 py-1">
+              <View class="min-w-0 flex-row flex-wrap items-center gap-2">
+                {() => {
+                  const p = activeBuffer()?.path ?? "";
+                  return p ? <FileIcon fileName={p} size="sm" /> : null;
+                }}
+                {() => {
+                  const p = activeBuffer()?.path ?? "";
+                  const parts = p.split("/").filter(Boolean);
+                  if (parts.length <= 1) return null;
+                  const parentTrail = parts.slice(0, -1).join(" › ");
+                  return (
+                    <Text
+                      testID="editor-breadcrumb-dir"
+                      class="font-mono text-xs text-muted-foreground"
+                    >
+                      {`${parentTrail} ›`}
+                    </Text>
+                  );
+                }}
                 <Text
                   testID="editor-active-path"
                   class="font-mono text-xs font-medium text-foreground"
@@ -984,6 +1030,32 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                     }}
                   </Text>
                 </Badge>
+                {() => {
+                  const buf = activeBuffer();
+                  if (!buf) return null;
+                  const lineCount =
+                    buf.route === "text" || buf.route === "markdown"
+                      ? buf.draftContent.split("\n").length
+                      : 0;
+                  return (
+                    <View class="flex-row items-center gap-2">
+                      <Text
+                        testID="editor-file-size"
+                        class="text-xs text-muted-foreground tabular-nums"
+                      >
+                        {formatByteSize(buf.size)}
+                      </Text>
+                      {lineCount > 0 ? (
+                        <Text
+                          testID="editor-line-count"
+                          class="text-xs text-muted-foreground tabular-nums"
+                        >
+                          {t("panels.file.editor.lines", { count: lineCount })}
+                        </Text>
+                      ) : null}
+                    </View>
+                  );
+                }}
                 {() => {
                   const buf = activeBuffer();
                   if (!buf) return null;
@@ -1009,16 +1081,35 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                 }}
               </View>
 
-              <View class="flex-row flex-wrap items-center gap-1.5">
+              <View class="flex-row flex-wrap items-center gap-1">
+                {() => {
+                  const buf = activeBuffer();
+                  if (
+                    !buf ||
+                    !isEditableText() ||
+                    (buf.route === "markdown" && buf.markdownViewMode === "preview")
+                  ) {
+                    return null;
+                  }
+                  return (
+                    <Text
+                      testID="editor-cursor-pos"
+                      class="pr-1 font-mono text-xs text-muted-foreground tabular-nums"
+                    >
+                      {`Ln ${cursorPos().line}, Col ${cursorPos().column}`}
+                    </Text>
+                  );
+                }}
                 {() =>
                   activeRoute() === "markdown" ? (
-                    <View class="flex-row items-center gap-1">
+                    <View class="flex-row items-center gap-0.5 rounded-full bg-surface-2 p-0.5">
                       <Button
                         testID="editor-md-preview-btn"
                         size="sm"
                         variant={
                           activeBuffer()?.markdownViewMode === "preview" ? "secondary" : "ghost"
                         }
+                        class="rounded-full"
                         reducedMotion={reduced()}
                         onPress={() => {
                           const p = activePath();
@@ -1038,6 +1129,7 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                         variant={
                           activeBuffer()?.markdownViewMode === "source" ? "secondary" : "ghost"
                         }
+                        class="rounded-full"
                         reducedMotion={reduced()}
                         onPress={() => {
                           const p = activePath();
@@ -1073,11 +1165,20 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                           }
                         }}
                       >
-                        {() =>
-                          activeBuffer()?.readOnly
-                            ? t("editorPanel.readOnlyToggle")
-                            : t("editorPanel.editableToggle")
-                        }
+                        {() => (
+                          <View class="flex-row items-center gap-1">
+                            <Icon
+                              name={activeBuffer()?.readOnly ? "lock" : "lock-open"}
+                              size="xs"
+                              tone={activeBuffer()?.readOnly ? "foreground" : "muted-foreground"}
+                            />
+                            <Text class="text-xs font-medium text-foreground">
+                              {activeBuffer()?.readOnly
+                                ? t("editorPanel.readOnlyToggle")
+                                : t("editorPanel.editableToggle")}
+                            </Text>
+                          </View>
+                        )}
                       </Button>
                       <Button
                         testID="editor-wrap-toggle"
@@ -1086,7 +1187,16 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                         reducedMotion={reduced()}
                         onPress={() => softWrap.update((v) => !v)}
                       >
-                        {t("editorPanel.softWrapToggle")}
+                        <View class="flex-row items-center gap-1">
+                          <Icon
+                            name="text-wrap"
+                            size="xs"
+                            tone={softWrap() ? "foreground" : "muted-foreground"}
+                          />
+                          <Text class="text-xs font-medium text-foreground">
+                            {t("editorPanel.softWrapToggle")}
+                          </Text>
+                        </View>
                       </Button>
                       <Button
                         testID="editor-fold-toggle"
@@ -1103,11 +1213,20 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                           }
                         }}
                       >
-                        {() =>
-                          foldedAll()
-                            ? t("editorPanel.unfoldAllButton")
-                            : t("editorPanel.foldAllButton")
-                        }
+                        {() => (
+                          <View class="flex-row items-center gap-1">
+                            <Icon
+                              name={foldedAll() ? "list-chevrons-up-down" : "list-chevrons-down-up"}
+                              size="xs"
+                              tone="muted-foreground"
+                            />
+                            <Text class="text-xs font-medium text-foreground">
+                              {foldedAll()
+                                ? t("editorPanel.unfoldAllButton")
+                                : t("editorPanel.foldAllButton")}
+                            </Text>
+                          </View>
+                        )}
                       </Button>
                       <Button
                         testID="editor-find-toggle"
@@ -1119,8 +1238,71 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                           replaceNotice.set(null);
                         }}
                       >
-                        {t("editorPanel.findToggle")}
+                        <View class="flex-row items-center gap-1">
+                          <Icon
+                            name="search"
+                            size="xs"
+                            tone={findOpen() ? "foreground" : "muted-foreground"}
+                          />
+                          <Text class="text-xs font-medium text-foreground">
+                            {t("editorPanel.findToggle")}
+                          </Text>
+                        </View>
                       </Button>
+                      <Menu
+                        testID="editor-external-menu"
+                        trigger={
+                          <View
+                            accessibilityLabel={t("workspaceHeader.openInDefaultApp")}
+                            class="h-7 items-center justify-center rounded-(--radius) border border-border px-2 hover:bg-accent"
+                          >
+                            <Icon name="external-link" size="xs" tone="muted-foreground" />
+                          </View>
+                        }
+                      >
+                        {() => {
+                          const proj = readExternalTargetProjection();
+                          const fileMgr = proj.registry.find(
+                            (item) => item.kind === "fileManager" && item.platform === proj.platform,
+                          );
+                          const revealLabel = fileMgr
+                            ? t("workspace.fileActions.revealIn", { target: fileMgr.label })
+                            : t("workspaceHeader.showInFileManager");
+                          return (
+                            <>
+                              {proj.editors.map((ed) => (
+                                <MenuItem
+                                  icon="external-link"
+                                  onSelect={() => {
+                                    const p = activePath();
+                                    if (p) void handleNativePathAction(p, "open");
+                                  }}
+                                >
+                                  {t("workspace.fileActions.openIn", { target: ed.label })}
+                                </MenuItem>
+                              ))}
+                              <MenuItem
+                                icon="external-link"
+                                onSelect={() => {
+                                  const p = activePath();
+                                  if (p) void handleNativePathAction(p, "open");
+                                }}
+                              >
+                                {t("workspace.fileActions.openInDefaultApp")}
+                              </MenuItem>
+                              <MenuItem
+                                icon="folder-open"
+                                onSelect={() => {
+                                  const p = activePath();
+                                  if (p) void handleNativePathAction(p, "reveal");
+                                }}
+                              >
+                                {revealLabel}
+                              </MenuItem>
+                            </>
+                          );
+                        }}
+                      </Menu>
                       <Button
                         testID="editor-save-btn"
                         size="sm"
@@ -1313,6 +1495,23 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                     size="sm"
                     value={findQuery()}
                     placeholder={t("editorPanel.findPlaceholder")}
+                    onFocus={() => {
+                      stopFindEscapeKey?.();
+                      stopFindEscapeKey = appKeymap.bind(
+                        "escape",
+                        () => {
+                          if (findOpen()) {
+                            findOpen.set(false);
+                            editorRef?.focus();
+                          }
+                        },
+                        { forFocus: true },
+                      );
+                    }}
+                    onBlur={() => {
+                      stopFindEscapeKey?.();
+                      stopFindEscapeKey = null;
+                    }}
                     onChange={({ value }) => {
                       findQuery.set(value);
                       replaceNotice.set(null);
@@ -1664,6 +1863,15 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                       },
                     }}
                     onChange={({ value }) => handleEditorChange(value)}
+                    onSelectionChange={({ selections }) => {
+                      const primary = selections[0];
+                      if (primary) {
+                        cursorPos.set({
+                          line: primary.head.line + 1,
+                          column: primary.head.column + 1,
+                        });
+                      }
+                    }}
                     onFocus={() => {
                       stopSaveKey?.();
                       stopSaveKey = appKeymap.bind(
@@ -1680,10 +1888,27 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                         },
                         { when: "always", forFocus: true },
                       );
+                      stopFindKey?.();
+                      stopFindKey = appKeymap.bind(
+                        "mod+f",
+                        () => {
+                          if (
+                            disposed ||
+                            !evaluateWhen(GLOBAL_NON_OVERLAY_WHEN, commandBus.context())
+                          ) {
+                            return;
+                          }
+                          findOpen.set(true);
+                          replaceNotice.set(null);
+                        },
+                        { when: "always", forFocus: true },
+                      );
                     }}
                     onBlur={() => {
                       stopSaveKey?.();
                       stopSaveKey = null;
+                      stopFindKey?.();
+                      stopFindKey = null;
                     }}
                     onSearchChange={({ result }) => searchResult.set(result)}
                     class="flex-1"

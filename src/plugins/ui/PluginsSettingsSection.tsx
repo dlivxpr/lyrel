@@ -32,6 +32,8 @@ import type {
 import { hostsMirror } from "../../components/directory_state";
 import { DeclarativeSchemaForm, type DeclarativePluginSchema } from "../html_frame";
 import {
+  AdaptiveModalSheet,
+  Alert,
   AlertDialog,
   Badge,
   Button,
@@ -52,6 +54,7 @@ import {
   TextView,
   type StatusPillTone,
 } from "../../ui";
+import { PluginDetailView } from "./PluginDetailView";
 import { PluginLogsDrawer } from "./PluginLogsDrawer";
 import { PluginsDirectoryView } from "./PluginsDirectoryView";
 import { sanitizeOverviewMarkdown } from "./markdown_sanitize";
@@ -162,6 +165,8 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
 
   // Bounded live log viewer drawer/Sheet
   const logsPluginId = signal<string | null>(null);
+  // 5-tab Plugin Detail inspection sheet/dialog for installed plugins
+  const inspectPluginId = signal<string | null>(null);
 
   const activeHost = () => {
     const hosts = hostsMirror();
@@ -844,13 +849,29 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
   );
 
   return (
-    <Surface testID={testBase()} variant="card" bordered radius="md" class="gap-4 p-4">
-      <View class="flex-row flex-wrap items-start justify-between gap-3">
-        <View class="min-w-0 flex-1 gap-0.5">
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            {t("plugins.settings.title")}
-          </Text>
-          <Text class="text-xs text-muted-foreground">
+    <View testID={testBase()} class="gap-6">
+      <View class="flex-row flex-wrap items-center justify-between gap-3">
+        <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-3">
+          <Tabs
+            testID={`${testBase()}-tabs`}
+            variant="pill"
+            size={btnSize()}
+            value={activeTab()}
+            accessibilityLabel={t("plugins.settings.title")}
+            onChange={({ value }) => {
+              if (value === "manage" || value === "directory") {
+                activeTab.set(value);
+              }
+            }}
+          >
+            <Tab testID={`${testBase()}-tab-manage`} value="manage">
+              {t("plugins.settings.tabManage")}
+            </Tab>
+            <Tab testID={`${testBase()}-tab-directory`} value="directory">
+              {t("plugins.settings.tabDirectory")}
+            </Tab>
+          </Tabs>
+          <Text class="min-w-0 text-xs text-muted-foreground">
             {t("plugins.settings.subtitle")}
           </Text>
         </View>
@@ -861,29 +882,12 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
           disabled={loading() || !hasSource()}
           onPress={() => void refreshAll()}
         >
-          {t("plugins.settings.refresh")}
+          <Icon name="rotate-cw" size="sm" tone="muted-foreground" />
+          <Text class="text-xs font-medium text-foreground">
+            {t("plugins.settings.refresh")}
+          </Text>
         </Button>
       </View>
-
-      <Tabs
-        testID={`${testBase()}-tabs`}
-        variant="pill"
-        size={btnSize()}
-        value={activeTab()}
-        accessibilityLabel={t("plugins.settings.title")}
-        onChange={({ value }) => {
-          if (value === "manage" || value === "directory") {
-            activeTab.set(value);
-          }
-        }}
-      >
-        <Tab testID={`${testBase()}-tab-manage`} value="manage">
-          {t("plugins.settings.tabManage")}
-        </Tab>
-        <Tab testID={`${testBase()}-tab-directory`} value="directory">
-          {t("plugins.settings.tabDirectory")}
-        </Tab>
-      </Tabs>
 
       {() => {
         if (!hasSource()) {
@@ -913,23 +917,13 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
           <View class="gap-4">
             {() =>
               permissionDenied() ? (
-                <Surface
+                <Alert
                   testID={`${testBase()}-permission-denied`}
-                  variant="muted"
-                  bordered
-                  radius="md"
-                  class="flex-row items-center gap-2 p-3"
+                  variant="warning"
+                  title={t("plugins.settings.permissionDeniedTitle")}
                 >
-                  <Icon name="alert-triangle" size="sm" tone="warning" />
-                  <View class="min-w-0 flex-1 gap-0.5">
-                    <Text class="text-xs font-semibold text-foreground">
-                      {t("plugins.settings.permissionDeniedTitle")}
-                    </Text>
-                    <Text class="text-xs text-muted-foreground">
-                      {t("plugins.settings.permissionDeniedDesc")}
-                    </Text>
-                  </View>
-                </Surface>
+                  {t("plugins.settings.permissionDeniedDesc")}
+                </Alert>
               ) : null
             }
 
@@ -1087,6 +1081,14 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
                             onPress={() => logsPluginId.set(plugin.id)}
                           >
                             {t("plugins.settings.logsAction")}
+                          </Button>
+                          <Button
+                            testID={`${testBase()}-inspect-btn-${plugin.id}`}
+                            variant="outline"
+                            size={btnSize()}
+                            onPress={() => inspectPluginId.set(plugin.id)}
+                          >
+                            {t("settings.plugins.gallery.page.tabs.details")}
                           </Button>
                           {() =>
                             schema() ? (
@@ -1492,6 +1494,8 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
             closeOnBackdropPress={!updateApplyBusy()}
             closeOnSwipe={!updateApplyBusy()}
             autoFocus
+            class="rounded-t-xl border border-border-accent bg-surface-0"
+            backdropClass="bg-overlay-backdrop"
             accessibilityLabel={t("plugins.settings.updateDialogTitle")}
             onOpenChange={({ open }) => {
               if (!open) handleCancelUpdatePreview();
@@ -1506,7 +1510,8 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
             closeOnEscape={!updateApplyBusy()}
             closeOnBackdropPress={!updateApplyBusy()}
             autoFocus
-            class="max-w-xl"
+            class="max-w-xl rounded-xl border border-border-accent bg-surface-0 shadow-lg"
+            backdropClass="bg-overlay-backdrop"
             accessibilityLabel={t("plugins.settings.updateDialogTitle")}
             onOpenChange={({ open }) => {
               if (!open) handleCancelUpdatePreview();
@@ -1516,6 +1521,51 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
           </Dialog>
         )
       }
+
+      {/* 5-tab Installed Plugin Detail overlay */}
+      <AdaptiveModalSheet
+        open={inspectPluginId() !== null}
+        title={
+          plugins().find((p) => p.id === inspectPluginId())?.name?.trim() ||
+          inspectPluginId() ||
+          t("settings.plugins.title")
+        }
+        onOpenChange={({ open }) => {
+          if (!open) inspectPluginId.set(null);
+        }}
+        maxWidth={672}
+        height="80%"
+      >
+        <View>
+          {() => {
+            const targetId = inspectPluginId();
+            const plugin = targetId ? plugins().find((p) => p.id === targetId) ?? null : null;
+            if (!plugin) return null;
+            const catalogEntry = catalog().find((c) => c.id === plugin.id) ?? null;
+            const schema = resolvePluginSchema(plugin.id);
+            return (
+              <PluginDetailView
+                testID={`${testBase()}-plugin-inspect`}
+                id={plugin.id}
+                name={plugin.name?.trim() || plugin.id}
+                version={plugin.version}
+                description={plugin.description ?? catalogEntry?.description ?? null}
+                source={plugin.source ?? null}
+                dataDir={resolvePluginDataDirDisplay(plugin.id, plugin.dataDir)}
+                icon={catalogEntry?.icon ?? null}
+                installed
+                required={plugin.required}
+                schema={schema}
+                defaultTab={schema ? "settings" : "details"}
+                mobileButtons={isMobile()}
+                onSchemaAction={(actionId, values) =>
+                  props.onSchemaAction?.(plugin.id, actionId, values)
+                }
+              />
+            );
+          }}
+        </View>
+      </AdaptiveModalSheet>
 
       {/* Bounded live redacted Plugin logs viewer */}
       <PluginLogsDrawer
@@ -1527,6 +1577,6 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
           if (!open) logsPluginId.set(null);
         }}
       />
-    </Surface>
+    </View>
   );
 }

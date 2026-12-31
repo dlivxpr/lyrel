@@ -123,7 +123,7 @@ export function QueueTrack(props: QueueTrackProps): JSX.Element {
             }
           >
             {/* Header row */}
-            <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <View class="flex-row flex-wrap items-center justify-between gap-2 px-1">
               <Button
                 testID="queue-track-toggle"
                 variant="ghost"
@@ -162,39 +162,66 @@ export function QueueTrack(props: QueueTrackProps): JSX.Element {
 
             {/* Held warning copy */}
             {isHeld ? (
-              <Text testID="queue-track-held-notice" class="px-1 text-xs text-foreground">
-                {t("composerTracks.queueHeldNotice")}
-              </Text>
+              <View class="flex-row items-center gap-2 px-3">
+                <Icon name="pause" size="xs" tone="muted-foreground" />
+                <Text testID="queue-track-held-notice" class="min-w-0 flex-1 text-xs text-muted-foreground">
+                  {t("composerTracks.queueHeldNotice")}
+                </Text>
+              </View>
             ) : null}
 
             {/* Queued items list (bounded scroll) */}
             {expanded() && list.length > 0 ? (
               <Scroll class="max-h-60">
-                <View class="gap-1.5">
+                <View class="gap-2">
                   {list.map((item, idx) => (
                     <Surface
                       testID={`queue-item-${item.id}`}
                       variant="card"
-                      class="flex-row flex-wrap items-center justify-between gap-2 border border-border px-2.5 py-1.5"
+                      class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-1 py-2 pr-2 pl-4"
                     >
-                      <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                        <Badge variant="outline" size="sm">
-                          {t("composerTracks.queuePositionTag", { index: idx + 1 })}
-                        </Badge>
+                      <View class="min-w-0 flex-1 gap-1">
+                        <View class="flex-row flex-wrap items-center gap-1.5">
+                          <Badge variant="outline" size="sm">
+                            {t("composerTracks.queuePositionTag", { index: idx + 1 })}
+                          </Badge>
+                          {item.held ? (
+                            <Badge
+                              testID={`queue-item-held-${item.id}`}
+                              variant="warning"
+                              size="sm"
+                            >
+                              {t("composerTracks.queueItemHeldTag")}
+                            </Badge>
+                          ) : null}
+                        </View>
                         <Text
                           testID={`queue-item-text-${item.id}`}
-                          class="min-w-0 flex-1 text-xs text-foreground"
+                          class="line-clamp-2 min-w-0 text-sm text-foreground"
                         >
                           {item.text}
                         </Text>
-                        {item.held ? (
-                          <Badge
-                            testID={`queue-item-held-${item.id}`}
-                            variant="warning"
-                            size="sm"
-                          >
-                            {t("composerTracks.queueItemHeldTag")}
-                          </Badge>
+                        {item.draft?.attachments && item.draft.attachments.length > 0 ? (
+                          <View class="flex-row items-center gap-1">
+                            <Icon name="paperclip" size="xs" tone="muted-foreground" />
+                            <Text class="text-xs text-muted-foreground">
+                              {item.draft.attachments.length === 1
+                                ? t("composer.queue.attachmentCount_one", { count: 1 })
+                                : t("composer.queue.attachmentCount_other", {
+                                    count: item.draft.attachments.length,
+                                  })}
+                            </Text>
+                          </View>
+                        ) : null}
+                        {item.draft?.options?.provider ? (
+                          <View class="flex-row items-center gap-1">
+                            <Icon name="arrow-right-left" size="xs" tone="muted-foreground" />
+                            <Text class="truncate text-xs text-muted-foreground">
+                              {t("composer.queue.switchesTo", {
+                                provider: item.draft.options.provider,
+                              })}
+                            </Text>
+                          </View>
                         ) : null}
                       </View>
 
@@ -221,15 +248,15 @@ export function QueueTrack(props: QueueTrackProps): JSX.Element {
                             void runAction(() => props.onReorderItem(item.id, "down"))
                           }
                         />
-                        <Button
+                        <IconButton
                           testID={`queue-edit-${item.id}`}
-                          variant="ghost"
+                          icon="pencil"
                           size="sm"
+                          variant="ghost"
                           disabled={props.disabled || busy()}
+                          accessibilityLabel={t("composer.queue.edit")}
                           onPress={() => openEdit(item)}
-                        >
-                          {t("composerTracks.queueEditButton")}
-                        </Button>
+                        />
                         <Button
                           testID={`queue-promote-${item.id}`}
                           variant="outline"
@@ -243,7 +270,7 @@ export function QueueTrack(props: QueueTrackProps): JSX.Element {
                         </Button>
                         <IconButton
                           testID={`queue-remove-${item.id}`}
-                          icon="trash"
+                          icon="x"
                           size="sm"
                           variant="ghost"
                           disabled={props.disabled || busy()}

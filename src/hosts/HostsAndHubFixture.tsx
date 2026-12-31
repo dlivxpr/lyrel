@@ -5,7 +5,9 @@ import type {
   ConnectedHostUpdateInputDto,
   HubStatusDto,
 } from "lyrel-native";
+import { Button } from "../ui";
 import {
+  AddConnectionModal,
   ConnectedHostsPanel,
   HubAndTriggersPanel,
   type ConnectedHostsClient,
@@ -15,9 +17,10 @@ import {
 export const FIXTURE_STORAGE_KEY = "lyrel.fixture.slice4.t10";
 
 export interface HostsAndHubFixtureConfig {
-  scenario: "real" | "conflict" | "hub_mismatch" | "hub_revoked";
+  scenario: "real" | "conflict" | "hub_mismatch" | "hub_revoked" | "add_modal";
   hostId?: string;
   defaultProjectRoot?: string;
+  sshSupported?: boolean;
 }
 
 function ConflictScenarioView(): JSX.Element {
@@ -215,6 +218,26 @@ export function HostsAndHubFixture(): JSX.Element {
                   defaultProjectRoot={c.defaultProjectRoot}
                 />
               </>
+            );
+          }
+          if (c.scenario === "add_modal") {
+            const modalOpen = signal(false);
+            return (
+              <View class="gap-3">
+                <Button
+                  testID="fixture-open-add-connection-btn"
+                  variant="primary"
+                  size="sm"
+                  onPress={() => modalOpen.set(true)}
+                >
+                  Open Add Connection
+                </Button>
+                <AddConnectionModal
+                  open={modalOpen()}
+                  sshSupported={c.sshSupported}
+                  onOpenChange={(open) => modalOpen.set(open)}
+                />
+              </View>
             );
           }
           if (c.scenario === "conflict") {

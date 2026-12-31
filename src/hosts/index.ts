@@ -1,4 +1,17 @@
 export {
+  AddConnectionModal,
+  type AddConnectionModalProps,
+  type AddConnectionStep,
+  type DirectConnectionMode,
+} from "./AddConnectionModal";
+export {
+  TunnelProviderMenuItems,
+  TunnelsProviderPicker,
+  type TunnelProviderMenuItemsProps,
+  type TunnelProvidersLoad,
+  type TunnelsProviderPickerProps,
+} from "../mcp-server/TunnelsProviderPicker";
+export {
   ConnectedHostsPanel,
   type ConnectedHostsClient,
   type ConnectedHostsPanelProps,

@@ -315,6 +315,22 @@ export function WorkflowsTestFixture(): JSX.Element {
       }
       return activeMode === "empty" ? [] : defs;
     },
+    saveWorkflowDefinition: async (_projectRoot, filename, _yaml) => {
+      const id = filename.replace(/\.(ya?ml)$/i, "");
+      defs = [
+        ...defs.filter((d) => d.id !== id),
+        {
+          id,
+          name: id,
+          source: "lyrel_triggers",
+          sourcePath: `.lyrel/triggers/${filename}`,
+          onConflict: "queue",
+          valid: true,
+          diagnostics: [],
+        },
+      ];
+      return { ok: true };
+    },
     listWorkflowRuns: async () => {
       if (activeMode === "loading") {
         return new Promise<WorkflowRunSummaryDto[]>(() => {});

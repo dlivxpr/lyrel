@@ -16,9 +16,11 @@ import {
   EXPLORER_MAX_UPLOAD_BYTES,
   normalizeRelPath,
   parentRelPath,
+  parseCheckoutCommits,
   parseCheckoutStatus,
   validateUploadFileName,
   type CheckoutStatusView,
+  type CommitSummaryView,
 } from "./explorer_types";
 
 function withApi<T>(hostId: string, fn: (api: HostApi) => Promise<T>): Promise<T> {
@@ -227,4 +229,34 @@ export async function discardExplorerPaths(
   setGitStatus(serverId, cwd, asStatusRecord(raw));
   await loadDirectoryListing(hostId, serverId, cwd, "").catch(() => undefined);
   return parseCheckoutStatus(raw);
+}
+
+/** Lists recent commits on `HEAD` via `HostApi.checkoutCommitsList`. */
+export async function listExplorerCommits(
+  hostId: string,
+  cwd: string,
+): Promise<CommitSummaryView[]> {
+  const raw = await withApi(hostId, (api) => api.checkoutCommitsList(cwd));
+  return parseCheckoutCommits(raw);
+}
+
+/** Fetches unified diff for a commit SHA via `HostApi.checkoutCommitFileDiff`. */
+export async function loadCommitFileDiff(
+  hostId: string,
+  cwd: string,
+  sha: string,
+): Promise<{ diff: string; isRootCommit: boolean; skippedBinary: boolean }> {
+  const raw = await withApi(hostId, (api) =>
+    api.checkoutCommitFileDiff(cwd, sha, null, null),
+  );
+  const root = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const payload =
+    root.payload && typeof root.payload === "object"
+      ? (root.payload as Record<string, unknown>)
+      : root;
+  return {
+    diff: typeof payload.diff === "string" ? payload.diff : "",
+    isRootCommit: Boolean(payload.isRootCommit),
+    skippedBinary: Boolean(payload.skippedBinary),
+  };
 }

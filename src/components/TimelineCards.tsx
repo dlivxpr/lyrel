@@ -473,12 +473,12 @@ export function QuestionStepCard(props: QuestionStepCardProps): JSX.Element {
                               <View class="size-2 rounded-full bg-brand-accent" />
                             ) : null}
                           </View>
-                          <View class="min-w-0 flex-1 gap-1">
+                          <View class="min-w-0 flex-1 gap-0.5">
                             <TextView
                               markdown={opt.label}
                               styles={{
                                 root: { fontSize: 13 },
-                                paragraph: { fontSize: 13 },
+                                paragraph: { fontSize: 13, marginTop: 0, marginBottom: 0 },
                               }}
                             />
                             {opt.description ? (
@@ -487,7 +487,7 @@ export function QuestionStepCard(props: QuestionStepCardProps): JSX.Element {
                                   markdown={opt.description}
                                   styles={{
                                     root: { fontSize: 12 },
-                                    paragraph: { fontSize: 12 },
+                                    paragraph: { fontSize: 12, marginTop: 0, marginBottom: 0 },
                                   }}
                                 />
                               </View>
@@ -529,39 +529,47 @@ export function QuestionStepCard(props: QuestionStepCardProps): JSX.Element {
               />
             </View>
 
-            {/* Sticky actions row */}
-            <View class="flex-row flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
-              <View class="flex-row flex-wrap items-center gap-2">
-                <Button
-                  testID="question-next-submit-btn"
-                  variant="primary"
-                  size="sm"
-                  disabled={props.busy || !canAdvance()}
-                  onPress={handleNextOrSubmit}
-                >
-                  {isLast ? t("timelineDeep.questionSubmit") : t("timelineDeep.questionNext")}
-                </Button>
-                {!step.required ? (
-                  <Button
-                    testID="question-skip-step-btn"
-                    variant="outline"
-                    size="sm"
-                    disabled={props.busy}
-                    onPress={handleSkipStep}
-                  >
-                    {t("timelineDeep.questionSkipStep")}
-                  </Button>
-                ) : null}
-              </View>
-
+            {/* Sticky actions row (`question-form-card.tsx` neutral outline Dismiss + primary Next/Submit) */}
+            <View class="flex-row flex-wrap items-center gap-2 border-t border-border pt-2">
               <Button
                 testID="question-cancel-all-btn"
-                variant="destructive"
+                variant="outline"
                 size="sm"
+                class="border-border-accent bg-surface-1 hover:bg-surface-2"
                 disabled={props.busy}
                 onPress={() => props.onCancelAll(props.request.permissionId)}
               >
-                {t("timelineDeep.questionCancelAll")}
+                <View class="flex-row items-center gap-1.5">
+                  <Icon name="x" size="xs" tone="muted-foreground" />
+                  <Text class="text-xs font-medium text-foreground">
+                    {t("timelineDeep.questionCancelAll")}
+                  </Text>
+                </View>
+              </Button>
+              {!step.required ? (
+                <Button
+                  testID="question-skip-step-btn"
+                  variant="outline"
+                  size="sm"
+                  disabled={props.busy}
+                  onPress={handleSkipStep}
+                >
+                  {t("timelineDeep.questionSkipStep")}
+                </Button>
+              ) : null}
+              <Button
+                testID="question-next-submit-btn"
+                variant="primary"
+                size="sm"
+                disabled={props.busy || !canAdvance()}
+                onPress={handleNextOrSubmit}
+              >
+                <View class="flex-row items-center gap-1.5">
+                  <Icon name="check" size="xs" tone="brand-accent-foreground" />
+                  <Text class="text-xs font-medium text-brand-accent-foreground">
+                    {isLast ? t("timelineDeep.questionSubmit") : t("timelineDeep.questionNext")}
+                  </Text>
+                </View>
               </Button>
             </View>
           </View>
@@ -580,6 +588,8 @@ export interface TurnFooterBarProps {
   copyState?: "idle" | "copied" | "failed";
   /** Externalized mobile Sheet open state keyed by turn ID. */
   usageSheetOpen?: boolean;
+  /** Externalized hover/tap reveal state for duration ↔ end timestamp swap. */
+  timingRevealed?: boolean;
   /** Optional provider/source hint to display linked **Usage report** card. */
   providerId?: string | null;
   /** True inside read-only provider subagent panes (disables Fork & Rewind). */
@@ -587,6 +597,7 @@ export interface TurnFooterBarProps {
   reducedMotion?: boolean;
   onCopyStateChange?: (turnId: string, state: "idle" | "copied" | "failed") => void;
   onUsageSheetOpenChange?: (turnId: string, open: boolean) => void;
+  onTimingRevealChange?: (turnId: string, revealed: boolean) => void;
   onRequestRewind?: (summary: TurnSummary) => void;
   onFork?: (summary: TurnSummary, target: "tab" | "workspace") => void;
 }
@@ -702,7 +713,7 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
   return (
     <View
       testID={`turn-footer-${props.summary.turnId}`}
-      class="mt-3 flex-row items-center gap-1 pb-6"
+      class="mt-5 flex-row items-center gap-2 pb-8"
       style={{ minHeight: 24 }}
     >
       {props.summary.completed && props.summary.copyText ? (
@@ -768,7 +779,7 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
             trigger={
               <IconButton
                 testID={`turn-usage-trigger-${props.summary.turnId}`}
-                icon="bar-chart-2"
+                icon="chart-no-axes-column"
                 size="sm"
                 variant="ghost"
                 accessibilityLabel={t("timelineDeep.turnUsageTrigger")}
@@ -781,7 +792,7 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
           <View>
             <IconButton
               testID={`turn-usage-trigger-${props.summary.turnId}`}
-              icon="bar-chart-2"
+              icon="chart-no-axes-column"
               size="sm"
               variant="ghost"
               accessibilityLabel={t("timelineDeep.turnUsageTrigger")}
@@ -817,14 +828,31 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
         const dur = durationLabel();
         const ended = endedAtLabel();
         if (!dur && !ended) return null;
+        const primary = dur ? t("message.turnFooter.workedFor", { duration: dur }) : (ended ?? "");
+        const canSwap = Boolean(dur && ended);
+        const showEnded = canSwap && Boolean(props.timingRevealed);
         return (
           <View
             testID={`turn-worked-${props.summary.turnId}`}
             class="pl-1"
-            accessibilityLabel={ended ? `${t("timelineDeep.turnWorked", { seconds: dur ?? "0s" })}, ${t("timelineDeep.turnEndedAt", { at: ended })}` : undefined}
+            onMouseEnter={() => {
+              if (canSwap) props.onTimingRevealChange?.(props.summary.turnId, true);
+            }}
+            onMouseLeave={() => {
+              if (canSwap) props.onTimingRevealChange?.(props.summary.turnId, false);
+            }}
+            onPress={() => {
+              if (canSwap && !platform.desktop) {
+                props.onTimingRevealChange?.(props.summary.turnId, !props.timingRevealed);
+              }
+            }}
+            accessibilityLabel={ended ? `${primary}, ${t("timelineDeep.turnEndedAt", { at: ended })}` : primary}
           >
-            <Text class="text-[13px] text-muted-foreground tabular-nums">
-              {dur ? t("timelineDeep.turnWorked", { seconds: dur }) : ended ?? ""}
+            <Text
+              testID="turn-footer-timing-label"
+              class="text-[13px] text-muted-foreground tabular-nums"
+            >
+              {showEnded ? ended : primary}
             </Text>
           </View>
         );

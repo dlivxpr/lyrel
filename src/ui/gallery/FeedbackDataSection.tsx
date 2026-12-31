@@ -1,4 +1,4 @@
-import { Overlay, signal, Text, View, type JSX } from "nsh";
+import { signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { Button, IconButton } from "../controls";
 import {
@@ -165,11 +165,6 @@ export function FeedbackDataSection(): JSX.Element {
       dismissLabel: t("gallery.feedbackDataGallery.toastDismissLabel"),
     });
   };
-
-  const overlayAlignClass = () =>
-    currentDensity().family === "mobile"
-      ? "pointer-events-box-none absolute inset-x-0 bottom-3 items-center"
-      : "pointer-events-box-none absolute right-4 bottom-4 items-end";
 
   return (
     <View testID="gallery-feedback-data-section" class="gap-3">
@@ -471,27 +466,25 @@ export function FeedbackDataSection(): JSX.Element {
       </Surface>
 
       <If when={queue.toasts().length > 0}>
-        <Overlay class={overlayAlignClass()}>
-          <ToastStack
-            testID="gallery-toast-stack"
-            onExpandedChange={({ expanded }) => queue.setExpanded(expanded)}
-            onCancel={() => queue.dismissNewest()}
-          >
-            <Each of={queue.toasts()} key={(item) => item.id}>
-              {(item) => (
-                <Toast
-                  testID={`gallery-toast-${item().id}`}
-                  variant={item().variant}
-                  title={item().title}
-                  description={item().description}
-                  transitionStatus={item().status}
-                  dismissLabel={item().dismissLabel}
-                  onDismissRequest={() => queue.dismiss(item().id)}
-                />
-              )}
-            </Each>
-          </ToastStack>
-        </Overlay>
+        <ToastStack
+          testID="gallery-toast-stack"
+          onExpandedChange={({ expanded }) => queue.setExpanded(expanded)}
+          onCancel={() => queue.dismissNewest()}
+        >
+          <Each of={queue.toasts()} key={(item) => item.id}>
+            {(item) => (
+              <Toast
+                testID={`gallery-toast-${item().id}`}
+                variant={item().variant}
+                title={item().title}
+                description={item().description}
+                transitionStatus={item().status}
+                dismissLabel={item().dismissLabel}
+                onDismissRequest={() => queue.dismiss(item().id)}
+              />
+            )}
+          </Each>
+        </ToastStack>
       </If>
     </View>
   );

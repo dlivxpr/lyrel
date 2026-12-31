@@ -1,4 +1,5 @@
 import { cleanup, mount, signal, Storage, Text, View, type JSX } from "nsh";
+import type { HostApi, TerminalInfoDto, TerminalStreamEventDto } from "lyrel-native";
 import { COMMAND_IDS, commandBus, GLOBAL_NON_OVERLAY_WHEN } from "../actions";
 import { Button } from "../ui";
 import { TerminalPane } from "./TerminalPane";
@@ -15,6 +16,9 @@ interface TerminalFixtureConfig {
   autoCreateArgs?: string[];
   autoCreate?: boolean;
   forceMobileAccessory?: boolean;
+  mockMode?: boolean;
+  reducedMotion?: boolean;
+  showToolbar?: boolean;
 }
 
 export default function TerminalPaneFixture(): JSX.Element {
@@ -24,6 +28,73 @@ export default function TerminalPaneFixture(): JSX.Element {
   const eventLog = signal<string>("");
   const clearInputCount = signal(0);
   const shortcutFiredCount = signal(0);
+  const createdCommands = signal<string[]>([]);
+  const lastTitle = signal<string>("none");
+
+  const createMockApi = (): HostApi => {
+    let seq = 0;
+    const listeners = new Set<(ev: TerminalStreamEventDto) => void>();
+    const terminals: TerminalInfoDto[] = [];
+    const emit = (ev: TerminalStreamEventDto) => {
+      for (const cb of listeners) cb(ev);
+    };
+    const mock = {
+      listTerminalProfiles: async () => [
+        { id: "zsh", label: "Zsh", shell: "zsh", available: true, isDefault: true },
+        { id: "bash", label: "Bash", shell: "bash", available: true, isDefault: false },
+      ],
+      listTerminals: async () => [...terminals],
+      createTerminal: async (opts: { command?: string; rows?: number; cols?: number; name?: string }) => {
+        seq += 1;
+        const cmd = opts.command || "zsh";
+        createdCommands.update((prev) => [...prev, cmd]);
+        const info: TerminalInfoDto = {
+          terminalId: `mock-term-${seq}`,
+          title: opts.name || cmd,
+          cwd: "/tmp/mock",
+          pid: 1000 + seq,
+          alive: true,
+          rows: opts.rows ?? 24,
+          cols: opts.cols ?? 80,
+          createdAt: new Date().toISOString(),
+          latestRevision: 0,
+          activityState: "idle",
+          requiresAttention: false,
+        };
+        terminals.push(info);
+        return info;
+      },
+      subscribeTerminal: async (terminalId: string) => {
+        const terminal = terminals.find((t) => t.terminalId === terminalId) ?? terminals[0];
+        queueMicrotask(() => {
+          emit({ kind: "replayBegin", hostId: "mock", terminalId, slot: 1, retainedHistoryLines: 2 });
+          emit({
+            kind: "output",
+            hostId: "mock",
+            terminalId,
+            slot: 1,
+            data: "alpha match one\r\nalpha match two\r\n",
+          });
+          emit({ kind: "replayComplete", hostId: "mock", terminalId, slot: 1 });
+        });
+        return { terminal, slot: 1, chunkedReplay: true };
+      },
+      unsubscribeTerminal: async () => {},
+      sendTerminalInput: async () => {},
+      resizeTerminal: async () => {},
+      killTerminal: async (terminalId: string) => {
+        const idx = terminals.findIndex((t) => t.terminalId === terminalId);
+        if (idx >= 0) terminals.splice(idx, 1);
+      },
+      onTerminalEvent: (_filter: string, cb: (ev: TerminalStreamEventDto) => void) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+      dispose: () => listeners.clear(),
+    };
+    return mock as unknown as HostApi;
+  };
+  let mockApiInstance: HostApi | null = null;
 
   const stopCmd = commandBus.registerCommand({
     id: COMMAND_IDS.sidebarToggle,
@@ -67,6 +138,12 @@ export default function TerminalPaneFixture(): JSX.Element {
         <Text testID="fixture-event-log" class="text-xs text-muted-foreground">
           {`events:${eventLog()}`}
         </Text>
+        <Text testID="fixture-commands-log" class="text-xs text-muted-foreground">
+          {`commands:${createdCommands().join(",")}`}
+        </Text>
+        <Text testID="fixture-title-log" class="text-xs text-muted-foreground">
+          {`title:${lastTitle()}`}
+        </Text>
         <Button
           testID="fixture-trigger-shortcut-btn"
           size="sm"
@@ -105,6 +182,18 @@ export default function TerminalPaneFixture(): JSX.Element {
             autoCreateArgs={cfg.autoCreateArgs}
             autoCreate={cfg.autoCreate}
             forceMobileAccessory={cfg.forceMobileAccessory}
+            showToolbar={cfg.showToolbar}
+            reducedMotion={cfg.reducedMotion}
+            onTitleChange={(title) => lastTitle.set(title)}
+            disposeApi={cfg.mockMode ? false : undefined}
+            getApi={
+              cfg.mockMode
+                ? () => {
+                    if (!mockApiInstance) mockApiInstance = createMockApi();
+                    return mockApiInstance;
+                  }
+                : undefined
+            }
             onWorkspaceLinkJump={(link) => {
               const target = link.line
                 ? `${link.path}:${link.line}${link.column ? `:${link.column}` : ""}`

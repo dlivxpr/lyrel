@@ -258,7 +258,7 @@ test("UI-04 / UI-05 / UI-06 / UI-07 / UI-08: empty sidebar cards, focus hint, an
   await app.waitFor("id:sidebar-new-workspace-btn");
   await app.press("id:sidebar-new-workspace-btn");
   await app.waitFor("id:new-workspace-screen");
-  expect(app.shows("id:composer-focus-hint")).toBe(true);
+  expect(app.shows("id:composer-focus-hint")).toBe(false);
 
   await app.press("id:sidebar-settings-btn");
   await app.waitFor("id:settings-nav-appearance");
@@ -271,4 +271,15 @@ test("UI-04 / UI-05 / UI-06 / UI-07 / UI-08: empty sidebar cards, focus hint, an
   await app.press("id:settings-syntax-theme-select");
   await app.press("Tokyo Night");
   await app.waitUntil(() => app.texts("id:settings-appearance-live-preview").some((t) => t.includes("Tokyo Night")));
+
+  const workspaceComposerApp = await open("./UiParityBugsFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    storage: { "lyrel.uiParityBugs.mode": "composer-enter" },
+  });
+  await workspaceComposerApp.waitFor("id:test-composer");
+  await workspaceComposerApp.waitFor("id:composer-focus-hint");
+  expect(workspaceComposerApp.shows("id:composer-focus-hint")).toBe(true);
 });

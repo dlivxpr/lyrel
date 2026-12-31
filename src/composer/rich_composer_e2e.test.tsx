@@ -191,19 +191,27 @@ test("Desktop 1280x800 E2E: @ and / suggestions, /mock handled-command, /clear, 
 
     await app.waitFor("id:rich-composer");
     await app.waitFor("Enter to send · Shift+Enter for newline · @ files · / commands");
+    const composerBaselineY = app.layout("id:rich-composer")?.y;
 
-    // 1. `@` file mention calls real daemon `directory_suggestions`
+    // 1. `@` file mention calls real daemon `directory_suggestions` with 0px composer shift & no header
     await app.press("id:fixture-type-at");
     await app.waitFor("id:composer-mention-popup");
     await app.waitFor("README.md");
+    expect(app.texts("id:composer-mention-popup").join("")).not.toContain("Files & Directories");
+    expect(app.layout("id:rich-composer")?.y).toBe(composerBaselineY);
     await app.press("id:mention-item-0");
 
-    // 2. `/` command menu merges `/mock handled-command` + `/clear`, select `/clear`
+    // 2. `/` command menu merges `/mock handled-command` + `/clear`, 0px shift, no headers/badges, bottom-most highlighted
     await app.press("id:fixture-clear-editor");
     await app.press("id:fixture-type-slash");
     await app.waitFor("id:composer-slash-popup");
     await app.waitFor("/mock handled-command");
     await app.waitFor("/clear");
+    const slashPopupText = app.texts("id:composer-slash-popup").join("");
+    expect(slashPopupText).not.toContain("Commands");
+    expect(slashPopupText).not.toContain("Provider");
+    expect(slashPopupText).not.toContain("Client");
+    expect(app.layout("id:rich-composer")?.y).toBe(composerBaselineY);
     await app.press("/clear");
     await app.waitFor("Draft and attachments cleared.");
 
@@ -522,4 +530,38 @@ test("Desktop 1280x800 E2E: Add Project via directory_suggestions, New Workspace
       }
     }
   }
+});
+
+test("Desktop 1280x800 E2E: Ctrl+L focus hint visibility and Shift+Enter newline vs Enter submit", async () => {
+  const app = await open("./RichComposerFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en",
+    storage: {
+      [FIXTURE_10_KEY]: JSON.stringify({
+        mode: "desktop",
+        draftId: "focus-hint-check",
+      }),
+    },
+  });
+
+  await app.waitFor("id:rich-composer");
+  // Empty + unfocused on desktop -> Paseo focus hint is shown cleanly
+  await app.waitFor("id:composer-focus-hint");
+  expect(app.texts("id:composer-focus-hint").join("")).toContain("Ctrl+L");
+
+  // Typing focuses editor and hides the focus hint; Shift+Enter adds a newline without sending
+  await app.type("id:composer-rich-editor", "First line");
+  await app.waitUntil(() => !app.shows("id:composer-focus-hint"));
+  await app.keyboard.press("shift+enter");
+  await app.type("id:composer-rich-editor", "Second line");
+  expect(app.shows("First line\nSecond line")).toBe(true);
+  expect(app.shows("id:composer-retry-key-notice")).toBe(false);
+
+  // Plain Enter submits in desktop Enter-send mode
+  await app.keyboard.press("enter");
+  await app.waitFor("id:composer-retry-key-notice");
+
+  app.quit();
 });

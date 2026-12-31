@@ -68,7 +68,7 @@ test("parseWorkspaceLink classifies anchors, safe external URLs, and blocks unsa
 
 test("isSafeInlineImageUrl allows raster data URLs and local daemon proxy, blocking remote URLs and SVG data URLs", () => {
   const png =
-    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl4Kj8AAAAASUVORK5CYII=";
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII=";
   expect(isSafeInlineImageUrl(png)).toBe(true);
   expect(isSafeInlineImageUrl("/api/files/download?id=abc")).toBe(true);
   expect(isSafeInlineImageUrl("http://127.0.0.1:6789/api/files/1")).toBe(true);

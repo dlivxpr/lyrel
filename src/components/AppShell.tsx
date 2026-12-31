@@ -6,11 +6,12 @@ import {
   platform,
   signal,
   Text,
+  untracked,
   View,
   type JSX,
   type Point,
 } from "nsh";
-import { currentWindow, FileDialog, focusedWindow, Window } from "nsh/desktop";
+import { currentWindow, FileDialog, focusedWindow, isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { setLocale, t } from "nsh/i18n";
 import { HostRuntime, type HostApi } from "lyrel-native";
 import {
@@ -23,7 +24,7 @@ import {
   AddProjectDialog,
   NewWorkspaceDialog,
 } from "../composer";
-import { PluginScreenHost } from "../plugins";
+import { PluginScreenHost, PluginsGalleryScreen } from "../plugins";
 import {
   consumePendingExternalAction,
   currentRoute,
@@ -65,6 +66,7 @@ import {
   createToastQueue,
   deriveIdentityColorId,
   Icon,
+  IconButton,
   PASEO_THEME_OPTIONS,
   ResizablePanel,
   ResizablePanelGroup,
@@ -218,7 +220,7 @@ export function registerShellCommands(deps: {
   stops.push(
     commandBus.registerCommand({
       id: COMMAND_IDS.workspaceSelectionClear,
-      label: () => "Clear workspace selection",
+      label: () => t("shell.sidebar.clearSelection"),
       group: () => t("shell.commandCenter.groupWorkspace"),
       shortcut: "escape",
       disabled: () => selectedWorkspaceIds().length === 0,
@@ -434,6 +436,15 @@ export function registerShellCommands(deps: {
       label: () => t("schedules.navLabel"),
       group: () => t("shell.commandCenter.groupNavigation"),
       run: () => navigate({ kind: "schedules" }),
+    }),
+  );
+
+  stops.push(
+    commandBus.registerCommand({
+      id: "nav.plugins",
+      label: () => t("sidebar.plugins.title"),
+      group: () => t("shell.commandCenter.groupNavigation"),
+      run: () => navigate({ kind: "plugins" }),
     }),
   );
 
@@ -777,6 +788,37 @@ export function AppShell(props: AppShellProps): JSX.Element {
     switcher: () => switcher,
   };
   const dock = { ref: null as DockAreaRef | null };
+  let activeWorkspaceMountToken = 0;
+  const shellFrameKind = computed(() => {
+    const kind = activeRoute().kind;
+    if (kind === "settings") return "settings" as const;
+    if (kind === "gallery") return "gallery" as const;
+    return "shell" as const;
+  });
+  const mainRouteSlotKey = computed(() => {
+    const r = activeRoute();
+    if (r.kind === "schedules") return "schedules";
+    if (r.kind === "plugins") {
+      const pid = r.pluginId ?? (r.owner && r.slug ? `${r.owner}/${r.slug}` : "");
+      return `plugins:${r.tab ?? ""}:${pid}`;
+    }
+    if (r.kind === "plugin") return `plugin:${r.pluginId}:${r.screenId}:${r.query ?? ""}`;
+    const activeWs = resolveActiveWorkspace(r);
+    if (activeWs) return `ws:${activeWs.hostId}:${activeWs.workspaceId}`;
+    if (hostsMirror().length === 0 && !forceNewWorkspaceOnEmptyHosts()) return "welcome";
+    return "new-workspace";
+  });
+  effect(() => {
+    if (!mainRouteSlotKey().startsWith("ws:")) {
+      activeWorkspaceMountToken += 1;
+      queueMicrotask(() => {
+        if (!mainRouteSlotKey().startsWith("ws:")) {
+          dock.ref = null;
+          workspaceActions.set(null);
+        }
+      });
+    }
+  });
   shellShortcutTargets.update((targets) => new Map(targets).set(window.id, shortcutTarget));
   shellDocks.set(window.id, dock);
   cleanup(() => {
@@ -796,35 +838,37 @@ export function AppShell(props: AppShellProps): JSX.Element {
   return (
     <View testID="app-shell-root" class="flex-1 bg-background text-foreground" onKeyUp={switcher.release}>
       {() => {
-        const route = activeRoute();
+        const frame = shellFrameKind();
 
         // Full-window Paseo 2-column Settings screen (replaces workspace sidebar).
-        if (route.kind === "settings") {
+        if (frame === "settings") {
           return props.renderSettings();
         }
 
         // Debug UI Gallery (hidden from chrome; accessible via Help menu or Command Center).
-        if (route.kind === "gallery") {
+        if (frame === "gallery") {
           return (
             <View class="min-h-0 flex-1 bg-background">
               <WindowDragBar
                 safeLeft
                 safeRight
-                class="justify-between border-b border-border bg-sidebar px-3"
+                class="justify-between border-b border-border bg-sidebar"
               >
-                <Button
-                  testID="gallery-back-btn"
-                  variant="ghost"
-                  size="sm"
-                  onPress={() => navigate(lastNonSettingsRoute())}
-                >
-                  <View class="flex-row items-center gap-1.5">
-                    <Icon name="arrow-left" size="sm" tone="foreground" />
-                    <Text class="text-xs font-medium text-foreground">
-                      {t("shell.titleBar.backToWorkspace")}
-                    </Text>
-                  </View>
-                </Button>
+                <View desktop={desktopAvailable ? { windowDrag: false } : undefined}>
+                  <Button
+                    testID="gallery-back-btn"
+                    variant="ghost"
+                    size="sm"
+                    onPress={() => navigate(lastNonSettingsRoute())}
+                  >
+                    <View class="flex-row items-center gap-1.5">
+                      <Icon name="arrow-left" size="sm" tone="foreground" />
+                      <Text class="text-xs font-medium text-foreground">
+                        {t("shell.titleBar.backToWorkspace")}
+                      </Text>
+                    </View>
+                  </Button>
+                </View>
                 <Text class="text-xs font-semibold text-muted-foreground">
                   {t("shell.titleBar.gallery")}
                 </Text>
@@ -854,6 +898,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
             >
               <Sidebar
                 safeLeft
+                activeWorkspace={() => resolveActiveWorkspace(activeRoute())}
                 onOpenWorkspace={openWorkspace}
                 onOpenWorkspaceInNewWindow={(ws) =>
                   props.onOpenWindowRoute({
@@ -892,28 +937,35 @@ export function AppShell(props: AppShellProps): JSX.Element {
             >
               <View class="min-h-0 flex-1 bg-background">
                 {() =>
-                  focusMode() ? (
-                    <View class="flex-row items-center justify-end border-b border-border bg-sidebar px-2 py-1">
-                      <Button
-                        testID="focus-mode-exit-btn"
-                        variant="ghost"
-                        size="sm"
-                        onPress={() => setFocusMode(false)}
-                      >
-                        <View class="flex-row items-center gap-1.5">
-                          <Icon name="x" size="xs" tone="muted-foreground" />
-                          <Text class="text-xs text-foreground">{t("shell.menu.exitFocusMode")}</Text>
-                        </View>
-                      </Button>
-                    </View>
+                  focusMode() && !mainRouteSlotKey().startsWith("ws:") ? (
+                    <WindowDragBar
+                      testID="focus-mode-bar"
+                      safeLeft
+                      safeRight
+                      class="justify-end border-b border-border bg-sidebar"
+                    >
+                      <View desktop={desktopAvailable ? { windowDrag: false } : undefined}>
+                        <Button
+                          testID="focus-mode-exit-btn"
+                          variant="ghost"
+                          size="sm"
+                          onPress={() => setFocusMode(false)}
+                        >
+                          <View class="flex-row items-center gap-1.5">
+                            <Icon name="x" size="xs" tone="muted-foreground" />
+                            <Text class="text-xs text-foreground">{t("shell.menu.exitFocusMode")}</Text>
+                          </View>
+                        </Button>
+                      </View>
+                    </WindowDragBar>
                   ) : null
                 }
 
                 {/* Main Content Route Switcher */}
                 <View class="min-h-0 flex-1">
                   {() => {
-                    const r = activeRoute();
-                    if (r.kind === "schedules") {
+                    const slotKey = mainRouteSlotKey();
+                    if (slotKey === "schedules") {
                       return (
                         <SchedulesPage
                           sidebarOpen={sidebarOpen()}
@@ -925,50 +977,141 @@ export function AppShell(props: AppShellProps): JSX.Element {
                         />
                       );
                     }
-                    if (r.kind === "plugin") {
+                    if (slotKey.startsWith("plugins:")) {
+                      const pluginsRoute = untracked(() => activeRoute());
+                      const tab =
+                        pluginsRoute.kind === "plugins" ? pluginsRoute.tab : undefined;
+                      const pluginId =
+                        pluginsRoute.kind === "plugins"
+                          ? pluginsRoute.pluginId ??
+                            (pluginsRoute.owner && pluginsRoute.slug
+                              ? `${pluginsRoute.owner}/${pluginsRoute.slug}`
+                              : null)
+                          : null;
+                      return (
+                        <View class="min-h-0 flex-1 bg-background">
+                          <WindowDragBar safeLeft safeRight class="justify-between">
+                            <View
+                              desktop={desktopAvailable ? { windowDrag: false } : undefined}
+                              class="flex-row items-center gap-1"
+                            >
+                              {() =>
+                                !sidebarOpen() ? (
+                                  <>
+                                    <IconButton
+                                      testID="collapsed-toggle-sidebar-btn"
+                                      icon="panel-left"
+                                      size="sm"
+                                      variant="ghost"
+                                      accessibilityLabel={t("shell.titleBar.toggleSidebar")}
+                                      onPress={() => toggleSidebar()}
+                                    />
+                                    <IconButton
+                                      testID="collapsed-search-btn"
+                                      icon="search"
+                                      size="sm"
+                                      variant="ghost"
+                                      accessibilityLabel={t("shell.titleBar.commandCenter")}
+                                      onPress={() =>
+                                        void commandBus.execute(
+                                          COMMAND_IDS.commandCenterOpen,
+                                          "button",
+                                        )
+                                      }
+                                    />
+                                  </>
+                                ) : null
+                              }
+                            </View>
+                            <View />
+                          </WindowDragBar>
+                          <PluginsGalleryScreen
+                            initialTab={tab}
+                            initialPluginId={pluginId}
+                            onOpenSettings={() =>
+                              navigate({ kind: "settings", section: "plugins" })
+                            }
+                            onBack={() => navigate({ kind: "home" })}
+                          />
+                        </View>
+                      );
+                    }
+                    if (slotKey.startsWith("plugin:")) {
+                      const pluginRoute = untracked(() => activeRoute());
+                      if (pluginRoute.kind !== "plugin") return null;
                       return (
                         <PluginScreenHost
-                          pluginId={r.pluginId}
-                          screenId={r.screenId}
-                          rawQuery={r.query}
+                          pluginId={pluginRoute.pluginId}
+                          screenId={pluginRoute.screenId}
+                          rawQuery={pluginRoute.query}
                         />
                       );
                     }
 
-                    const activeWs = resolveActiveWorkspace(r);
-                    if (activeWs) {
-                      const hint = launchedAgentHintSignal();
-                      const key = `${activeWs.hostId}:${activeWs.workspaceId}`;
-                      const matchedHint =
-                        hint && hint.workspaceKey === key ? hint : null;
-                      const explicitAgentId =
-                        r.kind === "agent"
-                          ? r.agentId
-                          : matchedHint?.agentId ?? null;
+                    if (slotKey.startsWith("ws:")) {
+                      const targetWsKey = slotKey.slice(3);
+                      const mountToken = ++activeWorkspaceMountToken;
+                      let cachedWs = untracked(() => {
+                        const initial = resolveActiveWorkspace(activeRoute());
+                        return initial && `${initial.hostId}:${initial.workspaceId}` === targetWsKey
+                          ? initial
+                          : workspacesMirror().find(
+                              (w) => `${w.hostId}:${w.workspaceId}` === targetWsKey,
+                            ) ?? null;
+                      });
+                      const currentWs = (): DirectoryWorkspaceView => {
+                        const routeWs = resolveActiveWorkspace(activeRoute());
+                        if (routeWs && `${routeWs.hostId}:${routeWs.workspaceId}` === targetWsKey) {
+                          cachedWs = routeWs;
+                          return routeWs;
+                        }
+                        const fallback = workspacesMirror().find(
+                          (w) => `${w.hostId}:${w.workspaceId}` === targetWsKey,
+                        );
+                        if (fallback) {
+                          cachedWs = fallback;
+                          return fallback;
+                        }
+                        return cachedWs!;
+                      };
+                      const matchedHint = () => {
+                        const hint = launchedAgentHintSignal();
+                        return hint && hint.workspaceKey === targetWsKey ? hint : null;
+                      };
                       return (
                         <WorkspaceScreen
-                          workspace={activeWs}
+                          workspace={currentWs()}
                           sidebarOpen={sidebarOpen()}
                           focusMode={focusMode()}
-                          initialAgentId={explicitAgentId}
-                          initialProvider={matchedHint?.provider}
-                          initialModel={matchedHint?.model}
-                          initialThinking={matchedHint?.thinking}
-                          initialTabKind={
-                            r.kind === "terminal"
+                          initialAgentId={(() => {
+                            const r = activeRoute();
+                            return r.kind === "agent"
+                              ? r.agentId
+                              : matchedHint()?.agentId ?? null;
+                          })()}
+                          initialProvider={matchedHint()?.provider}
+                          initialModel={matchedHint()?.model}
+                          initialThinking={matchedHint()?.thinking}
+                          initialTabKind={(() => {
+                            const r = activeRoute();
+                            return r.kind === "terminal"
                               ? "terminal"
-                              : matchedHint?.tabKind
-                          }
-                          initialTerminalId={
-                            r.kind === "terminal" ? r.terminalId : undefined
-                          }
+                              : matchedHint()?.tabKind;
+                          })()}
+                          initialTerminalId={(() => {
+                            const r = activeRoute();
+                            return r.kind === "terminal" ? r.terminalId : undefined;
+                          })()}
                           onDockRefChange={(ref, actions) => {
+                            if (ref === null && actions == null && mountToken !== activeWorkspaceMountToken) {
+                              return;
+                            }
                             dock.ref = ref;
                             workspaceActions.set(actions ?? null);
                           }}
                           onToggleSidebar={() => toggleSidebar()}
                           onNewWorkspace={() =>
-                            handleNewWorkspaceFromSidebar(activeWs.projectId)
+                            handleNewWorkspaceFromSidebar(currentWs().projectId)
                           }
                           onOpenInNewWindow={props.onOpenWindowRoute}
                           onArchiveWorkspace={(ws) =>
@@ -978,7 +1121,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
                       );
                     }
 
-                    if (hostsMirror().length === 0 && !forceNewWorkspaceOnEmptyHosts()) {
+                    if (slotKey === "welcome") {
                       return (
                         <WelcomeScreen
                           onOpenSettings={() => navigate({ kind: "settings", section: "hosts" })}
@@ -1135,6 +1278,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
 
       <ToastStack
         testID="shell-toast-stack"
+        placement={platform.os === "ios" || platform.os === "android" ? "bottomCenter" : "bottomRight"}
         onExpandedChange={({ expanded }) => toastQueue.setExpanded(expanded)}
         onCancel={() => toastQueue.dismissNewest()}
       >

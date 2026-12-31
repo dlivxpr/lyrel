@@ -22,6 +22,7 @@ import {
   Surface,
   type StatusPillTone,
 } from "../ui";
+import { playThinkingCue } from "./thinkingCue";
 import { VoiceLevelBars } from "./VoiceLevelBars";
 import {
   voiceSessionStore,
@@ -561,6 +562,15 @@ export function DesktopRealtimeVoiceHost(
   props: DesktopRealtimeVoiceHostProps,
 ): JSX.Element {
   const store = () => props.store ?? voiceSessionStore;
+  let lastVoiceState: VoiceUiState = "idle";
+
+  effect(() => {
+    const nextState = store().state();
+    if (nextState === "thinking" && lastVoiceState !== "thinking") {
+      void playThinkingCue();
+    }
+    lastVoiceState = nextState;
+  });
 
   // Observe NSH lifecycle() to suspend mic/audio-focus/KeepAwake on background/inactive.
   effect(() => {
@@ -641,5 +651,140 @@ export function DesktopRealtimeVoiceHost(
         );
       }}
     </>
+  );
+}
+
+export interface RealtimeVoiceOverlayProps {
+  /** Backing voice session store (defaults to shared `voiceSessionStore`). */
+  store?: VoiceSessionStore;
+  /** Optional override for muted state (defaults to `store().muted()`). */
+  muted?: boolean;
+  /** True while starting/stopping voice mode. */
+  switching?: boolean;
+  /** Optional reduced-motion override for previews/tests. */
+  reducedMotion?: boolean;
+  /** Optional mute toggle callback (defaults to `store().toggleMute()`). */
+  onToggleMute?: () => void;
+  /** Optional stop callback (defaults to `store().endSession("user_ended")`). */
+  onStop?: () => void;
+  /** Optional stable test identifier. */
+  testID?: string;
+}
+
+/**
+ * Paseo-aligned compact inline `RealtimeVoiceOverlay` replacing the composer footer
+ * while Realtime Voice is active for the current Agent session:
+ * - Centered horizontal 3-bar `VolumeMeter` (`VoiceLevelBars` `"paseo"` variant) + thinking/speaking cue
+ * - Mute circle button (`mic` on `bg-surface-0 border-border` -> `mic-off` on `bg-destructive` when muted)
+ * - Solid red Stop circle button (`square` in `primary-foreground` on `bg-status-danger`)
+ */
+export function RealtimeVoiceOverlay(props: RealtimeVoiceOverlayProps): JSX.Element {
+  const store = () => props.store ?? voiceSessionStore;
+  const isMuted = () => props.muted ?? store().muted();
+  const isSwitching = () => Boolean(props.switching);
+  const btnSizeClass = platform.desktop ? "size-9 rounded-full px-0" : "size-11 rounded-full px-0";
+
+  let prevVoiceState: VoiceUiState = "idle";
+  effect(() => {
+    const nextState = store().state();
+    if (nextState === "thinking" && prevVoiceState !== "thinking") {
+      void playThinkingCue();
+    }
+    prevVoiceState = nextState;
+  });
+
+  return (
+    <View
+      testID={props.testID ?? "realtime-voice-overlay"}
+      role="region"
+      accessibilityLabel={t("voice.realtime.panelA11y")}
+      class="w-full flex-row items-center justify-between rounded-2xl border border-border bg-surface-1 px-4 py-3"
+      style={{ minHeight: platform.desktop ? 88 : 96 }}
+    >
+      <View class="min-w-0 flex-1 flex-row items-center justify-center gap-3">
+        <VoiceLevelBars
+          variant="paseo"
+          showTimer={false}
+          state={store().state()}
+          muted={isMuted()}
+          startedAtMs={store().startedAtMs()}
+          bindMeter={(anim) => store().bindLevelMeter(anim)}
+          reducedMotion={props.reducedMotion}
+        />
+        {() => {
+          const s = store().state();
+          if (s === "thinking" || s === "connecting" || s === "interrupted") {
+            return (
+              <StatusPill
+                testID="voice-overlay-state-pill"
+                size="sm"
+                tone={resolveStatusTone(s)}
+                dot
+              >
+                {resolveStatusLabel(s)}
+              </StatusPill>
+            );
+          }
+          return null;
+        }}
+      </View>
+
+      <View class="flex-row items-center gap-2">
+        <Button
+          testID="voice-overlay-mute-btn"
+          variant={isMuted() ? "destructive" : "outline"}
+          size={platform.desktop ? "sm" : "md"}
+          disabled={isSwitching()}
+          selected={isMuted()}
+          class={
+            isMuted()
+              ? `${btnSizeClass} bg-destructive`
+              : `${btnSizeClass} border-border bg-surface-0 hover:bg-surface-2`
+          }
+          accessibilityLabel={
+            isMuted()
+              ? t("realtimeVoice.actions.unmute")
+              : t("realtimeVoice.actions.mute")
+          }
+          onPress={() => {
+            if (props.onToggleMute) {
+              props.onToggleMute();
+            } else {
+              store().toggleMute();
+            }
+          }}
+        >
+          <Icon
+            name={isMuted() ? "mic-off" : "mic"}
+            size="md"
+            tone={isMuted() ? "primary-foreground" : "foreground"}
+          />
+        </Button>
+
+        <Button
+          testID="voice-overlay-stop-btn"
+          variant="destructive"
+          size={platform.desktop ? "sm" : "md"}
+          disabled={isSwitching()}
+          class={`${btnSizeClass} bg-status-danger`}
+          accessibilityLabel={t("realtimeVoice.actions.stop")}
+          onPress={() => {
+            if (props.onStop) {
+              props.onStop();
+            } else {
+              void store().endSession("user_ended");
+            }
+          }}
+        >
+          {() =>
+            isSwitching() ? (
+              <Icon name="loader" size="md" tone="primary-foreground" />
+            ) : (
+              <Icon name="square" size="sm" tone="primary-foreground" />
+            )
+          }
+        </Button>
+      </View>
+    </View>
   );
 }

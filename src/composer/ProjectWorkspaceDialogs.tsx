@@ -1,4 +1,4 @@
-import { cleanup, effect, platform, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, effect, locale, platform, Scroll, signal, Text, View, type JSX } from "nsh";
 import { FileDialog, isAvailable as isDesktopAvailable } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import type { DiscoveredWorktreeDto, HostApi } from "lyrel-native";
@@ -9,6 +9,7 @@ import {
   Dialog,
   Field,
   Icon,
+  IconButton,
   Input,
   Radio,
   RadioGroup,
@@ -16,9 +17,8 @@ import {
   Spinner,
   StatusPill,
   Surface,
-  Tab,
-  Tabs,
 } from "../ui";
+import { Shortcut } from "../ui/data";
 import {
   getChangeRequestAbbrev,
   getChangeRequestNoun,
@@ -385,16 +385,31 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
     }
   });
 
+  const canSubmitTab = () => {
+    const mode = activeTab();
+    if (mode === "clone") {
+      return cloneRepoDraft().trim().length > 0 && cloneTargetDraft().trim().length > 0;
+    }
+    if (mode === "new_folder") {
+      return newFolderParentDraft().trim().length > 0 && newFolderNameDraft().trim().length > 0;
+    }
+    return pathDraft().trim().length > 0;
+  };
+
   return (
     <Dialog
       testID="add-project-dialog"
       open={props.open}
+      animation="none"
       accessibilityLabel={t("composerDeep.addProjectTitle")}
+      class="m-auto flex flex-col overflow-hidden rounded-xl border border-border-accent bg-surface-0 shadow-lg"
+      backdropClass="bg-overlay-backdrop"
+      style={{ width: platform.desktop ? 520 : "94%", maxWidth: 520 }}
       onOpenChange={({ open }) => props.onOpenChange(open)}
     >
       <View
         testID="add-project-dialog-body"
-        class="gap-3 p-4"
+        class="gap-3 bg-surface-0 p-5"
         style={{ height: platform.desktop ? 560 : undefined, minHeight: platform.desktop ? 560 : undefined }}
         captureKeys={["mod+1", "mod+2", "mod+3", "up", "down", "enter"]}
         onKeyDown={(event) => {
@@ -421,57 +436,72 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
         }}
       >
         <View class="flex-row items-center justify-between gap-2">
-          <View class="min-w-0 flex-1 gap-0.5">
-            <Text role="header" class="text-sm font-semibold text-foreground">
-              {t("composerDeep.addProjectTitle")}
-            </Text>
-            <Text class="text-xs text-muted-foreground">
-              {t("composerDeep.addProjectDesc")}
-            </Text>
+          <Text role="header" class="min-w-0 flex-1 truncate text-base font-medium text-foreground">
+            {t("composerDeep.addProjectTitle")}
+          </Text>
+          <View class="flex-row items-center gap-1.5">
+            {() => {
+              const hostOpts = props.hosts ?? [];
+              if (hostOpts.length <= 1) return null;
+              return (
+                <Select
+                  testID="add-project-host-select"
+                  size="sm"
+                  presentation="auto"
+                  value={selectedHostId() ?? hostOpts[0]?.hostId ?? null}
+                  accessibilityLabel={t("shell.sidebar.hostsLabel")}
+                  items={hostOpts.map((h) => ({
+                    value: h.hostId,
+                    title: h.connected ? h.label : `${h.label} (${t("shell.sidebar.disconnected")})`,
+                  }))}
+                  onChange={({ value }) => {
+                    if (value) selectHost(value);
+                  }}
+                />
+              );
+            }}
+            <IconButton
+              testID="add-project-close-btn"
+              icon="x"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("ui.dismiss")}
+              onPress={() => props.onOpenChange(false)}
+            />
           </View>
-          {() => {
-            const hostOpts = props.hosts ?? [];
-            if (hostOpts.length <= 1) return null;
-            return (
-              <Select
-                testID="add-project-host-select"
-                size="sm"
-                presentation="auto"
-                value={selectedHostId() ?? hostOpts[0]?.hostId ?? null}
-                accessibilityLabel={t("shell.sidebar.hostsLabel")}
-                items={hostOpts.map((h) => ({
-                  value: h.hostId,
-                  title: h.connected ? h.label : `${h.label} (${t("shell.sidebar.disconnected")})`,
-                }))}
-                onChange={({ value }) => {
-                  if (value) selectHost(value);
-                }}
-              />
-            );
-          }}
         </View>
 
-        <Tabs
-          testID="add-project-mode-tabs"
-          value={activeTab()}
-          onChange={({ value }) => {
-            if (value === "existing" || value === "clone" || value === "new_folder") {
-              activeTab.set(value);
-              errorMsg.set(null);
-              successMsg.set(null);
-            }
-          }}
-        >
-          <Tab testID="add-project-tab-existing" value="existing">
-            {t("composerDeep.addProjectTabExisting")}
-          </Tab>
-          <Tab testID="add-project-tab-clone" value="clone">
-            {t("composerDeep.addProjectTabClone")}
-          </Tab>
-          <Tab testID="add-project-tab-new-folder" value="new_folder">
-            {t("composerDeep.addProjectTabNewFolder")}
-          </Tab>
-        </Tabs>
+        <View role="tablist" class="flex-row items-center gap-1 rounded-lg bg-surface-2 p-1">
+          {([
+            { id: "existing", icon: "folder", label: t("composerDeep.addProjectTabExisting"), testID: "add-project-tab-existing" },
+            { id: "clone", icon: "git-branch", label: t("composerDeep.addProjectTabClone"), testID: "add-project-tab-clone" },
+            { id: "new_folder", icon: "folder-plus", label: t("composerDeep.addProjectTabNewFolder"), testID: "add-project-tab-new-folder" },
+          ] as const).map((tab) => {
+            const active = () => activeTab() === tab.id;
+            return (
+              <View
+                testID={tab.testID}
+                role="tab"
+                focusable
+                accessibilityState={{ selected: active() }}
+                accessibilityLabel={tab.label}
+                onPress={() => {
+                  activeTab.set(tab.id);
+                  errorMsg.set(null);
+                  successMsg.set(null);
+                }}
+                class={`min-h-7 flex-1 flex-row items-center justify-center gap-1.5 rounded-md px-2 py-1 ${
+                  active() ? "bg-surface-0 shadow-xs" : "hover:bg-surface-0/50"
+                }`}
+              >
+                <Icon name={tab.icon} size="sm" tone={active() ? "foreground" : "muted-foreground"} />
+                <Text class={`text-xs font-medium ${active() ? "text-foreground" : "text-muted-foreground"}`}>
+                  {tab.label}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
 
         {() => {
           const host = activeHost();
@@ -604,6 +634,7 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
                   <View class="min-w-0 flex-1">
                     <Input
                       testID="add-project-path-input"
+                      autoFocus
                       size="sm"
                       value={pathDraft()}
                       placeholder={t("composerDeep.addProjectPathPlaceholder")}
@@ -630,14 +661,14 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
               </Field>
 
               {/* Remote / Web directory suggestions list */}
-              <Surface variant="muted" class="gap-1.5 border border-border p-2">
+              <Surface variant="muted" class="min-h-0 flex-1 gap-1.5 overflow-hidden border border-border p-2">
                 <View class="flex-row items-center justify-between">
                   <Text class="text-xs font-medium text-muted-foreground">
                     {t("composerDeep.addProjectSuggestionsLabel")}
                   </Text>
                   {() => (loadingSuggestions() ? <Spinner size="sm" /> : null)}
                 </View>
-                <Scroll class="max-h-36">
+                <Scroll class="min-h-0 flex-1" contentClass="gap-1 pb-1">
                   <View class="gap-1">
                     {() => {
                       const list = suggestions();
@@ -692,32 +723,48 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
           ) : null
         }
 
-        <Text class="self-start text-xs text-muted-foreground">
-          {t("composerDeep.addProjectKeyboardHint", {
-            mod: platform.os === "macos" ? "⌘" : "Ctrl",
-          })}
-        </Text>
-        <View class="flex-row justify-end gap-2">
-          <Button
-            testID="add-project-cancel-btn"
-            variant="outline"
-            size="sm"
-            onPress={() => props.onOpenChange(false)}
-          >
-            {t("composerDeep.addProjectCancel")}
-          </Button>
-          <Button
-            testID="add-project-submit-btn"
-            variant="primary"
-            size="sm"
-            disabled={submitting() || Boolean(activeHost() && !activeHost()?.connected)}
-            loading={submitting()}
-            onPress={() => void handleSubmit()}
-          >
-            {submitting()
-              ? t("composerDeep.addProjectPending")
-              : t("composerDeep.addProjectSubmit")}
-          </Button>
+        <View class="mt-auto flex-row flex-wrap items-center justify-between gap-2 pt-2">
+          <View class="flex-row items-center gap-3">
+            {() => {
+              const zh = locale().toLowerCase().startsWith("zh");
+              return (
+                <>
+                  {activeTab() === "existing" && suggestions().length > 0 ? (
+                    <View class="flex-row items-center gap-1.5">
+                      <Shortcut chord="↑↓" />
+                      <Text class="text-xs text-muted-foreground">{zh ? "移动" : "Move"}</Text>
+                    </View>
+                  ) : null}
+                  <View class="flex-row items-center gap-1.5">
+                    <Shortcut chord={platform.os === "macos" ? "⌘1–3" : "Ctrl+1–3"} />
+                    <Text class="text-xs text-muted-foreground">{zh ? "切换" : "Switch"}</Text>
+                  </View>
+                </>
+              );
+            }}
+          </View>
+          <View class="flex-row justify-end gap-2">
+            <Button
+              testID="add-project-cancel-btn"
+              variant="outline"
+              size="sm"
+              onPress={() => props.onOpenChange(false)}
+            >
+              {t("composerDeep.addProjectCancel")}
+            </Button>
+            <Button
+              testID="add-project-submit-btn"
+              variant="primary"
+              size="sm"
+              disabled={!canSubmitTab() || submitting() || Boolean(activeHost() && !activeHost()?.connected)}
+              loading={submitting()}
+              onPress={() => void handleSubmit()}
+            >
+              {submitting()
+                ? t("composerDeep.addProjectPending")
+                : t("composerDeep.addProjectSubmit")}
+            </Button>
+          </View>
         </View>
       </View>
     </Dialog>

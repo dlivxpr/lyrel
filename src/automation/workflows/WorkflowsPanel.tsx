@@ -14,6 +14,7 @@ import type {
   WorkflowStepAttemptDto,
 } from "lyrel-native";
 import {
+  Alert,
   Badge,
   Button,
   Empty,
@@ -153,7 +154,7 @@ function DefinitionCard(props: {
       variant="card"
       bordered
       padded
-      class="gap-3"
+      class="gap-3 rounded-lg bg-surface-1"
     >
       <View class="flex-row flex-wrap items-start justify-between gap-2">
         <View class="min-w-0 flex-1 gap-1">
@@ -199,8 +200,8 @@ function DefinitionCard(props: {
       </View>
 
       {def().diagnostics.length > 0 ? (
-        <Surface variant="muted" padded class="gap-1">
-          <Text class="text-xs font-medium text-destructive">
+        <Surface variant="muted" padded class="gap-1 rounded-lg">
+          <Text class="text-xs font-medium text-destructive tabular-nums">
             {t("workflows.definitions.diagnosticsCount", {
               count: def().diagnostics.length,
             })}
@@ -244,31 +245,27 @@ function DefinitionCard(props: {
         if (!fb) return null;
         if (!fb.ok && fb.message) {
           return (
-            <Surface variant="muted" padded class="flex-row items-center gap-2">
-              <Icon name="alert-circle" size="sm" tone="destructive" />
-              <Text class="flex-1 text-xs text-destructive">
-                {t("workflows.definitions.triggerFailed", { error: fb.message })}
-              </Text>
-            </Surface>
+            <Alert
+              variant="danger"
+              density="xs"
+              description={t("workflows.definitions.triggerFailed", { error: fb.message })}
+            />
           );
         }
         return (
-          <Surface variant="muted" padded class="flex-row items-center gap-2">
-            <Icon
-              name={fb.ok ? "check-circle" : "info"}
-              size="sm"
-              tone={fb.ok ? "success" : "warning"}
-            />
-            <Text class="text-xs text-foreground">
-              {fb.ok
+          <Alert
+            variant={fb.ok ? "success" : "warning"}
+            density="xs"
+            description={
+              fb.ok
                 ? t("workflows.definitions.triggerAccepted", {
                     decision: fb.decision ?? "started",
                   })
                 : t("workflows.definitions.triggerIgnored", {
                     decision: fb.decision ?? "ignored",
-                  })}
-            </Text>
-          </Surface>
+                  })
+            }
+          />
         );
       }}
     </Surface>
@@ -284,7 +281,7 @@ function AttemptRow(props: { attempt: WorkflowStepAttemptDto }): JSX.Element {
       variant="muted"
       bordered
       padded
-      class="gap-1.5"
+      class="gap-1.5 rounded-lg bg-surface-1"
     >
       <View class="flex-row flex-wrap items-center justify-between gap-2">
         <View class="flex-row flex-wrap items-center gap-2">
@@ -292,7 +289,9 @@ function AttemptRow(props: { attempt: WorkflowStepAttemptDto }): JSX.Element {
             {att().stepId}
           </Text>
           <Badge variant="outline" size="sm">
-            {t("workflows.runs.attemptNumber", { attempt: att().attempt })}
+            <Text class="font-mono text-xs tabular-nums">
+              {t("workflows.runs.attemptNumber", { attempt: att().attempt })}
+            </Text>
           </Badge>
         </View>
         <StatusPill tone={runStatusTone(att().status)} size="sm" dot>
@@ -342,7 +341,7 @@ function RunDetailPane(props: {
   const cancelError = () => props.store.cancelErrorFor(run().id);
 
   return (
-    <Scroll testID="workflow-run-detail" class="flex-1">
+    <Scroll testID="workflow-run-detail" fadingEdgeLength={12} class="flex-1">
       <View class="gap-4 p-4">
         {props.showBackButton ? (
           <View class="flex-row items-center">
@@ -372,7 +371,9 @@ function RunDetailPane(props: {
                 {runStatusLabel(run().status)}
               </StatusPill>
             </View>
-            <Text class="font-mono text-xs text-muted-foreground">{run().id}</Text>
+            <Text class="font-mono text-xs text-muted-foreground tabular-nums">
+              {run().id}
+            </Text>
             <View class="flex-row flex-wrap items-center gap-2">
               <Text class="text-xs text-muted-foreground">
                 {t("workflows.runs.stateLabel", { state: run().currentState })}
@@ -409,12 +410,11 @@ function RunDetailPane(props: {
         </View>
 
         {cancelError() ? (
-          <Surface variant="muted" padded class="flex-row items-center gap-2">
-            <Icon name="alert-circle" size="sm" tone="destructive" />
-            <Text class="flex-1 text-xs text-destructive">
-              {t("workflows.runs.cancelFailed", { error: cancelError()! })}
-            </Text>
-          </Surface>
+          <Alert
+            variant="danger"
+            density="xs"
+            description={t("workflows.runs.cancelFailed", { error: cancelError()! })}
+          />
         ) : null}
 
         {run().openGates.length > 0 ? (
@@ -461,7 +461,7 @@ function RunDetailPane(props: {
 /**
  * Cross-platform Durable **Workflows** management panel.
  * Houses Definitions & Triggers, Runs & Step Attempts (with embedded **Gate** cards),
- * and the client-side `wasm32`-clean Live YAML Validator.
+ * and the client-side `wasm32`-clean Live YAML Validator using Paseo primitives.
  */
 export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
   const mobileShowingDetail = signal(false);
@@ -472,10 +472,10 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
       testID={props.testID ?? "workflows-panel"}
       class="flex-1 bg-background text-foreground"
     >
-      <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
+      <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-0 px-4 py-3">
         <View class="min-w-0 flex-1 gap-0.5">
           <View class="flex-row items-center gap-2">
-            <Icon name="git-branch" size="md" tone="foreground" />
+            <Icon name="workflow" size="md" tone="foreground" />
             <Text role="header" class="text-sm font-semibold text-foreground">
               {t("workflows.panel.title")}
             </Text>
@@ -506,7 +506,7 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
             mobileShowingDetail.set(false);
           }
         }}
-        class="px-4"
+        class="border-b border-border/60 px-4"
         accessibilityLabel={t("workflows.panel.title")}
       >
         <Tab testID="workflows-tab-definitions" value="definitions" size="sm">
@@ -522,7 +522,9 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
               if (count <= 0) return null;
               return (
                 <Badge variant="warning" size="sm">
-                  {t("workflows.runs.openGatesBadge", { count })}
+                  <Text class="text-xs tabular-nums">
+                    {t("workflows.runs.openGatesBadge", { count })}
+                  </Text>
                 </Badge>
               );
             }}
@@ -537,23 +539,22 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
         const err = props.store.error();
         if (!err) return null;
         return (
-          <View
-            testID="workflows-error-banner"
-            role="alert"
-            class="flex-row flex-wrap items-center justify-between gap-2 border-b border-destructive bg-muted px-4 py-2"
-          >
-            <View class="min-w-0 flex-1 flex-row items-center gap-2">
-              <Icon name="alert-circle" size="sm" tone="destructive" />
-              <Text class="flex-1 text-xs font-medium text-destructive">{err}</Text>
-            </View>
-            <Button
-              testID="workflows-retry-btn"
-              variant="outline"
-              size="sm"
-              onPress={() => void props.store.refresh()}
-            >
-              {t("workflows.panel.retry")}
-            </Button>
+          <View testID="workflows-error-banner" class="border-b border-border px-4 py-2">
+            <Alert
+              variant="danger"
+              density="xs"
+              description={err}
+              actions={
+                <Button
+                  testID="workflows-retry-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => void props.store.refresh()}
+                >
+                  {t("workflows.panel.retry")}
+                </Button>
+              }
+            />
           </View>
         );
       }}
@@ -563,6 +564,10 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
           const tab = props.store.activeTab();
 
           if (tab === "validator") {
+            const hasPropsSave = Boolean(
+              props.projectRoot && props.client?.saveWorkflowDefinition,
+            );
+            const hasStoreSave = Boolean(props.store.canSaveDefinition?.());
             return (
               <WorkflowYamlValidator
                 yaml={props.store.yamlDraft()}
@@ -578,15 +583,19 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
                   props.store.clearYamlDraft();
                 }}
                 onSave={
-                  props.projectRoot && props.client?.saveWorkflowDefinition
+                  hasPropsSave || hasStoreSave
                     ? async (filename, yaml) => {
-                        await props.client!.saveWorkflowDefinition!(
-                          props.projectRoot!,
-                          filename,
-                          yaml,
-                          true,
-                        );
-                        await props.store.refresh();
+                        if (hasPropsSave) {
+                          await props.client!.saveWorkflowDefinition!(
+                            props.projectRoot!,
+                            filename,
+                            yaml,
+                            true,
+                          );
+                          await props.store.refresh();
+                          return;
+                        }
+                        await props.store.saveDefinition(filename, yaml, true);
                       }
                     : undefined
                 }
@@ -594,7 +603,11 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
             );
           }
 
-          if (props.store.loading() && props.store.definitions().length === 0 && props.store.runs().length === 0) {
+          if (
+            props.store.loading() &&
+            props.store.definitions().length === 0 &&
+            props.store.runs().length === 0
+          ) {
             return (
               <View
                 testID="workflows-loading"
@@ -623,7 +636,7 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
               );
             }
             return (
-              <Scroll class="flex-1">
+              <Scroll fadingEdgeLength={12} class="flex-1">
                 <View class="gap-3 p-4">
                   {defs.map((def) => (
                     <DefinitionCard def={def} store={props.store} />
@@ -653,12 +666,17 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
             const openGates = () =>
               item().openGates.filter((g) => g.status === "open").length;
             return (
-              <View class="px-3 py-1.5">
+              <View class="px-3 py-1">
                 <Button
                   testID={`workflow-run-row-${item().id}`}
-                  variant={isSelected() ? "secondary" : "outline"}
+                  variant="ghost"
+                  selected={isSelected()}
                   size="md"
-                  class="w-full justify-start"
+                  class={`w-full justify-start rounded-lg border px-3 py-2 ${
+                    isSelected()
+                      ? "border-border-accent bg-surface-selected"
+                      : "border-border bg-surface-1 hover:bg-surface-hover"
+                  }`}
                   onPress={() => {
                     void props.store.selectRun(item().id);
                     if (isCompact()) {
@@ -666,9 +684,9 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
                     }
                   }}
                 >
-                  <View class="min-w-0 flex-1 items-start gap-1 py-1">
+                  <View class="min-w-0 flex-1 items-start gap-1 py-0.5">
                     <View class="w-full flex-row items-center justify-between gap-2">
-                      <Text class="text-xs font-semibold text-foreground">
+                      <Text class="truncate text-xs font-semibold text-foreground">
                         {item().workflowId}
                       </Text>
                       <StatusPill tone={runStatusTone(item().status)} size="sm" dot>
@@ -689,7 +707,9 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
                       {() =>
                         openGates() > 0 ? (
                           <Badge variant="warning" size="sm">
-                            {t("workflows.runs.openGatesBadge", { count: openGates() })}
+                            <Text class="text-xs tabular-nums">
+                              {t("workflows.runs.openGatesBadge", { count: openGates() })}
+                            </Text>
                           </Badge>
                         ) : null
                       }
@@ -727,7 +747,7 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
 
           return (
             <View class="min-h-0 flex-1 flex-row">
-              <View class="w-72 border-r border-border">
+              <View class="w-72 border-r border-border bg-surface-0">
                 <List
                   testID="workflows-runs-list"
                   each={runs}

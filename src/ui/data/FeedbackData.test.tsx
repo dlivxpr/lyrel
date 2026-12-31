@@ -1,4 +1,15 @@
 import { expect, open, test } from "nsh/test";
+import { resolveStatusPillSpec } from "./StatusPill";
+
+test("StatusPill danger and destructive tones resolve to status-danger semantic tokens", () => {
+  for (const tone of ["destructive", "danger"] as const) {
+    const spec = resolveStatusPillSpec(tone);
+    expect(spec.container).toContain("bg-status-danger-tint");
+    expect(spec.text).toBe("text-status-danger");
+    expect(spec.dot).toBe("bg-status-dot-danger");
+    expect(spec.iconTone).toBe("status-danger");
+  }
+});
 
 test("Badge, StatusPill, Avatar, Surface, Separator, Empty, Skeleton, and Spinner render with semantic roles on Desktop", async () => {
   const app = await open("./FeedbackDataFixture.tsx", {
@@ -85,6 +96,9 @@ test("Toast trigger -> visible -> dismiss works on Desktop and under reducedMoti
   await app.waitFor("Saved workspace");
   expect(app.texts()).toContain("Changes synced locally.");
   expect(app.accessibility("id:fixture-toast-toast-ok")?.role).toBe("status");
+  const toastBox = app.layout("id:fixture-toast-toast-ok");
+  expect(toastBox?.x ?? 0).toBeGreaterThan(800);
+  expect(toastBox?.y ?? 0).toBeGreaterThan(600);
 
   await app.press("role:button[Show error toast]");
   await app.waitFor("Sync error");

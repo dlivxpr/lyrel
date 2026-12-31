@@ -1,90 +1,105 @@
-import { locale, Scroll, signal, Storage, Text, View, windowSize, type JSX } from "nsh";
+import { cleanup, effect, locale, Scroll, signal, Storage, Text, View, windowSize, type JSX } from "nsh";
 import { setLocale, t } from "nsh/i18n";
-import { DesktopDaemon, HostRuntime } from "lyrel-native";
-import { COMMAND_IDS, commandBus } from "../actions";
+import { DesktopDaemon, HostRuntime, type HostApi } from "lyrel-native";
 import { AboutSettingsSection } from "../about";
+import { COMMAND_IDS, commandBus, formatShortcutLabel } from "../actions";
 import { BrowserDataSettingsSection } from "../browser";
 import { lastNonSettingsRoute } from "../components/AppShell";
 import { ShortcutList } from "../components/KeyboardShortcutsDialog";
 import {
   hostsMirror,
-  projectsMirror,
   refreshDirectoryMirror,
 } from "../components/directory_state";
 import {
-  AgentProfilesSettingsSection,
-  TerminalsSettingsSection,
   ToolsSettingsSection,
+  TerminalsSettingsSection,
 } from "../components/HostSettingsSections";
-import { ProvidersSettingsSection } from "../components/ProvidersSettingsSection";
 import { ArchivedWorkspacesDialog } from "../components/WorkspaceArchiveFlow";
 import { DevicesGovernanceSection } from "../devices";
-import { ConnectedHostsPanel } from "../hosts";
 import { ExternalMcpSettingsSection } from "../mcp-server";
 import { NotificationsSettingsSection } from "../notifications";
 import { reopenOnboarding } from "../onboarding";
 import { PluginsSettingsSection } from "../plugins/ui";
 import { currentRoute, navigate } from "../router";
 import { localDaemonBootstrapPhase, localDaemonHome } from "../runtime/localDaemonBootstrap";
+import { resetShortcutOverrides } from "../store/shortcuts_store";
 import {
   autoExpandReasoning,
   chatDisplay,
   chatOutlineEnabled,
-  codeFontFamily,
-  codeFontSize,
-  contentFontSize,
-  contentWidthPreset,
   defaultSendBehavior,
   sendShortcut,
   setAutoExpandReasoning,
   setChatDisplay,
   setChatOutlineEnabled,
-  setCodeFontFamily,
-  setCodeFontSize,
-  setContentFontSize,
-  setContentWidthPreset,
   setDefaultSendBehavior,
   setSendShortcut,
   setShowHostBadges,
+  setSidebarGroupMode,
   setSidebarSortMode,
-  setSyntaxTheme,
+  setSidebarTitleSource,
   setTerminalScrollback,
-  setThemePreset,
-  setUiFontFamily,
-  setUiFontSize,
-  setVimKeybindings,
+  shiftSidebarFooterItem,
+  shiftSidebarHeaderItem,
+  setSidebarFooterItemVisible,
+  setSidebarHeaderItemVisible,
   showHostBadges,
+  sidebarFooterItems,
+  sidebarGroupMode,
+  sidebarHeaderItems,
   sidebarSortMode,
-  SYNTAX_THEME_OPTIONS,
-  syntaxTheme,
+  sidebarTitleSource,
   terminalScrollback,
-  themePreset,
-  uiFontFamily,
-  uiFontSize,
-  vimKeybindings,
   type ChatDisplayMode,
-  type ContentWidthPreset,
   type SendBehavior,
   type SendShortcut,
-  type SyntaxThemeId,
+  type SidebarGroupMode,
+  type SidebarSortMode,
+  type SidebarTitleSource,
 } from "../store";
 import {
+  AdaptiveModalSheet,
   AlertDialog,
+  Badge,
   Button,
-  Field,
+  DEFAULT_CONTENT_MAX_WIDTH,
   Icon,
+  IconButton,
   Input,
-  PASEO_THEME_OPTIONS,
   SegmentedControl,
   Select,
-  Separator,
+  SettingsCard,
+  SettingsListAndItem,
+  SettingsRow,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
   StatusPill,
   Switch,
   WindowDragBar,
+  type IconName,
 } from "../ui";
+import { Shortcut } from "../ui/data";
 import { UsageSettingsSection } from "../usage";
 import { SpeechSettingsSection } from "../voice";
+import { AgentProfilesListAndItem } from "./settings/AgentProfilesPage";
+import { AppearanceSection } from "./settings/AppearanceSection";
+import { ClientHostDetailPage, ClientHostsSection } from "./settings/ClientHostsPage";
+import { CommunityLinks } from "./settings/CommunityLinks";
+import { DesktopPermissionsSection } from "./settings/DesktopPermissionsSection";
+import { EditorSection } from "./settings/EditorSection";
+import { ExternalAppLinksRow } from "./settings/ExternalAppLinksRow";
+import { FilesSection } from "./settings/FilesSection";
+import { IdleRuntimeCleanupRow } from "./settings/IdleRuntimeCleanupRow";
+import { IntegrationsSection } from "./settings/IntegrationsSection";
+import { MetadataGenerationPage } from "./settings/MetadataGenerationPage";
+import { OpenLocationSection } from "./settings/OpenLocationSection";
+import { ProjectsScreen } from "./settings/ProjectsScreen";
+import { ProjectSettingsScreen } from "./settings/ProjectSettingsScreen";
+import { ProvidersListAndItem } from "./settings/ProviderSettings";
+import { RestartRecoveryRow } from "./settings/RestartRecoveryRow";
 import {
+  isMasterDetailSettingsSection,
   normalizeSettingsSection,
   projectSettingsResponsive,
   SETTINGS_NAV_GROUPS,
@@ -94,57 +109,54 @@ import {
 const DEVICE_SECTIONS = SETTINGS_NAV_GROUPS[0].items;
 const HOST_SECTIONS = SETTINGS_NAV_GROUPS[1].items;
 
-function SettingsGroupCard(props: {
-  title?: string;
-  children?: JSX.Element;
-}): JSX.Element {
-  return (
-    <View class="gap-2">
-      {props.title ? (
-        <Text role="header" class="text-xs font-medium text-muted-foreground">
-          {props.title}
-        </Text>
-      ) : null}
-      <View class="rounded-xl border border-border bg-surface-1">
-        {props.children}
-      </View>
-    </View>
-  );
-}
-
-function SettingsRowItem(props: {
-  title: string;
-  description?: string;
-  control: JSX.Element;
-  divider?: boolean;
-}): JSX.Element {
-  return (
-    <View>
-      <View class="flex-row items-center justify-between gap-4 px-4 py-3.5">
-        <View class="min-w-0 flex-1 gap-0.5">
-          <Text class="text-sm font-medium text-foreground">{props.title}</Text>
-          {props.description ? (
-            <Text class="text-xs text-muted-foreground">{props.description}</Text>
-          ) : null}
-        </View>
-        <View class="shrink-0">{props.control}</View>
-      </View>
-      {props.divider ? <Separator /> : null}
-    </View>
-  );
-}
+const SIDEBAR_ITEM_META: Readonly<
+  Record<string, { readonly labelKey: string; readonly icon: IconName; readonly commandId: string | null }>
+> = {
+  search: {
+    labelKey: "shell.sidebar.itemSearch",
+    icon: "search",
+    commandId: COMMAND_IDS.commandCenterOpen,
+  },
+  newWorkspace: {
+    labelKey: "shell.sidebar.itemNewWorkspace",
+    icon: "plus",
+    commandId: COMMAND_IDS.workspaceNew,
+  },
+  hostFilter: {
+    labelKey: "shell.sidebar.itemHostFilter",
+    icon: "list-filter",
+    commandId: null,
+  },
+  sort: {
+    labelKey: "shell.sidebar.itemSort",
+    icon: "arrow-down-up",
+    commandId: null,
+  },
+  usage: {
+    labelKey: "settingsNav.usage",
+    icon: "circle-gauge",
+    commandId: null,
+  },
+  settings: {
+    labelKey: "shell.sidebar.itemSettings",
+    icon: "settings",
+    commandId: COMMAND_IDS.navSettings,
+  },
+  connectionStatus: {
+    labelKey: "shell.sidebar.itemConnectionStatus",
+    icon: "activity",
+    commandId: null,
+  },
+};
 
 /**
- * Paseo-aligned full-window 2-column Settings screen (`04-settings.png`,
- * `05-settings-appearance.png`, `06-settings-providers.png`):
- * - Left Settings Navigation Sidebar (`← 返回`, `此设备` + `主机` sections with host switcher)
- * - Right centered scrollable Settings cards (`max-w-[700px]`)
+ * Paseo-aligned responsive Settings screen:
+ * - `< 720pt`: single-column list or detail with Back button
+ * - `720..1279pt`: 2-column split (320pt sidebar + detail)
+ * - `>= 1280pt`: 3-column `triple` layout (320pt sidebar + 320pt master list + detail)
+ *   for `projects`, `providers`, and `agent-profiles` via `SettingsListAndItem`
  */
 export function SettingsPage(): JSX.Element {
-  const hostLabel = signal("Local Daemon");
-  const hostUrl = signal("ws://127.0.0.1:6789/ws");
-  const hostError = signal<string | null>(null);
-  const busy = signal(false);
   const archivedOpen = signal(false);
   const selectedHostId = signal<string>("");
   const pluginAutoRun = signal(false);
@@ -153,41 +165,29 @@ export function SettingsPage(): JSX.Element {
       if (v === "true") pluginAutoRun.set(true);
     })
     .catch(() => {});
+
   const scrollbackDraft = signal(String(terminalScrollback()));
   const daemonLogs = signal<string[]>([]);
+  const daemonLogsOpen = signal(false);
+  const daemonConfigLoaded = signal(false);
+  const archiveMergedPrs = signal(false);
+  const resumeOnStartup = signal(false);
+  const resumePrompt = signal("Resume working.");
+  const idleRuntimeCleanup = signal(true);
+  const daemonRestarting = signal(false);
+
+  // Drill-down sub-item selections within Settings sections
   const mobileDetail = signal(false);
-  const uiFontDraft = signal(String(uiFontSize()));
-  const contentFontDraft = signal(String(contentFontSize()));
-  const codeFontDraft = signal(String(codeFontSize()));
+  const openClientHostId = signal<string | null>(null);
+  const openProjectId = signal<string | null>(null);
+  const openProviderId = signal<string | null>(null);
+  const openAgentProfileId = signal<string | null>(null);
+  const creatingAgentProfile = signal(false);
 
-  const commitFontDraft = (
-    draft: { (): string; set: (v: string) => void },
-    min: number,
-    max: number,
-    current: () => number,
-    setter: (px: number) => void,
-  ) => {
-    const raw = draft().trim();
-    const n = Number(raw);
-    if (raw.length > 0 && Number.isFinite(n)) {
-      setter(Math.max(min, Math.min(max, Math.round(n))));
-    }
-    draft.set(String(current()));
-  };
-
-  const SYNTAX_PREVIEW_PALETTES: Record<
-    SyntaxThemeId,
-    { bg: string; keyword: string; ident: string; literal: string; punct: string }
-  > = {
-    github: { bg: "#ffffff", keyword: "#cf222e", ident: "#0550ae", literal: "#0a3069", punct: "#24292f" },
-    catppuccin: { bg: "#1e1e2e", keyword: "#cba6f7", ident: "#89b4fa", literal: "#a6e3a1", punct: "#cdd6f4" },
-    dracula: { bg: "#282a36", keyword: "#ff79c6", ident: "#8be9fd", literal: "#50fa7b", punct: "#f8f8f2" },
-    "tokyo-night": { bg: "#1a1b26", keyword: "#bb9af7", ident: "#7aa2f7", literal: "#9ece6a", punct: "#c0caf5" },
-    one: { bg: "#282c34", keyword: "#c678dd", ident: "#61afef", literal: "#98c379", punct: "#abb2bf" },
-    nord: { bg: "#2e3440", keyword: "#81a1c1", ident: "#88c0d0", literal: "#a3be8c", punct: "#d8dee9" },
-    gruvbox: { bg: "#282828", keyword: "#fb4934", ident: "#83a598", literal: "#b8bb26", punct: "#ebdbb2" },
-    solarized: { bg: "#002b36", keyword: "#859900", ident: "#268bd2", literal: "#2aa198", punct: "#839496" },
-  };
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+  });
 
   const activeSection = (): SettingsSectionId => {
     const r = currentRoute();
@@ -203,12 +203,44 @@ export function SettingsPage(): JSX.Element {
     );
   };
 
+  const clearItemSelections = () => {
+    openClientHostId.set(null);
+    openProjectId.set(null);
+    openProviderId.set(null);
+    openAgentProfileId.set(null);
+    creatingAgentProfile.set(false);
+  };
+
   const selectSection = (id: SettingsSectionId) => {
+    const cur = activeSection();
+    if (cur === id) {
+      // Pressing an already-active master-detail or hosts item closes drill-down back to list
+      clearItemSelections();
+    } else {
+      clearItemSelections();
+    }
     if (windowSize().width < 720) mobileDetail.set(true);
     navigate({ kind: "settings", section: id });
   };
 
   const leaveDetail = () => {
+    if (openClientHostId()) {
+      openClientHostId.set(null);
+      return;
+    }
+    if (openProjectId()) {
+      openProjectId.set(null);
+      return;
+    }
+    if (openProviderId()) {
+      openProviderId.set(null);
+      return;
+    }
+    if (openAgentProfileId() || creatingAgentProfile()) {
+      openAgentProfileId.set(null);
+      creatingAgentProfile.set(false);
+      return;
+    }
     mobileDetail.set(false);
     navigate({ kind: "settings" });
   };
@@ -225,69 +257,49 @@ export function SettingsPage(): JSX.Element {
 
   const activeHostId = () => resolvedHost()?.hostId ?? null;
 
-  const handleAddHost = async () => {
-    const url = hostUrl().trim();
-    const label = hostLabel().trim() || url;
-    if (!url) {
-      hostError.set(t("shell.settings.hostUrlPlaceholder"));
+  // Hydrate host daemon config fields for Workspaces & Daemon runtime cards
+  effect(() => {
+    const hid = activeHostId();
+    const connected = Boolean(
+      hid && hostsMirror().some((h) => h.hostId === hid && h.state === "connected"),
+    );
+    if (!hid || !connected) {
+      queueMicrotask(() => {
+        if (!disposed) daemonConfigLoaded.set(false);
+      });
       return;
     }
-    busy.set(true);
-    hostError.set(null);
-    try {
-      const id = `host_${Date.now()}`;
-      await HostRuntime.addHost({ hostId: id, label, url, transport: "directWs" });
-      try {
-        await HostRuntime.connect(id);
-      } catch (connErr) {
-        hostError.set(String(connErr));
-      }
-      await refreshDirectoryMirror();
-    } catch (err) {
-      hostError.set(String(err));
-    } finally {
-      busy.set(false);
-    }
-  };
-
-  const handleConnect = async (hostId: string) => {
-    busy.set(true);
-    hostError.set(null);
-    try {
-      await HostRuntime.connect(hostId);
-      await refreshDirectoryMirror();
-    } catch (err) {
-      hostError.set(String(err));
-    } finally {
-      busy.set(false);
-    }
-  };
-
-  const handleDisconnect = async (hostId: string) => {
-    busy.set(true);
-    hostError.set(null);
-    try {
-      await HostRuntime.disconnect(hostId);
-      await refreshDirectoryMirror();
-    } catch (err) {
-      hostError.set(String(err));
-    } finally {
-      busy.set(false);
-    }
-  };
-
-  const handleRemove = async (hostId: string) => {
-    busy.set(true);
-    hostError.set(null);
-    try {
-      await HostRuntime.removeHost(hostId, true);
-      await refreshDirectoryMirror();
-    } catch (err) {
-      hostError.set(String(err));
-    } finally {
-      busy.set(false);
-    }
-  };
+    queueMicrotask(() => {
+      let api: HostApi | null = null;
+      void (async () => {
+        try {
+          api = HostRuntime.getApi(hid);
+          const raw = (await api.getDaemonConfig()) as {
+            payload?: { config?: Record<string, unknown> };
+            config?: Record<string, unknown>;
+          };
+          if (disposed || activeHostId() !== hid) return;
+          const cfg = raw?.payload?.config ?? raw?.config ?? {};
+          const wsCfg = (cfg.workspaces ?? {}) as Record<string, unknown>;
+          archiveMergedPrs.set(
+            cfg.autoArchiveAfterMerge === true || wsCfg.archiveMergedPrs === true,
+          );
+          resumeOnStartup.set(cfg.resumeOnStartup === true);
+          resumePrompt.set(
+            typeof cfg.resumePrompt === "string" && cfg.resumePrompt.trim()
+              ? cfg.resumePrompt
+              : "Resume working.",
+          );
+          idleRuntimeCleanup.set(cfg.idleRuntimeCleanup !== false);
+          daemonConfigLoaded.set(true);
+        } catch {
+          if (!disposed) daemonConfigLoaded.set(false);
+        } finally {
+          api?.dispose();
+        }
+      })();
+    });
+  });
 
   const renderSectionTitle = (sec: SettingsSectionId): string => {
     const dev = DEVICE_SECTIONS.find((s) => s.id === sec);
@@ -297,907 +309,700 @@ export function SettingsPage(): JSX.Element {
     return t("shell.settings.title");
   };
 
+  // -------------------------------------------------------------------------
+  // Individual Section Renderers
+  // -------------------------------------------------------------------------
+
   const renderGeneralSection = (): JSX.Element => (
     <View class="gap-6">
-      <SettingsGroupCard title={t("settingsNav.general")}>
-        <SettingsRowItem
-          title={t("settingsGeneral.languageTitle")}
-          description={t("settingsGeneral.languageDesc")}
-          divider
-          control={
-            <Select
-              testID="settings-language-select"
-              size="sm"
-              presentation="auto"
-              value={locale().toLowerCase().startsWith("zh") ? "zh-CN" : "en"}
-              accessibilityLabel={t("settingsGeneral.languageTitle")}
-              items={[
-                { value: "system", title: t("settingsGeneral.languageSystem") },
-                { value: "zh-CN", title: t("gallery.controls.zhCN") },
-                { value: "en", title: t("gallery.controls.en") },
-              ]}
-              onChange={({ value }) => {
-                if (value === "zh-CN" || value === "en") setLocale(value);
-                else if (value === "system") setLocale("en");
-              }}
-            />
-          }
-        />
-        <SettingsRowItem
-          title={t("settingsGeneral.setupTitle")}
-          description={t("settingsGeneral.setupDesc")}
-          divider
-          control={
-            <Button
-              testID="settings-reopen-onboarding-btn"
-              variant="secondary"
-              size="sm"
-              onPress={() => reopenOnboarding()}
-            >
-              {t("settingsGeneral.showAction")}
-            </Button>
-          }
-        />
-        <SettingsRowItem
-          title={t("settingsGeneral.pluginsAutoRunTitle")}
-          description={t("settingsGeneral.pluginsAutoRunDesc")}
-          control={
-            <Switch
-              checked={pluginAutoRun()}
-              accessibilityLabel={t("settingsGeneral.pluginsAutoRunTitle")}
-              onChange={({ checked }) => {
-                if (checked) {
-                  void AlertDialog.show({
-                    title: t("settingsGeneral.pluginsAutoRunTitle"),
-                    description: t("settingsGeneral.pluginsAutoRunDesc"),
-                    actions: [
-                      { id: "cancel", label: t("ui.dismiss"), role: "cancel" },
-                      { id: "confirm", label: t("settingsGeneral.pluginsAutoRunTitle"), role: "destructive" },
-                    ],
-                  }).then((choice) => {
-                    if (choice.action === "confirm") {
-                      pluginAutoRun.set(true);
-                      void Storage.setItem("lyrel.plugins.bypassPrompts.v1", "true").catch(() => {});
-                    }
-                  });
-                  return;
-                }
-                pluginAutoRun.set(false);
-                void Storage.setItem("lyrel.plugins.bypassPrompts.v1", "false").catch(() => {});
-              }}
-            />
-          }
-        />
-      </SettingsGroupCard>
-    </View>
-  );
-
-  const renderAppearanceSection = (): JSX.Element => (
-    <View class="gap-6">
-      {/* 9 Visual Theme Preview Cards matching Paseo 05-settings-appearance.png (5 + 4 grid) */}
-      <SettingsGroupCard title={t("appearance.themeHeading")}>
-        <View class="flex-row flex-wrap gap-2.5 p-4">
-          {PASEO_THEME_OPTIONS.map((opt) => {
-            const isSelected = () => themePreset() === opt.id;
-            return (
+      <SettingsSection title={t("settings.general.title")}>
+        <SettingsCard>
+          <SettingsRow
+            label={t("settingsGeneral.languageTitle")}
+            description={t("settingsGeneral.languageDesc")}
+            control={
+              <Select
+                testID="settings-language-select"
+                size="sm"
+                presentation="auto"
+                value={locale().toLowerCase().startsWith("zh") ? "zh-CN" : "en"}
+                accessibilityLabel={t("settingsGeneral.languageTitle")}
+                items={[
+                  { value: "system", title: t("settingsGeneral.languageSystem") },
+                  { value: "zh-CN", title: t("gallery.controls.zhCN") },
+                  { value: "en", title: t("gallery.controls.en") },
+                ]}
+                onChange={({ value }) => {
+                  if (value === "zh-CN" || value === "en") setLocale(value);
+                  else if (value === "system") setLocale("en");
+                }}
+              />
+            }
+          />
+          <SettingsRow
+            label={t("settingsGeneral.setupTitle")}
+            description={t("settingsGeneral.setupDesc")}
+            control={
               <Button
-                testID={`settings-theme-card-${opt.id}`}
-                variant="ghost"
+                testID="settings-reopen-onboarding-btn"
+                variant="secondary"
                 size="sm"
-                selected={isSelected()}
-                accessibilityLabel={t(opt.labelKey as Parameters<typeof t>[0])}
-                class={`h-auto w-[118px] flex-col items-start gap-1.5 rounded-xl p-1.5 ${isSelected()
-                    ? "border-2 border-ring bg-surface-2/60"
-                    : "border border-transparent hover:bg-surface-2/40"
-                  }`}
-                onPress={() => setThemePreset(opt.id)}
+                onPress={() => reopenOnboarding()}
               >
-                <View class="w-full gap-1.5">
-                  {/* Mini window preview thumbnail */}
-                  {opt.preview.isSplitSystem ? (
-                    <View
-                      testID="settings-theme-card-system-split"
-                      class="h-14 w-full flex-row overflow-hidden rounded-lg border border-border/60"
-                    >
-                      <View
-                        class="h-full flex-1 flex-row"
-                        style={{ backgroundColor: "#ffffff" }}
-                      >
-                        <View
-                          class="h-full w-4 gap-1 p-1"
-                          style={{ backgroundColor: "#f4f4f5" }}
-                        >
-                          <View class="h-1 w-2 rounded-full" style={{ backgroundColor: "#18181b" }} />
-                          <View class="h-1 w-1.5 rounded-full" style={{ backgroundColor: "#a1a1aa" }} />
-                        </View>
-                        <View class="flex-1 gap-1 p-1.5">
-                          <View class="h-1 w-6 rounded-full" style={{ backgroundColor: "#18181b" }} />
-                          <View class="h-1 w-4 rounded-full" style={{ backgroundColor: "#a1a1aa" }} />
-                        </View>
-                      </View>
-                      <View
-                        class="h-full flex-1 flex-row"
-                        style={{ backgroundColor: opt.preview.canvas }}
-                      >
-                        <View
-                          class="h-full w-4 gap-1 p-1"
-                          style={{ backgroundColor: opt.preview.sidebar }}
-                        >
-                          <View class="h-1 w-2 rounded-full" style={{ backgroundColor: opt.preview.line1 }} />
-                          <View class="h-1 w-1.5 rounded-full" style={{ backgroundColor: opt.preview.line2 }} />
-                        </View>
-                        <View class="flex-1 justify-between p-1.5">
-                          <View class="gap-1">
-                            <View class="h-1 w-6 rounded-full" style={{ backgroundColor: opt.preview.line1 }} />
-                            <View class="h-1 w-4 rounded-full" style={{ backgroundColor: opt.preview.line2 }} />
-                          </View>
-                          <View class="h-1.5 w-3 self-end rounded-full" style={{ backgroundColor: opt.preview.accent }} />
-                        </View>
-                      </View>
-                    </View>
-                  ) : (
-                    <View
-                      class="h-14 w-full flex-row overflow-hidden rounded-lg border border-border/60"
-                      style={{ backgroundColor: opt.preview.canvas }}
-                    >
-                      <View
-                        class="h-full w-7 gap-1 p-1.5"
-                        style={{ backgroundColor: opt.preview.sidebar }}
-                      >
-                        <View
-                          class="h-1 w-4 rounded-full"
-                          style={{ backgroundColor: opt.preview.line1 }}
-                        />
-                        <View
-                          class="h-1 w-3.5 rounded-full"
-                          style={{ backgroundColor: opt.preview.line2 }}
-                        />
-                        <View
-                          class="h-1 w-3 rounded-full"
-                          style={{ backgroundColor: opt.preview.line2 }}
-                        />
-                      </View>
-                      <View class="flex-1 justify-between p-1.5">
-                        <View class="gap-1">
-                          <View
-                            class="h-1 w-12 rounded-full"
-                            style={{ backgroundColor: opt.preview.line1 }}
-                          />
-                          <View
-                            class="h-1 w-9 rounded-full"
-                            style={{ backgroundColor: opt.preview.line2 }}
-                          />
-                          <View
-                            class="h-1 w-10 rounded-full"
-                            style={{ backgroundColor: opt.preview.line2 }}
-                          />
-                        </View>
-                        <View class="flex-row items-center justify-between">
-                          <View
-                            class="h-1.5 w-8 rounded-sm"
-                            style={{ backgroundColor: opt.preview.sidebar }}
-                          />
-                          <View
-                            class="h-1.5 w-5 rounded-full"
-                            style={{ backgroundColor: opt.preview.accent }}
-                          />
-                        </View>
-                      </View>
-                    </View>
-                  )}
-                  <Text class="px-0.5 text-xs font-medium text-foreground">
-                    {t(opt.labelKey as Parameters<typeof t>[0])}
-                  </Text>
-                </View>
+                {t("settingsGeneral.showAction")}
               </Button>
-            );
-          })}
-        </View>
-      </SettingsGroupCard>
-
-      {/* Typography sizes */}
-      <SettingsGroupCard title={t("appearance.fontsHeading")}>
-        <SettingsRowItem
-          title={t("appearance.uiFontSizeTitle")}
-          description={t("appearance.uiFontSizeDesc")}
-          divider
-          control={
-            <View class="flex-row items-center gap-1.5">
-              <Input
-                testID="settings-ui-font-size"
-                size="sm"
-                class="w-16"
-                value={uiFontDraft()}
-                onChange={({ value }) => {
-                  uiFontDraft.set(value);
-                  const n = Number(value.trim());
-                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 10 && n <= 21) {
-                    setUiFontSize(n);
+            }
+          />
+          <SettingsSwitch
+            testID="settings-plugin-execution-bypass-row"
+            label={t("settingsGeneral.pluginsAutoRunTitle")}
+            description={t("settingsGeneral.pluginsAutoRunDesc")}
+            checked={pluginAutoRun()}
+            accessibilityLabel={t("settingsGeneral.pluginsAutoRunTitle")}
+            onChange={({ checked }) => {
+              if (checked) {
+                void AlertDialog.show({
+                  title: t("settings.general.pluginExecutionBypass.confirmTitle"),
+                  description: t("settings.general.pluginExecutionBypass.confirmMessage"),
+                  actions: [
+                    { id: "cancel", label: t("common.actions.cancel"), role: "cancel" },
+                    {
+                      id: "confirm",
+                      label: t("settings.general.pluginExecutionBypass.confirmAction"),
+                      role: "destructive",
+                    },
+                  ],
+                }).then((choice) => {
+                  if (choice.action === "confirm") {
+                    pluginAutoRun.set(true);
+                    void Storage.setItem("lyrel.plugins.bypassPrompts.v1", "true").catch(() => {});
                   }
-                }}
-                onBlur={() =>
-                  commitFontDraft(uiFontDraft, 10, 21, uiFontSize, setUiFontSize)
-                }
-                onSubmit={() =>
-                  commitFontDraft(uiFontDraft, 10, 21, uiFontSize, setUiFontSize)
-                }
-              />
-              <Text class="text-xs text-muted-foreground">px</Text>
-            </View>
-          }
-        />
-        <SettingsRowItem
-          title={t("appearance.contentFontSizeTitle")}
-          description={t("appearance.contentFontSizeDesc")}
-          divider
-          control={
-            <View class="flex-row items-center gap-1.5">
-              <Input
-                testID="settings-content-font-size"
-                size="sm"
-                class="w-16"
-                value={contentFontDraft()}
-                onChange={({ value }) => {
-                  contentFontDraft.set(value);
-                  const n = Number(value.trim());
-                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 10 && n <= 21) {
-                    setContentFontSize(n);
-                  }
-                }}
-                onBlur={() =>
-                  commitFontDraft(
-                    contentFontDraft,
-                    10,
-                    21,
-                    contentFontSize,
-                    setContentFontSize,
-                  )
-                }
-                onSubmit={() =>
-                  commitFontDraft(
-                    contentFontDraft,
-                    10,
-                    21,
-                    contentFontSize,
-                    setContentFontSize,
-                  )
-                }
-              />
-              <Text class="text-xs text-muted-foreground">px</Text>
-            </View>
-          }
-        />
-        <SettingsRowItem
-          title={t("appearance.uiFontFamilyTitle")}
-          description={t("appearance.uiFontFamilyDesc")}
-          divider
-          control={
-            <Input
-              testID="settings-ui-font-family"
-              size="sm"
-              class="w-44"
-              value={uiFontFamily()}
-              placeholder={t("appearance.uiFontFamilyPlaceholder")}
-              accessibilityLabel={t("appearance.uiFontFamilyTitle")}
-              onChange={({ value }) => setUiFontFamily(value)}
-            />
-          }
-        />
-        <SettingsRowItem
-          title={t("appearance.codeFontFamilyTitle")}
-          description={t("appearance.codeFontFamilyDesc")}
-          divider
-          control={
-            <Input
-              testID="settings-code-font-family"
-              size="sm"
-              class="w-44"
-              value={codeFontFamily()}
-              placeholder={t("appearance.codeFontFamilyPlaceholder")}
-              accessibilityLabel={t("appearance.codeFontFamilyTitle")}
-              onChange={({ value }) => setCodeFontFamily(value)}
-            />
-          }
-        />
-        <SettingsRowItem
-          title={t("appearance.codeFontSizeTitle")}
-          description={t("appearance.codeFontSizeDesc")}
-          divider
-          control={
-            <View class="flex-row items-center gap-1.5">
-              <Input
-                testID="settings-code-font-size"
-                size="sm"
-                class="w-16"
-                value={codeFontDraft()}
-                onChange={({ value }) => {
-                  codeFontDraft.set(value);
-                  const n = Number(value.trim());
-                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 9 && n <= 22) {
-                    setCodeFontSize(n);
-                  }
-                }}
-                onBlur={() =>
-                  commitFontDraft(
-                    codeFontDraft,
-                    9,
-                    22,
-                    codeFontSize,
-                    setCodeFontSize,
-                  )
-                }
-                onSubmit={() =>
-                  commitFontDraft(
-                    codeFontDraft,
-                    9,
-                    22,
-                    codeFontSize,
-                    setCodeFontSize,
-                  )
-                }
-              />
-              <Text class="text-xs text-muted-foreground">px</Text>
-            </View>
-          }
-        />
-        <SettingsRowItem
-          title={t("appearance.syntaxThemeTitle")}
-          description={t("appearance.syntaxThemeDesc")}
-          control={
-            <Select
-              testID="settings-syntax-theme-select"
-              size="sm"
-              presentation="auto"
-              value={syntaxTheme()}
-              accessibilityLabel={t("appearance.syntaxThemeTitle")}
-              items={SYNTAX_THEME_OPTIONS.map((opt) => ({
-                value: opt.id,
-                title: t(opt.labelKey as Parameters<typeof t>[0]),
-              }))}
-              onChange={({ value }) => {
-                if (value) setSyntaxTheme(value as SyntaxThemeId);
-              }}
-            />
-          }
-        />
-      </SettingsGroupCard>
-
-      {/* Live typography & syntax preview card */}
-      <SettingsGroupCard title={t("appearance.previewHeading")}>
-        <View
-          testID="settings-appearance-live-preview"
-          class="gap-3 p-4"
-        >
-          <Text
-            style={{
-              fontSize: uiFontSize(),
-              ...(uiFontFamily() ? { fontFamily: uiFontFamily() } : {}),
-            }}
-            class="font-medium text-foreground"
-          >
-            {t("appearance.previewUiSample")}
-          </Text>
-          <Text
-            style={{ fontSize: contentFontSize() }}
-            class="text-muted-foreground"
-          >
-            {t("appearance.previewProseSample")}
-          </Text>
-          {() => {
-            const palette = SYNTAX_PREVIEW_PALETTES[syntaxTheme()];
-            const codeStyle = {
-              fontSize: codeFontSize(),
-              ...(codeFontFamily() ? { fontFamily: codeFontFamily() } : {}),
-            };
-            return (
-              <View
-                testID="settings-syntax-preview-code"
-                class="gap-1.5 rounded-lg border border-border bg-background px-3 py-2.5"
-                style={palette ? { backgroundColor: palette.bg } : undefined}
-              >
-                <View class="flex-row items-center justify-between gap-2">
-                  <Text
-                    class="text-xs font-medium text-muted-foreground"
-                    style={palette ? { color: palette.punct } : undefined}
-                  >
-                    {t("appearance.previewCodeLabel")}
-                  </Text>
-                  {() => {
-                    const found = SYNTAX_THEME_OPTIONS.find(
-                      (o) => o.id === syntaxTheme(),
-                    );
-                    const label = found
-                      ? t(found.labelKey as Parameters<typeof t>[0])
-                      : syntaxTheme();
-                    return (
-                      <StatusPill size="sm" tone="info">
-                        {label}
-                      </StatusPill>
-                    );
-                  }}
-                </View>
-                <View class="gap-0.5">
-                  <View class="flex-row flex-wrap">
-                    <Text
-                      class="font-mono text-foreground"
-                      style={[codeStyle, palette ? { color: palette.keyword } : undefined]}
-                    >
-                      {"const "}
-                    </Text>
-                    <Text
-                      class="font-mono text-foreground"
-                      style={[codeStyle, palette ? { color: palette.ident } : undefined]}
-                    >
-                      {"ready"}
-                    </Text>
-                    <Text
-                      class="font-mono text-foreground"
-                      style={[codeStyle, palette ? { color: palette.punct } : undefined]}
-                    >
-                      {" = "}
-                    </Text>
-                    <Text
-                      class="font-mono text-foreground"
-                      style={[codeStyle, palette ? { color: palette.keyword } : undefined]}
-                    >
-                      {"await "}
-                    </Text>
-                    <Text
-                      class="font-mono text-foreground"
-                      style={[codeStyle, palette ? { color: palette.ident } : undefined]}
-                    >
-                      {"host.connect(endpoint);"}
-                    </Text>
-                  </View>
-                  <View class="flex-row flex-wrap">
-                    <Text
-                      class="font-mono text-foreground"
-                      style={[codeStyle, palette ? { color: palette.keyword } : undefined]}
-                    >
-                      {"return "}
-                    </Text>
-                    <Text
-                      class="font-mono text-foreground"
-                      style={[codeStyle, palette ? { color: palette.punct } : undefined]}
-                    >
-                      {"ready ? { ok: "}
-                    </Text>
-                    <Text
-                      class="font-mono text-foreground"
-                      style={[codeStyle, palette ? { color: palette.literal } : undefined]}
-                    >
-                      {"true"}
-                    </Text>
-                    <Text
-                      class="font-mono text-foreground"
-                      style={[codeStyle, palette ? { color: palette.punct } : undefined]}
-                    >
-                      {" } : { ok: "}
-                    </Text>
-                    <Text
-                      class="font-mono text-foreground"
-                      style={[codeStyle, palette ? { color: palette.literal } : undefined]}
-                    >
-                      {"false"}
-                    </Text>
-                    <Text
-                      class="font-mono text-foreground"
-                      style={[codeStyle, palette ? { color: palette.punct } : undefined]}
-                    >
-                      {" };"}
-                    </Text>
-                  </View>
-                </View>
-              </View>
-            );
-          }}
-        </View>
-      </SettingsGroupCard>
-
-      {/* Content width */}
-      <SettingsGroupCard title={t("appearance.layoutHeading")}>
-        <SettingsRowItem
-          title={t("appearance.contentWidthTitle")}
-          description={t("appearance.contentWidthDesc")}
-          control={
-            <SegmentedControl
-              testID="settings-content-width-segmented"
-              size="sm"
-              value={contentWidthPreset()}
-              items={(["default", "wide", "full"] as ContentWidthPreset[]).map((preset) => ({
-                value: preset,
-                label: t(`appearance.width.${preset}` as Parameters<typeof t>[0]),
-              }))}
-              onChange={({ value }) => {
-                if (value === "default" || value === "wide" || value === "full") {
-                  setContentWidthPreset(value);
-                }
-              }}
-            />
-          }
-        />
-      </SettingsGroupCard>
-    </View>
-  );
-
-  const renderHostsSection = (): JSX.Element => (
-    <View class="gap-6">
-      <SettingsGroupCard title={t("shell.settings.hostsHeading")}>
-        <View class="gap-3 p-4">
-          <View class="flex-row flex-wrap items-end gap-2">
-            <View class="min-w-36 flex-1">
-              <Field label={t("shell.settings.hostLabelPlaceholder")}>
-                <Input
-                  testID="settings-host-label-input"
-                  size="sm"
-                  value={hostLabel()}
-                  placeholder={t("shell.settings.hostLabelPlaceholder")}
-                  onChange={({ value }) => hostLabel.set(value)}
-                />
-              </Field>
-            </View>
-            <View class="min-w-52 flex-1">
-              <Field
-                label={t("shell.settings.hostUrlPlaceholder")}
-                error={hostError() ?? undefined}
-              >
-                <Input
-                  testID="settings-host-url-input"
-                  size="sm"
-                  value={hostUrl()}
-                  placeholder={t("shell.settings.hostUrlPlaceholder")}
-                  onChange={({ value }) => hostUrl.set(value)}
-                />
-              </Field>
-            </View>
-            <Button
-              testID="settings-add-host-btn"
-              variant="primary"
-              size="sm"
-              loading={busy()}
-              onPress={() => void handleAddHost()}
-            >
-              {t("shell.settings.addHostAction")}
-            </Button>
-          </View>
-
-          <Separator />
-
-          <View class="gap-2">
-            {() => {
-              const list = hostsMirror();
-              if (list.length === 0) {
-                return (
-                  <Text class="text-xs text-muted-foreground">
-                    {t("shell.sidebar.emptyHosts")}
-                  </Text>
-                );
+                });
+                return;
               }
-              return list.map((host) => (
-                <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background/50 px-3 py-2.5">
-                  <View class="min-w-0 flex-1 gap-0.5">
-                    <View class="flex-row items-center gap-2">
-                      <Text class="text-sm font-medium text-foreground">
-                        {host.label}
-                      </Text>
-                      <StatusPill
-                        size="sm"
-                        dot
-                        tone={
-                          host.state === "connected"
-                            ? "success"
-                            : host.state === "error"
-                              ? "destructive"
-                              : "muted"
-                        }
-                      >
-                        {host.state}
-                      </StatusPill>
-                    </View>
-                    <Text class="text-xs text-muted-foreground tabular-nums">
-                      {host.url}
-                    </Text>
-                  </View>
-                  <View class="flex-row items-center gap-1.5">
-                    {host.state === "connected" ? (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={busy()}
-                        onPress={() => void handleDisconnect(host.hostId)}
-                      >
-                        {t("shell.settings.disconnectAction")}
-                      </Button>
-                    ) : (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={busy()}
-                        onPress={() => void handleConnect(host.hostId)}
-                      >
-                        {t("shell.settings.connectAction")}
-                      </Button>
-                    )}
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={busy()}
-                      onPress={() => void handleRemove(host.hostId)}
-                    >
-                      {t("shell.settings.removeHostAction")}
-                    </Button>
-                  </View>
-                </View>
-              ));
-            }}
-          </View>
-        </View>
-      </SettingsGroupCard>
-
-      <ConnectedHostsPanel hostId={activeHostId()} />
-    </View>
-  );
-
-  const renderSidebarPrefsSection = (): JSX.Element => (
-    <SettingsGroupCard title={t("settingsNav.sidebar")}>
-      <SettingsRowItem
-        title={t("shell.sidebar.itemSort")}
-        description={t("settingsSidebar.sortDesc")}
-        divider
-        control={
-          <Select
-            size="sm"
-            presentation="auto"
-            value={sidebarSortMode()}
-            items={[
-              { value: "lastPrompt", title: t("shell.sidebar.sortLastPrompt") },
-              { value: "updatedAt", title: t("shell.sidebar.sortUpdated") },
-            ]}
-            onChange={({ value }) => {
-              if (value === "lastPrompt" || value === "updatedAt") {
-                setSidebarSortMode(value);
-              }
+              pluginAutoRun.set(false);
+              void Storage.setItem("lyrel.plugins.bypassPrompts.v1", "false").catch(() => {});
             }}
           />
-        }
+          <ExternalAppLinksRow />
+        </SettingsCard>
+      </SettingsSection>
+
+      <IntegrationsSection />
+    </View>
+  );
+
+  const renderHostsSection = (): JSX.Element => {
+    const selectedId = openClientHostId();
+    if (selectedId) {
+      return (
+        <ClientHostDetailPage
+          hostId={selectedId}
+          onBack={() => openClientHostId.set(null)}
+          onHostRemoved={() => openClientHostId.set(null)}
+        />
+      );
+    }
+    return (
+      <ClientHostsSection
+        activeHostId={activeHostId()}
+        onSelectHost={(id) => openClientHostId.set(id)}
       />
-      <SettingsRowItem
-        title={t("shell.sidebar.showHostBadges")}
-        description={t("settingsSidebar.hostBadgesDesc")}
-        control={
-          <Switch
+    );
+  };
+
+  const renderSidebarPrefsSection = (): JSX.Element => (
+    <View class="gap-6">
+      <SettingsSection title={t("settingsNav.sidebar")}>
+        <SettingsCard>
+          <SettingsRow
+            label={t("shell.sidebar.itemSort")}
+            description={t("settingsSidebar.sortDesc")}
+            control={
+              <Select
+                testID="settings-sidebar-sort-select"
+                size="sm"
+                presentation="auto"
+                value={sidebarSortMode()}
+                accessibilityLabel={t("shell.sidebar.itemSort")}
+                items={[
+                  { value: "lastPrompt", title: t("shell.sidebar.sortLastPrompt") },
+                  { value: "updatedAt", title: t("shell.sidebar.sortUpdated") },
+                  { value: "created", title: t("shell.sidebar.sortCreated") },
+                  { value: "status", title: t("shell.sidebar.sortStatus") },
+                  { value: "statusChange", title: t("shell.sidebar.sortStatusChange") },
+                  { value: "manual", title: t("shell.sidebar.sortManual") },
+                ]}
+                onChange={({ value }) => {
+                  if (
+                    value === "lastPrompt" ||
+                    value === "updatedAt" ||
+                    value === "created" ||
+                    value === "status" ||
+                    value === "statusChange" ||
+                    value === "manual"
+                  ) {
+                    setSidebarSortMode(value as SidebarSortMode);
+                  }
+                }}
+              />
+            }
+          />
+          <SettingsRow
+            label={t("shell.sidebar.groupWorkspaces")}
+            control={
+              <Select
+                testID="settings-sidebar-group-select"
+                size="sm"
+                presentation="auto"
+                value={sidebarGroupMode()}
+                accessibilityLabel={t("shell.sidebar.groupWorkspaces")}
+                items={[
+                  { value: "project", title: t("shell.sidebar.groupProject") },
+                  { value: "status", title: t("shell.sidebar.groupStatus") },
+                  { value: "none", title: t("shell.sidebar.groupNone") },
+                ]}
+                onChange={({ value }) => {
+                  if (value === "project" || value === "status" || value === "none") {
+                    setSidebarGroupMode(value as SidebarGroupMode);
+                  }
+                }}
+              />
+            }
+          />
+          <SettingsRow
+            label={t("shell.sidebar.titleSource")}
+            control={
+              <Select
+                testID="settings-sidebar-title-source-select"
+                size="sm"
+                presentation="auto"
+                value={sidebarTitleSource()}
+                accessibilityLabel={t("shell.sidebar.titleSource")}
+                items={[
+                  { value: "title", title: t("shell.sidebar.titleSources.title") },
+                  { value: "branch", title: t("shell.sidebar.titleSources.branch") },
+                ]}
+                onChange={({ value }) => {
+                  if (value === "title" || value === "branch") {
+                    setSidebarTitleSource(value as SidebarTitleSource);
+                  }
+                }}
+              />
+            }
+          />
+          <SettingsSwitch
+            testID="settings-sidebar-host-badges-switch"
+            label={t("shell.sidebar.showHostBadges")}
+            description={t("settingsSidebar.hostBadgesDesc")}
             checked={showHostBadges()}
             onChange={({ checked }) => setShowHostBadges(checked)}
           />
-        }
-      />
-    </SettingsGroupCard>
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection
+        testID="sidebar-nav-section-header"
+        title={t("settings.appearance.sidebar.header.title")}
+        info={t("settings.appearance.sidebar.header.description")}
+      >
+        <SettingsCard>
+          {() => {
+            const items = sidebarHeaderItems();
+            return items.map((item, idx) => {
+              const meta = SIDEBAR_ITEM_META[item.id];
+              const label = meta ? t(meta.labelKey as Parameters<typeof t>[0]) : item.id;
+              const def = meta?.commandId ? commandBus.getCommand(meta.commandId) : undefined;
+              const chord = def
+                ? formatShortcutLabel(commandBus.effectiveShortcut(def))
+                : undefined;
+              return (
+                <SettingsRow
+                  testID={`sidebar-nav-header-${item.id}`}
+                  leading={
+                    <Icon
+                      name={meta?.icon ?? "list"}
+                      size="sm"
+                      tone="muted-foreground"
+                    />
+                  }
+                  label={label}
+                  labelAccessory={chord ? <Shortcut chord={chord} /> : undefined}
+                  control={
+                    <View class="flex-row items-center gap-1">
+                      <IconButton
+                        icon="arrow-up"
+                        size="sm"
+                        variant="ghost"
+                        disabled={idx === 0}
+                        accessibilityLabel={t("settings.appearance.sidebar.moveUp")}
+                        onPress={() => shiftSidebarHeaderItem(item.id, -1)}
+                      />
+                      <IconButton
+                        icon="arrow-down"
+                        size="sm"
+                        variant="ghost"
+                        disabled={idx === items.length - 1}
+                        accessibilityLabel={t("settings.appearance.sidebar.moveDown")}
+                        onPress={() => shiftSidebarHeaderItem(item.id, 1)}
+                      />
+                      <Switch
+                        checked={item.visible}
+                        accessibilityLabel={label}
+                        onChange={({ checked }) => setSidebarHeaderItemVisible(item.id, checked)}
+                      />
+                    </View>
+                  }
+                />
+              );
+            });
+          }}
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection
+        testID="sidebar-nav-section-footer"
+        title={t("settings.appearance.sidebar.footer.title")}
+        info={t("settings.appearance.sidebar.footer.description")}
+      >
+        <SettingsCard>
+          {() => {
+            const items = sidebarFooterItems().filter((item) => item.id !== "gallery");
+            return items.map((item, idx) => {
+              const meta = SIDEBAR_ITEM_META[item.id];
+              const label = meta ? t(meta.labelKey as Parameters<typeof t>[0]) : item.id;
+              const def = meta?.commandId ? commandBus.getCommand(meta.commandId) : undefined;
+              const chord = def
+                ? formatShortcutLabel(commandBus.effectiveShortcut(def))
+                : undefined;
+              return (
+                <SettingsRow
+                  testID={`sidebar-nav-footer-${item.id}`}
+                  leading={
+                    <Icon
+                      name={meta?.icon ?? "list"}
+                      size="sm"
+                      tone="muted-foreground"
+                    />
+                  }
+                  label={label}
+                  labelAccessory={chord ? <Shortcut chord={chord} /> : undefined}
+                  control={
+                    <View class="flex-row items-center gap-1">
+                      <IconButton
+                        icon="arrow-up"
+                        size="sm"
+                        variant="ghost"
+                        disabled={idx === 0}
+                        accessibilityLabel={t("settings.appearance.sidebar.moveUp")}
+                        onPress={() => shiftSidebarFooterItem(item.id, -1)}
+                      />
+                      <IconButton
+                        icon="arrow-down"
+                        size="sm"
+                        variant="ghost"
+                        disabled={idx === items.length - 1}
+                        accessibilityLabel={t("settings.appearance.sidebar.moveDown")}
+                        onPress={() => shiftSidebarFooterItem(item.id, 1)}
+                      />
+                      <Switch
+                        checked={item.visible}
+                        accessibilityLabel={label}
+                        onChange={({ checked }) => setSidebarFooterItemVisible(item.id, checked)}
+                      />
+                    </View>
+                  }
+                />
+              );
+            });
+          }}
+        </SettingsCard>
+      </SettingsSection>
+    </View>
+  );
+
+  const renderChatAndPanesSection = (): JSX.Element => (
+    <View class="gap-6">
+      <SettingsSection title={t("settingsChat.sendingHeading")}>
+        <SettingsCard>
+          <SettingsRow
+            label={t("settingsChat.sendShortcutTitle")}
+            description={t("settingsChat.sendShortcutDesc")}
+            control={
+              <SegmentedControl
+                testID="settings-send-shortcut-segmented"
+                size="sm"
+                value={sendShortcut()}
+                items={[
+                  { value: "enter", label: "Enter" },
+                  { value: "mod-enter", label: "Mod+Enter" },
+                ]}
+                onChange={({ value }) => {
+                  if (value === "enter" || value === "mod-enter") {
+                    setSendShortcut(value as SendShortcut);
+                  }
+                }}
+              />
+            }
+          />
+          <SettingsSelect
+            testID="settings-default-send-behavior"
+            size="sm"
+            presentation="auto"
+            label={t("settingsChat.defaultSendBehaviorTitle")}
+            description={t("settingsChat.defaultSendBehaviorDesc")}
+            value={defaultSendBehavior()}
+            accessibilityLabel={t("settingsChat.defaultSendBehaviorTitle")}
+            items={[
+              { value: "queue", title: t("settingsChat.behaviorQueue") },
+              { value: "steer", title: t("settingsChat.behaviorSteer") },
+              { value: "interrupt", title: t("settingsChat.behaviorInterrupt") },
+            ]}
+            onChange={({ value }) => {
+              if (value === "queue" || value === "steer" || value === "interrupt") {
+                setDefaultSendBehavior(value as SendBehavior);
+              }
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title={t("settings.appearance.detailLevel.title")}>
+        <SettingsCard>
+          <SettingsSwitch
+            testID="settings-auto-expand-reasoning"
+            label={t("settingsChat.autoExpandReasoningTitle")}
+            description={t("settingsChat.autoExpandReasoningDesc")}
+            checked={autoExpandReasoning()}
+            accessibilityLabel={t("settingsChat.autoExpandReasoningTitle")}
+            onChange={({ checked }) => setAutoExpandReasoning(checked)}
+          />
+          <SettingsSelect
+            testID="settings-chat-display"
+            size="sm"
+            presentation="auto"
+            label={t("settingsChat.chatDisplayTitle")}
+            description={t("settingsChat.chatDisplayDesc")}
+            value={chatDisplay()}
+            accessibilityLabel={t("settingsChat.chatDisplayTitle")}
+            items={[
+              { value: "full", title: t("settingsChat.displayFull") },
+              { value: "collapseToolCalls", title: t("settingsChat.displayCollapseToolCalls") },
+              { value: "collapseTurns", title: t("settingsChat.displayCollapseTurns") },
+            ]}
+            onChange={({ value }) => {
+              if (
+                value === "full" ||
+                value === "collapseToolCalls" ||
+                value === "collapseTurns"
+              ) {
+                setChatDisplay(value as ChatDisplayMode);
+              }
+            }}
+          />
+          <SettingsSwitch
+            testID="settings-chat-outline"
+            label={t("settingsChat.chatOutlineTitle")}
+            description={t("settingsChat.chatOutlineDesc")}
+            checked={chatOutlineEnabled()}
+            accessibilityLabel={t("settingsChat.chatOutlineTitle")}
+            onChange={({ checked }) => setChatOutlineEnabled(checked)}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <OpenLocationSection />
+      <EditorSection />
+
+      <SettingsSection title={t("settings.sections.terminal")}>
+        <SettingsCard>
+          <SettingsRow
+            label={t("settingsChat.scrollbackTitle")}
+            description={t("settingsChat.scrollbackDesc")}
+            control={
+              <Input
+                testID="settings-terminal-scrollback"
+                size="sm"
+                class="w-28"
+                value={scrollbackDraft()}
+                accessibilityLabel={t("settingsChat.scrollbackTitle")}
+                onChange={({ value }) => {
+                  scrollbackDraft.set(value);
+                  const n = Number(value.trim());
+                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 0) {
+                    setTerminalScrollback(n);
+                  }
+                }}
+                onBlur={() => {
+                  const n = Number(scrollbackDraft().trim());
+                  if (Number.isFinite(n)) setTerminalScrollback(n);
+                  scrollbackDraft.set(String(terminalScrollback()));
+                }}
+              />
+            }
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <FilesSection />
+      <BrowserDataSettingsSection />
+    </View>
   );
 
   const renderShortcutsSection = (): JSX.Element => (
-    <SettingsGroupCard title={t("settingsNav.shortcuts")}>
-      <View class="p-3"><ShortcutList editable /></View>
-    </SettingsGroupCard>
+    <View testID="settings-shortcuts-section" class="gap-4">
+      <ShortcutList editable hideResetAll />
+    </View>
   );
 
   const renderDaemonSection = (): JSX.Element => {
     const loadTail = () => {
       try {
         const home = localDaemonHome() ?? DesktopDaemon.defaultHome();
-        daemonLogs.set(DesktopDaemon.readLogs(home, 40));
+        daemonLogs.set(DesktopDaemon.readLogs(home, 80));
       } catch {
         daemonLogs.set([]);
+      }
+      daemonLogsOpen.set(true);
+    };
+
+    const handleRestartLocalDaemon = async () => {
+      const host = resolvedHost();
+      const home = localDaemonHome() ?? DesktopDaemon.defaultHome();
+      const choice = await AlertDialog.show({
+        title: t("settings.host.daemon.restart.confirmTitle", {
+          name: host?.label ?? "Local Daemon",
+        }),
+        description: t("settings.host.daemon.restart.confirmMessage"),
+        actions: [
+          { id: "cancel", label: t("common.actions.cancel"), role: "cancel" },
+          {
+            id: "restart",
+            label: t("settings.host.daemon.restart.confirm"),
+            role: "destructive",
+          },
+        ],
+      });
+      if (choice.action !== "restart") return;
+      daemonRestarting.set(true);
+      try {
+        DesktopDaemon.stop(home, true);
+        await refreshDirectoryMirror();
+      } catch {
+        // External/unmanaged daemons are intentionally preserved by DesktopDaemon.stop
+      } finally {
+        daemonRestarting.set(false);
       }
     };
 
     return (
       <View class="gap-6">
-        <SettingsGroupCard title={t("settingsNav.daemon")}>
-          <SettingsRowItem
-            title={t("settingsDaemon.statusTitle")}
-            description={localDaemonHome() ?? "~/.lyrel"}
-            divider
-            control={
-              <StatusPill
-                size="sm"
-                dot
-                tone={
-                  localDaemonBootstrapPhase() === "ready" || activeHostId()
-                    ? "success"
-                    : "muted"
-                }
-              >
-                {activeHostId()
-                  ? t("shell.sidebar.connected")
-                  : localDaemonBootstrapPhase()}
-              </StatusPill>
-            }
-          />
-          <SettingsRowItem
-            title={t("settingsDaemon.logsTitle")}
-            description={t("settingsDaemon.logsDesc")}
-            control={
-              <Button variant="outline" size="sm" onPress={loadTail}>
-                {t("settingsDaemon.refreshLogs")}
-              </Button>
-            }
-          />
+        {/* Identity & Connection Badges */}
+        <View testID="host-page-identity" class="flex-row flex-wrap items-center gap-1.5">
           {() => {
-            const lines = daemonLogs();
-            if (lines.length === 0) return null;
+            const cur = resolvedHost();
+            const connected = cur?.state === "connected";
             return (
-              <View class="border-t border-border bg-background/60 p-3">
-                <Text class="font-mono text-[11px] text-muted-foreground">
-                  {lines.join("\n")}
-                </Text>
-              </View>
+              <>
+                <StatusPill
+                  size="sm"
+                  dot
+                  tone={
+                    connected || localDaemonBootstrapPhase() === "ready"
+                      ? "success"
+                      : "muted"
+                  }
+                >
+                  {connected
+                    ? t("shell.sidebar.connected")
+                    : localDaemonBootstrapPhase()}
+                </StatusPill>
+                {cur ? (
+                  <Badge variant="outline" size="sm">
+                    {cur.url}
+                  </Badge>
+                ) : null}
+              </>
             );
           }}
-        </SettingsGroupCard>
+        </View>
+
+        <SettingsSection
+          testID="host-page-daemon-lifecycle-card"
+          title={t("desktop.daemon.title")}
+        >
+          <SettingsCard>
+            <SettingsRow
+              label={t("settingsDaemon.statusTitle")}
+              description={localDaemonHome() ?? "~/.lyrel"}
+              control={
+                <StatusPill
+                  size="sm"
+                  dot
+                  tone={
+                    localDaemonBootstrapPhase() === "ready" || activeHostId()
+                      ? "success"
+                      : "muted"
+                  }
+                >
+                  {activeHostId()
+                    ? t("shell.sidebar.connected")
+                    : localDaemonBootstrapPhase()}
+                </StatusPill>
+              }
+            />
+            <SettingsRow
+              label={t("settingsDaemon.logsTitle")}
+              description={t("settingsDaemon.logsDesc")}
+              control={
+                <Button variant="outline" size="sm" onPress={loadTail}>
+                  {t("settingsDaemon.refreshLogs")}
+                </Button>
+              }
+            />
+          </SettingsCard>
+        </SettingsSection>
+
+        {() =>
+          daemonConfigLoaded() ? (
+            <SettingsSection title={t("settings.host.daemon.runtimeTitle")}>
+              <SettingsCard>
+                <RestartRecoveryRow
+                  hostId={activeHostId()}
+                  enabled={resumeOnStartup()}
+                  resumePrompt={resumePrompt()}
+                  isConnected={resolvedHost()?.state === "connected"}
+                  onUpdated={(patch) => {
+                    if (patch.resumeOnStartup !== undefined) {
+                      resumeOnStartup.set(patch.resumeOnStartup);
+                    }
+                    if (patch.resumePrompt !== undefined) {
+                      resumePrompt.set(patch.resumePrompt);
+                    }
+                  }}
+                />
+                <IdleRuntimeCleanupRow
+                  hostId={activeHostId()}
+                  checked={idleRuntimeCleanup()}
+                  isConnected={resolvedHost()?.state === "connected"}
+                  onUpdated={(next) => idleRuntimeCleanup.set(next)}
+                />
+              </SettingsCard>
+            </SettingsSection>
+          ) : null
+        }
+
+        <SettingsSection title={t("settings.host.daemon.dangerZone")}>
+          <SettingsCard testID="host-page-restart-card">
+            <SettingsRow
+              label={t("settings.host.daemon.restart.title")}
+              hint={t("settings.host.daemon.restart.hint")}
+              control={
+                <Button
+                  testID="host-page-restart-button"
+                  variant="outline"
+                  size="sm"
+                  loading={daemonRestarting()}
+                  disabled={daemonRestarting()}
+                  onPress={() => void handleRestartLocalDaemon()}
+                >
+                  <View class="flex-row items-center gap-1.5">
+                    <Icon name="rotate-cw" size="sm" tone="foreground" />
+                    <Text class="text-xs font-medium text-foreground">
+                      {daemonRestarting()
+                        ? t("settings.host.daemon.restart.restarting")
+                        : t("settings.host.daemon.restart.confirm")}
+                    </Text>
+                  </View>
+                </Button>
+              }
+            />
+          </SettingsCard>
+        </SettingsSection>
+
+        <AdaptiveModalSheet
+          testID="managed-daemon-logs-dialog"
+          open={daemonLogsOpen()}
+          title={t("desktop.daemon.logs.modalTitle")}
+          maxWidth={680}
+          height={480}
+          onOpenChange={({ open }) => {
+            if (!open) daemonLogsOpen.set(false);
+          }}
+        >
+          <View class="gap-2">
+            <Text class="font-mono text-xs text-muted-foreground">
+              {localDaemonHome() ?? "~/.lyrel"}
+            </Text>
+            <Text class="font-mono text-xs text-foreground">
+              {daemonLogs().length > 0
+                ? daemonLogs().join("\n")
+                : t("desktop.daemon.logs.empty")}
+            </Text>
+          </View>
+        </AdaptiveModalSheet>
       </View>
     );
   };
 
-  const renderChatAndPanesSection = (): JSX.Element => (
+  const renderWorkspacesSection = (): JSX.Element => (
     <View class="gap-6">
-      <SettingsGroupCard title={t("settingsChat.sendingHeading")}>
-        <SettingsRowItem
-          title={t("settingsChat.sendShortcutTitle")}
-          description={t("settingsChat.sendShortcutDesc")}
-          divider
-          control={
-            <SegmentedControl
-              testID="settings-send-shortcut-segmented"
-              size="sm"
-              value={sendShortcut()}
-              items={[
-                { value: "enter", label: "Enter" },
-                { value: "mod-enter", label: "Mod+Enter" },
-              ]}
-              onChange={({ value }) => {
-                if (value === "enter" || value === "mod-enter") {
-                  setSendShortcut(value as SendShortcut);
-                }
-              }}
-            />
-          }
-        />
-        <SettingsRowItem
-          title={t("settingsChat.defaultSendBehaviorTitle")}
-          description={t("settingsChat.defaultSendBehaviorDesc")}
-          control={
-            <Select
-              testID="settings-default-send-behavior"
-              size="sm"
-              presentation="auto"
-              value={defaultSendBehavior()}
-              accessibilityLabel={t("settingsChat.defaultSendBehaviorTitle")}
-              items={[
-                { value: "queue", title: t("settingsChat.behaviorQueue") },
-                { value: "steer", title: t("settingsChat.behaviorSteer") },
-                { value: "interrupt", title: t("settingsChat.behaviorInterrupt") },
-              ]}
-              onChange={({ value }) => {
-                if (value === "queue" || value === "steer" || value === "interrupt") {
-                  setDefaultSendBehavior(value as SendBehavior);
-                }
-              }}
-            />
-          }
-        />
-      </SettingsGroupCard>
+      <SettingsSection title={t("settingsWorkspaces.automationHeading")}>
+        <SettingsCard testID="host-page-auto-archive-merged-workspaces-card">
+          <SettingsSwitch
+            testID="settings-archive-merged-switch"
+            label={t("settingsWorkspaces.archiveMergedTitle")}
+            description={t("settingsWorkspaces.archiveMergedDesc")}
+            checked={archiveMergedPrs()}
+            disabled={!activeHostId()}
+            accessibilityLabel={t("settingsWorkspaces.archiveMergedTitle")}
+            onChange={({ checked }) => {
+              const hid = activeHostId();
+              if (!hid) return;
+              archiveMergedPrs.set(checked);
+              const api = HostRuntime.getApi(hid);
+              void api
+                .setDaemonConfig({
+                  autoArchiveAfterMerge: checked,
+                  workspaces: { archiveMergedPrs: checked },
+                })
+                .finally(() => api.dispose());
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
 
-      <SettingsGroupCard title={t("settingsChat.chatHeading")}>
-        <SettingsRowItem
-          title={t("settingsChat.autoExpandReasoningTitle")}
-          description={t("settingsChat.autoExpandReasoningDesc")}
-          divider
-          control={
-            <Switch
-              testID="settings-auto-expand-reasoning"
-              checked={autoExpandReasoning()}
-              accessibilityLabel={t("settingsChat.autoExpandReasoningTitle")}
-              onChange={({ checked }) => setAutoExpandReasoning(checked)}
-            />
-          }
-        />
-        <SettingsRowItem
-          title={t("settingsChat.chatDisplayTitle")}
-          description={t("settingsChat.chatDisplayDesc")}
-          divider
-          control={
-            <Select
-              testID="settings-chat-display"
-              size="sm"
-              presentation="auto"
-              value={chatDisplay()}
-              accessibilityLabel={t("settingsChat.chatDisplayTitle")}
-              items={[
-                { value: "full", title: t("settingsChat.displayFull") },
-                { value: "collapseToolCalls", title: t("settingsChat.displayCollapseToolCalls") },
-                { value: "collapseTurns", title: t("settingsChat.displayCollapseTurns") },
-              ]}
-              onChange={({ value }) => {
-                if (
-                  value === "full" ||
-                  value === "collapseToolCalls" ||
-                  value === "collapseTurns"
-                ) {
-                  setChatDisplay(value as ChatDisplayMode);
-                }
-              }}
-            />
-          }
-        />
-        <SettingsRowItem
-          title={t("settingsChat.chatOutlineTitle")}
-          description={t("settingsChat.chatOutlineDesc")}
-          control={
-            <Switch
-              testID="settings-chat-outline"
-              checked={chatOutlineEnabled()}
-              accessibilityLabel={t("settingsChat.chatOutlineTitle")}
-              onChange={({ checked }) => setChatOutlineEnabled(checked)}
-            />
-          }
-        />
-      </SettingsGroupCard>
+      <MetadataGenerationPage hostId={activeHostId()} />
 
-      <SettingsGroupCard title={t("settingsChat.editingHeading")}>
-        <SettingsRowItem
-          title={t("settingsChat.vimKeybindingsTitle")}
-          description={t("settingsChat.vimKeybindingsDesc")}
-          control={
-            <Switch
-              testID="settings-vim-keybindings"
-              checked={vimKeybindings()}
-              accessibilityLabel={t("settingsChat.vimKeybindingsTitle")}
-              onChange={({ checked }) => setVimKeybindings(checked)}
-            />
-          }
-        />
-      </SettingsGroupCard>
-
-      <SettingsGroupCard title={t("settingsChat.terminalHeading")}>
-        <SettingsRowItem
-          title={t("settingsChat.scrollbackTitle")}
-          description={t("settingsChat.scrollbackDesc")}
-          control={
-            <Input
-              testID="settings-terminal-scrollback"
-              size="sm"
-              class="w-24"
-              value={scrollbackDraft()}
-              accessibilityLabel={t("settingsChat.scrollbackTitle")}
-              onChange={({ value }) => {
-                scrollbackDraft.set(value);
-                const n = Number(value.trim());
-                if (value.trim().length > 0 && Number.isFinite(n) && n >= 0) {
-                  setTerminalScrollback(n);
-                }
-              }}
-              onBlur={() => {
-                const n = Number(scrollbackDraft().trim());
-                if (Number.isFinite(n)) setTerminalScrollback(n);
-                scrollbackDraft.set(String(terminalScrollback()));
-              }}
-            />
-          }
-        />
-      </SettingsGroupCard>
-
-      <BrowserDataSettingsSection />
+      <SettingsSection title={t("settingsNav.workspaces")}>
+        <SettingsCard>
+          <SettingsRow
+            label={t("shell.archive.dialogTitle")}
+            description={t("shell.archive.dialogDesc")}
+            control={
+              <Button
+                testID="settings-open-archived-btn"
+                variant="outline"
+                size="sm"
+                onPress={() => archivedOpen.set(true)}
+              >
+                {t("shell.archive.buttonLabel")}
+              </Button>
+            }
+          />
+        </SettingsCard>
+      </SettingsSection>
     </View>
   );
 
-  const renderSectionContent = (sec: SettingsSectionId): JSX.Element => {
+  const renderStandardSectionContent = (sec: SettingsSectionId): JSX.Element => {
     switch (sec) {
       case "general":
         return renderGeneralSection();
       case "hosts":
         return renderHostsSection();
       case "appearance":
-        return renderAppearanceSection();
+        return <AppearanceSection />;
       case "sidebar":
         return renderSidebarPrefsSection();
       case "chat":
@@ -1205,86 +1010,21 @@ export function SettingsPage(): JSX.Element {
       case "shortcuts":
         return renderShortcutsSection();
       case "notifications":
-        return <NotificationsSettingsSection />;
-      case "about":
-        return <AboutSettingsSection />;
-      case "providers":
-        return <ProvidersSettingsSection hostId={activeHostId()} />;
-      case "projects":
-        return (
-          <SettingsGroupCard title={t("settingsNav.projects")}>
-            <View class="gap-2 p-4">
-              {() => {
-                const targetHost = activeHostId();
-                const list = targetHost
-                  ? projectsMirror().filter((p) => p.hostId === targetHost)
-                  : [];
-                if (list.length === 0) {
-                  return (
-                    <Text class="text-xs text-muted-foreground">
-                      {t("shell.sidebar.noProject")}
-                    </Text>
-                  );
-                }
-                return list.map((p) => (
-                  <View class="flex-row items-center justify-between gap-2 rounded-lg border border-border px-3 py-2">
-                    <View class="min-w-0 flex-1">
-                      <Text class="text-sm font-medium text-foreground">
-                        {p.customName ?? p.displayName}
-                      </Text>
-                      <Text class="font-mono text-xs text-muted-foreground">
-                        {p.rootPath}
-                      </Text>
-                    </View>
-                  </View>
-                ));
-              }}
-            </View>
-          </SettingsGroupCard>
-        );
-      case "workspaces":
         return (
           <View class="gap-6">
-            <SettingsGroupCard title={t("settingsWorkspaces.automationHeading")}>
-              <SettingsRowItem
-                title={t("settingsWorkspaces.archiveMergedTitle")}
-                description={t("settingsWorkspaces.archiveMergedDesc")}
-                control={
-                  <Switch
-                    testID="settings-archive-merged-switch"
-                    checked={false}
-                    disabled={!activeHostId()}
-                    accessibilityLabel={t("settingsWorkspaces.archiveMergedTitle")}
-                    onChange={({ checked }) => {
-                      const hid = activeHostId();
-                      if (!hid) return;
-                      const api = HostRuntime.getApi(hid);
-                      void api
-                        .setDaemonConfig({ workspaces: { archiveMergedPrs: checked } })
-                        .finally(() => api.dispose());
-                    }}
-                  />
-                }
-              />
-            </SettingsGroupCard>
-            <SettingsGroupCard title={t("settingsNav.workspaces")}>
-              <SettingsRowItem
-                title={t("shell.archive.dialogTitle")}
-                description={t("shell.archive.dialogDesc")}
-                control={
-                  <Button
-                    testID="settings-open-archived-btn"
-                    variant="outline"
-                    size="sm"
-                    onPress={() => archivedOpen.set(true)}
-                  >
-                    {t("shell.archive.buttonLabel")}
-                  </Button>
-                }
-              />
-            </SettingsGroupCard>
+            <NotificationsSettingsSection />
+            <DesktopPermissionsSection />
           </View>
         );
+      case "about":
+        return (
+          <View class="gap-6">
+            <AboutSettingsSection />
+            <CommunityLinks />
+          </View>
+        );
+      case "workspaces":
+        return renderWorkspacesSection();
       case "speech":
         return <SpeechSettingsSection hostId={activeHostId()} />;
       case "usage":
@@ -1297,13 +1037,78 @@ export function SettingsPage(): JSX.Element {
         return <ExternalMcpSettingsSection hostId={activeHostId()} />;
       case "daemon":
         return renderDaemonSection();
-      case "agent-profiles":
-        return <AgentProfilesSettingsSection />;
       case "tools":
         return <ToolsSettingsSection hostId={activeHostId()} />;
       case "terminals":
         return <TerminalsSettingsSection hostId={activeHostId()} />;
+      case "projects":
+      case "providers":
+      case "agent-profiles":
+        // Handled by 3-column `SettingsListAndItem` in the detail pane
+        return <View />;
     }
+  };
+
+  const renderMasterDetailContent = (sec: SettingsSectionId): JSX.Element | null => {
+    if (sec === "projects") {
+      const hid = activeHostId();
+      const selProj = openProjectId();
+      return (
+        <ProjectsListAndItemWrapper
+          hostId={hid}
+          selectedProjectId={selProj}
+          onOpenProject={(pid) => openProjectId.set(pid)}
+          onBack={() => {
+            if (openProjectId()) openProjectId.set(null);
+            else leaveDetail();
+          }}
+        />
+      );
+    }
+    if (sec === "providers") {
+      return (
+        <ProvidersListAndItem
+          hostId={activeHostId()}
+          selectedProviderId={openProviderId()}
+          onOpenProvider={(pid) => openProviderId.set(pid)}
+          onBack={() => {
+            if (openProviderId()) openProviderId.set(null);
+            else leaveDetail();
+          }}
+        />
+      );
+    }
+    if (sec === "agent-profiles") {
+      return (
+        <AgentProfilesListAndItem
+          hostId={activeHostId()}
+          selectedProfileId={openAgentProfileId()}
+          creatingNew={creatingAgentProfile()}
+          onOpenProfile={(pid) => {
+            if (pid === null) {
+              creatingAgentProfile.set(true);
+              openAgentProfileId.set(null);
+            } else {
+              creatingAgentProfile.set(false);
+              openAgentProfileId.set(pid);
+            }
+          }}
+          onBack={() => {
+            if (openAgentProfileId() || creatingAgentProfile()) {
+              openAgentProfileId.set(null);
+              creatingAgentProfile.set(false);
+            } else {
+              leaveDetail();
+            }
+          }}
+          onProfileRemoved={() => {
+            openAgentProfileId.set(null);
+            creatingAgentProfile.set(false);
+          }}
+        />
+      );
+    }
+    return null;
   };
 
   return (
@@ -1311,180 +1116,263 @@ export function SettingsPage(): JSX.Element {
       testID="settings-page"
       class="min-h-0 flex-1 flex-row bg-background text-foreground"
     >
-      {/* Left Settings Navigation Sidebar (matches Paseo 04-settings.png, 320px width) */}
+      {/* Left Settings Navigation Sidebar (320px width, Paseo-aligned) */}
       {() =>
         responsive().showNavigation ? (
-          <View class="min-h-0 w-80 shrink-0 border-r border-sidebar-border bg-sidebar">
-        <WindowDragBar
-          safeLeft
-          class="border-b border-sidebar-border/60 px-2.5"
-        >
-          <Button
-            testID="settings-back-btn"
-            variant="ghost"
-            size="sm"
-            class="justify-start gap-1.5 px-2"
-            onPress={() => navigate(lastNonSettingsRoute())}
+          <View
+            testID="settings-sidebar"
+            class="min-h-0 w-80 shrink-0 border-r border-sidebar-border bg-sidebar"
           >
-            <View class="flex-row items-center gap-1.5">
-              <Icon name="arrow-left" size="sm" tone="muted-foreground" />
-              <Text class="text-sm font-medium text-foreground">
-                {t("settingsNav.back")}
-              </Text>
+            <WindowDragBar safeLeft class="px-2.5" />
+            <View class="border-b border-sidebar-border px-2 py-1.5">
+              <Button
+                testID="settings-back-btn"
+                variant="ghost"
+                size="sm"
+                class="w-full justify-start gap-1.5 px-2"
+                onPress={() => navigate(lastNonSettingsRoute())}
+              >
+                <View class="flex-row items-center gap-1.5">
+                  <Icon name="arrow-left" size="sm" tone="muted-foreground" />
+                  <Text class="text-sm font-medium text-foreground">
+                    {t("settingsNav.back")}
+                  </Text>
+                </View>
+              </Button>
             </View>
-          </Button>
-        </WindowDragBar>
 
-        <Scroll class="min-h-0 flex-1 px-2 py-3" fadingEdgeLength={12}>
-          <View class="gap-0.5">
-            <Text class="px-2.5 pb-1.5 text-xs font-medium text-muted-foreground">
-              {t("settingsNav.thisDevice")}
-            </Text>
-            {DEVICE_SECTIONS.map((item) => {
-              const selected = () => activeSection() === item.id;
-              return (
-                <Button
-                  testID={`settings-nav-${item.id}`}
-                  variant="ghost"
-                  size="sm"
-                  selected={selected()}
-                  class={`min-h-8 w-full justify-start rounded-md px-2.5 py-1 ${selected()
-                      ? "bg-sidebar-accent text-sidebar-accent-foreground"
-                      : "text-sidebar-foreground/85 hover:bg-sidebar-accent/55"
-                    }`}
-                  onPress={() => selectSection(item.id)}
-                >
-                  <View class="flex-row items-center gap-2.5">
-                    <Icon
-                      name={item.icon}
+            <Scroll
+              testID="settings-sidebar-scroll-body"
+              class="min-h-0 flex-1 px-2 py-2"
+              fadingEdgeLength={12}
+            >
+              <View class="gap-0.5">
+                <Text class="px-2.5 pb-1.5 text-xs font-medium text-foreground-extra-muted">
+                  {t("settingsNav.thisDevice")}
+                </Text>
+                {DEVICE_SECTIONS.map((item) => {
+                  const selected = () => activeSection() === item.id;
+                  return (
+                    <Button
+                      testID={`settings-nav-${item.id}`}
+                      variant="ghost"
                       size="sm"
-                      tone={selected() ? "foreground" : "muted-foreground"}
-                    />
-                    <Text
-                      class={`text-[13px] ${selected()
-                          ? "font-medium text-sidebar-accent-foreground"
-                          : "text-sidebar-foreground"
-                        }`}
+                      selected={selected()}
+                      class={`min-h-8 w-full justify-start rounded-lg px-2 py-1 ${
+                        selected()
+                          ? "bg-surface-sidebar-selected text-sidebar-foreground"
+                          : "text-sidebar-foreground/85 hover:bg-surface-sidebar-hover"
+                      }`}
+                      onPress={() => selectSection(item.id)}
                     >
-                      {t(item.labelKey as Parameters<typeof t>[0])}
-                    </Text>
-                  </View>
-                </Button>
-              );
-            })}
-
-            <Text class="px-2.5 pt-5 pb-1.5 text-xs font-medium text-muted-foreground">
-              {t("settingsNav.hostGroup")}
-            </Text>
-
-            {/* Active Host Switcher */}
-            {() => {
-              const all = hostsMirror();
-              const cur = resolvedHost();
-              if (all.length === 0) return null;
-              const isConn = cur?.state === "connected";
-              return (
-                <View class="px-1 pb-1">
-                  <Select
-                    testID="settings-host-switcher"
-                    variant="ghost"
-                    size="sm"
-                    presentation="auto"
-                    leadingIcon={
-                      <View class="flex-row items-center gap-1">
-                        <Icon name="laptop" size="sm" tone="muted-foreground" />
-                        <View
-                          class={`size-1.5 rounded-full ${
-                            isConn ? "bg-status-dot-success" : "bg-foreground-extra-muted"
+                      <View class="flex-row items-center gap-2">
+                        <Icon
+                          name={item.icon}
+                          size="sm"
+                          tone={selected() ? "foreground" : "muted-foreground"}
+                        />
+                        <Text
+                          class={`text-[13px] ${
+                            selected()
+                              ? "font-medium text-foreground"
+                              : "text-muted-foreground"
                           }`}
+                        >
+                          {t(item.labelKey as Parameters<typeof t>[0])}
+                        </Text>
+                      </View>
+                    </Button>
+                  );
+                })}
+
+                {() => {
+                  const allHosts = hostsMirror();
+                  if (allHosts.length === 0) {
+                    return (
+                      <View class="pt-4">
+                        <Button
+                          testID="settings-add-host"
+                          variant="ghost"
+                          size="sm"
+                          class="min-h-8 w-full justify-start rounded-lg px-2 py-1 hover:bg-surface-sidebar-hover"
+                          onPress={() => {
+                            selectSection("hosts");
+                          }}
+                        >
+                          <View class="flex-row items-center gap-2">
+                            <Icon name="plus" size="sm" tone="muted-foreground" />
+                            <Text class="text-[13px] text-muted-foreground">
+                              {t("settings.addHost")}
+                            </Text>
+                          </View>
+                        </Button>
+                      </View>
+                    );
+                  }
+                  const cur = resolvedHost();
+                  const isConn = cur?.state === "connected";
+                  return (
+                    <>
+                      <Text class="px-2.5 pt-5 pb-1.5 text-xs font-medium text-foreground-extra-muted">
+                        {t("settingsNav.hostGroup")}
+                      </Text>
+
+                      <View class="px-1 pb-1">
+                        <Select
+                          testID="settings-host-switcher"
+                          variant="ghost"
+                          size="sm"
+                          presentation="auto"
+                          leadingIcon={
+                            <View class="flex-row items-center gap-1.5">
+                              <View
+                                class={`size-1.5 rounded-full ${
+                                  isConn
+                                    ? "bg-status-dot-success"
+                                    : "bg-foreground-extra-muted"
+                                }`}
+                              />
+                              <Icon name="laptop" size="sm" tone="muted-foreground" />
+                            </View>
+                          }
+                          value={cur?.hostId ?? null}
+                          accessibilityLabel={t("settingsNav.switchHost")}
+                          items={allHosts.map((h) => ({
+                            value: h.hostId,
+                            title: h.label,
+                          }))}
+                          onChange={({ value }) => {
+                            if (value) {
+                              selectedHostId.set(value);
+                              clearItemSelections();
+                            }
+                          }}
                         />
                       </View>
-                    }
-                    value={cur?.hostId ?? null}
-                    accessibilityLabel={t("settingsNav.switchHost")}
-                    items={all.map((h) => ({
-                      value: h.hostId,
-                      title: h.label,
-                    }))}
-                    onChange={({ value }) => {
-                      if (value) selectedHostId.set(value);
-                    }}
-                  />
-                </View>
-              );
-            }}
 
-            {HOST_SECTIONS.map((item) => {
-              const selected = () => activeSection() === item.id;
-              return (
-                <Button
-                  testID={`settings-nav-${item.id}`}
-                  variant="ghost"
-                  size="sm"
-                  selected={selected()}
-                  class={`min-h-8 w-full justify-start rounded-md px-2.5 py-1 ${selected()
-                      ? "bg-sidebar-accent text-sidebar-accent-foreground"
-                      : "text-sidebar-foreground/85 hover:bg-sidebar-accent/55"
-                    }`}
-                  onPress={() => selectSection(item.id)}
-                >
-                  <View class="flex-row items-center gap-2.5">
-                    <Icon
-                      name={item.icon}
-                      size="sm"
-                      tone={selected() ? "foreground" : "muted-foreground"}
-                    />
-                    <Text
-                      class={`text-[13px] ${selected()
-                          ? "font-medium text-sidebar-accent-foreground"
-                          : "text-sidebar-foreground"
-                        }`}
-                    >
-                      {t(item.labelKey as Parameters<typeof t>[0])}
-                    </Text>
-                  </View>
-                </Button>
-              );
-            })}
+                      {HOST_SECTIONS.map((item) => {
+                        const selected = () => activeSection() === item.id;
+                        return (
+                          <Button
+                            testID={`settings-nav-${item.id}`}
+                            variant="ghost"
+                            size="sm"
+                            selected={selected()}
+                            class={`min-h-8 w-full justify-start rounded-lg px-2 py-1 ${
+                              selected()
+                                ? "bg-surface-sidebar-selected text-sidebar-foreground"
+                                : "text-sidebar-foreground/85 hover:bg-surface-sidebar-hover"
+                            }`}
+                            onPress={() => selectSection(item.id)}
+                          >
+                            <View class="flex-row items-center gap-2">
+                              <Icon
+                                name={item.icon}
+                                size="sm"
+                                tone={selected() ? "foreground" : "muted-foreground"}
+                              />
+                              <Text
+                                class={`text-[13px] ${
+                                  selected()
+                                    ? "font-medium text-foreground"
+                                    : "text-muted-foreground"
+                                }`}
+                              >
+                                {t(item.labelKey as Parameters<typeof t>[0])}
+                              </Text>
+                            </View>
+                          </Button>
+                        );
+                      })}
+                    </>
+                  );
+                }}
+              </View>
+            </Scroll>
           </View>
-        </Scroll>
-      </View>
         ) : null
       }
 
-      {/* Right Scrollable Settings Content Pane (centered column matching Paseo 04-settings.png) */}
+      {/* Right Settings Detail Pane (either 3-column SettingsListAndItem or standard scrollable page) */}
       {() =>
         responsive().showDetail ? (
-          <View class="min-h-0 flex-1 bg-background">
-        {() => responsive().showBack ? (
-          <View class="border-b border-border px-3 py-2">
-            <Button
-              testID="settings-detail-back-btn"
-              variant="ghost"
-              size="sm"
-              accessibilityLabel={t("settingsNav.back")}
-              onPress={leaveDetail}
-            >
-              <View class="flex-row items-center gap-1.5">
-                <Icon name="arrow-left" size="sm" tone="muted-foreground" />
-                <Text>{t("settingsNav.back")}</Text>
-              </View>
-            </Button>
-          </View>
-        ) : null}
-        <WindowDragBar safeRight class="px-4" />
-        <Scroll class="min-h-0 flex-1" fadingEdgeLength={12}>
-          <View class="w-full items-center px-8 pt-2 pb-16">
-            <View class="w-full max-w-[700px] gap-6">
-              <Text role="header" class="text-xl font-medium text-foreground">
-                {() => renderSectionTitle(activeSection())}
-              </Text>
+          <View
+            testID="settings-detail-pane"
+            class="min-h-0 min-w-0 flex-1 bg-background"
+          >
+            {() => {
+              const sec = activeSection();
+              if (isMasterDetailSettingsSection(sec)) {
+                return (
+                  <View class="min-h-0 flex-1">
+                    <WindowDragBar safeRight class="px-4" />
+                    {() => renderMasterDetailContent(sec)}
+                  </View>
+                );
+              }
+              return (
+                <>
+                  {() =>
+                    responsive().showBack ? (
+                      <View class="border-b border-border px-3 py-2">
+                        <Button
+                          testID="settings-detail-back-btn"
+                          variant="ghost"
+                          size="sm"
+                          accessibilityLabel={t("settingsNav.back")}
+                          onPress={leaveDetail}
+                        >
+                          <View class="flex-row items-center gap-1.5">
+                            <Icon name="arrow-left" size="sm" tone="muted-foreground" />
+                            <Text>{t("settingsNav.back")}</Text>
+                          </View>
+                        </Button>
+                      </View>
+                    ) : null
+                  }
+                  <WindowDragBar safeRight class="px-4" />
+                  <Scroll
+                    testID="settings-detail-scroll-body"
+                    class="min-h-0 flex-1"
+                    fadingEdgeLength={12}
+                  >
+                    <View class="w-full items-center px-8 pt-2 pb-16">
+                      <View
+                        class="w-full gap-6"
+                        style={{ maxWidth: DEFAULT_CONTENT_MAX_WIDTH }}
+                      >
+                        {() =>
+                          sec === "hosts" && openClientHostId() ? null : (
+                            <View class="flex-row items-center justify-between gap-3">
+                              <Text
+                                role="header"
+                                testID="settings-detail-header-title"
+                                class="text-xl font-medium text-foreground"
+                              >
+                                {renderSectionTitle(sec)}
+                              </Text>
+                              {sec === "shortcuts" ? (
+                                <Button
+                                  testID="settings-shortcuts-reset-all-btn"
+                                  variant="outline"
+                                  size="sm"
+                                  onPress={() => void resetShortcutOverrides()}
+                                >
+                                  {t("shortcutsV23.resetAll")}
+                                </Button>
+                              ) : null}
+                            </View>
+                          )
+                        }
 
-              {() => renderSectionContent(activeSection())}
-            </View>
+                        {() => renderStandardSectionContent(sec)}
+                      </View>
+                    </View>
+                  </Scroll>
+                </>
+              );
+            }}
           </View>
-        </Scroll>
-      </View>
         ) : null
       }
 
@@ -1495,5 +1383,41 @@ export function SettingsPage(): JSX.Element {
         onRestored={() => void refreshDirectoryMirror()}
       />
     </View>
+  );
+}
+
+function ProjectsListAndItemWrapper(props: {
+  readonly hostId: string | null;
+  readonly selectedProjectId: string | null;
+  readonly onOpenProject: (projectId: string) => void;
+  readonly onBack: () => void;
+}): JSX.Element {
+  return (
+    <SettingsListAndItem
+      listKey={`projects:${props.hostId ?? "local"}`}
+      title={t("settings.projects")}
+      list={
+        <ProjectsScreen
+          hostId={props.hostId}
+          selectedProjectId={props.selectedProjectId}
+          onOpenProject={props.onOpenProject}
+        />
+      }
+      item={
+        props.selectedProjectId && props.hostId
+          ? {
+              key: props.selectedProjectId,
+              page: (
+                <ProjectSettingsScreen
+                  hostId={props.hostId}
+                  projectId={props.selectedProjectId}
+                  onBackToProjects={props.onBack}
+                />
+              ),
+            }
+          : null
+      }
+      onBack={props.onBack}
+    />
   );
 }

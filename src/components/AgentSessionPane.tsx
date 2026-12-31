@@ -44,7 +44,13 @@ import {
   type RichEditorRef,
 } from "../ui";
 import { AgentTimeline } from "./AgentTimeline";
+import {
+  ArchivedAgentCallout,
+  recordArchivedAgent,
+  removeArchivedAgentRecord,
+} from "./ArchivedAgents";
 import { PaneFindBar } from "./PaneFindBar";
+import { ParentAgentCallout, ParentAgentPill } from "./ParentAgent";
 import {
   PermissionApprovalCard,
   QuestionStepCard,
@@ -114,6 +120,8 @@ export interface AgentSessionPaneProps {
   onArchiveAgent?: () => Promise<void>;
   /** Optional handler invoked by `/clear` (`/new`) to archive this agent and open a fresh draft tab. */
   onReplaceWithDraft?: (selection: DraftOptionSelection) => Promise<void>;
+  /** Optional handler to jump back to parent agent from a child agent pill. */
+  onOpenParentAgent?: (parentAgentId: string) => void;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -148,6 +156,10 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   const hydratedModel = signal<string | undefined>(props.initialModel);
   const hydratedThinking = signal<string | undefined>(props.initialThinking);
   const stagedSwitch = signal<DraftOptionSelection | null>(null);
+  const archivedAt = signal<string | null>(null);
+  const parentAgentId = signal<string | null>(null);
+  const parentAgentTitle = signal<string | null>(null);
+  const parentAgentRunning = signal(false);
   let useScheduleBackedHeartbeats = false;
 
   const sentMessages = (): string[] => {
@@ -307,11 +319,14 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         payload?: {
           pendingPermissions?: PermissionRequestDto[];
           agent?: {
+            title?: string | null;
             provider?: string;
             model?: string | null;
             thinking?: string | null;
             thinkingOptionId?: string | null;
             currentModeId?: string | null;
+            archivedAt?: string | null;
+            parentAgentId?: string | null;
             runtimeInfo?: {
               model?: string | null;
               thinkingOptionId?: string | null;
@@ -332,6 +347,29 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         }
         const rec = resp?.payload?.agent;
         if (rec) {
+          archivedAt.set(typeof rec.archivedAt === "string" && rec.archivedAt ? rec.archivedAt : null);
+          const pid =
+            typeof rec.parentAgentId === "string" && rec.parentAgentId.trim()
+              ? rec.parentAgentId.trim()
+              : null;
+          parentAgentId.set(pid);
+          if (pid && activeApi) {
+            void activeApi
+              .rawRpc({ type: "fetch_agent_request", agentId: pid }, true, 3_000)
+              .then((parentResp) => {
+                if (disposed) return;
+                const pAgent = (parentResp as {
+                  payload?: { agent?: { title?: string | null; status?: string } };
+                })?.payload?.agent;
+                if (pAgent) {
+                  parentAgentTitle.set(pAgent.title ?? null);
+                  parentAgentRunning.set(pAgent.status === "running");
+                }
+              })
+              .catch(() => {
+                // Optional parent lookup.
+              });
+          }
           if (typeof rec.provider === "string" && rec.provider) {
             hydratedProvider.set(rec.provider);
           }
@@ -1170,6 +1208,24 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
             contextMaxTokens.set(streamEv.usage.contextWindowMaxTokens);
           }
         }
+      } else if (evt.type === "agent_archived") {
+        const ts = new Date().toISOString();
+        archivedAt.set(ts);
+        if (props.workspaceId) {
+          recordArchivedAgent({
+            id: agentId,
+            hostId,
+            workspaceId: props.workspaceId,
+            title: props.title ?? null,
+            provider: hydratedProvider() ?? "pi",
+            archivedAt: ts,
+          });
+        }
+      } else if (evt.type === "agent_unarchived") {
+        archivedAt.set(null);
+        if (props.workspaceId) {
+          removeArchivedAgentRecord(hostId, props.workspaceId, agentId);
+        }
       }
     };
 
@@ -1496,97 +1552,131 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         })()}
       />
 
-      {props.readOnly ? null : (
-        <RichComposer
-          workspaceId={props.workspaceId ?? props.hostId}
-          agentId={props.agentId}
-          cwd={props.cwd}
-          getApi={() => activeApi}
-          apiReady={apiReady()}
-          initialProvider={hydratedProvider()}
-          initialModel={hydratedModel()}
-          initialThinking={hydratedThinking()}
-          contextInputTokens={inputTokens()}
-          contextOutputTokens={outputTokens()}
-          contextMaxTokens={contextMaxTokens()}
-          diffStats={props.diffStats}
-          onOpenChanges={props.onOpenChanges}
-          paseoCompact={props.hideHeader}
-          connected={connected()}
-          isRunning={isRunning()}
-          queueItems={queueItems()}
-          queueHeld={queueHeld()}
-          onEditQueueItem={handleEditQueueItem}
-          onReorderQueueItem={handleReorderQueueItem}
-          onPromoteQueueItem={handlePromoteQueueItem}
-          onWithdrawQueueItem={handleWithdrawQueueItem}
-          onResumeQueue={handleResumeQueue}
-          subagents={subagents()}
-          onOpenSubagentDesktop={props.onOpenSubagentDesktop}
-          onOpenSubagentMobile={props.onOpenSubagentMobile}
-          tasks={tasks()}
-          heartbeats={heartbeats()}
-          onCreateHeartbeat={handleCreateHeartbeat}
-          onUpdateHeartbeat={handleUpdateHeartbeat}
-          onDeleteHeartbeat={handleDeleteHeartbeat}
-          onTriggerHeartbeat={handleTriggerHeartbeat}
-          onRefreshHeartbeats={refreshHeartbeats}
-          pendingPermissionCount={pendingPermissions().filter((p) => !p.isQuestion).length}
-          retractedSteerTexts={retractedSteerTexts()}
-          onDismissRetractedSteers={() => retractedSteerTexts.set([])}
-          supportsSteerOverride={props.supportsSteerOverride}
-          onSend={handleSend}
-          onSteer={handleSteer}
-          onStop={handleStop}
-          onOpenVoiceMode={() => {
-            let adapter: ReturnType<typeof createHostApiVoiceAdapter> | null = null;
-            try {
-              const voiceApi = HostRuntime.getApi(props.hostId);
-              adapter = createHostApiVoiceAdapter(voiceApi, { owned: true });
-            } catch {
-              adapter = null;
-            }
-            if (!platform.desktop) {
-              pushMobileSheetTab({
-                id: "realtime-voice",
-                target: {
-                  kind: "custom",
-                  key: "realtime-voice",
-                  title: t("voice.realtime.sheetTitle"),
-                },
-                detents: ["medium", "large"],
-              });
-            }
-            void voiceSessionStore.openPanel({
-              hostId: props.hostId,
-              agentId: props.agentId,
-              adapter,
-              autoStart: Boolean(adapter),
-            });
-          }}
-          onOptionsChange={handleOptionsChange}
-          sentMessages={sentMessages()}
-          stagedProviderSwitch={(() => {
-            const sw = stagedSwitch();
-            if (!sw) return null;
-            return {
-              provider: sw.provider,
-              providerLabel: sw.provider,
-              model: sw.model,
-              modelLabel: sw.model,
-            };
-          })()}
-          onCancelStagedSwitch={() => stagedSwitch.set(null)}
-          onArchiveAgent={props.onArchiveAgent}
-          onReplaceWithDraft={props.onReplaceWithDraft}
-          editorRef={props.editorRef}
-          composerHandle={(h) => {
-            composerHandleRef = h;
-            props.composerHandle?.(h);
-          }}
-          forceDesktop={props.forceDesktopComposer}
-        />
-      )}
+      {() => {
+        if (props.readOnly) return null;
+        if (archivedAt()) {
+          return (
+            <ArchivedAgentCallout
+              hostId={props.hostId}
+              agentId={props.agentId}
+              workspaceId={props.workspaceId}
+              onUnarchived={() => {
+                archivedAt.set(null);
+                void fetchPendingPermissions();
+              }}
+            />
+          );
+        }
+        const pid = parentAgentId();
+        return (
+          <View class="w-full">
+            {pid ? (
+              <View class="w-full items-center px-4 pb-1">
+                <View class="w-full max-w-[820px] flex-row items-center">
+                  <ParentAgentPill
+                    parentTitle={parentAgentTitle()}
+                    parentRunning={parentAgentRunning()}
+                    onOpenParent={
+                      props.onOpenParentAgent
+                        ? () => props.onOpenParentAgent?.(pid)
+                        : undefined
+                    }
+                  />
+                </View>
+              </View>
+            ) : null}
+            <RichComposer
+              workspaceId={props.workspaceId ?? props.hostId}
+              agentId={props.agentId}
+              cwd={props.cwd}
+              getApi={() => activeApi}
+              apiReady={apiReady()}
+              initialProvider={hydratedProvider()}
+              initialModel={hydratedModel()}
+              initialThinking={hydratedThinking()}
+              contextInputTokens={inputTokens()}
+              contextOutputTokens={outputTokens()}
+              contextMaxTokens={contextMaxTokens()}
+              diffStats={props.diffStats}
+              onOpenChanges={props.onOpenChanges}
+              paseoCompact={props.hideHeader}
+              connected={connected()}
+              isRunning={isRunning()}
+              queueItems={queueItems()}
+              queueHeld={queueHeld()}
+              onEditQueueItem={handleEditQueueItem}
+              onReorderQueueItem={handleReorderQueueItem}
+              onPromoteQueueItem={handlePromoteQueueItem}
+              onWithdrawQueueItem={handleWithdrawQueueItem}
+              onResumeQueue={handleResumeQueue}
+              subagents={subagents()}
+              onOpenSubagentDesktop={props.onOpenSubagentDesktop}
+              onOpenSubagentMobile={props.onOpenSubagentMobile}
+              tasks={tasks()}
+              heartbeats={heartbeats()}
+              onCreateHeartbeat={handleCreateHeartbeat}
+              onUpdateHeartbeat={handleUpdateHeartbeat}
+              onDeleteHeartbeat={handleDeleteHeartbeat}
+              onTriggerHeartbeat={handleTriggerHeartbeat}
+              onRefreshHeartbeats={refreshHeartbeats}
+              pendingPermissionCount={pendingPermissions().filter((p) => !p.isQuestion).length}
+              retractedSteerTexts={retractedSteerTexts()}
+              onDismissRetractedSteers={() => retractedSteerTexts.set([])}
+              supportsSteerOverride={props.supportsSteerOverride}
+              onSend={handleSend}
+              onSteer={handleSteer}
+              onStop={handleStop}
+              onOpenVoiceMode={() => {
+                let adapter: ReturnType<typeof createHostApiVoiceAdapter> | null = null;
+                try {
+                  const voiceApi = HostRuntime.getApi(props.hostId);
+                  adapter = createHostApiVoiceAdapter(voiceApi, { owned: true });
+                } catch {
+                  adapter = null;
+                }
+                if (!platform.desktop) {
+                  pushMobileSheetTab({
+                    id: "realtime-voice",
+                    target: {
+                      kind: "custom",
+                      key: "realtime-voice",
+                      title: t("voice.realtime.sheetTitle"),
+                    },
+                    detents: ["medium", "large"],
+                  });
+                }
+                void voiceSessionStore.openPanel({
+                  hostId: props.hostId,
+                  agentId: props.agentId,
+                  adapter,
+                  autoStart: Boolean(adapter),
+                });
+              }}
+              onOptionsChange={handleOptionsChange}
+              sentMessages={sentMessages()}
+              stagedProviderSwitch={(() => {
+                const sw = stagedSwitch();
+                if (!sw) return null;
+                return {
+                  provider: sw.provider,
+                  providerLabel: sw.provider,
+                  model: sw.model,
+                  modelLabel: sw.model,
+                };
+              })()}
+              onCancelStagedSwitch={() => stagedSwitch.set(null)}
+              onArchiveAgent={props.onArchiveAgent}
+              onReplaceWithDraft={props.onReplaceWithDraft}
+              editorRef={props.editorRef}
+              composerHandle={(h) => {
+                composerHandleRef = h;
+                props.composerHandle?.(h);
+              }}
+              forceDesktop={props.forceDesktopComposer}
+            />
+          </View>
+        );
+      }}
     </View>
   );
 }
@@ -1600,6 +1690,14 @@ export interface SubagentTimelinePaneProps {
   subagentId: string;
   /** Optional display title. */
   title?: string;
+  /** Optional parent agent title for `ParentAgentCallout`. */
+  parentTitle?: string | null;
+  /** Optional parent agent provider icon ID. */
+  parentProvider?: string | null;
+  /** Whether the parent agent is currently running. */
+  parentRunning?: boolean;
+  /** Optional handler to jump back to the parent agent session. */
+  onOpenParentAgent?: (parentAgentId: string) => void;
   /** Optional workspace diff stat summary (`+X -Y`) for the above-composer diff pill. */
   diffStats?: { additions: number; deletions: number; files?: number } | null;
   /** Opens the Changes panel when clicking the above-composer diff stat pill. */
@@ -1744,6 +1842,17 @@ export function SubagentTimelinePane(props: SubagentTimelinePaneProps): JSX.Elem
           />
         );
       }}
+
+      <ParentAgentCallout
+        parentTitle={props.parentTitle}
+        parentProvider={props.parentProvider}
+        parentRunning={props.parentRunning}
+        onOpenParent={
+          props.onOpenParentAgent
+            ? () => props.onOpenParentAgent?.(props.parentAgentId)
+            : undefined
+        }
+      />
     </View>
   );
 }

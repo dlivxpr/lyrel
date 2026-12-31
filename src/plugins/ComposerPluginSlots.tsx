@@ -105,25 +105,24 @@ export function ComposerPluginSlotsBar(props: ComposerPluginSlotsBarProps): JSX.
                       testID={`plugin-composer-pill-menu-${pill.pluginId}-${pill.id}`}
                       presentation="auto"
                       trigger={
-                        <Button
+                        <View
                           testID={`plugin-composer-pill-${pill.pluginId}-${pill.id}`}
-                          variant="secondary"
-                          size="sm"
-                          disabled={isDisabled()}
+                          role="button"
+                          focusable={!isDisabled()}
                           accessibilityLabel={pill.label}
+                          accessibilityState={{ disabled: isDisabled() }}
+                          class={`cursor-pointer flex-row items-center gap-1 rounded-full border border-border bg-secondary px-2.5 py-1 ${isDisabled() ? "opacity-50" : "hover:bg-surface-hover"}`}
                         >
-                          <View class="flex-row items-center gap-1">
-                            {pill.icon ? (
-                              <Icon name={pill.icon} size="sm" tone="muted-foreground" />
-                            ) : null}
-                            <Text class="text-xs text-secondary-foreground">{pill.label}</Text>
-                            {badgeText() ? (
-                              <Badge variant="outline" size="sm">
-                                {badgeText()!}
-                              </Badge>
-                            ) : null}
-                          </View>
-                        </Button>
+                          {pill.icon ? (
+                            <Icon name={pill.icon} size="sm" tone="muted-foreground" />
+                          ) : null}
+                          <Text class="text-xs text-secondary-foreground">{pill.label}</Text>
+                          {badgeText() ? (
+                            <Badge variant="outline" size="sm">
+                              {badgeText()!}
+                            </Badge>
+                          ) : null}
+                        </View>
                       }
                     >
                       {pillItems.map((entry) => (

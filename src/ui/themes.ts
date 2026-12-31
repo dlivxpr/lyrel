@@ -193,6 +193,12 @@ const NEUTRAL_FILL_STEPS = {
   light: { surface3: 1.27, surface4: 1.48 },
 } as const;
 
+const TERTIARY_TEXT_FADE = 0.35;
+const TERTIARY_TEXT_FLOOR = 2.55;
+const NEUTRAL_FILL_TEXT_FLOOR = 3.05;
+const NEUTRAL_FILL_MIN_STEP = 1.25;
+const BORDER_FOCUS_STEP = 1.3;
+
 /** Generates Paseo's three translucent WCAG-stepped border colors from `(surface0, foreground)`. */
 export function deriveBorderLadder(
   surface: string,
@@ -205,6 +211,56 @@ export function deriveBorderLadder(
     borderAccent: translucentStep(surface, foreground, steps.borderAccent),
     borderFocus: translucentStep(surface, foreground, steps.borderFocus),
   };
+}
+
+/** Neutral fills (`surface3` / `surface4`) clamped so foreground keeps >= 3.05:1 contrast. */
+export function deriveNeutralFills(
+  background: string,
+  foreground: string,
+  dark: boolean,
+): { surface3: string; surface4: string } {
+  const steps = NEUTRAL_FILL_STEPS[dark ? "dark" : "light"];
+  const textBound = contrastRatio(background, foreground) / NEUTRAL_FILL_TEXT_FLOOR;
+  return {
+    surface3: stepContrast(
+      background,
+      foreground,
+      Math.max(NEUTRAL_FILL_MIN_STEP, Math.min(steps.surface3, textBound)),
+    ),
+    surface4: stepContrast(background, foreground, steps.surface4),
+  };
+}
+
+/** Tertiary text faded toward background while maintaining >= 2.55:1 contrast floor. */
+export function deriveTertiaryText(mutedForeground: string, background: string): string {
+  const faded = mixHexColors(mutedForeground, background, TERTIARY_TEXT_FADE);
+  const floor = Math.min(TERTIARY_TEXT_FLOOR, contrastRatio(background, mutedForeground));
+  if (contrastRatio(background, faded) >= floor) return faded;
+  return stepContrast(background, mutedForeground, floor);
+}
+
+/** Keeps sidebar tertiary text legible against hover/selected row states. */
+export function deriveSidebarStateText(
+  tertiary: string,
+  surface: string,
+  foreground: string,
+): string {
+  if (contrastRatio(tertiary, surface) >= TERTIARY_TEXT_FLOOR) return tertiary;
+  return stepContrast(surface, foreground, TERTIARY_TEXT_FLOOR);
+}
+
+/** Steps focus border toward foreground above `borderAccent` / `surface1` / `surface2`. */
+export function deriveBorderFocus(
+  borderAccent: string,
+  foreground: string,
+  surface1: string,
+  surface2: string,
+): string {
+  const candidates = [borderAccent, surface1, surface2];
+  const base = candidates.reduce((best, candidate) =>
+    contrastRatio(candidate, foreground) < contrastRatio(best, foreground) ? candidate : best,
+  );
+  return stepContrast(base, foreground, BORDER_FOCUS_STEP);
 }
 
 /** Generates hover and selected surface states stepped toward `foreground`. */
@@ -411,7 +467,7 @@ function withDerivedVars(
     ),
     "foreground-extra-muted": String(
       vars["foreground-extra-muted"] ??
-        mixHexColors(String(vars["muted-foreground"] ?? foreground), surface, 0.35),
+        deriveTertiaryText(String(vars["muted-foreground"] ?? foreground), surface),
     ),
     "tree-guide": translucentStep(sidebar, foreground, TREE_GUIDE_STEPS[scheme]),
     border: borders.border,
@@ -531,7 +587,7 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
     surface1: "#1c1e27",
     surface2: "#252731",
     surface3: "#3c3e4c",
-    surface4: "#505264",
+    surface4: "#535564",
     sidebar: "#121420",
     sidebarAccent: "#212432",
     foreground: "#fafafa",
@@ -547,7 +603,7 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
     surface1: "#262523",
     surface2: "#2f2d2b",
     surface3: "#4a4745",
-    surface4: "#5d5a57",
+    surface4: "#605d5b",
     sidebar: "#1a1918",
     sidebarAccent: "#2c2a28",
     foreground: "#fafafa",
@@ -563,7 +619,7 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
     surface1: "#2f333d",
     surface2: "#383c48",
     surface3: "#4a4f5e",
-    surface4: "#5c6274",
+    surface4: "#5b6175",
     sidebar: "#21252d",
     sidebarAccent: "#323743",
     foreground: "#fafafa",
@@ -579,7 +635,7 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
     surface1: "#262626",
     surface2: "#2f2e2c",
     surface3: "#42403c",
-    surface4: "#55524d",
+    surface4: "#58554f",
     sidebar: "#222222",
     sidebarAccent: "#2d2c2a",
     foreground: "#dad7cb",
@@ -615,7 +671,7 @@ export const PASEO_THEME_OPTIONS: readonly PaseoThemeOption[] = [
     scheme: "system",
     preview: {
       sidebar: "#f4f4f5",
-      canvas: "#181b1a",
+      canvas: "#000000",
       line1: "#d4d4d8",
       line2: "#71717a",
       accent: "#20744a",
@@ -780,9 +836,11 @@ export function buildNshThemeForPreset(id: PaseoThemeId | string): Theme {
     }
   }
   const darkSpec =
-    !isPaseoThemeId(id) || id === "system" || id === "light"
-      ? DARK_PALETTES.dark
-      : DARK_PALETTES[id];
+    !isPaseoThemeId(id) || id === "system"
+      ? DARK_PALETTES.pureBlack
+      : id === "light"
+        ? DARK_PALETTES.dark
+        : DARK_PALETTES[id];
   return {
     cssVars: {
       theme: { radius: "0.5rem" },

@@ -82,17 +82,124 @@ export function identityForeground(value: IdentityColorId, colorScheme: "light" 
   return colorScheme === "light" ? color.foregroundLight : color.foregroundDark;
 }
 
-function withAlpha(color: string, alpha: string): string {
-  if (/^#[\da-f]{8}$/i.test(color)) return color;
-  if (/^#[\da-f]{6}$/i.test(color)) return `${color}${alpha}`;
-  return color;
+const IDENTITY_FALLBACK_HEX: Record<
+  IdentityColorId,
+  { readonly fill: string; readonly light: string; readonly dark: string }
+> = {
+  violet: { fill: "#7a6aa8", light: "#6d49b5", dark: "#a392d5" },
+  sky: { fill: "#3d7ea6", light: "#3d6985", dark: "#6aa6ce" },
+  emerald: { fill: "#388068", light: "#3e6e5d", dark: "#6cae96" },
+  orange: { fill: "#a4673a", light: "#845838", dark: "#cc8f64" },
+  pink: { fill: "#b05c80", light: "#974168", dark: "#d87da3" },
+  indigo: { fill: "#6a70b8", light: "#5251c2", dark: "#9299d5" },
+  teal: { fill: "#368080", light: "#3e6d6c", dark: "#6cacab" },
+  red: { fill: "#b06260", light: "#9c4243", dark: "#d88381" },
+  amber: { fill: "#8f7838", light: "#716239", dark: "#b29d64" },
+  blue: { fill: "#5179b0", light: "#39649e", dark: "#7ba1d5" },
+};
+
+function normalizeAlphaHex(alpha: string): string {
+  const cleaned = alpha.trim().replace(/^#/, "");
+  if (/^[\da-f]{2}$/i.test(cleaned)) return cleaned.toLowerCase();
+  const parsed = Number.parseFloat(alpha);
+  if (Number.isFinite(parsed)) {
+    const clamped = Math.max(0, Math.min(1, parsed));
+    return Math.round(clamped * 255)
+      .toString(16)
+      .padStart(2, "0");
+  }
+  return "1f";
+}
+
+function alphaDecimalFromHex(alphaHex: string): string {
+  const byte = Number.parseInt(alphaHex, 16);
+  const ratio = Number.isFinite(byte) ? byte / 255 : 0.12;
+  return String(Number(ratio.toFixed(3)));
+}
+
+function toTwoHex(component: string): string | null {
+  const trimmed = component.trim();
+  if (trimmed.endsWith("%")) {
+    const pct = Number.parseFloat(trimmed.slice(0, -1));
+    if (!Number.isFinite(pct)) return null;
+    const byte = Math.max(0, Math.min(255, Math.round((pct / 100) * 255)));
+    return byte.toString(16).padStart(2, "0");
+  }
+  const num = Number.parseFloat(trimmed);
+  if (!Number.isFinite(num)) return null;
+  const byte = Math.max(0, Math.min(255, Math.round(num)));
+  return byte.toString(16).padStart(2, "0");
+}
+
+/**
+ * Applies translucent alpha (hex `"1f"` / `"29"` or 0..1 string) to any CSS/NSH color string
+ * (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)`).
+ * Falls back to `fallbackHex` if `color` is an unresolved `var(...)` or unrecognized token.
+ */
+export function withIdentityAlpha(
+  color: string,
+  alpha: string,
+  fallbackHex?: string,
+): string {
+  const alphaHex = normalizeAlphaHex(alpha);
+  const trimmed = color.trim();
+
+  // #rrggbb or #rrggbbaa -> replace or append alpha byte cleanly
+  if (/^#[\da-f]{6}$/i.test(trimmed)) {
+    return `${trimmed.toLowerCase()}${alphaHex}`;
+  }
+  if (/^#[\da-f]{8}$/i.test(trimmed)) {
+    return `${trimmed.slice(0, 7).toLowerCase()}${alphaHex}`;
+  }
+  // #rgb or #rgba
+  const shortHex = /^#([\da-f])([\da-f])([\da-f])([\da-f])?$/i.exec(trimmed);
+  if (shortHex) {
+    const [, r, g, b] = shortHex;
+    return `#${r}${r}${g}${g}${b}${b}${alphaHex}`.toLowerCase();
+  }
+
+  // rgb(...) or rgba(...) with comma or space/slash syntax
+  const rgbMatch = /^rgba?\(\s*([^)]+)\s*\)$/i.exec(trimmed);
+  if (rgbMatch) {
+    const body = rgbMatch[1].split("/")[0].trim();
+    const parts = body.includes(",") ? body.split(",") : body.split(/\s+/);
+    if (parts.length >= 3) {
+      const r = toTwoHex(parts[0]);
+      const g = toTwoHex(parts[1]);
+      const b = toTwoHex(parts[2]);
+      if (r && g && b) {
+        return `#${r}${g}${b}${alphaHex}`;
+      }
+    }
+  }
+
+  // hsl(...) or hsla(...)
+  const hslMatch = /^hsla?\(\s*([^)]+)\s*\)$/i.exec(trimmed);
+  if (hslMatch) {
+    const body = hslMatch[1].split("/")[0].trim();
+    const parts = body.includes(",") ? body.split(",") : body.split(/\s+/);
+    if (parts.length >= 3) {
+      return `hsla(${parts[0].trim()}, ${parts[1].trim()}, ${parts[2].trim()}, ${alphaDecimalFromHex(alphaHex)})`;
+    }
+  }
+
+  if (fallbackHex && /^#[\da-f]{6}$/i.test(fallbackHex.trim())) {
+    return `${fallbackHex.trim().toLowerCase()}${alphaHex}`;
+  }
+
+  return trimmed;
 }
 
 /** Resolve the low-alpha identity tint used behind foreground-colored ink. */
 export function identityTint(value: IdentityColorId, colorScheme?: "light" | "dark"): string {
-  return colorScheme
-    ? withAlpha(identityForeground(value, colorScheme), colorScheme === "light" ? "1f" : "29")
-    : withAlpha(identityColor(value), "1a");
+  const fallback = IDENTITY_FALLBACK_HEX[value] ?? IDENTITY_FALLBACK_HEX.violet;
+  if (colorScheme === "light") {
+    return withIdentityAlpha(identityForeground(value, "light"), "1f", fallback.light);
+  }
+  if (colorScheme === "dark") {
+    return withIdentityAlpha(identityForeground(value, "dark"), "29", fallback.dark);
+  }
+  return withIdentityAlpha(identityColor(value), "1a", fallback.fill);
 }
 
 /** Derive a stable identity id from an arbitrary domain key. */

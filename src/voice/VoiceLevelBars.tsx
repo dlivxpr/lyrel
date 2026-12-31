@@ -27,6 +27,10 @@ export interface VoiceLevelBarsProps {
   level?: AnimatedValue;
   /** Optional binder invoked with the native `AnimatedValue` (returns cleanup callback). */
   bindMeter?: (target: AnimatedValue) => () => void;
+  /** Visual variant (`"default"` 5-bar meter or `"paseo"` 3-bar Paseo VolumeMeter). */
+  variant?: "default" | "paseo";
+  /** Shows or hides the elapsed timer beside the bars (default `true`). */
+  showTimer?: boolean;
   /** Optional reduced-motion override for deterministic previews/tests. */
   reducedMotion?: boolean;
   /** Optional stable test identifier. */
@@ -34,10 +38,12 @@ export interface VoiceLevelBarsProps {
 }
 
 const BAR_GAINS: readonly number[] = [0.55, 0.85, 1.0, 0.8, 0.5];
+const PASEO_BAR_GAINS: readonly number[] = [0.85, 1.0, 0.72];
 
-function resolveBarToneClass(state: VoiceUiState, muted: boolean): string {
+function resolveBarToneClass(state: VoiceUiState, muted: boolean, isPaseo: boolean): string {
   if (muted) return "bg-muted-foreground";
   if (state === "interrupted") return "bg-destructive";
+  if (isPaseo) return "bg-foreground";
   if (state === "speaking") return "bg-info";
   if (state === "listening") return "bg-primary";
   if (state === "thinking" || state === "connecting") return "bg-warning";
@@ -64,6 +70,8 @@ export function VoiceLevelBars(props: VoiceLevelBarsProps): JSX.Element {
   const reduced = () => props.reducedMotion ?? reduceMotion();
   const active = () => isActiveVoiceState(props.state);
   const muted = () => Boolean(props.muted);
+  const isPaseo = () => props.variant === "paseo";
+  const showTimer = () => props.showTimer !== false;
 
   const levelAnim = props.level ?? createAnimatedValue(0);
   const nowMs = signal(Date.now());
@@ -110,47 +118,58 @@ export function VoiceLevelBars(props: VoiceLevelBarsProps): JSX.Element {
       testID={props.testID ?? "voice-level-meter"}
       class="flex-row items-center gap-3"
     >
-      {() =>
-        reduced() ? (
-          <View
-            testID="voice-level-reduced-indicator"
-            role="status"
-            accessibilityLabel={t("voice.realtime.levelMeterReducedA11y")}
-            class="flex-row items-center gap-2"
-          >
+      {() => {
+        if (reduced()) {
+          return (
             <View
-              testID="voice-level-static-dot"
-              class={`size-2.5 shrink-0 rounded-full ${resolveReducedDotClass(props.state, muted())}`}
-            />
-            <Text
-              testID="voice-elapsed-timer"
-              accessibilityLabel={t("voice.realtime.timerLabel")}
-              class="text-xs font-medium text-foreground tabular-nums"
+              testID="voice-level-reduced-indicator"
+              role="status"
+              accessibilityLabel={t("voice.realtime.levelMeterReducedA11y")}
+              class="flex-row items-center gap-2"
             >
-              {elapsedLabel()}
-            </Text>
-          </View>
-        ) : (
+              <View
+                testID="voice-level-static-dot"
+                class={`size-2.5 shrink-0 rounded-full ${resolveReducedDotClass(props.state, muted())}`}
+              />
+              {showTimer() ? (
+                <Text
+                  testID="voice-elapsed-timer"
+                  accessibilityLabel={t("voice.realtime.timerLabel")}
+                  class="text-xs font-medium text-foreground tabular-nums"
+                >
+                  {elapsedLabel()}
+                </Text>
+              ) : null}
+            </View>
+          );
+        }
+
+        const gains = isPaseo() ? PASEO_BAR_GAINS : BAR_GAINS;
+        return (
           <View
             testID="voice-level-bars"
             role="progressbar"
             accessibilityLabel={t("voice.realtime.levelMeterA11y")}
             class="flex-row items-center gap-3"
           >
-            <View class="h-6 flex-row items-center gap-1">
-              {BAR_GAINS.map((gain, idx) => {
+            <View class={isPaseo() ? "h-7 flex-row items-center gap-2" : "h-6 flex-row items-center gap-1"}>
+              {gains.map((gain, idx) => {
                 const scaleY = levelAnim.interpolate({
                   inputRange: [0, 1],
-                  outputRange: [0.2, gain],
+                  outputRange: [isPaseo() ? 0.35 : 0.2, gain],
                 });
                 const opacity = levelAnim.interpolate({
                   inputRange: [0, 1],
-                  outputRange: [0.4, 1],
+                  outputRange: [muted() ? 0.3 : props.state === "speaking" ? 0.9 : 0.5, 1],
                 });
                 return (
                   <View
                     testID={`voice-level-bar-${idx}`}
-                    class={`h-6 w-1 rounded-full ${resolveBarToneClass(props.state, muted())}`}
+                    class={`${isPaseo() ? "h-7 w-2" : "h-6 w-1"} rounded-full ${resolveBarToneClass(
+                      props.state,
+                      muted(),
+                      isPaseo(),
+                    )}`}
                     style={{
                       opacity,
                       transform: [{ scaleY }],
@@ -159,16 +178,18 @@ export function VoiceLevelBars(props: VoiceLevelBarsProps): JSX.Element {
                 );
               })}
             </View>
-            <Text
-              testID="voice-elapsed-timer"
-              accessibilityLabel={t("voice.realtime.timerLabel")}
-              class="text-xs font-medium text-muted-foreground tabular-nums"
-            >
-              {elapsedLabel()}
-            </Text>
+            {showTimer() ? (
+              <Text
+                testID="voice-elapsed-timer"
+                accessibilityLabel={t("voice.realtime.timerLabel")}
+                class="text-xs font-medium text-muted-foreground tabular-nums"
+              >
+                {elapsedLabel()}
+              </Text>
+            ) : null}
           </View>
-        )
-      }
+        );
+      }}
     </View>
   );
 }

@@ -31,8 +31,8 @@ pub const MOCK_MODE_ID: &str = "load-test";
 pub const MOCK_HANDLED_COMMAND: &str = "/mock handled-command";
 /// Number of lines emitted by the `bursty-stream` model for perf/trace testing (`1,000+`).
 pub const BURSTY_STREAM_LINE_COUNT: usize = 1_024;
-/// Safe inline 1×1 PNG base64 used in mock Markdown output.
-pub const ONE_PIXEL_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl4Kj8AAAAASUVORK5CYII=";
+/// Safe inline 1×1 opaque white PNG base64 used in mock Markdown output.
+pub const ONE_PIXEL_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII=";
 
 /// Provider ID for the opt-in stalling `mock-slow` provider.
 pub const MOCK_SLOW_PROVIDER_ID: &str = "mock-slow";
@@ -1434,3 +1434,74 @@ pub fn default_mock_providers(include_mock_slow: bool) -> Vec<Arc<dyn ProviderCl
 /// Placeholder helper preventing unused warnings for `HashMap` in future extensions.
 #[allow(dead_code)]
 fn _unused_check(_: &HashMap<String, Value>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::ONE_PIXEL_PNG_DATA_URL;
+    use base64::Engine as _;
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn adler32(bytes: &[u8]) -> u32 {
+        const MOD: u32 = 65521;
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in bytes {
+            s1 = (s1 + u32::from(b)) % MOD;
+            s2 = (s2 + s1) % MOD;
+        }
+        (s2 << 16) | s1
+    }
+
+    #[test]
+    fn one_pixel_png_data_url_has_valid_png_chunks_and_adler32() {
+        let b64 = ONE_PIXEL_PNG_DATA_URL
+            .strip_prefix("data:image/png;base64,")
+            .expect("must have png data URL prefix");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let mut pos = 8;
+        let mut chunks = Vec::new();
+        while pos < bytes.len() {
+            let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let tag = &bytes[pos + 4..pos + 8];
+            let data = &bytes[pos + 8..pos + 8 + len];
+            let expected_crc =
+                u32::from_be_bytes(bytes[pos + 8 + len..pos + 12 + len].try_into().unwrap());
+            assert_eq!(crc32(&bytes[pos + 4..pos + 8 + len]), expected_crc);
+            chunks.push((tag.to_vec(), data.to_vec()));
+            pos += 12 + len;
+        }
+        assert_eq!(pos, bytes.len());
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].0, b"IHDR");
+        assert_eq!(
+            chunks[0].1,
+            [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+            "expected 1x1 8-bit RGBA IHDR"
+        );
+        assert_eq!(chunks[1].0, b"IDAT");
+        assert_eq!(chunks[2].0, b"IEND");
+        assert!(chunks[2].1.is_empty());
+
+        // Verify the uncompressed 1x1 RGBA opaque white pixel ([0, 255, 255, 255, 255]) Adler32
+        // matches the zlib trailer in the IDAT stream.
+        let idat = &chunks[1].1;
+        assert!(idat.len() >= 6);
+        let trailer = u32::from_be_bytes(idat[idat.len() - 4..].try_into().unwrap());
+        assert_eq!(trailer, adler32(&[0, 255, 255, 255, 255]));
+    }
+}

@@ -72,7 +72,7 @@ test("Desktop (windows): Both-auth-off warning, tunnel availability hints, ephem
   await bothOff.waitFor("id:mcp-both-auth-off-warning");
   await bothOff.waitFor("text:Default permissions when auth is off: daemon.read");
 
-  // Ephemeral hint and unavailable provider reason/fix hint on default fixture.
+  // Ephemeral hint and unavailable provider reason/fix hint inside single TunnelsProviderPicker menu.
   const def = await open("./ExternalMcpTestFixture.tsx", {
     platform: "windows",
     width: 1280,
@@ -80,9 +80,11 @@ test("Desktop (windows): Both-auth-off warning, tunnel availability hints, ephem
   });
   await def.waitFor("id:mcp-tunnel-stability-hint");
   expect(textOf(def, "id:mcp-tunnel-stability-hint")).toContain("Ephemeral URL");
-  await def.waitFor("id:mcp-tunnel-provider-tailscale-funnel");
-  await def.waitFor("text:Reason: Tailscale daemon is not running");
-  await def.waitFor("text:Fix hint: Start Tailscale and enable Funnel in your tailnet ACL.");
+  expect(def.shows("id:mcp-tunnel-provider-select")).toBe(false);
+  expect(def.shows("id:mcp-tunnel-provider-tailscale-funnel")).toBe(false);
+  await def.press("id:mcp-server-tunnel-picker");
+  await def.waitFor("id:mcp-server-tunnel-picker-provider-tailscale-funnel");
+  await def.keyboard.press("escape");
 
   // Stable hint on tailscale-funnel.
   const stable = await open("./ExternalMcpTestFixture.tsx", {
@@ -117,6 +119,8 @@ test("Desktop (windows): publicUrl inline validation, tri-state clear, and dupli
     storage: { [MCP_FIXTURE_MODE_KEY]: "slow_url_save" },
   });
 
+  await app.waitFor("id:mcp-public-url-add-row");
+  await app.press("id:mcp-public-url-add-row");
   await app.waitFor("id:mcp-public-url-input");
 
   // Invalid non-loopback http URL rejected inline (no RPC sent).
@@ -175,8 +179,10 @@ test("Desktop (windows): Token creation validates label, expands presets, reveal
   await app.press("id:mcp-token-preset-read");
   await app.waitFor("text:2 permission(s) selected");
 
-  // Expand to Orchestrate, manually toggle workspace.manage -> 4 explicit permissions.
+  // Expand to Orchestrate, open explicit permissions disclosure, manually toggle workspace.manage -> 4 explicit permissions.
   await app.press("id:mcp-token-preset-orchestrate");
+  await app.press("id:mcp-token-permissions-disclosure-toggle");
+  await app.waitFor("id:mcp-token-perm-workspace.manage");
   await app.press("id:mcp-token-perm-workspace.manage");
   await app.waitFor("text:4 permission(s) selected");
 
@@ -297,6 +303,38 @@ test("Desktop (windows): Connect guides switch tabs, copy safe-escaped snippets,
   // Copy snippet.
   await app.press("id:mcp-guide-copy-btn");
   await app.waitUntil(() => textOf(app, "id:audit-copied").includes('"mcpServers"'));
+});
+
+test("Desktop (windows): ConnectAppSheet lists Paseo clients, renders Cursor steps, and TunnelsProviderPicker opens menu", async () => {
+  const app = await open("./ExternalMcpTestFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 900,
+  });
+
+  // Verify TunnelsProviderPicker trigger opens provider menu cleanly.
+  await app.waitFor("id:mcp-server-tunnel-picker");
+  await app.press("id:mcp-server-tunnel-picker");
+  await app.waitFor("id:mcp-server-tunnel-picker-provider-cloudflared");
+
+  // Dismiss menu and open ConnectAppSheet via "Connect a client".
+  await app.keyboard.press("escape");
+  await app.waitFor("id:mcp-server-connect-app");
+  await app.press("id:mcp-server-connect-app");
+  await app.waitFor("id:mcp-connect-sheet-list");
+  await app.waitFor("id:mcp-connect-app-claude");
+  await app.waitFor("id:mcp-connect-app-cursor");
+
+  // Drill down into Cursor steps and copy config.
+  await app.press("id:mcp-connect-app-cursor");
+  await app.waitFor("id:mcp-connect-sheet-detail-cursor");
+  await app.waitFor("id:mcp-connect-sheet-value");
+  await app.press("id:mcp-connect-sheet-copy-btn");
+  await app.waitUntil(() => textOf(app, "id:audit-copied").includes('"mcpServers"'));
+
+  // Back returns cleanly to list.
+  await app.press("id:mcp-connect-sheet-back");
+  await app.waitFor("id:mcp-connect-sheet-list");
 });
 
 test("Mobile (ios & android): Renders External MCP settings and bottom Sheet for single-reveal token", async () => {

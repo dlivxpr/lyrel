@@ -28,6 +28,8 @@ import {
   Icon,
   IconButton,
   Input,
+  Menu,
+  MenuItem,
   motionDuration,
   motionReducedDuration,
   Select,
@@ -37,6 +39,7 @@ import {
 } from "../ui";
 import { TerminalAccessoryBar } from "./TerminalAccessoryBar";
 import {
+  AI_CLI_TERMINAL_PRESETS,
   applyStickyModifiers,
   detectTerminalLinks,
   findTerminalMatches,
@@ -83,6 +86,18 @@ export interface TerminalPaneProps {
   onAccessoryClearInput?: () => void;
   /** Optional override for showing the mobile accessory bar (defaults to `!platform.desktop`). */
   forceMobileAccessory?: boolean;
+  /** Optional split-pane callback invoked from the toolbar split action. */
+  onSplitTerminal?: (direction: "right" | "down") => void;
+  /** Callback fired when PTY emits an OSC window/tab title change (`>_ ...`). */
+  onTitleChange?: (title: string) => void;
+  /** Controls whether the top profile/controls toolbar renders (defaults to `true`; set `false` for Paseo clean canvas inside DockArea). */
+  showToolbar?: boolean;
+  /** Optional reduced-motion override for cursor blink & transitions in tests/previews. */
+  reducedMotion?: boolean;
+  /** Optional HostApi provider override for deterministic headless testing. */
+  getApi?: () => HostApi | null;
+  /** Whether to dispose the HostApi handle on cleanup (defaults to `true`). */
+  disposeApi?: boolean;
   /** Stable test identifier for the pane container. */
   testID?: string;
 }
@@ -136,6 +151,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   let hostApi: HostApi | null = null;
   let streamStop: (() => void) | null = null;
   let findEscapeStop: (() => void) | null = null;
+  let findPrevStop: (() => void) | null = null;
   let disposed = false;
   let attachSeq = 0;
   let subscribedTerminalId: string | null = null;
@@ -143,6 +159,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const profiles = signal<TerminalProfileDto[]>([]);
   const selectedProfileId = signal<string | null>(props.initialProfileId ?? null);
   const activeTerminal = signal<TerminalInfoDto | null>(null);
+  const terminalTabs = signal<TerminalInfoDto[]>([]);
   const status = signal<"idle" | "creating" | "connecting" | "replaying" | "ready" | "error">("idle");
   const errorMessage = signal<string | null>(null);
   const replayLines = signal<number>(0);
@@ -171,7 +188,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const getApi = (): HostApi | null => {
     if (hostApi) return hostApi;
     try {
-      hostApi = HostRuntime.getApi(props.hostId);
+      hostApi = props.getApi ? props.getApi() : HostRuntime.getApi(props.hostId);
       return hostApi;
     } catch (err) {
       errorMessage.set(String(err));
@@ -200,6 +217,8 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const dismissFindBar = () => {
     findEscapeStop?.();
     findEscapeStop = null;
+    findPrevStop?.();
+    findPrevStop = null;
     findOpen.set(false);
     findQuery.set("");
     findMatches.set([]);
@@ -214,6 +233,10 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     } else {
       findOpen.set(true);
       setTerminalFocusGuard(false);
+      findEscapeStop?.();
+      findEscapeStop = keymap.bind("escape", () => {
+        if (findOpen()) dismissFindBar();
+      });
     }
   };
 
@@ -489,6 +512,12 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       isSubscribed = true;
       subscribedTerminalId = sub.terminal.terminalId;
       activeTerminal.set(sub.terminal);
+      terminalTabs.update((prev) => {
+        const exists = prev.some((item) => item.terminalId === sub.terminal.terminalId);
+        return exists
+          ? prev.map((item) => (item.terminalId === sub.terminal.terminalId ? sub.terminal : item))
+          : [...prev, sub.terminal];
+      });
       props.onTerminalAttached?.(sub.terminal);
       if (status() === "connecting") {
         status.set("ready");
@@ -506,7 +535,10 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     }
   };
 
-  const createAndAttachTerminal = async (profileIdOverride?: string | null) => {
+  const createAndAttachTerminal = async (
+    profileIdOverride?: string | null,
+    launchOverride?: { command?: string; args?: string[] },
+  ) => {
     const api = getApi();
     if (!api || disposed) return;
     const seq = ++attachSeq;
@@ -517,8 +549,8 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         cwd: props.cwd,
         workspaceId: props.workspaceId,
         profileId: profileIdOverride ?? selectedProfileId() ?? undefined,
-        command: props.autoCreateCommand,
-        args: props.autoCreateArgs,
+        command: launchOverride?.command ?? props.autoCreateCommand,
+        args: launchOverride?.args ?? props.autoCreateArgs,
         rows: lastRows,
         cols: lastCols,
       });
@@ -542,6 +574,8 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       isSubscribed = false;
       subscribedTerminalId = null;
       pendingWriteChunks = [];
+      const remaining = terminalTabs().filter((item) => item.terminalId !== term.terminalId);
+      terminalTabs.set(remaining);
       activeTerminal.set(null);
       exitedInfo.set(null);
       attentionReason.set(null);
@@ -550,6 +584,9 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       status.set("idle");
       termRef?.reset();
       detectedLinks.set([]);
+      if (remaining.length > 0) {
+        await attachTerminal(remaining[remaining.length - 1]);
+      }
     } catch (err) {
       if (!disposed) errorMessage.set(String(err));
     }
@@ -595,14 +632,17 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   };
 
   // Load Terminal profiles and attach/auto-create on mount.
+  // Deferred via queueMicrotask so any getApi()/status signal updates never happen synchronously inside effect().
   let initialized = false;
   effect(() => {
     if (initialized) return;
     initialized = true;
-    const api = getApi();
-    if (!api) return;
+    queueMicrotask(() => {
+      if (disposed) return;
+      const api = getApi();
+      if (!api) return;
 
-    void (async () => {
+      void (async () => {
       // Guarantee the HostRuntime reactive pump is started on this engine thread
       // (safe even when TerminalPane is mounted standalone without AppShell).
       try {
@@ -653,7 +693,13 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       if (props.autoCreate !== false) {
         await createAndAttachTerminal();
       }
-    })();
+      })();
+    });
+  });
+
+  const stopCtrlJKeymap = keymap.bind("ctrl+j", () => {
+    if (disposed) return;
+    void createAndAttachTerminal(selectedProfileId());
   });
 
   cleanup(() => {
@@ -661,8 +707,11 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     attachSeq += 1;
     isSubscribed = false;
     pendingWriteChunks = [];
+    stopCtrlJKeymap();
     findEscapeStop?.();
     findEscapeStop = null;
+    findPrevStop?.();
+    findPrevStop = null;
     setTerminalFocusGuard(false);
     terminalPaneFindHandlers.delete(paneId);
     if (lastFocusedTerminalPaneId === paneId) {
@@ -684,11 +733,26 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       streamStop();
       streamStop = null;
     }
-    if (termId && hostApi) {
-      void hostApi.unsubscribeTerminal(termId).catch(() => {});
-    }
-    hostApi?.dispose();
+    const apiToCleanup = hostApi;
     hostApi = null;
+    if (apiToCleanup) {
+      const safeDispose = () => {
+        if (props.disposeApi === false) return;
+        try {
+          apiToCleanup.dispose();
+        } catch {
+          // Ignore if already disposed during host removal.
+        }
+      };
+      if (termId) {
+        void Promise.resolve()
+          .then(() => apiToCleanup.unsubscribeTerminal(termId))
+          .catch(() => {})
+          .finally(safeDispose);
+      } else {
+        safeDispose();
+      }
+    }
   });
 
   const profileItems = () =>
@@ -704,8 +768,10 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     return t("terminal.findCount", { current: idx + 1, total });
   };
 
+  const isReducedMotion = () => Boolean(props.reducedMotion ?? reduceMotion());
+
   const findBarStyle = () => ({
-    transitionDuration: reduceMotion() ? motionReducedDuration.fast : motionDuration.fast,
+    transitionDuration: isReducedMotion() ? motionReducedDuration.fast : motionDuration.fast,
   });
 
   const isDesktop = () => platform.desktop;
@@ -724,7 +790,9 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       onDrop={handleDrop}
       class="min-h-0 flex-1 bg-background text-foreground"
     >
-      {/* Toolbar: profile selector, create/close, size ownership badge, guard indicator, find toggle */}
+      {/* Toolbar: hidden when `showToolbar === false` for Paseo's clean canvas directly under DockArea tabs */}
+      {() =>
+        props.showToolbar === false ? null : (
       <View
         testID="terminal-toolbar"
         class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-2.5 py-1.5"
@@ -752,6 +820,48 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
           >
             {t("terminal.createAction")}
           </Button>
+          <Menu
+            testID="terminal-ai-presets-menu"
+            placement="bottom"
+            align="start"
+            reducedMotion={isReducedMotion()}
+            trigger={
+              <View
+                testID="terminal-ai-presets-trigger"
+                role="button"
+                accessibilityLabel={t("workspace.tabs.actions.terminalProfilesMenu")}
+                class="h-8 flex-row items-center gap-1 rounded-md border border-border-accent bg-surface-1 px-2 hover:bg-muted/60 active:opacity-80"
+              >
+                <Icon name="sparkles" size="xs" tone="primary" />
+                <Icon name="chevron-down" size="xs" tone="muted-foreground" />
+              </View>
+            }
+          >
+            {AI_CLI_TERMINAL_PRESETS.map((preset) => (
+              <MenuItem
+                testID={`terminal-ai-preset-${preset.id}`}
+                icon="bot"
+                reducedMotion={isReducedMotion()}
+                onSelect={() =>
+                  void createAndAttachTerminal(selectedProfileId(), {
+                    command: preset.command,
+                  })
+                }
+              >
+                {preset.label}
+              </MenuItem>
+            ))}
+          </Menu>
+          {props.onSplitTerminal ? (
+            <IconButton
+              testID="terminal-split-btn"
+              icon="columns-2"
+              size={isDesktop() ? "sm" : "md"}
+              variant="ghost"
+              accessibilityLabel={t("workspace.tabs.actions.splitRight")}
+              onPress={() => props.onSplitTerminal?.("right")}
+            />
+          ) : null}
           {() =>
             activeTerminal() ? (
               <Button
@@ -854,6 +964,8 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
           ) : null}
         </View>
       </View>
+        )
+      }
 
       {/* Recoverable error banner */}
       {() => {
@@ -916,18 +1028,18 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
               onChange={({ value }) => runFind(value)}
               onSubmit={() => stepFind(1)}
               onFocus={() => {
-                findEscapeStop?.();
-                findEscapeStop = keymap.bind(
-                  "escape",
+                findPrevStop?.();
+                findPrevStop = keymap.bind(
+                  "shift+enter",
                   () => {
-                    if (findOpen()) dismissFindBar();
+                    if (findOpen()) stepFind(-1);
                   },
                   { forFocus: true },
                 );
               }}
               onBlur={() => {
-                findEscapeStop?.();
-                findEscapeStop = null;
+                findPrevStop?.();
+                findPrevStop = null;
               }}
             />
             <Text
@@ -966,6 +1078,37 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         ) : null
       }
 
+      {/* Multi-terminal tab switcher strip when multiple in-pane sessions exist */}
+      {() => {
+        const tabs = terminalTabs();
+        if (tabs.length <= 1) return null;
+        const activeId = activeTerminal()?.terminalId ?? null;
+        return (
+          <View
+            testID="terminal-tabs-strip"
+            class="flex-row flex-wrap items-center gap-1 border-b border-border bg-surface-1 px-2.5 py-1"
+          >
+            {tabs.map((item, idx) => {
+              const selected = item.terminalId === activeId;
+              return (
+                <Button
+                  testID={`terminal-tab-${item.terminalId}`}
+                  variant={selected ? "secondary" : "ghost"}
+                  size="sm"
+                  onPress={() => {
+                    if (!selected) {
+                      void attachTerminal(item);
+                    }
+                  }}
+                >
+                  {item.title?.trim() || `${t("workspace.tabs.fallback.terminal")} ${idx + 1}`}
+                </Button>
+              );
+            })}
+          </View>
+        );
+      }}
+
       {/* Main Terminal Viewport */}
       <View
         testID="terminal-viewport-wrapper"
@@ -983,6 +1126,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
                 testID="terminal-view"
                 class="min-h-0 flex-1"
                 scrollback={10_000}
+                cursorBlink={!isReducedMotion()}
                 accessibilityLabel={t("terminal.accessibilityLabel")}
                 onData={({ data }) => sendInputBytes(data)}
                 onResize={({ cols, rows }) => {
@@ -992,10 +1136,13 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
                   sendResize(lastRows, lastCols, "update");
                 }}
                 onTitleChange={({ title }) => {
+                  const clean = title.trim();
+                  if (!clean) return;
                   const current = activeTerminal();
-                  if (current && title && title !== current.title) {
-                    activeTerminal.set({ ...current, title });
+                  if (current && clean !== current.title) {
+                    activeTerminal.set({ ...current, title: clean });
                   }
+                  props.onTitleChange?.(clean);
                 }}
               />
             ) : (

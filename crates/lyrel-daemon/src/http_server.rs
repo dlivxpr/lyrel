@@ -528,7 +528,16 @@ impl SharedDaemonState {
             agent_queue_init.replace_all(&items);
         }
 
-        let agent_archive_sync = Arc::new(Mutex::new(SyncCollectionService::new(epoch, json!({}))));
+        let mut agent_archive_init = SyncCollectionService::new(epoch, json!({}));
+        if let Ok(archived_agents) = AgentManager::list_all_archived_in_db(&database) {
+            let items: Vec<serde_json::Value> = archived_agents
+                .into_iter()
+                .filter_map(|record| serde_json::to_value(&record).ok())
+                .collect();
+            agent_archive_init.replace_all(&items);
+        }
+
+        let agent_archive_sync = Arc::new(Mutex::new(agent_archive_init));
         let agent_queue_sync = Arc::new(Mutex::new(agent_queue_init));
         let heartbeats = Arc::new(HeartbeatStore::new(Arc::clone(&database)));
         let snapshot_cache = provider_snapshots_cache_path(&lyrel_home);
@@ -2077,5 +2086,129 @@ mod tests {
             Some("127.0.0.1:8080"),
             &allowed
         ));
+    }
+
+    #[tokio::test]
+    async fn daemon_init_hydrates_agent_archive_sync_from_database() {
+        use crate::access::{DaemonKeyPair, NoopSignInPluginHook};
+        use crate::agent_manager::CreateAgentInput;
+        use crate::mock_providers::{MOCK_PROVIDER_ID, MockProviderClient};
+        use crate::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
+
+        let home = tempfile::tempdir().expect("tempdir");
+        let db_path = home.path().join("lyrel.db");
+
+        let archived_id = {
+            let db = Arc::new(DaemonDatabase::open(&db_path).expect("open db"));
+            let keypair = DaemonKeyPair::load_or_generate(home.path()).expect("keypair");
+            let access = Arc::new(AccessService::new(
+                Arc::clone(&db),
+                home.path().to_path_buf(),
+                "srv_archive_init_test".to_owned(),
+                keypair,
+                Arc::new(PasswordAttemptLimiter::new(
+                    PasswordAttemptLimiterConfig::default(),
+                )),
+                Arc::new(NoopSignInPluginHook),
+            ));
+            let state1 = SharedDaemonState::initialize_with_providers(
+                db,
+                access,
+                Arc::new(ActiveSessionRegistry::new()),
+                Arc::new(SessionDelivery::new()),
+                home.path().to_path_buf(),
+                vec![Arc::new(MockProviderClient::new())],
+            )
+            .expect("init state1");
+
+            let archived_agent = state1
+                .agents
+                .create_agent(CreateAgentInput {
+                    id: Some("agt_archived_startup".to_owned()),
+                    provider: MOCK_PROVIDER_ID.to_owned(),
+                    cwd: home.path().display().to_string(),
+                    workspace_id: None,
+                    title: Some("Archived Startup Agent".to_owned()),
+                    model: None,
+                    mode: None,
+                    thinking: None,
+                    provider_options: Default::default(),
+                    tool_policy: Default::default(),
+                    internal: false,
+                    background: false,
+                    parent_agent_id: None,
+                })
+                .await
+                .expect("create archived_agent");
+
+            let _active_agent = state1
+                .agents
+                .create_agent(CreateAgentInput {
+                    id: Some("agt_active_startup".to_owned()),
+                    provider: MOCK_PROVIDER_ID.to_owned(),
+                    cwd: home.path().display().to_string(),
+                    workspace_id: None,
+                    title: Some("Active Startup Agent".to_owned()),
+                    model: None,
+                    mode: None,
+                    thinking: None,
+                    provider_options: Default::default(),
+                    tool_policy: Default::default(),
+                    internal: false,
+                    background: false,
+                    parent_agent_id: None,
+                })
+                .await
+                .expect("create active_agent");
+
+            state1
+                .agents
+                .archive_agent(&archived_agent.id)
+                .await
+                .expect("archive agent");
+            archived_agent.id
+        };
+
+        // Re-initialize daemon state from the same persisted SQLite database.
+        let db2 = Arc::new(DaemonDatabase::open(&db_path).expect("reopen db"));
+        let keypair2 = DaemonKeyPair::load_or_generate(home.path()).expect("keypair2");
+        let access2 = Arc::new(AccessService::new(
+            Arc::clone(&db2),
+            home.path().to_path_buf(),
+            "srv_archive_init_test".to_owned(),
+            keypair2,
+            Arc::new(PasswordAttemptLimiter::new(
+                PasswordAttemptLimiterConfig::default(),
+            )),
+            Arc::new(NoopSignInPluginHook),
+        ));
+        let state2 = SharedDaemonState::initialize_with_providers(
+            db2,
+            access2,
+            Arc::new(ActiveSessionRegistry::new()),
+            Arc::new(SessionDelivery::new()),
+            home.path().to_path_buf(),
+            vec![Arc::new(MockProviderClient::new())],
+        )
+        .expect("init state2");
+
+        let payload = state2
+            .agent_archive_sync
+            .lock()
+            .expect("lock agent_archive_sync")
+            .sync_response("req_archive_init".to_owned(), None, None);
+        let snapshot = payload.snapshot.expect("snapshot payload");
+        assert_eq!(snapshot.items.len(), 1);
+        assert_eq!(
+            snapshot.items[0].value.get("id").and_then(|v| v.as_str()),
+            Some(archived_id.as_str())
+        );
+        assert!(
+            snapshot.items[0]
+                .value
+                .get("archivedAt")
+                .and_then(|v| v.as_str())
+                .is_some()
+        );
     }
 }

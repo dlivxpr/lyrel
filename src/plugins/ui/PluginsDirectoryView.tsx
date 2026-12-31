@@ -24,15 +24,13 @@ import {
   Icon,
   Input,
   Select,
-  Separator,
   Sheet,
   Spinner,
   StatusPill,
   Surface,
-  TextView,
 } from "../../ui";
+import { PluginDetailView, type PluginDetailTab } from "./PluginDetailView";
 import { PluginIconBadge } from "./PluginIconBadge";
-import { isSafeHttpsUrl, sanitizeOverviewMarkdown } from "./markdown_sanitize";
 import {
   isPluginPermissionDeniedError,
   safePluginErrorText,
@@ -87,10 +85,10 @@ export function PluginsDirectoryView(props: PluginsDirectoryViewProps): JSX.Elem
   const catalogEntries = signal<PluginCatalogEntryDto[]>([]);
 
   const selectedKey = signal<string | null>(null);
+  const detailTab = signal<PluginDetailTab>("overview");
   const mobileDetailOpen = signal(false);
   const installingId = signal<string | null>(null);
   const installMessage = signal<{ tone: "success" | "destructive"; text: string } | null>(null);
-  const blockedLink = signal<string | null>(null);
   const fallbackIcons = signal<Record<string, boolean>>({});
 
   let hostSeq = 0;
@@ -107,7 +105,6 @@ export function PluginsDirectoryView(props: PluginsDirectoryViewProps): JSX.Elem
     error.set(null);
     permissionDenied.set(false);
     installMessage.set(null);
-    blockedLink.set(null);
     try {
       const [regListRes, catalogRes] = await Promise.all([
         props.client.listPluginRegistries().catch((err) => ({
@@ -265,7 +262,7 @@ export function PluginsDirectoryView(props: PluginsDirectoryViewProps): JSX.Elem
 
   const handleSelectItem = (item: DirectoryPluginItem) => {
     selectedKey.set(item.compositeKey);
-    blockedLink.set(null);
+    detailTab.set("overview");
     installMessage.set(null);
     if (isMobile()) {
       mobileDetailOpen.set(true);
@@ -309,147 +306,40 @@ export function PluginsDirectoryView(props: PluginsDirectoryViewProps): JSX.Elem
     }
   };
 
-  const renderDetailContent = (item: DirectoryPluginItem): JSX.Element => {
-    const safeOverview = sanitizeOverviewMarkdown(item.overviewMarkdown);
-    const hasFallbackIcon = () => Boolean(fallbackIcons()[item.id]);
-
-    return (
-      <View testID={`${testBase()}-detail`} class="gap-3 p-4">
-        <View class="flex-row items-start justify-between gap-3">
-          <View class="min-w-0 flex-1 flex-row items-center gap-3">
-            <PluginIconBadge
-              testID={`${testBase()}-detail-icon-${item.id}`}
-              pluginId={item.id}
-              svg={item.icon}
-              size="lg"
-              onFallback={() => {
-                queueMicrotask(() => {
-                  if (!disposed && !fallbackIcons()[item.id]) {
-                    fallbackIcons.update((prev) => ({ ...prev, [item.id]: true }));
-                  }
-                });
-              }}
-            />
-            <View class="min-w-0 flex-1 gap-0.5">
-              <View class="flex-row flex-wrap items-center gap-2">
-                <Text role="header" class="text-sm font-semibold text-foreground">
-                  {item.name}
-                </Text>
-                {item.installed ? (
-                  <Badge variant="success" size="sm">
-                    {t("plugins.directory.installedBadge")}
-                  </Badge>
-                ) : null}
-                {item.score !== null ? (
-                  <Badge variant="outline" size="sm">
-                    {t("plugins.directory.scoreLabel", { score: item.score.toFixed(1) })}
-                  </Badge>
-                ) : null}
-              </View>
-              <Text class="text-xs text-muted-foreground tabular-nums">
-                {`${item.id} · ${t("plugins.directory.versionLabel", { version: item.version })}`}
-              </Text>
-            </View>
-          </View>
-          {isMobile() ? (
-            <Button
-              testID={`${testBase()}-detail-close-btn`}
-              variant="ghost"
-              size="md"
-              onPress={() => mobileDetailOpen.set(false)}
-            >
-              {t("plugins.directory.closeDetail")}
-            </Button>
-          ) : null}
-        </View>
-
-        {() =>
-          hasFallbackIcon() ? (
-            <StatusPill testID={`${testBase()}-icon-fallback-notice`} size="sm" tone="warning" dot>
-              {t("plugins.directory.iconFallbackNotice")}
-            </StatusPill>
-          ) : null
-        }
-
-        {item.description ? (
-          <Text class="text-sm text-foreground">{item.description}</Text>
-        ) : null}
-
-        {item.source ? (
-          <Text class="font-mono text-xs text-muted-foreground">
-            {t("plugins.directory.sourceLabel", { source: item.source })}
-          </Text>
-        ) : null}
-
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Button
-            testID={`${testBase()}-install-btn-${item.id}`}
-            variant="primary"
-            size={isMobile() ? "md" : "sm"}
-            disabled={item.installed || !item.source || installingId() !== null}
-            loading={installingId() === item.id}
-            onPress={() => void handleInstall(item)}
-          >
-            {item.installed
-              ? t("plugins.directory.installedBadge")
-              : installingId() === item.id
-                ? t("plugins.directory.installing")
-                : t("plugins.directory.installAction")}
-          </Button>
-        </View>
-
-        {() =>
-          installMessage() ? (
-            <StatusPill
-              testID={`${testBase()}-install-status`}
-              size="sm"
-              tone={installMessage()!.tone}
-              dot
-            >
-              {installMessage()!.text}
-            </StatusPill>
-          ) : null
-        }
-
-        <Separator />
-
-        <View class="gap-2">
-          <Text role="header" class="text-xs font-semibold text-foreground">
-            {t("plugins.directory.overviewHeading")}
-          </Text>
-
-          {() =>
-            blockedLink() ? (
-              <StatusPill testID={`${testBase()}-blocked-link`} size="sm" tone="warning" dot>
-                {t("plugins.directory.blockedLinkNotice", { url: blockedLink()! })}
-              </StatusPill>
-            ) : null
+  const renderDetailContent = (item: DirectoryPluginItem): JSX.Element => (
+    <PluginDetailView
+      testID={testBase()}
+      id={item.id}
+      name={item.name}
+      version={item.version}
+      description={item.description}
+      overviewMarkdown={item.overviewMarkdown}
+      source={item.source}
+      registryId={item.registryId === CATALOG_SOURCE ? null : item.registryId}
+      icon={item.icon}
+      score={item.score}
+      installed={item.installed}
+      defaultTab="overview"
+      tab={detailTab()}
+      onTabChange={(tab) => detailTab.set(tab)}
+      hasFallbackIcon={Boolean(fallbackIcons()[item.id])}
+      installing={installingId() === item.id}
+      installDisabled={item.installed || !item.source || installingId() !== null}
+      installMessage={installMessage()}
+      showCloseButton={isMobile()}
+      mobileButtons={isMobile()}
+      onIconFallback={() => {
+        queueMicrotask(() => {
+          if (!disposed && !fallbackIcons()[item.id]) {
+            fallbackIcons.update((prev) => ({ ...prev, [item.id]: true }));
           }
-
-          {safeOverview ? (
-            <Surface testID={`${testBase()}-overview-md`} variant="muted" radius="md" class="p-3">
-              <TextView
-                markdown={safeOverview}
-                links="report"
-                onLinkPress={({ url }) => {
-                  if (isSafeHttpsUrl(url)) {
-                    blockedLink.set(null);
-                    props.onOpenExternalUrl?.(url);
-                  } else {
-                    blockedLink.set(url);
-                  }
-                }}
-              />
-            </Surface>
-          ) : (
-            <Text testID={`${testBase()}-overview-empty`} class="text-xs text-muted-foreground">
-              {t("plugins.directory.overviewEmpty")}
-            </Text>
-          )}
-        </View>
-      </View>
-    );
-  };
+        });
+      }}
+      onInstall={() => void handleInstall(item)}
+      onOpenExternalUrl={(url) => props.onOpenExternalUrl?.(url)}
+      onClose={() => mobileDetailOpen.set(false)}
+    />
+  );
 
   return (
     <View testID={testBase()} class="gap-3">

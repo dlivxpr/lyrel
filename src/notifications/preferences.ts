@@ -20,6 +20,23 @@ export interface WirePushTokenPreferences {
   readonly filters: WirePluginPushFilter[];
 }
 
+/** Per-event notification preferences matching Paseo `notifications-model.ts`. */
+export interface NotificationEventPreferences {
+  readonly agentPermission: boolean;
+  readonly agentError: boolean;
+  readonly agentFinished: boolean;
+  readonly terminalNeedsInput: boolean;
+  readonly terminalFinished: boolean;
+}
+
+export const DEFAULT_NOTIFICATION_EVENTS: NotificationEventPreferences = {
+  agentPermission: true,
+  agentError: true,
+  agentFinished: true,
+  terminalNeedsInput: true,
+  terminalFinished: true,
+};
+
 /** Client-side persisted notification preferences. */
 export interface NotificationPreferences {
   readonly enabled: boolean;
@@ -27,6 +44,8 @@ export interface NotificationPreferences {
   readonly pluginNotifications: boolean;
   /** Per-plugin overrides keyed by `pluginId`. */
   readonly pluginFilters: Readonly<Record<string, boolean>>;
+  /** Per-event toggles for agent & terminal notifications. */
+  readonly events: NotificationEventPreferences;
   /** Optional Desktop system `Tray` icon toggle (ignored on Mobile/Web). */
   readonly trayEnabled: boolean;
 }
@@ -36,13 +55,18 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
   hidePreviews: false,
   pluginNotifications: true,
   pluginFilters: {},
+  events: { ...DEFAULT_NOTIFICATION_EVENTS },
   trayEnabled: false,
 };
 
 /** Normalizes untrusted or partial stored JSON into valid [`NotificationPreferences`]. */
 export function normalizeNotificationPreferences(raw: unknown): NotificationPreferences {
   if (!raw || typeof raw !== "object") {
-    return { ...DEFAULT_NOTIFICATION_PREFERENCES, pluginFilters: {} };
+    return {
+      ...DEFAULT_NOTIFICATION_PREFERENCES,
+      pluginFilters: {},
+      events: { ...DEFAULT_NOTIFICATION_EVENTS },
+    };
   }
   const rec = raw as Record<string, unknown>;
   const pluginFilters: Record<string, boolean> = {};
@@ -54,12 +78,20 @@ export function normalizeNotificationPreferences(raw: unknown): NotificationPref
       }
     }
   }
+  const ev = (rec.events && typeof rec.events === "object" ? rec.events : {}) as Record<string, unknown>;
   return {
     enabled: typeof rec.enabled === "boolean" ? rec.enabled : true,
     hidePreviews: typeof rec.hidePreviews === "boolean" ? rec.hidePreviews : false,
     pluginNotifications:
       typeof rec.pluginNotifications === "boolean" ? rec.pluginNotifications : true,
     pluginFilters,
+    events: {
+      agentPermission: typeof ev.agentPermission === "boolean" ? ev.agentPermission : true,
+      agentError: typeof ev.agentError === "boolean" ? ev.agentError : true,
+      agentFinished: typeof ev.agentFinished === "boolean" ? ev.agentFinished : true,
+      terminalNeedsInput: typeof ev.terminalNeedsInput === "boolean" ? ev.terminalNeedsInput : true,
+      terminalFinished: typeof ev.terminalFinished === "boolean" ? ev.terminalFinished : true,
+    },
     trayEnabled: typeof rec.trayEnabled === "boolean" ? rec.trayEnabled : false,
   };
 }

@@ -7,6 +7,14 @@ import {
   type WorkspaceTabHistory,
   type WorkspaceTabItem,
 } from "./WorkspaceScreen";
+import {
+  archivedAgentsForWorkspace,
+  formatCompactArchiveAge,
+  mergeArchivedAgentsForWorkspace,
+  parseArchivedAgentsResponse,
+  recordArchivedAgent,
+  removeArchivedAgentRecord,
+} from "./ArchivedAgents";
 import type { DockAreaLayout } from "../ui";
 
 const agentTab = (id: string): WorkspaceTabItem => ({
@@ -89,4 +97,151 @@ test("J06-F04: filterAgentsForWorkspace excludes child subagents with parentAgen
     "ws_1",
   );
   expect(result.map((a) => a.id)).toEqual(["root_1"]);
+});
+
+test("Slice 3 Parity: archivedAgents head cache deduplicates, sorts newest first, and removes on unarchive", () => {
+  const hostId = "h_j06_arch";
+  const workspaceId = "ws_j06_arch";
+  recordArchivedAgent({
+    id: "ag_1",
+    hostId,
+    workspaceId,
+    title: "First",
+    provider: "pi",
+    archivedAt: new Date(Date.now() - 120_000).toISOString(),
+  });
+  recordArchivedAgent({
+    id: "ag_2",
+    hostId,
+    workspaceId,
+    title: "Second",
+    provider: "claude",
+    archivedAt: new Date(Date.now() - 3_600_000).toISOString(),
+  });
+  recordArchivedAgent({
+    id: "ag_1",
+    hostId,
+    workspaceId,
+    title: "First Updated",
+    provider: "pi",
+    archivedAt: new Date().toISOString(),
+  });
+
+  const list = archivedAgentsForWorkspace(hostId, workspaceId);
+  expect(list.map((a) => a.id)).toEqual(["ag_1", "ag_2"]);
+  expect(list[0]?.title).toBe("First Updated");
+  expect(formatCompactArchiveAge(list[1]!.archivedAt)).toBe("1h");
+
+  removeArchivedAgentRecord(hostId, workspaceId, "ag_1");
+  expect(archivedAgentsForWorkspace(hostId, workspaceId).map((a) => a.id)).toEqual(["ag_2"]);
+});
+
+test("Slice 3 Parity: parseArchivedAgentsResponse and reconcileDockLayout switch active panel cleanly", () => {
+  const hostId = "local-rpc";
+  const workspaceId = "ws-rpc";
+  const parsed = parseArchivedAgentsResponse(
+    {
+      payload: {
+        entries: [
+          {
+            item: {
+              id: "ag_sync_1",
+              workspaceId,
+              title: "Synced Archived Agent",
+              provider: "claude",
+              archivedAt: "2026-12-30T10:00:00.000Z",
+            },
+          },
+          {
+            id: "ag_sub_skip",
+            workspaceId,
+            parentAgentId: "ag_parent",
+            title: "Child Subagent",
+            provider: "claude",
+            archivedAt: "2026-12-30T11:00:00.000Z",
+          },
+          {
+            id: "ag_active_skip",
+            workspaceId,
+            title: "Active Agent",
+            provider: "pi",
+            archivedAt: null,
+          },
+        ],
+      },
+    },
+    hostId,
+    workspaceId,
+  );
+  expect(parsed.map((a) => a.id)).toEqual(["ag_sync_1"]);
+
+  mergeArchivedAgentsForWorkspace(hostId, workspaceId, parsed);
+  expect(archivedAgentsForWorkspace(hostId, workspaceId)[0]?.title).toBe("Synced Archived Agent");
+
+  // Reconcile switching to an existing parent tab updates activeIndex in-place
+  const layout: DockAreaLayout = {
+    center: {
+      type: "split",
+      id: 1,
+      axis: "horizontal",
+      children: [
+        { type: "tabs", id: 2, panels: ["agent:parent", "subagent:parent:s1"], activeIndex: 1 },
+      ],
+    },
+  };
+  const updated = reconcileDockLayout(layout, ["agent:parent", "subagent:parent:s1"], "agent:parent");
+  const leaf = updated.center?.type === "split" ? updated.center.children[0] : null;
+  expect(leaf?.type === "tabs" ? leaf.activeIndex : -1).toBe(0);
+
+  // SyncCollectionSnapshot (`payload.snapshot.items` with `{ seq, value }`) and `delta.upserts`
+  const fromSnapshot = parseArchivedAgentsResponse(
+    {
+      payload: {
+        snapshot: {
+          items: [
+            {
+              seq: 4,
+              value: {
+                id: "ag_snap_1",
+                workspaceId,
+                title: "Snapshot Archived Agent",
+                provider: "codex",
+                archivedAt: "2026-12-30T12:00:00.000Z",
+              },
+            },
+          ],
+          meta: {},
+        },
+      },
+    },
+    hostId,
+    workspaceId,
+  );
+  expect(fromSnapshot.map((a) => a.id)).toEqual(["ag_snap_1"]);
+  expect(fromSnapshot[0]?.title).toBe("Snapshot Archived Agent");
+
+  const fromDelta = parseArchivedAgentsResponse(
+    {
+      payload: {
+        delta: {
+          upserts: [
+            {
+              seq: 5,
+              value: {
+                id: "ag_delta_1",
+                workspaceId,
+                title: "Delta Archived Agent",
+                provider: "pi",
+                archivedAt: "2026-12-30T12:05:00.000Z",
+              },
+            },
+          ],
+          removals: [],
+        },
+      },
+    },
+    hostId,
+    workspaceId,
+  );
+  expect(fromDelta.map((a) => a.id)).toEqual(["ag_delta_1"]);
 });

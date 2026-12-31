@@ -4,6 +4,7 @@ import {
   keymap,
   openUrl,
   platform,
+  Scroll,
   signal,
   Text,
   View,
@@ -11,22 +12,32 @@ import {
   type InputRef,
   type JSX,
   type NativeComponentRef,
+  type WebViewRef,
 } from "nsh";
 import { t } from "nsh/i18n";
 import { HostRuntime, type BrowserProfileDto, type HostApi } from "lyrel-native";
 import { redactSecretsInMessage } from "../runtime/errors";
 import {
+  Alert,
   Badge,
   Button,
   Empty,
   Field,
   Icon,
   IconButton,
+  IDENTITY_COLOR_IDS,
+  identityColor,
+  identityColorLabel,
+  identityTint,
   Input,
   Popover,
   Separator,
+  Spinner,
   StatusPill,
   Surface,
+  Tooltip,
+  type IconTone,
+  type IdentityColorId,
 } from "../ui";
 import {
   createHostBrowserClient,
@@ -42,24 +53,42 @@ import {
   ensureBrowserRemoteProxy,
   ensureBrowserTab,
   getBrowserProfileClearEpoch,
+  getBrowserProfileColor,
+  getBrowserProfileDisplayLabel,
   getBrowserProfiles,
   getBrowserProxyStatus,
   getBrowserTab,
+  pickNextBrowserProfileColor,
   refreshBrowserProfiles,
   refreshBrowserProxyStatus,
   setBrowserTabBlockedBanner,
+  setBrowserTabCustomViewport,
   setBrowserTabPopupBanner,
   setBrowserTabProfile,
   setBrowserTabViewport,
+  setBrowserTabZoom,
   setBrowserUrlDraft,
   updateBrowserTab,
 } from "./store";
 import {
-  getBrowserViewportPreset,
-  resolveBrowserFeatureCapabilities,
-  supportsBrowserNativeSurface,
   BROWSER_VIEWPORT_PRESETS,
+  BROWSER_ZOOM_LEVELS,
+  getBrowserViewportPreset,
+  parseBrowserCustomDimension,
+  resolveBrowserFeatureCapabilities,
+  resolveBrowserViewportIcon,
+  resolveViewportFrameDimensions,
+  supportsBrowserNativeSurface,
+  type BrowserZoomLevel,
 } from "./viewport";
+
+export interface BrowserFeatureCapabilities {
+  nativeSurface: boolean;
+  viewportPresets: boolean;
+  screenshot: boolean;
+  elementAnnotation: boolean;
+  devtools: boolean;
+}
 
 export interface BrowserTabPaneProps {
   /** Stable Tab / DockArea panel identifier. */
@@ -82,19 +111,18 @@ export interface BrowserTabPaneProps {
   checkWebViewAvailable?: () => Promise<boolean>;
   /** Optional injected `openUrl` handler for Mobile/Web fallbacks. */
   openExternalUrl?: (url: string) => Promise<{ opened: boolean }>;
+  /** Optional capability override (defaults to `resolveBrowserFeatureCapabilities(platform.os)`). */
+  capabilities?: Partial<BrowserFeatureCapabilities>;
+  /** Optional handler invoked when DevTools is enabled and triggered. */
+  onOpenDevTools?: () => void;
+  /** Optional handler invoked when element annotation is enabled and submitted. */
+  onAnnotateElement?: (payload: { url: string; comment: string }) => void;
   /** Called when a new browser Tab should open (inheriting `profileId`). */
   onOpenNewTab?: (opts: { url: string; profileId: string }) => void;
   /** Called when a desktop shell shortcut is handled. */
   onShellShortcut?: (shortcut: BrowserShellShortcut) => void;
   /** Optional stable test identifier. */
   testID?: string;
-}
-
-function formatProfileLabel(profile: BrowserProfileDto | undefined, fallbackId: string): string {
-  if (profile) {
-    return profile.isDefault ? t("browser.profile.defaultLabel") : profile.label;
-  }
-  return fallbackId === "default" ? t("browser.profile.defaultLabel") : fallbackId;
 }
 
 function isHttpUrl(url: string): boolean {
@@ -105,11 +133,37 @@ function sanitizeBannerText(raw: string): string {
   return redactSecretsInMessage(raw.replace(/((?:https?|wss?):\/\/)[^/@\s]+@/gi, "$1***@"));
 }
 
+function identityIconTone(colorId: IdentityColorId): IconTone {
+  return `identity-${colorId}` as IconTone;
+}
+
+function ProfileIdentityBadge(props: {
+  color: IdentityColorId | null;
+  size?: "sm" | "md";
+}): JSX.Element {
+  const dimClass = props.size === "md" ? "size-6 rounded-md" : "size-5 rounded-md";
+  return (
+    <View
+      class={`${dimClass} shrink-0 items-center justify-center ${props.color ? "" : "bg-surface-2"}`}
+      style={props.color ? { backgroundColor: identityTint(props.color) } : undefined}
+    >
+      <Icon
+        name="user-round"
+        size="xs"
+        tone={props.color ? identityIconTone(props.color) : "muted-foreground"}
+      />
+    </View>
+  );
+}
+
 /**
  * Cross-platform in-app browser **Tab**:
- * - **Desktop**: native `lyrel/browser-webview`, URL bar, Back/Forward/Reload,
- *   multi-profile switcher `Popover`, shared remote SOCKS5 proxy status pill,
- *   controlled OAuth popup & blocked-scheme banners, and `Cmd/Ctrl+T/L/R` shell shortcuts.
+ * - **Desktop**: native `lyrel/browser-webview`, URL address bar (focus select-all,
+ *   Enter navigation, scheme validation, loading indicator), Back/Forward/Reload,
+ *   14 viewport presets + custom dimensions + zoom popover, colored multi-profile
+ *   switcher `Popover`, shared remote SOCKS5 proxy status pill, capability-gated
+ *   DevTools / Element Annotation / Screenshot controls, controlled OAuth popup &
+ *   blocked-scheme banners, and `Cmd/Ctrl+T/L/R` shell shortcuts.
  * - **Mobile (`ios`/`android`)**: honest fallback with read-only NSH `<WebView>` preview
  *   (when `WebView.available()` resolves `true`) or system browser `openUrl` action.
  * - **Web**: honest fallback card offering `openUrl` in a new browser tab.
@@ -271,8 +325,16 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   // Desktop surface (Windows WebView2 native component + profiles + SOCKS5)
   // ---------------------------------------------------------------------------
 
-  const featureCapabilities = resolveBrowserFeatureCapabilities(platform.os);
-  if (!supportsBrowserNativeSurface(platform.os, mode)) {
+  const baseCapabilities = resolveBrowserFeatureCapabilities(platform.os);
+  const featureCapabilities: BrowserFeatureCapabilities = {
+    nativeSurface: props.capabilities?.nativeSurface ?? baseCapabilities.nativeSurface,
+    viewportPresets: props.capabilities?.viewportPresets ?? baseCapabilities.viewportPresets,
+    screenshot: props.capabilities?.screenshot ?? baseCapabilities.screenshot,
+    elementAnnotation: props.capabilities?.elementAnnotation ?? baseCapabilities.elementAnnotation,
+    devtools: props.capabilities?.devtools ?? baseCapabilities.devtools,
+  };
+
+  if (mode !== "desktop" || !featureCapabilities.nativeSurface) {
     return (
       <View testID={props.testID ?? "browser-desktop-unavailable"} class="flex-1 items-center justify-center p-6">
         <Surface variant="card" class="max-w-lg gap-3 p-6">
@@ -287,8 +349,10 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   }
 
   let nativeRef: NativeComponentRef | null = null;
+  let webViewRef: WebViewRef | null = null;
   let urlInputRef: InputRef | null = null;
   let disposed = false;
+  const useWindowsNativeView = platform.os === "windows";
 
   let ownedHandle: ReturnType<typeof createHostBrowserClient> | null = null;
   if (!props.client && hostId) {
@@ -303,9 +367,15 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   const profilePopoverOpen = signal(false);
   const viewportPopoverOpen = signal(false);
   const newProfileDraft = signal("");
+  const newProfileColor = signal<IdentityColorId>(pickNextBrowserProfileColor(routeKey));
   const profileError = signal<string | null>(null);
+  const customWidthDraft = signal("1280");
+  const customHeightDraft = signal("800");
+  const customViewportError = signal<string | null>(null);
   const proxyBusy = signal(false);
   const screenshotState = signal<"idle" | "pending" | "captured" | "failed">("idle");
+  const annotateCardOpen = signal(false);
+  const annotateComment = signal("");
 
   const loadDesktopState = () => {
     if (!resolvedClient) return;
@@ -346,8 +416,35 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   };
 
   const activeProfileId = () => tab()?.profileId ?? "default";
-  const activeProfileLabel = () => formatProfileLabel(activeProfile(), activeProfileId());
-  const activeViewport = () => getBrowserViewportPreset(tab()?.viewportId);
+  const activeProfileLabel = () => {
+    const p = activeProfile();
+    if (p) {
+      return getBrowserProfileDisplayLabel(routeKey, p, t("browser.profile.defaultLabel"));
+    }
+    return activeProfileId() === "default" ? t("browser.profile.defaultLabel") : activeProfileId();
+  };
+  const activeProfileColor = (): IdentityColorId | null =>
+    getBrowserProfileColor(routeKey, activeProfileId());
+
+  const activeViewportMode = () => tab()?.viewportMode ?? "responsive";
+  const activeViewportPreset = () => getBrowserViewportPreset(tab()?.viewportId);
+  const activeZoom = (): BrowserZoomLevel => tab()?.zoom ?? 1;
+  const activeViewportLabel = () => {
+    const tState = tab();
+    if (tState?.viewportMode === "custom" && tState.customWidth && tState.customHeight) {
+      return `${tState.customWidth}×${tState.customHeight}`;
+    }
+    return t(activeViewportPreset().labelKey as Parameters<typeof t>[0]);
+  };
+  const resolvedFrameDims = () => {
+    const tState = tab();
+    return resolveViewportFrameDimensions({
+      viewportMode: activeViewportMode(),
+      customWidth: tState?.customWidth,
+      customHeight: tState?.customHeight,
+      zoom: activeZoom(),
+    });
+  };
   const proxyStatus = () => (hostId ? getBrowserProxyStatus(hostId) : null);
 
   // DIV-023: Register this desktop WebView2 tab as a daemon Browser Automation Host (fail-closed command set).
@@ -366,7 +463,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   let automationSubId: string | null = null;
   let unsubAutomationReq: (() => void) | null = null;
 
-  if (hostId && !props.client) {
+  if (useWindowsNativeView && hostId && !props.client) {
     queueMicrotask(() => {
       if (disposed) return;
       try {
@@ -450,6 +547,34 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   });
 
   const sendCommand = (name: string, args?: Record<string, unknown>) => {
+    if (!useWindowsNativeView) {
+      try {
+        switch (name) {
+          case "back":
+            webViewRef?.goBack();
+            return;
+          case "forward":
+            webViewRef?.goForward();
+            return;
+          case "reload":
+            webViewRef?.reload();
+            return;
+          case "stop":
+            webViewRef?.stopLoading();
+            return;
+          case "navigate":
+            if (typeof args?.url === "string") {
+              webViewRef?.load({ src: args.url });
+            }
+            return;
+          default:
+            return;
+        }
+      } catch {
+        // Ignore command dispatch when WebView ref is unmounted (e.g. headless test).
+      }
+      return;
+    }
     try {
       nativeRef?.command(name, {
         requestId: `ui-${Date.now()}`,
@@ -476,7 +601,23 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
     }
   };
 
-  const triggerReload = () => {
+  const selectAllUrlBar = () => {
+    try {
+      const len = (tab()?.urlDraft ?? "").length;
+      if (len > 0) {
+        urlInputRef?.setSelection(0, len);
+      }
+    } catch {
+      // Ignore if selection API is unavailable.
+    }
+  };
+
+  const triggerReloadOrStop = () => {
+    if (tab()?.loading) {
+      updateBrowserTab(props.tabId, { loading: false });
+      sendCommand("stop");
+      return;
+    }
     updateBrowserTab(props.tabId, { loading: true, error: null });
     sendCommand("reload");
   };
@@ -494,7 +635,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
       focusUrlBar();
     } else if (raw === "reload") {
       props.onShellShortcut?.("reload");
-      triggerReload();
+      triggerReloadOrStop();
     }
   };
 
@@ -540,7 +681,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
     setBrowserTabBlockedBanner(props.tabId, null);
     updateBrowserTab(props.tabId, {
       url: parsed.url,
-      urlDraft: parsed.url,
+      urlDraft: parsed.url === "about:blank" ? "" : parsed.url,
       loading: true,
       error: null,
     });
@@ -557,15 +698,34 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
     if (!resolvedClient) return;
     const raw = newProfileDraft().trim();
     if (!raw) return;
-    const res = createBrowserProfile(resolvedClient, routeKey, raw, raw);
+    const res = createBrowserProfile(
+      resolvedClient,
+      routeKey,
+      raw,
+      raw,
+      newProfileColor(),
+    );
     if (!res.ok) {
       profileError.set(t("browser.profile.createError", { error: res.error }));
       return;
     }
     newProfileDraft.set("");
+    newProfileColor.set(pickNextBrowserProfileColor(routeKey));
     profileError.set(null);
     setBrowserTabProfile(props.tabId, res.profile.id);
     profilePopoverOpen.set(false);
+  };
+
+  const handleApplyCustomViewport = () => {
+    const width = parseBrowserCustomDimension(customWidthDraft());
+    const height = parseBrowserCustomDimension(customHeightDraft());
+    if (!width || !height) {
+      customViewportError.set("240–3840 px");
+      return;
+    }
+    customViewportError.set(null);
+    setBrowserTabCustomViewport(props.tabId, width, height);
+    viewportPopoverOpen.set(false);
   };
 
   const handleToggleProxy = async () => {
@@ -583,213 +743,49 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   };
 
   return (
-    <View testID={props.testID ?? "browser-tab-pane"} class="flex-1 bg-background">
-      {/* Toolbar */}
-      <View class="flex-row items-center gap-1.5 border-b border-border bg-card px-2 py-1.5">
-        <IconButton
-          testID="browser-back-btn"
-          icon="chevron-left"
-          size="sm"
-          variant="ghost"
-          accessibilityLabel={t("browser.toolbar.back")}
-          onPress={() => sendCommand("back")}
-        />
-        <IconButton
-          testID="browser-forward-btn"
-          icon="chevron-right"
-          size="sm"
-          variant="ghost"
-          accessibilityLabel={t("browser.toolbar.forward")}
-          onPress={() => sendCommand("forward")}
-        />
-        <IconButton
-          testID="browser-reload-btn"
-          icon="rotate-cw"
-          size="sm"
-          variant="ghost"
-          accessibilityLabel={t("browser.toolbar.reload")}
-          onPress={triggerReload}
-        />
-
-        <View class="min-w-0 flex-1 flex-row items-center gap-1">
-          <View class="min-w-0 flex-1">
-            <Input
-              ref={(node) => {
-                urlInputRef = node;
-              }}
-              testID="browser-url-input"
+    <View testID={props.testID ?? "browser-tab-pane"} class="flex-1 bg-surface-0">
+      {/* Secondary browser toolbar aligned with Paseo ChromeRow */}
+      <View class="flex-row items-center gap-1.5 border-b border-border bg-surface-0 px-2 py-1.5" style={{ minHeight: 38 }}>
+        <View class="shrink-0 flex-row items-center gap-0.5">
+          <View tooltip={<Tooltip placement="bottom">{t("browser.toolbar.back")}</Tooltip>}>
+            <IconButton
+              testID="browser-back-btn"
+              icon="arrow-left"
               size="sm"
-              value={tab()?.urlDraft ?? ""}
-              placeholder={t("browser.toolbar.urlPlaceholder")}
-              accessibilityLabel={t("browser.toolbar.urlLabel")}
-              returnKeyType="go"
-              onChange={({ value }) => setBrowserUrlDraft(props.tabId, value)}
-              onSubmit={handleNavigateSubmit}
+              variant="ghost"
+              disabled={tab()?.canGoBack === false}
+              accessibilityLabel={t("browser.toolbar.back")}
+              onPress={() => sendCommand("back")}
             />
           </View>
-          <Button
-            testID="browser-go-btn"
-            variant="outline"
-            size="sm"
-            onPress={handleNavigateSubmit}
-          >
-            {t("browser.toolbar.go")}
-          </Button>
-        </View>
-
-        <Popover
-          open={viewportPopoverOpen()}
-          placement="bottom"
-          align="end"
-          onOpenChange={({ open }) => viewportPopoverOpen.set(open)}
-          trigger={
-            <Button
-              testID="browser-viewport-trigger"
-              variant="outline"
+          <View tooltip={<Tooltip placement="bottom">{t("browser.toolbar.forward")}</Tooltip>}>
+            <IconButton
+              testID="browser-forward-btn"
+              icon="arrow-right"
               size="sm"
-              hasPopup
-              expanded={viewportPopoverOpen()}
-              accessibilityLabel={t("browser.viewport.switcherLabel", {
-                name: t(activeViewport().labelKey as Parameters<typeof t>[0]),
-              })}
-            >
-              <View class="flex-row items-center gap-1.5">
-                <Icon name="smartphone" size="sm" tone="muted-foreground" />
-                <Text class="max-w-28 truncate text-xs font-medium text-foreground">
-                  {() => t(activeViewport().labelKey as Parameters<typeof t>[0])}
-                </Text>
-              </View>
-            </Button>
-          }
-        >
-          <View testID="browser-viewport-popover-content" class="w-72 gap-1">
-            <Text role="header" class="px-1 text-xs font-semibold text-foreground">
-              {t("browser.viewport.heading")}
-            </Text>
-            {() =>
-              BROWSER_VIEWPORT_PRESETS.map((preset) => {
-                const selected = preset.id === activeViewport().id;
-                const dimensions = preset.width && preset.height
-                  ? `${preset.width} × ${preset.height}`
-                  : t("browser.viewport.responsiveDimensions");
-                return (
-                  <Button
-                    testID={`browser-viewport-option-${preset.id}`}
-                    variant="ghost"
-                    size="sm"
-                    selected={selected}
-                    onPress={() => {
-                      setBrowserTabViewport(props.tabId, preset.id);
-                      viewportPopoverOpen.set(false);
-                    }}
-                    class="w-full justify-between"
-                  >
-                    <View class="min-w-0 flex-1 flex-row items-center justify-between gap-2">
-                      <Text class="truncate text-xs text-foreground">
-                        {t(preset.labelKey as Parameters<typeof t>[0])}
-                      </Text>
-                      <Text class="text-xs tabular-nums text-muted-foreground">{dimensions}</Text>
-                    </View>
-                  </Button>
-                );
-              })
+              variant="ghost"
+              disabled={tab()?.canGoForward === false}
+              accessibilityLabel={t("browser.toolbar.forward")}
+              onPress={() => sendCommand("forward")}
+            />
+          </View>
+          <View
+            tooltip={
+              <Tooltip placement="bottom">
+                {() => (tab()?.loading ? t("browser.banners.dismiss") : t("browser.toolbar.reload"))}
+              </Tooltip>
             }
-          </View>
-        </Popover>
-
-        <Popover
-          open={profilePopoverOpen()}
-          placement="bottom"
-          align="end"
-          onOpenChange={({ open }) => {
-            profilePopoverOpen.set(open);
-            if (open) loadDesktopState();
-          }}
-          trigger={
-            <Button
-              testID="browser-profile-trigger"
-              variant="outline"
+          >
+            <IconButton
+              testID="browser-reload-btn"
+              icon={tab()?.loading ? "x" : "rotate-cw"}
               size="sm"
-              hasPopup
-              expanded={profilePopoverOpen()}
-              accessibilityLabel={t("browser.profile.switcherLabel", {
-                name: activeProfileLabel(),
-              })}
-            >
-              <View class="flex-row items-center gap-1.5">
-                <Icon name="globe" size="sm" tone="muted-foreground" />
-                <Text class="text-xs font-medium text-foreground">{activeProfileLabel()}</Text>
-              </View>
-            </Button>
-          }
-        >
-          <View testID="browser-profile-popover-content" class="w-64 gap-2.5">
-            <Text role="header" class="text-xs font-semibold text-foreground">
-              {t("browser.profile.heading")}
-            </Text>
-
-            <View class="gap-1">
-              {() =>
-                profiles().map((profile) => {
-                  const selected = profile.id === activeProfileId();
-                  const label = formatProfileLabel(profile, profile.id);
-                  return (
-                    <Button
-                      testID={`browser-profile-option-${profile.id}`}
-                      variant="ghost"
-                      size="sm"
-                      selected={selected}
-                      onPress={() => handleSelectProfile(profile.id)}
-                      class="w-full justify-between"
-                    >
-                      <View class="w-full flex-row items-center justify-between gap-2">
-                        <View class="flex-row items-center gap-1.5">
-                          <Text class="text-xs font-medium text-foreground">{label}</Text>
-                          {profile.isDefault ? (
-                            <Badge size="sm" variant="secondary">
-                              {t("browser.settings.defaultBadge")}
-                            </Badge>
-                          ) : null}
-                        </View>
-                        {selected ? <Icon name="check" size="sm" tone="primary" /> : null}
-                      </View>
-                    </Button>
-                  );
-                })
-              }
-            </View>
-
-            <Separator />
-
-            <Field
-              label={t("browser.profile.createPlaceholder")}
-              description={t("browser.profile.idHint")}
-              error={profileError() ?? undefined}
-            >
-              <View class="flex-row items-center gap-1.5">
-                <View class="min-w-0 flex-1">
-                  <Input
-                    testID="browser-profile-create-input"
-                    size="sm"
-                    value={newProfileDraft()}
-                    placeholder={t("browser.profile.createPlaceholder")}
-                    onChange={({ value }) => newProfileDraft.set(value)}
-                    onSubmit={handleCreateProfile}
-                  />
-                </View>
-                <IconButton
-                  testID="browser-profile-create-btn"
-                  icon="plus"
-                  size="sm"
-                  variant="primary"
-                  accessibilityLabel={t("browser.profile.createAction")}
-                  disabled={!newProfileDraft().trim()}
-                  onPress={handleCreateProfile}
-                />
-              </View>
-            </Field>
+              variant="ghost"
+              accessibilityLabel={tab()?.loading ? t("browser.toolbar.stopLoading") : t("browser.toolbar.reload")}
+              onPress={triggerReloadOrStop}
+            />
           </View>
-        </Popover>
+        </View>
 
         {() => {
           const status = proxyStatus();
@@ -828,39 +824,463 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
           );
         }}
 
-        {() =>
-          featureCapabilities.screenshot ? (
+        {/* Address bar */}
+        <View class="min-w-0 flex-1 flex-row items-center gap-1">
+          <View class="min-w-0 flex-1 flex-row items-center gap-1.5 rounded-md border border-border bg-surface-1 px-1.5 focus-within:border-border-focus">
+            <View class="min-w-0 flex-1">
+              <Input
+                ref={(node) => {
+                  urlInputRef = node;
+                }}
+                testID="browser-url-input"
+                size="sm"
+                value={tab()?.urlDraft ?? ""}
+                placeholder={t("browser.toolbar.urlPlaceholder")}
+                accessibilityLabel={t("browser.toolbar.urlLabel")}
+                autoCapitalize="none"
+                autoCorrect={false}
+                returnKeyType="go"
+                class="border-0 bg-transparent px-1 focus:ring-0"
+                onFocus={selectAllUrlBar}
+                onChange={({ value }) => setBrowserUrlDraft(props.tabId, value)}
+                onSubmit={handleNavigateSubmit}
+              />
+            </View>
+            {() =>
+              tab()?.loading ? (
+                <View testID="browser-url-loading" class="shrink-0 pr-1">
+                  <Spinner size="sm" accessibilityLabel={t("ui.loading")} />
+                </View>
+              ) : null
+            }
+          </View>
+          <Button
+            testID="browser-go-btn"
+            variant="outline"
+            size="sm"
+            onPress={handleNavigateSubmit}
+          >
+            {t("browser.toolbar.go")}
+          </Button>
+        </View>
+
+        {/* Colored Profile Switcher */}
+        <Popover
+          open={profilePopoverOpen()}
+          placement="bottom"
+          align="end"
+          offset={4}
+          onOpenChange={({ open }) => {
+            profilePopoverOpen.set(open);
+            if (open) {
+              newProfileColor.set(pickNextBrowserProfileColor(routeKey));
+              loadDesktopState();
+            }
+          }}
+          trigger={
             <Button
-              testID="browser-screenshot-btn"
+              testID="browser-profile-trigger"
               variant="outline"
               size="sm"
-              loading={screenshotState() === "pending"}
-              accessibilityLabel={t("browser.toolbar.screenshot")}
-              onPress={triggerScreenshot}
+              hasPopup
+              expanded={profilePopoverOpen()}
+              accessibilityLabel={t("browser.profile.switcherLabel", {
+                name: activeProfileLabel(),
+              })}
             >
               <View class="flex-row items-center gap-1.5">
-                <Icon name="download" size="sm" tone="muted-foreground" />
-                <Text class="text-xs text-foreground">
-                  {() =>
-                    screenshotState() === "captured"
-                      ? t("browser.toolbar.screenshotCaptured")
-                      : screenshotState() === "failed"
-                        ? t("browser.toolbar.screenshotFailed")
-                        : t("browser.toolbar.screenshot")}
+                {() => <ProfileIdentityBadge color={activeProfileColor()} size="sm" />}
+                <Text class="max-w-24 truncate text-xs font-medium text-foreground">
+                  {activeProfileLabel()}
                 </Text>
+                <Icon name="chevron-down" size="xs" tone="muted-foreground" />
               </View>
             </Button>
-          ) : null
-        }
+          }
+        >
+          <View testID="browser-profile-popover-content" class="w-72 gap-2.5">
+            <Text role="header" class="text-xs font-semibold text-foreground">
+              {t("browser.profile.heading")}
+            </Text>
 
-        <IconButton
-          testID="browser-new-tab-btn"
-          icon="plus"
-          size="sm"
-          variant="ghost"
-          accessibilityLabel={t("browser.toolbar.newTab")}
-          onPress={() => triggerNewTab("about:blank")}
-        />
+            <View class="gap-1">
+              {() =>
+                profiles().map((profile) => {
+                  const selected = profile.id === activeProfileId();
+                  const label = getBrowserProfileDisplayLabel(
+                    routeKey,
+                    profile,
+                    t("browser.profile.defaultLabel"),
+                  );
+                  const color = profile.isDefault
+                    ? null
+                    : getBrowserProfileColor(routeKey, profile.id);
+                  return (
+                    <Button
+                      testID={`browser-profile-option-${profile.id}`}
+                      variant="ghost"
+                      size="sm"
+                      selected={selected}
+                      onPress={() => handleSelectProfile(profile.id)}
+                      class="w-full justify-between rounded-md px-2"
+                    >
+                      <View class="w-full flex-row items-center justify-between gap-2">
+                        <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                          <ProfileIdentityBadge color={color} size="sm" />
+                          <Text class="min-w-0 truncate text-xs font-medium text-foreground">
+                            {label}
+                          </Text>
+                          {profile.isDefault ? (
+                            <Badge size="sm" variant="secondary">
+                              {t("browser.settings.defaultBadge")}
+                            </Badge>
+                          ) : null}
+                        </View>
+                        {selected ? <Icon name="check" size="sm" tone="primary" /> : null}
+                      </View>
+                    </Button>
+                  );
+                })
+              }
+            </View>
+
+            <Separator />
+
+            <Field
+              label={t("browser.profile.createPlaceholder")}
+              description={t("browser.profile.idHint")}
+              error={profileError() ?? undefined}
+            >
+              <View class="gap-2">
+                <View class="flex-row items-center gap-1.5">
+                  <View class="min-w-0 flex-1">
+                    <Input
+                      testID="browser-profile-create-input"
+                      size="sm"
+                      value={newProfileDraft()}
+                      placeholder={t("browser.profile.createPlaceholder")}
+                      onChange={({ value }) => {
+                        newProfileDraft.set(value);
+                        if (profileError()) profileError.set(null);
+                      }}
+                      onSubmit={handleCreateProfile}
+                    />
+                  </View>
+                  <IconButton
+                    testID="browser-profile-create-btn"
+                    icon="plus"
+                    size="sm"
+                    variant="primary"
+                    accessibilityLabel={t("browser.profile.createAction")}
+                    disabled={!newProfileDraft().trim()}
+                    onPress={handleCreateProfile}
+                  />
+                </View>
+
+                <View testID="browser-profile-color-swatches" class="flex-row flex-wrap items-center gap-1.5">
+                  {IDENTITY_COLOR_IDS.map((colorId) => {
+                    const isPicked = () => newProfileColor() === colorId;
+                    return (
+                      <Button
+                        testID={`browser-profile-color-${colorId}`}
+                        variant="ghost"
+                        size="sm"
+                        accessibilityLabel={identityColorLabel(colorId)}
+                        accessibilityState={{ selected: isPicked() }}
+                        class="size-6 min-h-0 rounded-full p-0"
+                        onPress={() => newProfileColor.set(colorId)}
+                      >
+                        <View
+                          class={`size-4 items-center justify-center rounded-full ${isPicked() ? "ring-2 ring-ring" : ""}`}
+                          style={{ backgroundColor: identityColor(colorId) }}
+                        >
+                          {() =>
+                            isPicked() ? (
+                              <Icon name="check" size="xs" tone="primary-foreground" />
+                            ) : null
+                          }
+                        </View>
+                      </Button>
+                    );
+                  })}
+                </View>
+              </View>
+            </Field>
+          </View>
+        </Popover>
+
+        {/* Right toolbar controls: Viewport/Zoom + DevTools + Annotate + Screenshot + New Tab */}
+        <View class="shrink-0 flex-row items-center gap-1">
+          <Popover
+            open={viewportPopoverOpen()}
+            placement="bottom"
+            align="end"
+            offset={4}
+            onOpenChange={({ open }) => viewportPopoverOpen.set(open)}
+            trigger={
+              <Button
+                testID="browser-viewport-trigger"
+                variant="outline"
+                size="sm"
+                hasPopup
+                expanded={viewportPopoverOpen()}
+                accessibilityLabel={t("browser.viewport.switcherLabel", {
+                  name: activeViewportLabel(),
+                })}
+              >
+                <View class="flex-row items-center gap-1.5">
+                  <Icon
+                    name={resolveBrowserViewportIcon(activeViewportMode())}
+                    size="sm"
+                    tone="muted-foreground"
+                  />
+                  <Text class="max-w-28 truncate text-xs font-medium text-foreground">
+                    {activeViewportLabel()}
+                  </Text>
+                  {() =>
+                    activeZoom() !== 1 ? (
+                      <Badge size="sm" variant="secondary">
+                        <Text class="text-[11px] tabular-nums">
+                          {`${Math.round(activeZoom() * 100)}%`}
+                        </Text>
+                      </Badge>
+                    ) : null
+                  }
+                  <Icon name="chevron-down" size="xs" tone="muted-foreground" />
+                </View>
+              </Button>
+            }
+          >
+            <View testID="browser-viewport-popover-content" class="w-80 gap-2">
+              <View class="flex-row items-center justify-between gap-2 px-1">
+                <Text role="header" class="text-xs font-semibold text-foreground">
+                  {t("browser.viewport.heading")}
+                </Text>
+                <Text class="text-xs tabular-nums text-muted-foreground">
+                  {() => `${Math.round(activeZoom() * 100)}%`}
+                </Text>
+              </View>
+
+              <Scroll fadingEdgeLength={12} style={{ maxHeight: 240 }}>
+                <View class="gap-0.5 pr-1">
+                  {() =>
+                    BROWSER_VIEWPORT_PRESETS.map((preset) => {
+                      const selected =
+                        activeViewportMode() !== "custom" && preset.id === activeViewportPreset().id;
+                      const dimensions =
+                        preset.width && preset.height
+                          ? `${preset.width} × ${preset.height}`
+                          : t("browser.viewport.responsiveDimensions");
+                      return (
+                        <Button
+                          testID={`browser-viewport-option-${preset.id}`}
+                          variant="ghost"
+                          size="sm"
+                          selected={selected}
+                          onPress={() => {
+                            setBrowserTabViewport(props.tabId, preset.id);
+                            customViewportError.set(null);
+                            viewportPopoverOpen.set(false);
+                          }}
+                          class="w-full justify-between rounded-md px-2"
+                        >
+                          <View class="min-w-0 flex-1 flex-row items-center justify-between gap-2">
+                            <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                              <Icon
+                                name={resolveBrowserViewportIcon(preset.id)}
+                                size="sm"
+                                tone={selected ? "primary" : "muted-foreground"}
+                              />
+                              <Text class="truncate text-xs text-foreground">
+                                {t(preset.labelKey as Parameters<typeof t>[0])}
+                              </Text>
+                            </View>
+                            <View class="shrink-0 flex-row items-center gap-1.5">
+                              <Text class="text-xs tabular-nums text-muted-foreground">
+                                {dimensions}
+                              </Text>
+                              {selected ? <Icon name="check" size="xs" tone="primary" /> : null}
+                            </View>
+                          </View>
+                        </Button>
+                      );
+                    })
+                  }
+                </View>
+              </Scroll>
+
+              <Separator />
+
+              {/* Custom dimensions */}
+              <View class="gap-1.5 px-1">
+                <Text class="text-xs font-medium text-muted-foreground">
+                  {t("browser.viewport.custom")}
+                </Text>
+                <View class="flex-row items-center gap-1.5">
+                  <View class="flex-1">
+                    <Input
+                      testID="browser-viewport-custom-width"
+                      size="sm"
+                      value={customWidthDraft()}
+                      placeholder={t("browser.viewport.widthPlaceholder")}
+                      accessibilityLabel={t("browser.viewport.customWidthLabel")}
+                      onChange={({ value }) => {
+                        customWidthDraft.set(value);
+                        if (customViewportError()) customViewportError.set(null);
+                      }}
+                      onSubmit={handleApplyCustomViewport}
+                    />
+                  </View>
+                  <Text class="text-xs text-muted-foreground">×</Text>
+                  <View class="flex-1">
+                    <Input
+                      testID="browser-viewport-custom-height"
+                      size="sm"
+                      value={customHeightDraft()}
+                      placeholder={t("browser.viewport.heightPlaceholder")}
+                      accessibilityLabel={t("browser.viewport.customHeightLabel")}
+                      onChange={({ value }) => {
+                        customHeightDraft.set(value);
+                        if (customViewportError()) customViewportError.set(null);
+                      }}
+                      onSubmit={handleApplyCustomViewport}
+                    />
+                  </View>
+                  <Button
+                    testID="browser-viewport-custom-apply"
+                    variant="outline"
+                    size="sm"
+                    onPress={handleApplyCustomViewport}
+                  >
+                    {t("browser.viewport.applyCustom")}
+                  </Button>
+                </View>
+                {() =>
+                  customViewportError() ? (
+                    <Text testID="browser-viewport-custom-error" class="text-xs text-destructive">
+                      {customViewportError()}
+                    </Text>
+                  ) : null
+                }
+              </View>
+
+              <Separator />
+
+              {/* Zoom selector */}
+              <View class="gap-1.5 px-1">
+                <Text class="text-xs font-medium text-muted-foreground">
+                  {t("browser.viewport.zoomLabel")}
+                </Text>
+                <View class="flex-row flex-wrap items-center gap-1">
+                  {BROWSER_ZOOM_LEVELS.map((level) => {
+                    const pct = Math.round(level * 100);
+                    const active = () => activeZoom() === level;
+                    return (
+                      <Button
+                        testID={`browser-viewport-zoom-${pct}`}
+                        variant={active() ? "secondary" : "ghost"}
+                        selected={active()}
+                        size="sm"
+                        onPress={() => setBrowserTabZoom(props.tabId, level)}
+                      >
+                        <Text class="text-xs tabular-nums">
+                          {t("browser.viewport.zoomOption", { zoom: pct })}
+                        </Text>
+                      </Button>
+                    );
+                  })}
+                </View>
+              </View>
+            </View>
+          </Popover>
+
+          <View
+            tooltip={
+              <Tooltip placement="bottom">
+                {featureCapabilities.devtools
+                  ? t("browser.toolbar.devtools")
+                  : t("browser.toolbar.devtoolsUnavailable")}
+              </Tooltip>
+            }
+          >
+            <IconButton
+              testID="browser-devtools-btn"
+              icon="wrench"
+              size="sm"
+              variant="ghost"
+              disabled={!featureCapabilities.devtools}
+              accessibilityLabel={t("browser.toolbar.devtools")}
+              onPress={() => {
+                if (!featureCapabilities.devtools) return;
+                props.onOpenDevTools?.();
+                sendCommand("openDevTools");
+              }}
+            />
+          </View>
+
+          <View
+            tooltip={
+              <Tooltip placement="bottom">
+                {featureCapabilities.elementAnnotation
+                  ? t("browser.toolbar.annotate")
+                  : t("browser.toolbar.annotateUnavailable")}
+              </Tooltip>
+            }
+          >
+            <IconButton
+              testID="browser-annotate-btn"
+              icon="mouse-pointer-2"
+              size="sm"
+              variant="ghost"
+              selected={annotateCardOpen()}
+              disabled={!featureCapabilities.elementAnnotation}
+              accessibilityLabel={t("browser.toolbar.annotate")}
+              onPress={() => {
+                if (!featureCapabilities.elementAnnotation) return;
+                annotateCardOpen.update((v) => !v);
+              }}
+            />
+          </View>
+
+          {() =>
+            featureCapabilities.screenshot ? (
+              <View tooltip={<Tooltip placement="bottom">{t("browser.toolbar.screenshot")}</Tooltip>}>
+                <Button
+                  testID="browser-screenshot-btn"
+                  variant="outline"
+                  size="sm"
+                  loading={screenshotState() === "pending"}
+                  accessibilityLabel={t("browser.toolbar.screenshot")}
+                  onPress={triggerScreenshot}
+                >
+                  <View class="flex-row items-center gap-1.5">
+                    <Icon name="camera" size="sm" tone="muted-foreground" />
+                    <Text class="text-xs text-foreground">
+                      {() =>
+                        screenshotState() === "captured"
+                          ? t("browser.toolbar.screenshotCaptured")
+                          : screenshotState() === "failed"
+                            ? t("browser.toolbar.screenshotFailed")
+                            : t("browser.toolbar.screenshot")
+                      }
+                    </Text>
+                  </View>
+                </Button>
+              </View>
+            ) : null
+          }
+
+          <View tooltip={<Tooltip placement="bottom">{t("browser.toolbar.newTab")}</Tooltip>}>
+            <IconButton
+              testID="browser-new-tab-btn"
+              icon="plus"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("browser.toolbar.newTab")}
+              onPress={() => triggerNewTab("about:blank")}
+            />
+          </View>
+        </View>
       </View>
 
       {/* Banners */}
@@ -868,21 +1288,21 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
         const blocked = tab()?.blockedBanner;
         if (!blocked) return null;
         return (
-          <View
-            testID="browser-blocked-banner"
-            class="flex-row items-center justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5"
-          >
-            <View class="min-w-0 flex-1 flex-row items-center gap-2">
-              <Icon name="alert-triangle" size="sm" tone="destructive" />
-              <Text class="min-w-0 flex-1 text-xs text-destructive">{blocked}</Text>
-            </View>
-            <IconButton
-              testID="browser-blocked-dismiss-btn"
-              icon="x"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("browser.banners.dismiss")}
-              onPress={() => setBrowserTabBlockedBanner(props.tabId, null)}
+          <View testID="browser-blocked-banner" class="border-b border-border px-2 py-1.5">
+            <Alert
+              variant="danger"
+              density="xs"
+              description={blocked}
+              actions={
+                <IconButton
+                  testID="browser-blocked-dismiss-btn"
+                  icon="x"
+                  size="sm"
+                  variant="ghost"
+                  accessibilityLabel={t("browser.banners.dismiss")}
+                  onPress={() => setBrowserTabBlockedBanner(props.tabId, null)}
+                />
+              }
             />
           </View>
         );
@@ -892,21 +1312,21 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
         const popup = tab()?.popupBanner;
         if (!popup) return null;
         return (
-          <View
-            testID="browser-popup-banner"
-            class="flex-row items-center justify-between gap-2 border-b border-border bg-muted px-3 py-1.5"
-          >
-            <View class="min-w-0 flex-1 flex-row items-center gap-2">
-              <Icon name="external-link" size="sm" tone="info" />
-              <Text class="min-w-0 flex-1 text-xs text-foreground">{popup}</Text>
-            </View>
-            <IconButton
-              testID="browser-popup-dismiss-btn"
-              icon="x"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("browser.banners.dismiss")}
-              onPress={() => setBrowserTabPopupBanner(props.tabId, null)}
+          <View testID="browser-popup-banner" class="border-b border-border px-2 py-1.5">
+            <Alert
+              variant="info"
+              density="xs"
+              description={popup}
+              actions={
+                <IconButton
+                  testID="browser-popup-dismiss-btn"
+                  icon="x"
+                  size="sm"
+                  variant="ghost"
+                  accessibilityLabel={t("browser.banners.dismiss")}
+                  onPress={() => setBrowserTabPopupBanner(props.tabId, null)}
+                />
+              }
             />
           </View>
         );
@@ -916,89 +1336,215 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
         const err = tab()?.error;
         if (!err) return null;
         return (
-          <View
-            testID="browser-error-banner"
-            class="flex-row items-center justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5"
-          >
-            <View class="min-w-0 flex-1 flex-row items-center gap-2">
-              <Icon name="alert-circle" size="sm" tone="destructive" />
-              <Text class="min-w-0 flex-1 text-xs text-destructive">
-                {t("browser.banners.loadError", { message: err })}
-              </Text>
-            </View>
-            <IconButton
-              icon="x"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("browser.banners.dismiss")}
-              onPress={() => updateBrowserTab(props.tabId, { error: null })}
+          <View testID="browser-error-banner" class="border-b border-border px-2 py-1.5">
+            <Alert
+              variant="danger"
+              density="xs"
+              description={t("browser.banners.loadError", { message: err })}
+              dismissible
+              onDismiss={() => updateBrowserTab(props.tabId, { error: null })}
             />
           </View>
         );
       }}
 
-      {/* Native WebView2 surface */}
-      <View class="min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted p-2">
+      {() =>
+        annotateCardOpen() && featureCapabilities.elementAnnotation ? (
+          <Surface
+            testID="browser-annotate-card"
+            variant="card"
+            bordered
+            class="mx-2 mt-2 gap-2 p-3"
+          >
+            <View class="flex-row items-center justify-between gap-2">
+              <Text class="text-xs font-semibold text-foreground">
+                {t("workspace.browser.annotate.title")}
+              </Text>
+              <IconButton
+                icon="x"
+                size="sm"
+                variant="ghost"
+                accessibilityLabel={t("browser.banners.dismiss")}
+                onPress={() => annotateCardOpen.set(false)}
+              />
+            </View>
+            <Input
+              testID="browser-annotate-input"
+              size="sm"
+              value={annotateComment()}
+              placeholder={t("workspace.browser.annotate.placeholder")}
+              onChange={({ value }) => annotateComment.set(value)}
+            />
+            <View class="flex-row justify-end gap-1.5">
+              <Button
+                variant="ghost"
+                size="sm"
+                onPress={() => {
+                  annotateComment.set("");
+                  annotateCardOpen.set(false);
+                }}
+              >
+                {t("workspace.browser.annotate.cancel")}
+              </Button>
+              <Button
+                testID="browser-annotate-submit"
+                variant="primary"
+                size="sm"
+                onPress={() => {
+                  props.onAnnotateElement?.({
+                    url: currentUrl(),
+                    comment: annotateComment().trim(),
+                  });
+                  annotateComment.set("");
+                  annotateCardOpen.set(false);
+                }}
+              >
+                {t("workspace.browser.annotate.submit")}
+              </Button>
+            </View>
+          </Surface>
+        ) : null
+      }
+
+      {/* Native WebView surface (Windows WebView2 or macOS/Linux NSH WebView) */}
+      <View class="min-h-0 flex-1 items-center justify-center overflow-hidden bg-surface-1 p-2">
         <View
           testID="browser-viewport-frame"
-          class={`${activeViewport().frameClass} min-h-0 overflow-hidden rounded-(--radius) border border-border bg-background shadow-lg`}
+          class={`${activeViewportMode() === "responsive" ? "h-full w-full" : "max-h-full max-w-full"} min-h-0 overflow-hidden rounded-(--radius) border border-border bg-surface-0 shadow-lg`}
+          style={(() => {
+            const dims = resolvedFrameDims();
+            return dims.width && dims.height
+              ? { width: dims.width, height: dims.height }
+              : undefined;
+          })()}
         >
-          <BrowserNativeView
-          ref={(node) => {
-            nativeRef = node;
-          }}
-          testID="browser-native-webview"
-          class="flex-1"
-          profileId={activeProfileId()}
-          partitionDir={activeProfile()?.dataDir || undefined}
-          proxyPort={proxyStatus()?.active ? (proxyStatus()?.localPort ?? undefined) : undefined}
-          url={currentUrl()}
-          onReady={() => updateBrowserTab(props.tabId, { ready: true, error: null })}
-          onNavigationStateChange={(event) => {
-            updateBrowserTab(props.tabId, {
-              loading: false,
-              ...(event.url ? { url: event.url, urlDraft: event.url } : {}),
-            });
-          }}
-          onOpenTab={(event) => {
-            if (event.url) {
-              triggerNewTab(event.url);
-            }
-          }}
-          onPopupOpened={(event) => {
-            if (event.url) {
-              setBrowserTabPopupBanner(
-                props.tabId,
-                t("browser.banners.popupOpened", { url: sanitizeBannerText(event.url) }),
-              );
-            }
-          }}
-          onBlockedNavigation={(event) => {
-            setBrowserTabBlockedBanner(
-              props.tabId,
-              t("browser.banners.blockedScheme", { url: sanitizeBannerText(event.url ?? "") }),
-            );
-          }}
-          onShellShortcut={(event) => handleShellShortcut(event.shortcut)}
-          onCommandResult={(event) => {
-            if (event.command === "screenshot" && event.requestId?.startsWith("ui-")) {
-              screenshotState.set(event.ok ? "captured" : "failed");
-            }
-            if (automationHostApi && event.requestId && !event.requestId.startsWith("ui-")) {
-              try {
-                automationHostApi.sendBrowserAutomationResponse(JSON.stringify(event));
-              } catch {
-                // Ignore disconnected response channel.
+          {useWindowsNativeView ? (
+            <BrowserNativeView
+              ref={(node) => {
+                nativeRef = node;
+              }}
+              testID="browser-native-webview"
+              class="flex-1"
+              profileId={activeProfileId()}
+              partitionDir={activeProfile()?.dataDir || undefined}
+              proxyPort={proxyStatus()?.active ? (proxyStatus()?.localPort ?? undefined) : undefined}
+              url={currentUrl()}
+              onReady={() => updateBrowserTab(props.tabId, { ready: true, error: null })}
+              onNavigationStateChange={(event) => {
+                updateBrowserTab(props.tabId, {
+                  loading: false,
+                  ...(typeof event.canGoBack === "boolean" ? { canGoBack: event.canGoBack } : {}),
+                  ...(typeof event.canGoForward === "boolean" ? { canGoForward: event.canGoForward } : {}),
+                  ...(event.url
+                    ? {
+                        url: event.url,
+                        urlDraft: event.url === "about:blank" ? "" : event.url,
+                      }
+                    : {}),
+                });
+              }}
+              onOpenTab={(event) => {
+                if (event.url) {
+                  triggerNewTab(event.url);
+                }
+              }}
+              onPopupOpened={(event) => {
+                if (event.url) {
+                  setBrowserTabPopupBanner(
+                    props.tabId,
+                    t("browser.banners.popupOpened", { url: sanitizeBannerText(event.url) }),
+                  );
+                }
+              }}
+              onBlockedNavigation={(event) => {
+                setBrowserTabBlockedBanner(
+                  props.tabId,
+                  t("browser.banners.blockedScheme", { url: sanitizeBannerText(event.url ?? "") }),
+                );
+              }}
+              onShellShortcut={(event) => handleShellShortcut(event.shortcut)}
+              onCommandResult={(event) => {
+                if (event.command === "screenshot" && event.requestId?.startsWith("ui-")) {
+                  screenshotState.set(event.ok ? "captured" : "failed");
+                }
+                if (automationHostApi && event.requestId && !event.requestId.startsWith("ui-")) {
+                  try {
+                    automationHostApi.sendBrowserAutomationResponse(JSON.stringify(event));
+                  } catch {
+                    // Ignore disconnected response channel.
+                  }
+                }
+              }}
+              onError={(event) => {
+                updateBrowserTab(props.tabId, {
+                  loading: false,
+                  error: sanitizeBannerText(event.message ?? event.code ?? "unknown_error"),
+                });
+              }}
+            />
+          ) : (
+            <WebView
+              ref={(node) => {
+                webViewRef = node;
+              }}
+              testID="browser-native-webview"
+              class="flex-1"
+              src={currentUrl() === "about:blank" ? undefined : currentUrl()}
+              html={
+                currentUrl() === "about:blank"
+                  ? "<!doctype html><html><body></body></html>"
+                  : undefined
               }
-            }
-          }}
-          onError={(event) => {
-            updateBrowserTab(props.tabId, {
-              loading: false,
-              error: sanitizeBannerText(event.message ?? event.code ?? "unknown_error"),
-            });
-          }}
-          />
+              desktop={{ allowsBackForwardNavigationGestures: true }}
+              zoomable
+              onLoadStart={(event) => {
+                updateBrowserTab(props.tabId, {
+                  ready: true,
+                  loading: true,
+                  error: null,
+                  ...(typeof event.canGoBack === "boolean" ? { canGoBack: event.canGoBack } : {}),
+                  ...(typeof event.canGoForward === "boolean"
+                    ? { canGoForward: event.canGoForward }
+                    : {}),
+                });
+              }}
+              onLoad={(event) => {
+                updateBrowserTab(props.tabId, {
+                  ready: true,
+                  loading: false,
+                  error: null,
+                  ...(typeof event.canGoBack === "boolean" ? { canGoBack: event.canGoBack } : {}),
+                  ...(typeof event.canGoForward === "boolean"
+                    ? { canGoForward: event.canGoForward }
+                    : {}),
+                  ...(event.url && event.url !== "about:blank"
+                    ? { url: event.url, urlDraft: event.url }
+                    : {}),
+                });
+              }}
+              onNavigationStateChange={(event) => {
+                updateBrowserTab(props.tabId, {
+                  loading: event.loading,
+                  ...(typeof event.canGoBack === "boolean" ? { canGoBack: event.canGoBack } : {}),
+                  ...(typeof event.canGoForward === "boolean"
+                    ? { canGoForward: event.canGoForward }
+                    : {}),
+                  ...(event.url
+                    ? {
+                        url: event.url,
+                        urlDraft: event.url === "about:blank" ? "" : event.url,
+                      }
+                    : {}),
+                });
+              }}
+              onError={(event) => {
+                updateBrowserTab(props.tabId, {
+                  loading: false,
+                  error: sanitizeBannerText(event.message ?? event.code ?? "unknown_error"),
+                });
+              }}
+            />
+          )}
         </View>
       </View>
     </View>

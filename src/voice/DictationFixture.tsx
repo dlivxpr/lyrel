@@ -13,6 +13,7 @@ export const FIXTURE_DICTATION_KEY = "lyrel.fixture.s7t08";
 
 export interface DictationFixtureConfig {
   forceDesktop?: boolean;
+  paseoCompact?: boolean;
   reducedMotion?: boolean;
   initialMode?: DictationMode;
   appSettingsAvailable?: boolean;
@@ -318,6 +319,7 @@ export function DictationFixture(): JSX.Element {
             dictationTerms={config().dictationTerms}
             dictationAdapter={adapter}
             initialDictationMode={config().initialMode}
+            paseoCompact={config().paseoCompact}
             forceDesktop={config().forceDesktop}
             reducedMotion={config().reducedMotion}
             connected

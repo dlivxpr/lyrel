@@ -181,7 +181,7 @@ test("Ticket 05 workspace switcher cancels and routes, terminal shortcut opens a
     await app.press("id:workspace-switcher-row-2");
     await app.waitFor("id:workspace-header-bar >> text:Ticket 05 Alpha");
     await app.keyboard.press("mod+j");
-    await app.waitFor("id:terminal-toolbar");
+    await app.waitFor("id:terminal-view");
   } finally {
     try { await HostRuntime.removeHost(hostId, true); }
     finally { DesktopDaemon.stop(home, false); }
@@ -281,6 +281,18 @@ test("Configurable Sidebar connects to isolated lyrel-daemon, displays Service s
     await app.press("id:focus-mode-exit-btn");
     await app.waitFor("id:workspace-header-bar");
     await app.waitFor("id:side-pane-header-bar");
+
+    // WorkspaceScreen stays mounted across sidebar toggles & focus mode toggles,
+    // keeping workspaceActions live (mod+t opens New Tab menu without getting clobbered).
+    await app.keyboard.press("mod+b");
+    await app.waitFor("id:collapsed-toggle-sidebar-btn");
+    await app.keyboard.press("mod+t");
+    await app.waitFor("id:workspace-new-tab-menu-content");
+    await app.keyboard.press("mod+b");
+    await app.waitFor("id:sidebar-panel");
+    expect(app.shows("id:workspace-new-tab-menu-content")).toBe(true);
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:workspace-new-tab-menu-content"));
   } finally {
     try {
       await HostRuntime.removeHost(hostId, true);

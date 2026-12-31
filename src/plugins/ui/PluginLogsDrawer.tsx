@@ -273,6 +273,8 @@ export function PluginLogsDrawer(props: PluginLogsDrawerProps): JSX.Element {
       closeOnBackdropPress
       closeOnSwipe
       autoFocus
+      class="rounded-t-xl border border-border-accent bg-surface-0"
+      backdropClass="bg-overlay-backdrop"
       accessibilityLabel={t("plugins.settings.logsTitle", { pluginId: props.pluginId ?? "" })}
       onOpenChange={({ open }) => {
         if (!open) close();
@@ -287,7 +289,8 @@ export function PluginLogsDrawer(props: PluginLogsDrawerProps): JSX.Element {
       closeOnEscape
       closeOnBackdropPress
       autoFocus
-      class="max-w-2xl"
+      class="max-w-2xl rounded-xl border border-border-accent bg-surface-0 shadow-lg"
+      backdropClass="bg-overlay-backdrop"
       accessibilityLabel={t("plugins.settings.logsTitle", { pluginId: props.pluginId ?? "" })}
       onOpenChange={({ open }) => {
         if (!open) close();

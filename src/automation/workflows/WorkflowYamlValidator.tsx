@@ -5,6 +5,7 @@ import type {
   WorkflowYamlValidationDto,
 } from "lyrel-native";
 import {
+  Alert,
   Badge,
   Button,
   Field,
@@ -85,7 +86,7 @@ function DiagnosticRow(props: { diag: WorkflowDiagnosticDto }): JSX.Element {
       variant={isWarning() ? "muted" : "card"}
       bordered
       padded
-      class="gap-1.5"
+      class="gap-1.5 rounded-lg bg-surface-1"
     >
       <View class="flex-row flex-wrap items-center gap-2">
         <Icon
@@ -136,14 +137,17 @@ export function WorkflowYamlValidator(props: WorkflowYamlValidatorProps): JSX.El
     if (!props.onSave || saving()) return;
     const fname = filenameDraft().trim();
     if (!fname || (!fname.endsWith(".yml") && !fname.endsWith(".yaml"))) {
-      saveFeedback.set({ ok: false, text: "Filename must end with .yml or .yaml" });
+      saveFeedback.set({ ok: false, text: t("workflows.validator.saveExtensionError") });
       return;
     }
     saving.set(true);
     saveFeedback.set(null);
     try {
       await props.onSave(fname, props.yaml);
-      saveFeedback.set({ ok: true, text: `Saved to .lyrel/triggers/${fname}` });
+      saveFeedback.set({
+        ok: true,
+        text: t("workflows.validator.savedNotice", { filename: fname }),
+      });
     } catch (err) {
       saveFeedback.set({ ok: false, text: String(err) });
     } finally {
@@ -152,7 +156,11 @@ export function WorkflowYamlValidator(props: WorkflowYamlValidatorProps): JSX.El
   };
 
   return (
-    <Scroll testID={props.testID ?? "workflow-yaml-validator"} class="flex-1">
+    <Scroll
+      testID={props.testID ?? "workflow-yaml-validator"}
+      fadingEdgeLength={12}
+      class="flex-1"
+    >
       <View class="gap-4 p-4">
         <View class="flex-row flex-wrap items-start justify-between gap-3">
           <View class="min-w-0 flex-1 gap-1">
@@ -198,7 +206,7 @@ export function WorkflowYamlValidator(props: WorkflowYamlValidatorProps): JSX.El
         {props.onSave ? (
           <View class="flex-row flex-wrap items-end gap-2">
             <View class="min-w-44 flex-1">
-              <Field label="File name (.lyrel/triggers/)">
+              <Field label={t("workflows.validator.saveFilenameLabel")}>
                 <Input
                   testID="workflow-yaml-filename-input"
                   size="sm"
@@ -219,7 +227,7 @@ export function WorkflowYamlValidator(props: WorkflowYamlValidatorProps): JSX.El
               disabled={saving() || !validation()?.valid}
               onPress={() => void handleSave()}
             >
-              Save Workflow
+              {t("workflows.validator.saveButton")}
             </Button>
           </View>
         ) : null}
@@ -228,12 +236,12 @@ export function WorkflowYamlValidator(props: WorkflowYamlValidatorProps): JSX.El
           const fb = saveFeedback();
           if (!fb) return null;
           return (
-            <Text
+            <Alert
               testID="workflow-yaml-save-feedback"
-              class={`text-xs ${fb.ok ? "text-success" : "text-destructive"}`}
-            >
-              {fb.text}
-            </Text>
+              variant={fb.ok ? "success" : "danger"}
+              density="xs"
+              description={fb.text}
+            />
           );
         }}
 
@@ -264,7 +272,7 @@ export function WorkflowYamlValidator(props: WorkflowYamlValidatorProps): JSX.El
                 variant="card"
                 bordered
                 padded
-                class="gap-2.5"
+                class="gap-2.5 rounded-lg bg-surface-1"
               >
                 <View class="flex-row flex-wrap items-center gap-2">
                   <StatusPill
@@ -315,23 +323,26 @@ export function WorkflowYamlValidator(props: WorkflowYamlValidatorProps): JSX.El
                   </Text>
                   {v.errors.length > 0 ? (
                     <Badge variant="destructive" size="sm">
-                      {t("workflows.validator.errorsCount", { count: v.errors.length })}
+                      <Text class="text-xs tabular-nums">
+                        {t("workflows.validator.errorsCount", { count: v.errors.length })}
+                      </Text>
                     </Badge>
                   ) : null}
                   {v.warnings.length > 0 ? (
                     <Badge variant="warning" size="sm">
-                      {t("workflows.validator.warningsCount", { count: v.warnings.length })}
+                      <Text class="text-xs tabular-nums">
+                        {t("workflows.validator.warningsCount", { count: v.warnings.length })}
+                      </Text>
                     </Badge>
                   ) : null}
                 </View>
 
                 {allDiagnostics().length === 0 ? (
-                  <Surface variant="muted" padded class="flex-row items-center gap-2">
-                    <Icon name="check-circle" size="sm" tone="success" />
-                    <Text class="text-xs text-muted-foreground">
-                      {t("workflows.validator.noDiagnostics")}
-                    </Text>
-                  </Surface>
+                  <Alert
+                    variant="success"
+                    density="xs"
+                    description={t("workflows.validator.noDiagnostics")}
+                  />
                 ) : (
                   <View class="gap-2">
                     {allDiagnostics().map((diag) => (

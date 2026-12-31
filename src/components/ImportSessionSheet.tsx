@@ -1,13 +1,12 @@
-import { cleanup, effect, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, effect, platform, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type { HostApi } from "lyrel-native";
 import { commandBus } from "../actions";
 import {
+  AdaptiveModalSheet,
   Badge,
   Button,
-  Dialog,
   Field,
-  Icon,
   Input,
   ProviderIcon,
   Select,
@@ -276,21 +275,43 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
   });
 
   return (
-    <Dialog
+    <AdaptiveModalSheet
       testID="import-session-sheet"
       open={props.open}
-      accessibilityLabel={t("newWorkspace.importSession")}
+      title={t("newWorkspace.importSession")}
+      description={t("shell.sidebar.emptyImportSessionDesc")}
+      maxWidth={560}
       onOpenChange={({ open }) => props.onOpenChange(open)}
-    >
-      <View class="w-full max-w-lg gap-3 p-4">
-        <View class="gap-0.5">
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            {t("newWorkspace.importSession")}
-          </Text>
-          <Text class="text-xs text-muted-foreground">
-            {t("shell.sidebar.emptyImportSessionDesc")}
-          </Text>
+      footer={
+        <View class="flex-row justify-end gap-2">
+          <Button
+            testID="import-session-cancel-btn"
+            variant="outline"
+            size="sm"
+            onPress={() => props.onOpenChange(false)}
+          >
+            {t("composerDeep.addProjectCancel")}
+          </Button>
+          <Button
+            testID="import-session-manual-submit-btn"
+            variant="primary"
+            size="sm"
+            disabled={!manualSessionId().trim() || importingId() !== null}
+            loading={importingId() === manualSessionId().trim() && Boolean(manualSessionId().trim())}
+            onPress={() =>
+              void handleImport({
+                provider: manualProvider(),
+                sessionId: manualSessionId().trim(),
+                cwd: manualCwd().trim() || props.defaultCwd || ".",
+              })
+            }
+          >
+            {t("newWorkspace.importSessionAction")}
+          </Button>
         </View>
+      }
+    >
+      <View class="gap-3">
 
         <View class="flex-row items-center gap-2">
           <View class="flex-row items-center gap-1">
@@ -318,7 +339,8 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
               testID="import-session-search-input"
               size="sm"
               value={query()}
-              placeholder="Search sessions by title, provider, or path..."
+              placeholder={t("importSession.searchPlaceholder")}
+              accessibilityLabel={t("importSession.searchPlaceholder")}
               onChange={({ value }) => {
                 query.set(value);
                 scheduleSearch();
@@ -330,7 +352,7 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
             size="sm"
             presentation="auto"
             value={providerFilter()}
-            items={[{ value: "all", title: "All providers" }, ...providerOptions()]}
+            items={[{ value: "all", title: t("importSession.filters.all") }, ...providerOptions()]}
             onChange={({ value }) => {
               if (value) {
                 providerFilter.set(value);
@@ -491,39 +513,15 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
               testID="import-session-manual-cwd"
               size="sm"
               value={manualCwd()}
-              placeholder={props.defaultCwd ?? "C:\\path\\to\\project"}
+              placeholder={
+                props.defaultCwd ??
+                (platform.os === "windows" ? "C:\\path\\to\\project" : "/path/to/project")
+              }
               onChange={({ value }) => manualCwd.set(value)}
             />
           </Field>
         </View>
-
-        <View class="flex-row justify-end gap-2">
-          <Button
-            testID="import-session-cancel-btn"
-            variant="outline"
-            size="sm"
-            onPress={() => props.onOpenChange(false)}
-          >
-            {t("composerDeep.addProjectCancel")}
-          </Button>
-          <Button
-            testID="import-session-manual-submit-btn"
-            variant="primary"
-            size="sm"
-            disabled={!manualSessionId().trim() || importingId() !== null}
-            loading={importingId() === manualSessionId().trim() && Boolean(manualSessionId().trim())}
-            onPress={() =>
-              void handleImport({
-                provider: manualProvider(),
-                sessionId: manualSessionId().trim(),
-                cwd: manualCwd().trim() || props.defaultCwd || ".",
-              })
-            }
-          >
-            {t("newWorkspace.importSessionAction")}
-          </Button>
-        </View>
       </View>
-    </Dialog>
+    </AdaptiveModalSheet>
   );
 }

@@ -1,4 +1,4 @@
-import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
+import { cleanup, effect, signal, Storage, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import {
   HostRuntime,
@@ -13,20 +13,36 @@ import {
 import { hostsMirror } from "../components/directory_state";
 import { redactSecretsInMessage } from "../runtime/errors";
 import {
+  Alert,
   AlertDialog,
-  Badge,
   Button,
-  Field,
-  Icon,
-  Input,
-  Select,
-  Separator,
+  SettingsCard,
+  SettingsDetailRow,
+  SettingsSection,
+  SettingsSwitch,
   Spinner,
-  StatusPill,
-  Surface,
-  Switch,
-  type StatusPillTone,
 } from "../ui";
+import {
+  SpeechProviderSheet,
+  type ModelActionError,
+  type SpeechSiteId,
+} from "./SpeechProviderSheet";
+
+const MUTE_AUDIO_WHILE_DICTATING_KEY = "lyrel.voice.muteAudioWhileDictating";
+
+const FALLBACK_SPEECH_CONFIG: SpeechConfigDto = {
+  dictationEnabled: true,
+  dictationProvider: "local",
+  voiceEnabled: false,
+  voiceTurnDetection: "local",
+  voiceStt: "local",
+  voiceTts: "local",
+  openaiBaseUrl: "https://api.openai.com/v1",
+  openaiSttModel: "whisper-1",
+  openaiTtsModel: "tts-1",
+  openaiTtsVoice: "alloy",
+  openaiApiKeyConfigured: false,
+};
 
 /** Narrow, typed adapter over `HostApi` for cross-platform speech settings and local models. */
 export interface SpeechSettingsClient {
@@ -72,15 +88,12 @@ export interface SpeechSettingsSectionProps {
   hostId?: string | null;
   /** Optional explicit client (defaults to the first connected Host in `hostsMirror()`). */
   client?: SpeechSettingsClient;
+  /** Optional controlled override for `Mute audio while dictating` app preference. */
+  muteAudioWhileDictating?: boolean;
+  /** Optional callback when `Mute audio while dictating` changes. */
+  onChangeMuteAudioWhileDictating?: (enabled: boolean) => void;
   /** Optional stable test identifier. */
   testID?: string;
-}
-
-type ProviderId = "local" | "openai";
-
-interface ModelActionError {
-  message: string;
-  kind: "download" | "delete";
 }
 
 /** Resolves whether speech configuration controls are supported under `COMPAT(speechSettings)`. */
@@ -143,40 +156,61 @@ export function isPermissionDeniedError(err: unknown): boolean {
   );
 }
 
-function normalizeProvider(raw: string): ProviderId {
-  return raw.toLowerCase() === "openai" ? "openai" : "local";
-}
-
-function modelKindLabel(kind: string): string {
-  switch (kind.toLowerCase()) {
-    case "stt":
-      return t("voice.settings.modelKindStt");
-    case "tts":
-      return t("voice.settings.modelKindTts");
-    case "vad":
-      return t("voice.settings.modelKindVad");
-    default:
-      return kind.toUpperCase();
+function siteLabel(siteId: SpeechSiteId): string {
+  switch (siteId) {
+    case "dictation.stt":
+      return t("settings.voice.sites.dictationStt");
+    case "voiceMode.stt":
+      return t("settings.voice.sites.voiceModeStt");
+    case "voiceMode.tts":
+      return t("settings.voice.sites.voiceModeTts");
   }
 }
 
-function modelStatusMeta(status: string): { tone: StatusPillTone; label: string } {
-  switch (status) {
-    case "ready":
-      return { tone: "success", label: t("voice.settings.modelStatusReady") };
-    case "downloading":
-      return { tone: "info", label: t("voice.settings.modelStatusDownloading") };
-    case "error":
-      return { tone: "destructive", label: t("voice.settings.modelStatusError") };
-    default:
-      return { tone: "muted", label: t("voice.settings.modelStatusNotDownloaded") };
+function resolveDefaultLocalModelLabel(
+  siteId: SpeechSiteId,
+  models: readonly LocalSpeechModelDto[],
+): string | null {
+  const targetKind = siteId === "voiceMode.tts" ? "tts" : "stt";
+  const matching = models.filter((m) => m.kind.toLowerCase() === targetKind);
+  const ready = matching.find((m) => m.status === "ready");
+  return ready?.name ?? matching[0]?.name ?? null;
+}
+
+function summarizeSpeechSite(
+  siteId: SpeechSiteId,
+  cfg: SpeechConfigDto,
+  models: readonly LocalSpeechModelDto[],
+): string {
+  const rawProvider =
+    siteId === "dictation.stt"
+      ? cfg.dictationProvider
+      : siteId === "voiceMode.stt"
+        ? cfg.voiceStt
+        : cfg.voiceTts;
+  const provider = rawProvider.trim().toLowerCase();
+  if (provider === "openai") {
+    if (siteId === "voiceMode.tts") {
+      return `${t("settings.voice.providers.openaiCompatible")} · ${cfg.openaiTtsModel}`;
+    }
+    return `${t("settings.voice.providers.openai")} · ${
+      cfg.openaiApiKeyConfigured ? cfg.openaiSttModel : t("settings.voice.openai.missingKey")
+    }`;
   }
+  if (provider === "local" || !provider) {
+    const modelLabel = resolveDefaultLocalModelLabel(siteId, models);
+    return modelLabel
+      ? `${t("settings.voice.providers.local")} · ${modelLabel}`
+      : t("settings.voice.providers.local");
+  }
+  return t("settings.voice.unknownProvider", { provider: rawProvider });
 }
 
 /**
- * Settings section for hot-switching Dictation / Realtime Voice configuration,
- * OpenAI-compatible credentials (write-only API key), and permission-gated local
- * `sherpa-onnx` speech model management.
+ * Paseo-aligned `SpeechSettingsSection` (Dictation card with `Dictation`,
+ * `Mute audio while dictating`, and `Speech-to-text` disclosure row + Voice mode
+ * card with `Voice mode`, `Listening`, and `Speaking` disclosure rows opening
+ * `SpeechProviderSheet`).
  */
 export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.Element {
   const loading = signal(false);
@@ -194,14 +228,28 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
   const permissionDenied = signal(false);
 
   const config = signal<SpeechConfigDto | null>(null);
-  const openaiBaseUrlDraft = signal("");
-  const openaiSttModelDraft = signal("");
-  const openaiTtsModelDraft = signal("");
-  const openaiTtsVoiceDraft = signal("");
-  // Write-only API key draft: cleared immediately after submission and never displayed back.
-  const openaiApiKeyDraft = signal("");
-  const openaiBaseUrlError = signal<string | null>(null);
-  const openaiModelError = signal<string | null>(null);
+  const activeSheetSite = signal<SpeechSiteId | null>(null);
+  const muteAudioPref = signal(props.muteAudioWhileDictating ?? true);
+
+  void Storage.getItem(MUTE_AUDIO_WHILE_DICTATING_KEY)
+    .then((raw) => {
+      if (raw === "false") muteAudioPref.set(false);
+      else if (raw === "true") muteAudioPref.set(true);
+    })
+    .catch(() => {});
+
+  const muteAudioWhileDictating = () =>
+    props.muteAudioWhileDictating ?? muteAudioPref();
+
+  const handleMuteAudioChange = async (enabled: boolean) => {
+    muteAudioPref.set(enabled);
+    props.onChangeMuteAudioWhileDictating?.(enabled);
+    try {
+      await Storage.setItem(MUTE_AUDIO_WHILE_DICTATING_KEY, enabled ? "true" : "false");
+    } catch {
+      // Best-effort persistence.
+    }
+  };
 
   const activeHost = () => {
     const hosts = hostsMirror();
@@ -219,11 +267,6 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
     return activeHost()?.serverFeatures ?? null;
   };
   const speechConfigSupported = () => resolveSpeechSettingsSupported(currentFeatures());
-
-  const providerItems = () => [
-    { value: "local", title: t("voice.settings.providerLocal") },
-    { value: "openai", title: t("voice.settings.providerOpenai") },
-  ];
 
   const withClient = async <T,>(
     fn: (client: SpeechSettingsClient) => Promise<T>,
@@ -244,16 +287,6 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
     }
   };
 
-  const applyConfigSnapshot = (next: SpeechConfigDto) => {
-    config.set(next);
-    openaiBaseUrlDraft.set(next.openaiBaseUrl);
-    openaiSttModelDraft.set(next.openaiSttModel);
-    openaiTtsModelDraft.set(next.openaiTtsModel);
-    openaiTtsVoiceDraft.set(next.openaiTtsVoice);
-    openaiBaseUrlError.set(null);
-    openaiModelError.set(null);
-  };
-
   let loadSeq = 0;
   let hostSeq = 0;
   let disposed = false;
@@ -262,8 +295,6 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
     disposed = true;
     loadSeq += 1;
     hostSeq += 1;
-    // Never let a write-only key draft linger past unmount.
-    openaiApiKeyDraft.set("");
   });
 
   const refreshConfig = async (seq: number) => {
@@ -273,7 +304,7 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
     try {
       const next = await withClient((client) => client.getSpeechConfig());
       if (!next || disposed || seq !== loadSeq) return;
-      applyConfigSnapshot(next);
+      config.set(next);
     } catch (err) {
       if (disposed || seq !== loadSeq) return;
       configError.set(t("voice.settings.loadFailed", { error: safeSpeechErrorText(err) }));
@@ -346,22 +377,23 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
         modelsNotice.set(null);
         modelErrors.set({});
         permissionDenied.set(false);
-        openaiApiKeyDraft.set("");
       });
     }
   });
 
-  const applyPatch = async (patch: SpeechConfigPatchInputDto, customNotice?: string) => {
-    if (saving() || !hasClientSource() || !speechConfigSupported()) return;
+  const applyPatch = async (
+    patch: SpeechConfigPatchInputDto,
+    customNotice?: string,
+  ): Promise<boolean> => {
+    if (saving() || !hasClientSource() || !speechConfigSupported()) return false;
     const seq = hostSeq;
     const prevConfig = config();
-    // Optimistically reflect boolean toggle changes immediately, rolling back on RPC error.
     if (
       prevConfig &&
       (typeof patch.dictationEnabled === "boolean" ||
         typeof patch.voiceEnabled === "boolean")
     ) {
-      applyConfigSnapshot({
+      config.set({
         ...prevConfig,
         ...(typeof patch.dictationEnabled === "boolean"
           ? { dictationEnabled: patch.dictationEnabled }
@@ -376,60 +408,18 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
     saveNotice.set(null);
     try {
       const updated = await withClient((client) => client.updateSpeechConfig(patch));
-      if (!updated || disposed || seq !== hostSeq) return;
-      applyConfigSnapshot(updated);
-      if (patch.openaiApiKey !== undefined || patch.clearOpenaiApiKey) {
-        openaiApiKeyDraft.set("");
-      }
+      if (!updated || disposed || seq !== hostSeq) return false;
+      config.set(updated);
       saveNotice.set(customNotice ?? t("voice.settings.savedNotice"));
+      return true;
     } catch (err) {
-      if (disposed || seq !== hostSeq) return;
-      if (prevConfig) applyConfigSnapshot(prevConfig);
+      if (disposed || seq !== hostSeq) return false;
+      if (prevConfig) config.set(prevConfig);
       saveError.set(t("voice.settings.updateFailed", { error: safeSpeechErrorText(err) }));
+      return false;
     } finally {
       if (!disposed && seq === hostSeq) saving.set(false);
     }
-  };
-
-  const handleSaveOpenai = async () => {
-    if (saving() || !speechConfigSupported()) return;
-    const normalizedUrl = validateOpenaiBaseUrl(openaiBaseUrlDraft());
-    const sttModel = openaiSttModelDraft().trim();
-    const ttsModel = openaiTtsModelDraft().trim();
-    const ttsVoice = openaiTtsVoiceDraft().trim();
-
-    let hasValidationError = false;
-    if (!normalizedUrl) {
-      openaiBaseUrlError.set(t("voice.settings.openaiBaseUrlError"));
-      hasValidationError = true;
-    } else {
-      openaiBaseUrlError.set(null);
-    }
-
-    if (!sttModel || !ttsModel || !ttsVoice) {
-      openaiModelError.set(t("voice.settings.openaiModelEmptyError"));
-      hasValidationError = true;
-    } else {
-      openaiModelError.set(null);
-    }
-
-    if (hasValidationError) return;
-
-    const keyInput = openaiApiKeyDraft().trim();
-    const patch: SpeechConfigPatchInputDto = {
-      openaiBaseUrl: normalizedUrl,
-      openaiSttModel: sttModel,
-      openaiTtsModel: ttsModel,
-      openaiTtsVoice: ttsVoice,
-    };
-    if (keyInput.length > 0) {
-      patch.openaiApiKey = keyInput;
-    }
-    await applyPatch(patch);
-  };
-
-  const handleClearApiKey = async () => {
-    await applyPatch({ clearOpenaiApiKey: true }, t("voice.settings.openaiKeyClearedNotice"));
   };
 
   const clearModelError = (modelId: string) => {
@@ -580,39 +570,27 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
   };
 
   return (
-    <Surface
-      testID={props.testID ?? "speech-settings-section"}
-      variant="card"
-      class="gap-4 p-4"
-    >
-      <View class="flex-row flex-wrap items-start justify-between gap-2">
-        <View class="min-w-0 flex-1 gap-0.5">
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            {t("voice.settings.heading")}
-          </Text>
-          <Text class="text-xs text-muted-foreground">{t("voice.settings.desc")}</Text>
-        </View>
-        {() =>
-          hasClientSource() ? (
-            <Button
-              testID="speech-settings-refresh-btn"
-              variant="outline"
-              size="sm"
-              loading={loading() || modelsLoading()}
-              onPress={() => void refreshAll(true)}
-            >
-              {t("voice.settings.refreshAction")}
-            </Button>
-          ) : null
-        }
-      </View>
-
+    <View testID={props.testID ?? "speech-settings-section"} class="gap-4">
       {() => {
         if (!hasClientSource()) {
           return (
-            <Text testID="speech-no-host-note" class="text-xs text-muted-foreground">
-              {t("voice.settings.noHostNote")}
-            </Text>
+            <View class="gap-4">
+              <SettingsSection title={t("settings.voice.dictation.title")}>
+                <SettingsCard testID="voice-dictation-card">
+                  <SettingsSwitch
+                    testID="speech-mute-audio-switch"
+                    label={t("settings.voice.dictation.muteAudio")}
+                    checked={muteAudioWhileDictating()}
+                    onChange={({ checked }) => void handleMuteAudioChange(checked)}
+                  />
+                </SettingsCard>
+              </SettingsSection>
+              <Alert
+                testID="speech-no-host-note"
+                variant="warning"
+                title={t("settings.voice.offline")}
+              />
+            </View>
           );
         }
 
@@ -622,556 +600,153 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
 
         return (
           <View class="gap-4">
-            {() =>
-              !supported ? (
-                <Surface
-                  testID="speech-unsupported-note"
-                  variant="muted"
-                  class="flex-row items-start gap-2 p-3"
-                >
-                  <Icon name="info" size="sm" tone="warning" />
-                  <Text class="min-w-0 flex-1 text-xs text-warning">
-                    {t("voice.settings.unsupportedNote")}
-                  </Text>
-                </Surface>
-              ) : null
-            }
+            {!supported ? (
+              <Alert
+                testID="speech-unsupported-note"
+                variant="warning"
+                title={t("settings.voice.updateHost")}
+              />
+            ) : null}
 
-            {() =>
-              loading() && !cfg ? (
-                <View
-                  testID="speech-settings-loading"
-                  role="status"
-                  class="flex-row items-center gap-2 py-2"
-                >
-                  <Spinner size="sm" />
-                  <Text class="text-xs text-muted-foreground">{t("voice.settings.loading")}</Text>
-                </View>
-              ) : null
-            }
-
-            {() =>
-              configError() ? (
-                <Surface
-                  testID="speech-config-error-banner"
-                  variant="muted"
-                  class="flex-row flex-wrap items-center justify-between gap-2 p-3"
-                >
-                  <View class="min-w-0 flex-1 flex-row items-center gap-2" role="alert">
-                    <Icon name="alert-circle" size="sm" tone="destructive" />
-                    <Text class="min-w-0 flex-1 text-xs text-destructive">{configError()}</Text>
-                  </View>
-                  <Button
-                    testID="speech-config-retry-btn"
-                    variant="outline"
-                    size="sm"
-                    onPress={() => void refreshAll(false)}
-                  >
-                    {t("voice.settings.retryAction")}
-                  </Button>
-                </Surface>
-              ) : null
-            }
-
-            {() =>
-              cfg ? (
-                <View class="gap-4">
-                  {/* Dictation configuration */}
-                  <View class="gap-3">
-                    <Text role="header" class="text-xs font-semibold uppercase text-muted-foreground">
-                      {t("voice.settings.dictationHeading")}
-                    </Text>
-                    <Field
-                      label={t("voice.settings.dictationEnabledLabel")}
-                      description={t("voice.settings.dictationEnabledDesc")}
-                      loading={saving()}
-                      disabled={!supported}
-                    >
-                      <Switch
-                        testID="speech-dictation-enabled-switch"
-                        size="sm"
-                        checked={cfg.dictationEnabled}
-                        disabled={controlsDisabled}
-                        accessibilityLabel={t("voice.settings.dictationEnabledLabel")}
-                        onChange={({ checked }) => void applyPatch({ dictationEnabled: checked })}
-                      />
-                    </Field>
-                    <View class="max-w-xs">
-                      <Field
-                        label={t("voice.settings.dictationProviderLabel")}
-                        loading={saving()}
-                        disabled={!supported}
-                      >
-                        <Select
-                          testID="speech-dictation-provider-select"
-                          size="sm"
-                          items={providerItems()}
-                          value={normalizeProvider(cfg.dictationProvider)}
-                          disabled={controlsDisabled}
-                          accessibilityLabel={t("voice.settings.dictationProviderLabel")}
-                          onChange={({ value }) => {
-                            if (!value || value === normalizeProvider(cfg.dictationProvider)) return;
-                            void applyPatch({ dictationProvider: value });
-                          }}
-                        />
-                      </Field>
-                    </View>
-                  </View>
-
-                  <Separator />
-
-                  {/* Realtime Voice configuration */}
-                  <View class="gap-3">
-                    <Text role="header" class="text-xs font-semibold uppercase text-muted-foreground">
-                      {t("voice.settings.voiceHeading")}
-                    </Text>
-                    <Field
-                      label={t("voice.settings.voiceEnabledLabel")}
-                      description={t("voice.settings.voiceEnabledDesc")}
-                      loading={saving()}
-                      disabled={!supported}
-                    >
-                      <Switch
-                        testID="speech-voice-enabled-switch"
-                        size="sm"
-                        checked={cfg.voiceEnabled}
-                        disabled={controlsDisabled}
-                        accessibilityLabel={t("voice.settings.voiceEnabledLabel")}
-                        onChange={({ checked }) => void applyPatch({ voiceEnabled: checked })}
-                      />
-                    </Field>
-                    <View class="flex-row flex-wrap gap-3">
-                      <View class="min-w-44 flex-1">
-                        <Field
-                          label={t("voice.settings.voiceSttLabel")}
-                          loading={saving()}
-                          disabled={!supported}
-                        >
-                          <Select
-                            testID="speech-voice-stt-select"
-                            size="sm"
-                            items={providerItems()}
-                            value={normalizeProvider(cfg.voiceStt)}
-                            disabled={controlsDisabled}
-                            accessibilityLabel={t("voice.settings.voiceSttLabel")}
-                            onChange={({ value }) => {
-                              if (!value || value === normalizeProvider(cfg.voiceStt)) return;
-                              void applyPatch({ voiceStt: value });
-                            }}
-                          />
-                        </Field>
-                      </View>
-                      <View class="min-w-44 flex-1">
-                        <Field
-                          label={t("voice.settings.voiceTtsLabel")}
-                          loading={saving()}
-                          disabled={!supported}
-                        >
-                          <Select
-                            testID="speech-voice-tts-select"
-                            size="sm"
-                            items={providerItems()}
-                            value={normalizeProvider(cfg.voiceTts)}
-                            disabled={controlsDisabled}
-                            accessibilityLabel={t("voice.settings.voiceTtsLabel")}
-                            onChange={({ value }) => {
-                              if (!value || value === normalizeProvider(cfg.voiceTts)) return;
-                              void applyPatch({ voiceTts: value });
-                            }}
-                          />
-                        </Field>
-                      </View>
-                    </View>
-                  </View>
-
-                  <Separator />
-
-                  {/* OpenAI provider settings */}
-                  <View class="gap-3">
-                    <View class="gap-0.5">
-                      <Text role="header" class="text-xs font-semibold uppercase text-muted-foreground">
-                        {t("voice.settings.openaiHeading")}
-                      </Text>
-                      <Text class="text-xs text-muted-foreground">
-                        {t("voice.settings.openaiDesc")}
-                      </Text>
-                    </View>
-
-                    <Field
-                      label={t("voice.settings.openaiBaseUrlLabel")}
-                      error={openaiBaseUrlError() ?? undefined}
-                      loading={saving()}
-                      disabled={!supported}
-                    >
-                      <Input
-                        testID="speech-openai-base-url-input"
-                        size="sm"
-                        value={openaiBaseUrlDraft()}
-                        placeholder={t("voice.settings.openaiBaseUrlPlaceholder")}
-                        disabled={controlsDisabled}
-                        onChange={({ value }) => {
-                          openaiBaseUrlDraft.set(value);
-                          if (openaiBaseUrlError()) openaiBaseUrlError.set(null);
-                        }}
-                      />
-                    </Field>
-
-                    <View class="flex-row flex-wrap gap-3">
-                      <View class="min-w-40 flex-1">
-                        <Field
-                          label={t("voice.settings.openaiSttModelLabel")}
-                          error={openaiModelError() ?? undefined}
-                          loading={saving()}
-                          disabled={!supported}
-                        >
-                          <Input
-                            testID="speech-openai-stt-model-input"
-                            size="sm"
-                            value={openaiSttModelDraft()}
-                            placeholder={t("voice.settings.openaiSttModelPlaceholder")}
-                            disabled={controlsDisabled}
-                            onChange={({ value }) => {
-                              openaiSttModelDraft.set(value);
-                              if (openaiModelError()) openaiModelError.set(null);
-                            }}
-                          />
-                        </Field>
-                      </View>
-                      <View class="min-w-40 flex-1">
-                        <Field
-                          label={t("voice.settings.openaiTtsModelLabel")}
-                          loading={saving()}
-                          disabled={!supported}
-                        >
-                          <Input
-                            testID="speech-openai-tts-model-input"
-                            size="sm"
-                            value={openaiTtsModelDraft()}
-                            placeholder={t("voice.settings.openaiTtsModelPlaceholder")}
-                            disabled={controlsDisabled}
-                            onChange={({ value }) => {
-                              openaiTtsModelDraft.set(value);
-                              if (openaiModelError()) openaiModelError.set(null);
-                            }}
-                          />
-                        </Field>
-                      </View>
-                      <View class="min-w-36 flex-1">
-                        <Field
-                          label={t("voice.settings.openaiTtsVoiceLabel")}
-                          loading={saving()}
-                          disabled={!supported}
-                        >
-                          <Input
-                            testID="speech-openai-tts-voice-input"
-                            size="sm"
-                            value={openaiTtsVoiceDraft()}
-                            placeholder={t("voice.settings.openaiTtsVoicePlaceholder")}
-                            disabled={controlsDisabled}
-                            onChange={({ value }) => {
-                              openaiTtsVoiceDraft.set(value);
-                              if (openaiModelError()) openaiModelError.set(null);
-                            }}
-                          />
-                        </Field>
-                      </View>
-                    </View>
-
-                    <View class="gap-2">
-                      <View class="flex-row flex-wrap items-center gap-2">
-                        <Badge
-                          testID="speech-openai-key-status-badge"
-                          size="sm"
-                          variant={cfg.openaiApiKeyConfigured ? "secondary" : "outline"}
-                        >
-                          {cfg.openaiApiKeyConfigured
-                            ? t("voice.settings.openaiApiKeyConfigured")
-                            : t("voice.settings.openaiApiKeyNotConfigured")}
-                        </Badge>
-                      </View>
-                      <Field
-                        label={t("voice.settings.openaiApiKeyLabel")}
-                        description={t("voice.settings.openaiApiKeyDesc")}
-                        loading={saving()}
-                        disabled={!supported}
-                      >
-                        <Input
-                          testID="speech-openai-api-key-input"
-                          size="sm"
-                          masked
-                          value={openaiApiKeyDraft()}
-                          placeholder={t("voice.settings.openaiApiKeyPlaceholder")}
-                          disabled={controlsDisabled}
-                          onChange={({ value }) => openaiApiKeyDraft.set(value)}
-                        />
-                      </Field>
-                      <View class="flex-row flex-wrap items-center gap-2">
-                        <Button
-                          testID="speech-openai-save-btn"
-                          variant="primary"
-                          size="sm"
-                          loading={saving()}
-                          disabled={controlsDisabled}
-                          onPress={() => void handleSaveOpenai()}
-                        >
-                          {t("voice.settings.openaiSaveAction")}
-                        </Button>
-                        <Button
-                          testID="speech-openai-clear-key-btn"
-                          variant="outline"
-                          size="sm"
-                          disabled={controlsDisabled || !cfg.openaiApiKeyConfigured}
-                          onPress={() => void handleClearApiKey()}
-                        >
-                          {t("voice.settings.openaiClearKeyAction")}
-                        </Button>
-                      </View>
-                    </View>
-                  </View>
-
-                  {() =>
-                    saveNotice() ? (
-                      <Text testID="speech-save-notice" role="status" class="text-xs text-success">
-                        {saveNotice()}
-                      </Text>
-                    ) : null
-                  }
-                  {() =>
-                    saveError() ? (
-                      <View
-                        testID="speech-save-error"
-                        role="alert"
-                        class="flex-row items-center gap-1.5"
-                      >
-                        <Icon name="alert-circle" size="sm" tone="destructive" />
-                        <Text class="min-w-0 flex-1 text-xs text-destructive">{saveError()}</Text>
-                      </View>
-                    ) : null
-                  }
-                </View>
-              ) : null
-            }
-
-            <Separator />
-
-            {/* Local speech models management */}
-            <View class="gap-3">
-              <View class="gap-0.5">
-                <Text role="header" class="text-xs font-semibold uppercase text-muted-foreground">
-                  {t("voice.settings.modelsHeading")}
-                </Text>
-                <Text class="text-xs text-muted-foreground">{t("voice.settings.modelsDesc")}</Text>
+            {loading() && !cfg ? (
+              <View
+                testID="speech-settings-loading"
+                role="status"
+                class="flex-row items-center gap-2 py-4"
+              >
+                <Spinner size="sm" />
+                <Text class="text-xs text-muted-foreground">{t("voice.settings.loading")}</Text>
               </View>
+            ) : null}
 
-              {() =>
-                permissionDenied() ? (
-                  <Surface
-                    testID="speech-permission-denied-banner"
-                    variant="muted"
-                    class="flex-row items-start gap-2 p-3"
-                  >
-                    <Icon name="alert-triangle" size="sm" tone="warning" />
-                    <Text class="min-w-0 flex-1 text-xs text-warning">
-                      {t("voice.settings.permissionDeniedNote")}
-                    </Text>
-                  </Surface>
-                ) : null
-              }
+            {configError() ? (
+              <View
+                testID="speech-config-error-banner"
+                role="alert"
+                class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3"
+              >
+                <Text class="min-w-0 flex-1 text-xs text-destructive">{configError()}</Text>
+                <Button
+                  testID="speech-config-retry-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => void refreshAll(false)}
+                >
+                  {t("settings.voice.retry")}
+                </Button>
+              </View>
+            ) : null}
 
-              {() =>
-                modelsError() ? (
-                  <Surface
-                    testID="speech-models-error-banner"
-                    variant="muted"
-                    class="flex-row flex-wrap items-center justify-between gap-2 p-3"
-                  >
-                    <View class="min-w-0 flex-1 flex-row items-center gap-2" role="alert">
-                      <Icon name="alert-circle" size="sm" tone="destructive" />
-                      <Text class="min-w-0 flex-1 text-xs text-destructive">{modelsError()}</Text>
-                    </View>
-                    <Button
-                      testID="speech-models-retry-btn"
-                      variant="outline"
-                      size="sm"
-                      onPress={() => void refreshAll(false)}
-                    >
-                      {t("voice.settings.retryAction")}
-                    </Button>
-                  </Surface>
-                ) : null
-              }
+            {cfg ? (
+              <>
+                <SettingsSection title={t("settings.voice.dictation.title")} testID="voice-dictation-section">
+                  <SettingsCard testID="voice-dictation-card">
+                    <SettingsSwitch
+                      testID="speech-dictation-enabled-switch"
+                      label={t("settings.voice.dictation.enabled")}
+                      hint={t("settings.voice.dictation.enabledHint")}
+                      checked={cfg.dictationEnabled}
+                      disabled={controlsDisabled}
+                      accessibilityLabel={t("settings.voice.dictation.enabled")}
+                      onChange={({ checked }) => void applyPatch({ dictationEnabled: checked })}
+                    />
+                    <SettingsSwitch
+                      testID="speech-mute-audio-switch"
+                      label={t("settings.voice.dictation.muteAudio")}
+                      checked={muteAudioWhileDictating()}
+                      accessibilityLabel={t("settings.voice.dictation.muteAudio")}
+                      onChange={({ checked }) => void handleMuteAudioChange(checked)}
+                    />
+                    <SettingsDetailRow
+                      testID="speech-site-dictation-stt"
+                      label={t("settings.voice.sites.dictationStt")}
+                      summary={summarizeSpeechSite("dictation.stt", cfg, models())}
+                      disabled={!supported || loading()}
+                      onPress={() => activeSheetSite.set("dictation.stt")}
+                    />
+                  </SettingsCard>
+                </SettingsSection>
 
-              {() => {
-                const list = models();
-                if (list.length === 0) {
-                  return modelsLoading() ? (
-                    <View class="flex-row items-center gap-2 py-1" role="status">
-                      <Spinner size="sm" />
-                      <Text class="text-xs text-muted-foreground">{t("voice.settings.loading")}</Text>
-                    </View>
-                  ) : (
-                    <Text testID="speech-models-empty" class="text-xs text-muted-foreground">
-                      {t("voice.settings.modelsEmpty")}
-                    </Text>
-                  );
-                }
+                <SettingsSection
+                  title={t("settings.voice.voiceMode.title")}
+                  info={t("settings.voice.voiceMode.info")}
+                  testID="voice-mode-section"
+                >
+                  <SettingsCard testID="voice-mode-card">
+                    <SettingsSwitch
+                      testID="speech-voice-enabled-switch"
+                      label={t("settings.voice.voiceMode.enabled")}
+                      hint={t("settings.voice.voiceMode.enabledHint")}
+                      checked={cfg.voiceEnabled}
+                      disabled={controlsDisabled}
+                      accessibilityLabel={t("settings.voice.voiceMode.enabled")}
+                      onChange={({ checked }) => void applyPatch({ voiceEnabled: checked })}
+                    />
+                    <SettingsDetailRow
+                      testID="speech-site-voice-stt"
+                      label={t("settings.voice.sites.voiceModeStt")}
+                      summary={summarizeSpeechSite("voiceMode.stt", cfg, models())}
+                      disabled={!supported || loading()}
+                      onPress={() => activeSheetSite.set("voiceMode.stt")}
+                    />
+                    <SettingsDetailRow
+                      testID="speech-site-voice-tts"
+                      label={t("settings.voice.sites.voiceModeTts")}
+                      summary={summarizeSpeechSite("voiceMode.tts", cfg, models())}
+                      disabled={!supported || loading()}
+                      onPress={() => activeSheetSite.set("voiceMode.tts")}
+                    />
+                  </SettingsCard>
+                </SettingsSection>
+              </>
+            ) : null}
 
-                return (
-                  <View class="gap-2">
-                    {list.map((model) => {
-                      const statusMeta = modelStatusMeta(model.status);
-                      const rowError = modelErrors()[model.id] ?? null;
-                      const isBusy = modelBusyId() === model.id;
-                      const isDownloading = model.status === "downloading" || isBusy;
-                      const canDownload = model.status !== "ready" && model.status !== "downloading";
-                      const canDelete = model.status === "ready" || model.status === "error";
-                      const showProgress =
-                        model.status === "downloading" &&
-                        model.progress !== null &&
-                        model.progress !== undefined;
-
-                      return (
-                        <View
-                          testID={`speech-model-row-${model.id}`}
-                          class="gap-2 rounded-(--radius) border border-border bg-muted/40 px-3 py-2.5"
-                        >
-                          <View class="flex-row flex-wrap items-center justify-between gap-2">
-                            <View class="min-w-0 flex-1 gap-1">
-                              <View class="flex-row flex-wrap items-center gap-2">
-                                <Text class="text-sm font-medium text-foreground">{model.name}</Text>
-                                <Badge size="sm" variant="outline">
-                                  {modelKindLabel(model.kind)}
-                                </Badge>
-                                <StatusPill
-                                  testID={`speech-model-status-${model.id}`}
-                                  size="sm"
-                                  dot
-                                  tone={statusMeta.tone}
-                                >
-                                  {statusMeta.label}
-                                </StatusPill>
-                              </View>
-                              <View class="flex-row flex-wrap items-center gap-3">
-                                <Text class="text-xs text-muted-foreground">{model.id}</Text>
-                                <Text
-                                  testID={`speech-model-size-${model.id}`}
-                                  class="text-xs text-muted-foreground tabular-nums"
-                                >
-                                  {formatModelSize(model.sizeBytes)}
-                                </Text>
-                                {showProgress ? (
-                                  <Text
-                                    testID={`speech-model-progress-${model.id}`}
-                                    class="text-xs font-medium text-info tabular-nums"
-                                  >
-                                    {t("voice.settings.modelProgress", {
-                                      percent: Math.min(100, Math.max(0, model.progress ?? 0)),
-                                    })}
-                                  </Text>
-                                ) : null}
-                              </View>
-                            </View>
-
-                            <View class="flex-row flex-wrap items-center gap-1.5">
-                              {canDownload ? (
-                                <Button
-                                  testID={`speech-model-download-${model.id}`}
-                                  variant="outline"
-                                  size="sm"
-                                  loading={isBusy}
-                                  disabled={Boolean(modelBusyId()) || permissionDenied()}
-                                  accessibilityLabel={t("voice.settings.downloadAriaLabel", {
-                                    name: model.name,
-                                  })}
-                                  onPress={() => void handleDownloadModel(model)}
-                                >
-                                  <View class="flex-row items-center gap-1">
-                                    <Icon name="download" size="sm" tone="foreground" />
-                                    <Text class="text-xs font-medium text-foreground">
-                                      {isDownloading
-                                        ? t("voice.settings.downloadingLabel")
-                                        : t("voice.settings.downloadAction")}
-                                    </Text>
-                                  </View>
-                                </Button>
-                              ) : null}
-
-                              {canDelete ? (
-                                <Button
-                                  testID={`speech-model-delete-${model.id}`}
-                                  variant="destructive"
-                                  size="sm"
-                                  disabled={Boolean(modelBusyId()) || permissionDenied()}
-                                  accessibilityLabel={t("voice.settings.deleteAriaLabel", {
-                                    name: model.name,
-                                  })}
-                                  onPress={() => void handleRequestDeleteModel(model)}
-                                >
-                                  <View class="flex-row items-center gap-1">
-                                    <Icon name="trash" size="sm" tone="primary-foreground" />
-                                    <Text class="text-xs font-medium text-primary-foreground">
-                                      {t("voice.settings.deleteAction")}
-                                    </Text>
-                                  </View>
-                                </Button>
-                              ) : null}
-                            </View>
-                          </View>
-
-                          {model.status === "error" && model.error ? (
-                            <Text
-                              testID={`speech-model-daemon-error-${model.id}`}
-                              role="alert"
-                              class="text-xs text-destructive"
-                            >
-                              {safeSpeechErrorText(model.error)}
-                            </Text>
-                          ) : null}
-
-                          {rowError ? (
-                            <View
-                              testID={`speech-model-error-${model.id}`}
-                              role="alert"
-                              class="flex-row flex-wrap items-center justify-between gap-2"
-                            >
-                              <Text class="min-w-0 flex-1 text-xs text-destructive">
-                                {rowError.message}
-                              </Text>
-                              {!permissionDenied() ? (
-                                <Button
-                                  testID={`speech-model-retry-${model.id}`}
-                                  variant="outline"
-                                  size="sm"
-                                  disabled={Boolean(modelBusyId())}
-                                  onPress={() =>
-                                    void (rowError.kind === "download"
-                                      ? handleDownloadModel(model)
-                                      : executeDeleteModel(model))
-                                  }
-                                >
-                                  {t("voice.settings.retryAction")}
-                                </Button>
-                              ) : null}
-                            </View>
-                          ) : null}
-                        </View>
-                      );
-                    })}
-                  </View>
-                );
-              }}
-
-              {() =>
-                modelsNotice() ? (
-                  <Text testID="speech-models-notice" role="status" class="text-xs text-success">
-                    {modelsNotice()}
-                  </Text>
-                ) : null
-              }
-            </View>
+            {saveNotice() ? (
+              <Text testID="speech-save-notice" role="status" class="text-xs text-success">
+                {saveNotice()}
+              </Text>
+            ) : null}
           </View>
         );
       }}
-    </Surface>
+
+      {() =>
+        saveError() && !activeSheetSite() ? (
+          <Text testID="speech-save-error" role="alert" class="text-xs text-destructive">
+            {saveError()}
+          </Text>
+        ) : null
+      }
+
+      <SpeechProviderSheet
+        open={Boolean(config()) && activeSheetSite() !== null}
+        siteId={activeSheetSite() ?? "dictation.stt"}
+        title={siteLabel(activeSheetSite() ?? "dictation.stt")}
+        config={config() ?? FALLBACK_SPEECH_CONFIG}
+        models={models()}
+        modelsLoading={modelsLoading()}
+        modelsError={modelsError()}
+        modelsNotice={modelsNotice()}
+        modelBusyId={modelBusyId()}
+        modelErrors={modelErrors()}
+        permissionDenied={permissionDenied()}
+        isOffline={!hasClientSource()}
+        supported={speechConfigSupported()}
+        saving={saving()}
+        saveError={saveError()}
+        formatSize={formatModelSize}
+        validateBaseUrl={validateOpenaiBaseUrl}
+        safeErrorText={safeSpeechErrorText}
+        onClose={() => activeSheetSite.set(null)}
+        onSave={applyPatch}
+        onDownloadModel={handleDownloadModel}
+        onRequestDeleteModel={handleRequestDeleteModel}
+        onRetryModel={(model, kind) =>
+          kind === "download"
+            ? handleDownloadModel(model)
+            : executeDeleteModel(model)
+        }
+      />
+    </View>
   );
 }

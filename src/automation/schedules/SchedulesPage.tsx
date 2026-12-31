@@ -1,23 +1,25 @@
-import { cleanup, effect, List, platform, signal, Text, View, type JSX } from "nsh";
+import { cleanup, effect, openUrl, platform, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { HostRuntime, type ScheduleRecordDto } from "lyrel-native";
 import { commandBus } from "../../actions";
-import { hostsMirror } from "../../components/directory_state";
+import { hostsMirror, projectsMirror } from "../../components/directory_state";
 import {
+  Alert,
   AlertDialog,
   Badge,
   Button,
   Empty,
   Icon,
   IconButton,
-  Spinner,
-  StatusPill,
+  Menu,
+  MenuItem,
+  MenuSeparator,
+  SegmentedControl,
   Select,
-  Surface,
-  Toggle,
-  ToggleGroup,
+  SettingsCard,
+  Spinner,
   WindowDragBar,
-  type StatusPillTone,
+  type BadgeVariant,
 } from "../../ui";
 import { ScheduleForm } from "./ScheduleForm";
 import { ScheduleLogsView } from "./ScheduleLogsView";
@@ -26,7 +28,8 @@ import {
   closeScheduleLogs,
   createScheduleAction,
   deleteScheduleAction,
-  filteredSchedules,
+  formatRelativeScheduleTimestamp,
+  formatScheduleCadenceLabel,
   isScheduleActionPending,
   loadSchedules,
   logsOpen,
@@ -36,9 +39,7 @@ import {
   refreshScheduleLogs,
   resumeScheduleAction,
   runScheduleOnceAction,
-  scheduleCounts,
   scheduleDisplayName,
-  scheduleFilter,
   schedules,
   schedulesError,
   schedulesLoading,
@@ -48,11 +49,9 @@ import {
   selectedLogsLoading,
   selectedLogsSchedule,
   selectedLogsScheduleId,
-  setScheduleFilter,
   setSchedulesNotice,
   updateScheduleAction,
   type ScheduleHostClient,
-  type ScheduleStatusFilter,
 } from "./store";
 
 export interface SchedulesPageProps {
@@ -68,22 +67,22 @@ export interface SchedulesPageProps {
   onOpenHostSettings?: () => void;
   /** Optional back handler on compact/mobile shells. */
   onBack?: () => void;
-  /** Optional override forcing logs drawer vs bottom sheet presentation. */
+  /** Optional override forcing logs presentation for backwards compatibility. */
   forceLogsPresentation?: "drawer" | "sheet";
   /** Optional stable test identifier. */
   testID?: string;
 }
 
-function scheduleStatusTone(status: string): StatusPillTone {
+type ScheduleBucket = "runnable" | "ended";
+
+function scheduleBadgeVariant(status: string): BadgeVariant {
   switch (status) {
     case "active":
       return "success";
     case "paused":
       return "warning";
-    case "completed":
-      return "muted";
     default:
-      return "muted";
+      return "secondary";
   }
 }
 
@@ -100,11 +99,31 @@ function scheduleStatusLabel(status: string): string {
   }
 }
 
+function basenameOfPath(path: string): string {
+  const normalized = path.replace(/[\\/]+$/, "");
+  const parts = normalized.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || path;
+}
+
+function resolveScheduleTargetLabel(record: ScheduleRecordDto): string {
+  if (record.targetKind === "existing_agent") {
+    return record.targetAgentId?.trim() || t("schedules.target.existingAgent");
+  }
+  const cwd = record.targetCwd?.trim();
+  if (!cwd) return t("schedules.target.newAgent");
+  const matched = projectsMirror().find((p) => p.rootPath === cwd);
+  if (matched) {
+    return matched.customName || matched.displayName || basenameOfPath(cwd);
+  }
+  return basenameOfPath(cwd);
+}
+
 /**
- * Cross-platform **Schedules** management page (`/schedules` & `lyrel://schedules`).
- * Strictly distinct from per-session **Heartbeat** reminders in Composer.
+ * Cross-platform **Schedules** management page (`/schedules` & `lyrel://schedules`),
+ * aligned 1:1 with Paseo's desktop Schedules view.
  */
 export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
+  const bucketFilter = signal<ScheduleBucket>("runnable");
   const formOpen = signal(false);
   const editingRecord = signal<ScheduleRecordDto | null>(null);
   const selectedHostId = signal("");
@@ -232,16 +251,13 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
   const handleDelete = async (record: ScheduleRecordDto) => {
     const label = scheduleDisplayName(record);
     const result = await AlertDialog.show({
-      title: t("schedules.deleteDialog.title"),
-      description: t("schedules.deleteDialog.description", {
-        name: label,
-        id: record.id,
-      }),
+      title: t("schedules.deleteScheduleTitle"),
+      description: t("schedules.deleteScheduleMessage", { name: label }),
       actions: [
-        { id: "cancel", label: t("schedules.deleteDialog.cancel"), role: "cancel" },
+        { id: "cancel", label: t("schedules.form.cancel"), role: "cancel" },
         {
           id: "delete",
-          label: t("schedules.deleteDialog.confirm"),
+          label: t("schedules.deleteConfirm"),
           role: "destructive",
         },
       ],
@@ -284,196 +300,148 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
     }
   };
 
-  const renderRow = (record: () => ScheduleRecordDto): JSX.Element => {
-    const rowBusy = () => isScheduleActionPending(`schedule:${record().id}`);
-    const label = () => scheduleDisplayName(record());
-    const cadence = () => projectScheduleCadence(record());
+  const visibleRows = () => {
+    const bucket = bucketFilter();
+    return schedules().filter((record) =>
+      bucket === "ended"
+        ? record.status === "completed"
+        : record.status !== "completed",
+    );
+  };
+
+  const renderTableRow = (record: ScheduleRecordDto, isLast: boolean): JSX.Element => {
+    const rowBusy = () => isScheduleActionPending(`schedule:${record.id}`);
+    const label = scheduleDisplayName(record);
+    const targetLabel = resolveScheduleTargetLabel(record);
+    const cadence = projectScheduleCadence(record);
+    const cadenceText = formatScheduleCadenceLabel(record);
+    const lastRel = formatRelativeScheduleTimestamp(record.lastRunAt, "past");
+    const nextRel = formatRelativeScheduleTimestamp(record.nextRunAt, "future");
+
+    const metaParts = [cadenceText];
+    if (lastRel) {
+      metaParts.push(t("schedules.meta.lastRunAt", { time: lastRel }));
+    }
+    if (nextRel) {
+      metaParts.push(t("schedules.meta.nextRunAt", { time: nextRel }));
+    }
+    if (record.maxRuns) {
+      metaParts.push(
+        t("schedules.meta.runCountCapped", {
+          count: record.runCount,
+          max: record.maxRuns,
+        }),
+      );
+    }
 
     return (
-      <View class="px-4 py-1.5">
-        <Surface
-          testID={`schedule-row-${record().id}`}
-          variant="card"
-          class="gap-2 border border-border-accent bg-surface-1 p-3"
-        >
-          <View class="flex-row flex-wrap items-start justify-between gap-2">
-            <View class="min-w-0 flex-1 gap-1">
-              <View class="flex-row flex-wrap items-center gap-1.5">
-                <Text class="text-sm font-semibold text-foreground">{label()}</Text>
-                <StatusPill
-                  testID={`schedule-status-${record().id}`}
+      <View
+        testID={`schedule-row-${record.id}`}
+        class={`flex-row items-center justify-between gap-3 px-4 py-3 ${
+          isLast ? "" : "border-b border-border"
+        }`}
+      >
+        <View class="min-w-0 flex-1 flex-row items-start gap-3">
+          <View class="pt-0.5">
+            <Icon name="bot" size="sm" tone="muted-foreground" />
+          </View>
+          <View class="min-w-0 flex-1 gap-0.5">
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Text class="truncate text-sm font-medium text-foreground">{label}</Text>
+              {cadence.legacy ? (
+                <Badge
+                  testID={`schedule-legacy-badge-${record.id}`}
+                  variant="warning"
                   size="sm"
-                  dot
-                  tone={scheduleStatusTone(record().status)}
                 >
-                  {scheduleStatusLabel(record().status)}
-                </StatusPill>
-                {() =>
-                  cadence().kind === "cron" ? (
-                    <Badge variant="outline" size="sm">
-                      {`${cadence().expression ?? "—"} · ${cadence().timezone ?? "UTC"}`}
-                    </Badge>
-                  ) : cadence().kind === "every_ms" ? (
-                    <Badge
-                      testID={`schedule-legacy-badge-${record().id}`}
-                      variant="warning"
-                      size="sm"
-                    >
-                      {t("schedules.cadence.legacyEveryMs", {
-                        ms: cadence().expression ?? "—",
-                      })}
-                    </Badge>
-                  ) : (
-                    <Badge variant="info" size="sm">
-                      {t("schedules.cadence.once")}
-                    </Badge>
-                  )
-                }
-                {() =>
-                  record().archiveOnFinish ? (
-                    <Badge variant="secondary" size="sm">
-                      {t("schedules.meta.archiveOnFinish")}
-                    </Badge>
-                  ) : null
-                }
-              </View>
-              <Text class="text-xs text-muted-foreground">{record().prompt}</Text>
+                  {t("schedules.cadence.legacyEveryMs", {
+                    ms: cadence.expression ?? "—",
+                  })}
+                </Badge>
+              ) : null}
             </View>
-          </View>
-
-          <View class="flex-row flex-wrap items-center gap-3">
-            <Text class="text-xs text-muted-foreground">
-              {() =>
-                record().targetKind === "existing_agent"
-                  ? t("schedules.target.agentIdLabel", {
-                    id: record().targetAgentId ?? "—",
-                  })
-                  : t("schedules.target.cwdLabel", {
-                    cwd: record().targetCwd ?? "—",
-                  })
-              }
+            <Text class="truncate text-xs text-muted-foreground">{targetLabel}</Text>
+            <Text class="truncate text-xs text-muted-foreground tabular-nums">
+              {metaParts.join(" · ")}
             </Text>
-            {() =>
-              record().targetProvider ? (
-                <Text class="text-xs text-muted-foreground">
-                  {t("schedules.target.providerLabel", {
-                    provider: record().targetProvider!,
-                  })}
-                </Text>
-              ) : null
-            }
-            {() =>
-              record().targetModel ? (
-                <Text class="text-xs text-muted-foreground">
-                  {t("schedules.target.modelLabel", {
-                    model: record().targetModel!,
-                  })}
-                </Text>
-              ) : null
-            }
+            {record.lastError ? (
+              <Text class="truncate text-xs text-destructive">
+                {t("schedules.meta.lastError", { error: record.lastError })}
+              </Text>
+            ) : null}
           </View>
+        </View>
 
-          <View class="flex-row flex-wrap items-center gap-3">
-            <Text class="text-xs text-muted-foreground tabular-nums">
-              {() =>
-                record().maxRuns
-                  ? t("schedules.meta.runCountCapped", {
-                    count: record().runCount,
-                    max: record().maxRuns!,
-                  })
-                  : t("schedules.meta.runCount", { count: record().runCount })
-              }
-            </Text>
-            {() =>
-              record().nextRunAt ? (
-                <Text class="text-xs text-muted-foreground tabular-nums">
-                  {t("schedules.meta.nextRunAt", { time: record().nextRunAt! })}
-                </Text>
-              ) : null
-            }
-            {() =>
-              record().lastRunAt ? (
-                <Text class="text-xs text-muted-foreground tabular-nums">
-                  {t("schedules.meta.lastRunAt", { time: record().lastRunAt! })}
-                </Text>
-              ) : null
-            }
-            {() =>
-              record().expiresAt ? (
-                <Text class="text-xs text-muted-foreground tabular-nums">
-                  {t("schedules.meta.expiresAt", { time: record().expiresAt! })}
-                </Text>
-              ) : null
-            }
-          </View>
+        <View class="shrink-0 flex-row items-center gap-2">
+          <Badge
+            testID={`schedule-status-${record.id}`}
+            variant={scheduleBadgeVariant(record.status)}
+            size="sm"
+          >
+            {scheduleStatusLabel(record.status)}
+          </Badge>
 
-          {() =>
-            record().lastError ? (
-              <View
-                role="alert"
-                class="flex-row items-start gap-1.5 rounded-(--radius) bg-destructive/10 px-2 py-1.5"
+          <Menu
+            testID={`schedule-menu-${record.id}`}
+            placement="bottom"
+            align="end"
+            trigger={
+              <Button
+                testID={`schedule-actions-${record.id}`}
+                size="sm"
+                variant="ghost"
+                hasPopup
+                disabled={rowBusy()}
+                accessibilityLabel={label}
+                class="size-7 min-h-0 rounded-full px-0"
               >
-                <Icon name="alert-circle" size="sm" tone="destructive" />
-                <Text class="flex-1 text-xs text-destructive">
-                  {t("schedules.meta.lastError", { error: record().lastError! })}
-                </Text>
-              </View>
-            ) : null
-          }
-
-          <View class="flex-row flex-wrap items-center justify-end gap-1.5 pt-1">
-            {() =>
-              record().status === "active" || record().status === "paused" ? (
-                <Button
-                  testID={`schedule-toggle-pause-${record().id}`}
-                  variant="outline"
-                  size="sm"
-                  disabled={rowBusy()}
-                  onPress={() => void handlePauseResume(record())}
-                >
-                  {record().status === "active"
-                    ? t("schedules.actions.pause")
-                    : t("schedules.actions.resume")}
-                </Button>
-              ) : null
+                <Icon name="ellipsis-vertical" size="sm" tone="muted-foreground" />
+              </Button>
             }
-            <Button
-              testID={`schedule-run-once-${record().id}`}
-              variant="outline"
-              size="sm"
-              disabled={rowBusy()}
-              onPress={() => void handleRunOnce(record())}
+          >
+            {record.status === "active" || record.status === "paused" ? (
+              <MenuItem
+                testID={`schedule-toggle-pause-${record.id}`}
+                icon={record.status === "active" ? "pause" : "play"}
+                onSelect={() => void handlePauseResume(record)}
+              >
+                {record.status === "active"
+                  ? t("schedules.actions.pause")
+                  : t("schedules.actions.resume")}
+              </MenuItem>
+            ) : null}
+            <MenuItem
+              testID={`schedule-run-once-${record.id}`}
+              icon="play"
+              onSelect={() => void handleRunOnce(record)}
             >
               {t("schedules.actions.runOnce")}
-            </Button>
-            <Button
-              testID={`schedule-logs-${record().id}`}
-              variant="ghost"
-              size="sm"
-              onPress={() => openLogs(record().id)}
+            </MenuItem>
+            <MenuItem
+              testID={`schedule-logs-${record.id}`}
+              icon="file-text"
+              onSelect={() => openLogs(record.id)}
             >
               {t("schedules.actions.viewLogs")}
-            </Button>
-            <Button
-              testID={`schedule-edit-${record().id}`}
-              variant="ghost"
-              size="sm"
-              disabled={rowBusy()}
-              onPress={() => openEditForm(record())}
+            </MenuItem>
+            <MenuItem
+              testID={`schedule-edit-${record.id}`}
+              icon="pencil"
+              onSelect={() => openEditForm(record)}
             >
               {t("schedules.actions.edit")}
-            </Button>
-            <Button
-              testID={`schedule-delete-${record().id}`}
-              variant="destructive"
-              size="sm"
-              disabled={rowBusy()}
-              onPress={() => void handleDelete(record())}
+            </MenuItem>
+            <MenuSeparator />
+            <MenuItem
+              testID={`schedule-delete-${record.id}`}
+              icon="trash"
+              destructive
+              onSelect={() => void handleDelete(record)}
             >
               {t("schedules.actions.delete")}
-            </Button>
-          </View>
-        </Surface>
+            </MenuItem>
+          </Menu>
+        </View>
       </View>
     );
   };
@@ -483,7 +451,7 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
       testID={props.testID ?? "schedules-page"}
       class="flex-1 bg-background text-foreground"
     >
-      {/* Top 40px Paseo-aligned Schedules header bar (`01-main.png`) */}
+      {/* Clean 40px header matching Paseo */}
       <WindowDragBar
         safeLeft={props.sidebarOpen === false}
         safeRight
@@ -512,127 +480,81 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
           <Text role="header" class="text-sm font-medium text-foreground">
             {t("schedules.title")}
           </Text>
-          {() =>
-            schedules().length > 0 ? (
-              <Badge testID="schedules-scope-badge" variant="info" size="sm">
-                {t("schedules.scopeBadge")}
-              </Badge>
-            ) : null
-          }
-        </View>
-        <View class="flex-row items-center gap-1.5">
-          {() =>
-            schedules().length > 0 ? (
-              <>
-                <Button
-                  testID="schedules-refresh-btn"
-                  variant="ghost"
-                  size="sm"
-                  disabled={!hasHost() || schedulesLoading()}
-                  loading={schedulesLoading()}
-                  onPress={refreshList}
-                >
-                  {t("schedules.refreshAction")}
-                </Button>
-                <Button
-                  testID="schedules-new-btn"
-                  variant="primary"
-                  size="sm"
-                  disabled={!hasHost()}
-                  onPress={openCreateForm}
-                >
-                  {t("schedules.newAction")}
-                </Button>
-              </>
-            ) : null
-          }
         </View>
       </WindowDragBar>
 
-      <View class="border-b border-border/40 px-4 py-1">
-        <Text
-          testID="schedules-heartbeat-distinction-note"
-          class="text-[11px] text-muted-foreground"
-        >
-          {t("schedules.heartbeatDistinctionNote")}
-        </Text>
-      </View>
+      {/* Filter + New Schedule row (shown when populated or multiple hosts exist) */}
+      {() => {
+        const showHostFilter =
+          props.client === undefined && availableHosts().length > 1;
+        const hasAny = schedules().length > 0;
+        if (!hasAny && !showHostFilter) return null;
+        return (
+          <View class="flex-row flex-wrap items-center justify-between gap-3 px-6 pt-4 pb-2">
+            <View class="flex-row flex-wrap items-center gap-3">
+              {hasAny ? (
+                <SegmentedControl
+                  testID="schedules-filter-group"
+                  variant="track"
+                  size="sm"
+                  value={bucketFilter()}
+                  items={[
+                    { value: "runnable", label: t("schedules.active") },
+                    { value: "ended", label: t("schedules.ended") },
+                  ]}
+                  onChange={({ value }) => {
+                    if (value === "runnable" || value === "ended") {
+                      bucketFilter.set(value);
+                    }
+                  }}
+                />
+              ) : null}
+              {showHostFilter ? (
+                <View class="w-44">
+                  <Select
+                    testID="schedules-host-filter"
+                    size="sm"
+                    value={selectedHostId() || availableHosts()[0].hostId}
+                    accessibilityLabel={t("schedules.hostFilterLabel")}
+                    items={availableHosts().map((host) => ({
+                      value: host.hostId,
+                      title: host.label,
+                    }))}
+                    onChange={({ value }) => {
+                      if (!value) return;
+                      selectedHostId.set(value);
+                      lastLoadedHostKey = "";
+                      refreshList();
+                    }}
+                  />
+                </View>
+              ) : null}
+            </View>
 
-      {() =>
-        props.client === undefined && availableHosts().length > 1 ? (
-          <View class="border-b border-border/40 px-4 py-1.5">
-            <Select
-              testID="schedules-host-filter"
+            <Button
+              testID="schedules-new-btn"
+              variant="outline"
               size="sm"
-              value={selectedHostId() || availableHosts()[0].hostId}
-              accessibilityLabel={t("schedules.hostFilterLabel")}
-              items={availableHosts().map((host) => ({
-                value: host.hostId,
-                title: host.label,
-              }))}
-              onChange={({ value }) => {
-                if (!value) return;
-                selectedHostId.set(value);
-                lastLoadedHostKey = "";
-                refreshList();
-              }}
-            />
-          </View>
-        ) : null
-      }
-
-      {() =>
-        schedules().length > 0 ? (
-          <View class="gap-2 border-b border-border px-4 py-2.5">
-            <ToggleGroup
-              testID="schedules-filter-group"
-              size="sm"
-              value={scheduleFilter()}
-              onChange={({ value }) => {
-                if (
-                  value === "all" ||
-                  value === "active" ||
-                  value === "paused" ||
-                  value === "completed"
-                ) {
-                  setScheduleFilter(value as ScheduleStatusFilter);
-                }
-              }}
+              class="rounded-full px-3.5"
+              disabled={!hasHost()}
+              onPress={openCreateForm}
             >
-              <Toggle testID="schedules-filter-all" value="all">
-                <Text class="text-xs font-medium text-muted-foreground group-aria-pressed:text-foreground">
-                  {() => t("schedules.filters.all", { count: scheduleCounts().all })}
+              <View class="flex-row items-center gap-1.5">
+                <Icon name="plus" size="xs" tone="foreground" />
+                <Text class="text-xs font-medium text-foreground">
+                  {t("schedules.new")}
                 </Text>
-              </Toggle>
-              <Toggle testID="schedules-filter-active" value="active">
-                <Text class="text-xs font-medium text-muted-foreground group-aria-pressed:text-foreground">
-                  {() => t("schedules.filters.active", { count: scheduleCounts().active })}
-                </Text>
-              </Toggle>
-              <Toggle testID="schedules-filter-paused" value="paused">
-                <Text class="text-xs font-medium text-muted-foreground group-aria-pressed:text-foreground">
-                  {() => t("schedules.filters.paused", { count: scheduleCounts().paused })}
-                </Text>
-              </Toggle>
-              <Toggle testID="schedules-filter-completed" value="completed">
-                <Text class="text-xs font-medium text-muted-foreground group-aria-pressed:text-foreground">
-                  {() =>
-                    t("schedules.filters.completed", {
-                      count: scheduleCounts().completed,
-                    })
-                  }
-                </Text>
-              </Toggle>
-            </ToggleGroup>
+              </View>
+            </Button>
           </View>
-        ) : null
-      }
+        );
+      }}
 
       {() =>
         schedulesNotice() ? (
           <View
             testID="schedules-notice-banner"
-            class="flex-row items-center justify-between gap-2 border-b border-border bg-muted px-4 py-1.5"
+            class="mx-6 mt-2 flex-row items-center justify-between gap-2 rounded-md border border-border bg-muted px-3 py-1.5"
           >
             <Text class="flex-1 text-xs text-foreground">{schedulesNotice()}</Text>
             <IconButton
@@ -648,34 +570,31 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
 
       {() =>
         schedulesError() ? (
-          <View
-            testID="schedules-error-banner"
-            role="alert"
-            class="flex-row items-center justify-between gap-2 border-b border-destructive/40 bg-destructive/10 px-4 py-2"
-          >
-            <View class="flex-1 flex-row items-center gap-1.5">
-              <Icon name="alert-circle" size="sm" tone="destructive" />
-              <Text class="flex-1 text-xs text-destructive">
-                {schedulesError()}
-              </Text>
-            </View>
-            <View class="flex-row items-center gap-1">
-              <Button
-                testID="schedules-error-retry-btn"
-                variant="outline"
-                size="sm"
-                onPress={refreshList}
-              >
-                {t("schedules.retryAction")}
-              </Button>
-              <IconButton
-                icon="x"
-                size="sm"
-                variant="ghost"
-                accessibilityLabel={t("ui.dismiss")}
-                onPress={clearSchedulesError}
-              />
-            </View>
+          <View testID="schedules-error-banner" class="mx-6 mt-2">
+            <Alert
+              variant="danger"
+              density="xs"
+              description={schedulesError()!}
+              actions={
+                <View class="flex-row items-center gap-1">
+                  <Button
+                    testID="schedules-error-retry-btn"
+                    variant="outline"
+                    size="sm"
+                    onPress={refreshList}
+                  >
+                    {t("schedules.retryAction")}
+                  </Button>
+                  <IconButton
+                    icon="x"
+                    size="sm"
+                    variant="ghost"
+                    accessibilityLabel={t("ui.dismiss")}
+                    onPress={clearSchedulesError}
+                  />
+                </View>
+              }
+            />
           </View>
         ) : null
       }
@@ -717,68 +636,73 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
             );
           }
 
-          const rows = filteredSchedules();
           if (schedules().length === 0) {
             return (
-              <View class="flex-1 items-center justify-center p-6">
-                <Empty
-                  testID="schedules-empty"
-                  icon="calendar-clock"
-                  title={t("schedules.emptyTitle")}
-                  description={t("schedules.emptyDesc")}
-                  action={
-                    <Button
-                      testID="schedules-empty-new-btn"
-                      variant="outline"
-                      size="sm"
-                      class="rounded-full px-4"
-                      onPress={openCreateForm}
-                    >
-                      <View class="flex-row items-center gap-1.5">
-                        <Icon name="plus" size="sm" tone="foreground" />
-                        <Text class="text-xs font-medium text-foreground">
-                          {t("schedules.newAction")}
-                        </Text>
-                      </View>
-                    </Button>
-                  }
-                />
+              <View
+                testID="schedules-empty"
+                class="flex-1 items-center justify-center gap-4 p-6"
+              >
+                <Icon name="calendar-clock" size="lg" tone="muted-foreground" />
+                <View class="items-center gap-1.5">
+                  <Text role="header" class="text-sm font-medium text-foreground">
+                    {t("schedules.empty")}
+                  </Text>
+                  <Text class="text-xs text-muted-foreground">
+                    {t("schedules.emptyHint")}
+                  </Text>
+                  <Button
+                    testID="schedules-empty-docs-btn"
+                    variant="ghost"
+                    size="sm"
+                    onPress={() => void openUrl("https://paseo.sh/docs/schedules").catch(() => {})}
+                  >
+                    <View class="flex-row items-center gap-1">
+                      <Text class="text-xs text-muted-foreground">{t("schedules.docs")}</Text>
+                      <Icon name="external-link" size="xs" tone="muted-foreground" />
+                    </View>
+                  </Button>
+                </View>
+                <Button
+                  testID="schedules-empty-new-btn"
+                  variant="outline"
+                  size="sm"
+                  class="rounded-full px-4"
+                  onPress={openCreateForm}
+                >
+                  <View class="flex-row items-center gap-1.5">
+                    <Icon name="plus" size="xs" tone="foreground" />
+                    <Text class="text-xs font-medium text-foreground">
+                      {t("schedules.new")}
+                    </Text>
+                  </View>
+                </Button>
               </View>
             );
           }
 
+          const rows = visibleRows();
           if (rows.length === 0) {
             return (
-              <View class="flex-1 items-center justify-center p-6">
-                <Empty
-                  testID="schedules-empty-filtered"
-                  icon="info"
-                  title={t("schedules.emptyFilteredTitle")}
-                  description={t("schedules.emptyFilteredDesc")}
-                  action={
-                    <Button
-                      testID="schedules-clear-filter-btn"
-                      variant="outline"
-                      size="sm"
-                      onPress={() => setScheduleFilter("all")}
-                    >
-                      {t("schedules.clearFilterAction")}
-                    </Button>
-                  }
-                />
+              <View
+                testID="schedules-empty-filtered"
+                class="flex-1 items-center justify-center gap-2.5 p-6"
+              >
+                <Icon name="calendar-clock" size="lg" tone="muted-foreground" />
+                <Text class="text-sm font-medium text-foreground">
+                  {t("schedules.noEnded")}
+                </Text>
               </View>
             );
           }
 
           return (
-            <List
-              testID="schedules-list"
-              each={rows}
-              keyExtractor={(item: ScheduleRecordDto) => item.id}
-              class="flex-1 py-2"
-            >
-              {(item) => renderRow(item)}
-            </List>
+            <Scroll testID="schedules-list" class="flex-1" fadingEdgeLength={12}>
+              <View class="px-6 py-2">
+                <SettingsCard testID="schedules-table">
+                  {rows.map((item, idx) => renderTableRow(item, idx === rows.length - 1))}
+                </SettingsCard>
+              </View>
+            </Scroll>
           );
         }}
       </View>

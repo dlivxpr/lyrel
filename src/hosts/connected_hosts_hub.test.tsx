@@ -393,37 +393,43 @@ test("Sidebar Host badge enforces all 3 conditions jointly across two live isola
     expect(app.texts(`id:${rowA}-host-badge`)).toEqual(["Alpha Host"]);
     expect(app.texts(`id:${rowB}-host-badge`)).toEqual(["Beta Host"]);
 
-    // Condition 2: Toggle global Host badge switch OFF via Settings -> Hosts.
+    // Condition 2: Toggle global Host badge switch OFF via Settings -> Sidebar.
     await app.press("id:sidebar-settings-btn");
     await app.waitFor("id:settings-page");
-    await app.press("id:settings-nav-hosts");
-    await app.waitFor("id:settings-global-host-badge-switch");
-    await app.press("id:settings-global-host-badge-switch");
+    await app.press("id:settings-nav-sidebar");
+    await app.waitFor("id:settings-sidebar-host-badges-switch");
+    await app.press("id:settings-sidebar-host-badges-switch");
     await app.press("id:settings-back-btn");
     await app.waitFor(`id:${rowA}`);
     await app.waitUntil(() => app.count(`id:${rowA}-host-badge`) === 0);
     await app.waitUntil(() => app.count(`id:${rowB}-host-badge`) === 0);
 
-    // Turn global toggle ON, set Host A to "icon" and Host B to "hidden" via Settings -> Hosts.
+    // Turn global toggle ON, set Host A to "icon" and Host B to "hidden" via Settings -> Hosts -> Host Detail.
     await app.press("id:sidebar-settings-btn");
     await app.waitFor("id:settings-page");
+    await app.press("id:settings-nav-sidebar");
+    await app.waitFor("id:settings-sidebar-host-badges-switch");
+    await app.press("id:settings-sidebar-host-badges-switch");
     await app.press("id:settings-nav-hosts");
-    await app.waitFor("id:settings-global-host-badge-switch");
-    await app.press("id:settings-global-host-badge-switch");
-    await app.waitFor(`id:settings-host-badge-mode-${hostA}`);
-    await app.press(`id:settings-host-badge-mode-${hostA}`);
-    await app.waitFor("role:option[Icon]");
-    await app.press("role:option[Icon]");
+    await app.waitFor(`id:client-host-row-${hostA}`);
+    await app.press(`id:client-host-row-${hostA}`);
+    await app.waitFor("id:host-appearance-badge-display");
+    await app.press("id:host-appearance-badge-display");
+    await app.waitFor("role:option[Icon only]");
+    await app.press("role:option[Icon only]");
     await app.waitUntil(() =>
-      app.texts(`id:settings-host-badge-mode-${hostA}`).includes("Icon") &&
-      app.count("role:option[Icon]") === 0,
+      app.texts("id:host-appearance-badge-display").includes("Icon only") &&
+      app.count("role:option[Icon only]") === 0,
     );
-    await app.waitFor(`id:settings-host-badge-mode-${hostB}`);
-    await app.press(`id:settings-host-badge-mode-${hostB}`);
+    await app.press("id:client-host-back-breadcrumb");
+    await app.waitFor(`id:client-host-row-${hostB}`);
+    await app.press(`id:client-host-row-${hostB}`);
+    await app.waitFor("id:host-appearance-badge-display");
+    await app.press("id:host-appearance-badge-display");
     await app.waitFor("role:option[Hidden]");
     await app.press("role:option[Hidden]");
     await app.waitUntil(() =>
-      app.texts(`id:settings-host-badge-mode-${hostB}`).includes("Hidden") &&
+      app.texts("id:host-appearance-badge-display").includes("Hidden") &&
       app.count("role:option[Hidden]") === 0,
     );
     await app.press("id:settings-back-btn");
@@ -456,4 +462,63 @@ test("Sidebar Host badge enforces all 3 conditions jointly across two live isola
       }
     }
   }
+});
+
+test("Desktop & Mobile: AddConnectionModal presents Direct (Form | URI), Remote SSH, and Paste invite link flows cleanly", async () => {
+  const desktop = await open("./HostsAndHubFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: {
+      [FIXTURE_STORAGE_KEY]: JSON.stringify({ scenario: "add_modal", sshSupported: true }),
+    },
+  });
+
+  await desktop.waitFor("id:fixture-open-add-connection-btn");
+  await desktop.press("id:fixture-open-add-connection-btn");
+  await desktop.waitFor("id:add-host-method-modal");
+  await desktop.waitFor("id:add-host-method-direct");
+  await desktop.waitFor("id:add-host-method-remote-ssh");
+  await desktop.waitFor("id:add-host-method-pair-link");
+
+  // Direct -> Form | URI segmented toggle with proper labels (never "ws://127.0.0.1:6789/ws" as a label).
+  await desktop.press("id:add-host-method-direct");
+  await desktop.waitFor("id:add-host-modal");
+  await desktop.waitFor("id:direct-host-input");
+  await desktop.waitFor("id:direct-port-input");
+  await desktop.waitFor("id:direct-ssl-checkbox");
+  await desktop.waitFor("id:direct-password-input");
+  expect(desktop.texts().includes("ws://127.0.0.1:6789/ws")).toBe(false);
+
+  // Switch to URI tab.
+  await desktop.press("text:URI");
+  await desktop.waitFor("id:direct-uri-input");
+
+  // Back -> Remote SSH -> Back -> Paste invite link.
+  await desktop.press("id:add-connection-back-btn");
+  await desktop.waitFor("id:add-host-method-remote-ssh");
+  await desktop.press("id:add-host-method-remote-ssh");
+  await desktop.waitFor("id:add-remote-ssh-host-modal");
+  await desktop.waitFor("id:remote-ssh-target-input");
+
+  await desktop.press("id:add-connection-back-btn");
+  await desktop.waitFor("id:add-host-method-pair-link");
+  await desktop.press("id:add-host-method-pair-link");
+  await desktop.waitFor("id:pair-link-modal");
+  await desktop.waitFor("id:pair-link-input");
+
+  // Mobile: SSH shows unavailable warning honestly.
+  const mobile = await open("./HostsAndHubFixture.tsx", {
+    platform: "ios",
+    width: 390,
+    height: 844,
+    storage: {
+      [FIXTURE_STORAGE_KEY]: JSON.stringify({ scenario: "add_modal", sshSupported: false }),
+    },
+  });
+  await mobile.waitFor("id:fixture-open-add-connection-btn");
+  await mobile.press("id:fixture-open-add-connection-btn");
+  await mobile.waitFor("id:add-host-method-remote-ssh");
+  await mobile.press("id:add-host-method-remote-ssh");
+  await mobile.waitFor("id:remote-ssh-unavailable");
 });

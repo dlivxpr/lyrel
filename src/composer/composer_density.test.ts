@@ -1,5 +1,6 @@
 import { expect, test } from "nsh/test";
 import {
+  projectComposerControlPresentation,
   projectComposerDensity,
   resolveComposerDensity,
   stepComposerDensity,
@@ -31,4 +32,47 @@ test("density projection and stepping preserve the control contract", () => {
   expect(projectComposerDensity("iconOnly").showLabels).toBe(false);
   expect(stepComposerDensity("tight", "in")).toBe("compact");
   expect(stepComposerDensity("full", "out")).toBe("full");
+});
+
+test("control presentation matches Paseo 5-level progressive disclosure", () => {
+  expect(projectComposerControlPresentation("full")).toEqual({
+    showCarets: true,
+    showThinkingLabel: true,
+    showModeLabel: true,
+    aggregateFeatures: false,
+    foldControls: false,
+    showModelLabel: true,
+  });
+  expect(projectComposerControlPresentation("condensed")).toEqual({
+    showCarets: false,
+    showThinkingLabel: false,
+    showModeLabel: true,
+    aggregateFeatures: true,
+    foldControls: false,
+    showModelLabel: true,
+  });
+  expect(projectComposerControlPresentation("tight")).toEqual({
+    showCarets: false,
+    showThinkingLabel: false,
+    showModeLabel: false,
+    aggregateFeatures: true,
+    foldControls: false,
+    showModelLabel: true,
+  });
+  expect(projectComposerControlPresentation("compact")).toEqual({
+    showCarets: false,
+    showThinkingLabel: true,
+    showModeLabel: false,
+    aggregateFeatures: true,
+    foldControls: true,
+    showModelLabel: true,
+  });
+  expect(projectComposerControlPresentation("iconOnly")).toEqual({
+    showCarets: false,
+    showThinkingLabel: false,
+    showModeLabel: false,
+    aggregateFeatures: true,
+    foldControls: true,
+    showModelLabel: false,
+  });
 });

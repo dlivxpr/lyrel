@@ -123,11 +123,17 @@ test("Desktop Windows 1280x800 E2E: tool grouping, ordered permissions, question
     await app.waitFor("1 command, 2 reads, 1 search, 1 edit, 1 fetch");
     expect(app.texts().includes("Read README.md")).toBe(false);
     expect(app.texts().includes("Read Cargo.toml")).toBe(false);
+    await app.scroll("id:agent-timeline-list", -1200);
     await app.press("1 command, 2 reads, 1 search, 1 edit, 1 fetch");
     await app.waitFor("Read README.md");
     await app.waitFor("Read Cargo.toml");
     await app.press("1 command, 2 reads, 1 search, 1 edit, 1 fetch");
     await app.waitUntil(() => !app.texts().includes("Read README.md"));
+    if (app.shows("id:timeline-return-to-bottom")) {
+      await app.press("id:timeline-return-to-bottom");
+    } else {
+      await app.scroll("id:agent-timeline-list", 1200);
+    }
 
     // 2. Ordered permission approval card (multiple allow-kind options MUST NOT auto-approve!).
     await app.press("id:fixture-insert-permission");

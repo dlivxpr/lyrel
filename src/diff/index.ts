@@ -1,4 +1,9 @@
 export {
+  ChangesSidePane,
+  type ChangesCompareScope,
+  type ChangesSidePaneProps,
+} from "./ChangesSidePane";
+export {
   DiffFallbackCard,
   type DiffFallbackCardProps,
   type DiffFallbackReason,

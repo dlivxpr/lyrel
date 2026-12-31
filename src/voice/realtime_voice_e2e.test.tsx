@@ -2,6 +2,10 @@ import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import type { VoiceSpeechEventDto } from "lyrel-native";
 import {
+  buildThinkingCueWav,
+  playThinkingCue,
+} from "./thinkingCue";
+import {
   createVoiceSessionStore,
   formatElapsedMmSs,
   type VoiceHostAdapter,
@@ -397,4 +401,34 @@ test("voiceSessionStore disposes owned adapters and restores scoped callbacks", 
   expect(disposeCount).toBe(1);
   await store.closePanel("panel_closed");
   expect(disposeCount).toBe(2);
+});
+
+test("buildThinkingCueWav synthesizes valid RIFF/WAVE header and playThinkingCue resolves safely", async () => {
+  const wav = buildThinkingCueWav(16_000, 100);
+  expect(wav.byteLength).toBeGreaterThan(44);
+  expect(String.fromCharCode(wav[0], wav[1], wav[2], wav[3])).toBe("RIFF");
+  expect(String.fromCharCode(wav[8], wav[9], wav[10], wav[11])).toBe("WAVE");
+  const played = await playThinkingCue();
+  expect(typeof played).toBe("boolean");
+});
+
+test("Desktop inline RealtimeVoiceOverlay renders 3-bar VoiceLevelBars, mute circle, and red stop circle", async () => {
+  const app = await open("./RealtimeVoiceTestFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    reducedMotion: false,
+  });
+
+  await waitFixtureReady(app);
+  await app.press("id:fixture-open-voice-btn");
+  await app.waitFor("id:fixture-realtime-voice-overlay");
+  await app.waitFor("id:voice-overlay-mute-btn");
+  await app.waitFor("id:voice-overlay-stop-btn");
+
+  await app.press("id:voice-overlay-mute-btn");
+  await app.waitUntil(() => textOf(app, "id:fixture-muted-state") === "muted=true");
+
+  await app.press("id:voice-overlay-stop-btn");
+  await app.waitUntil(() => !app.shows("id:fixture-realtime-voice-overlay"));
 });

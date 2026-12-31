@@ -120,6 +120,45 @@ test("store guards duplicate gate submissions, applies live run updates, and red
   errStore.dispose();
 });
 
+test("store exposes saveDefinition when attachClient receives projectRoot + saveWorkflowDefinition", async () => {
+  const store = createWorkflowStore();
+  let savedCall: { root: string; file: string; yaml: string; overwrite: boolean } | null = null;
+  let refreshCount = 0;
+
+  const client: WorkflowClient = {
+    validateWorkflowYaml: (yaml, src) => WorkflowValidator.validateYaml(yaml, src ?? null),
+    listWorkflowDefinitions: async () => {
+      refreshCount += 1;
+      return buildSampleDefinitions();
+    },
+    listWorkflowRuns: async () => [],
+    inspectWorkflowRun: async () => buildSampleRuns()[0],
+    triggerWorkflowRun: async () => ({ accepted: true, decision: "started", run: null }),
+    cancelWorkflowRun: async () => buildSampleRuns()[0],
+    resolveWorkflowGate: async () => ({ gate: buildSampleRuns()[0].openGates[0], run: buildSampleRuns()[0] }),
+    saveWorkflowDefinition: async (root, file, yaml, overwrite) => {
+      savedCall = { root, file, yaml, overwrite: overwrite ?? true };
+      return buildSampleDefinitions()[0];
+    },
+    onWorkflowRunUpdate: () => () => {},
+  };
+
+  expect(store.canSaveDefinition()).toBe(false);
+  store.attachClient(client, { projectRoot: "/srv/repo" });
+  expect(store.canSaveDefinition()).toBe(true);
+
+  await store.saveDefinition("custom.yaml", SAMPLE_VALID_WORKFLOW_YAML);
+  expect(savedCall).toEqual({
+    root: "/srv/repo",
+    file: "custom.yaml",
+    yaml: SAMPLE_VALID_WORKFLOW_YAML,
+    overwrite: true,
+  });
+  expect(refreshCount).toBeGreaterThanOrEqual(2);
+  store.dispose();
+  expect(store.canSaveDefinition()).toBe(false);
+});
+
 test("Desktop (windows 1280x800): definitions show source/conflict badges, validation status, manual trigger, loading/empty/error states", async () => {
   const app = await open("./WorkflowsTestFixture.tsx", {
     platform: "windows",
@@ -267,6 +306,15 @@ test("Desktop (windows 1280x800): live YAML validator displays instant rust diag
   await app.type("id:workflow-yaml-input", SAMPLE_SELF_ESCAPE_YAML);
   await app.waitFor("id:workflow-yaml-invalid-pill");
   expect(textOf(app, "id:workflow-yaml-diagnostics")).toContain("SELF_LOOP_MAX_LOOPS_EXCEEDED");
+
+  // Save with valid YAML & invalid extension shows Alert validation feedback
+  await app.press("id:workflow-yaml-load-sample-btn");
+  await app.waitFor("id:workflow-yaml-valid-pill");
+  await app.clear("id:workflow-yaml-filename-input");
+  await app.type("id:workflow-yaml-filename-input", "bad.txt");
+  await app.press("id:workflow-yaml-save-btn");
+  await app.waitFor("id:workflow-yaml-save-feedback");
+  expect(textOf(app, "id:workflow-yaml-save-feedback")).toContain(".yml or .yaml");
 });
 
 test("Mobile (ios 390x844 & android 412x915): responsive runs navigation, gate resolution, and YAML validator work cleanly", async () => {

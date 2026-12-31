@@ -21,6 +21,10 @@
         { "host": "localhost", "methods": ["GET", "POST"] }
       ]
     },
+    "webview": {
+      "hosts": ["*"],
+      "runtimeOrigin": true
+    },
     "clipboard": true,
     "picker": true,
     "speech": true,

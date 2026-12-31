@@ -31,6 +31,8 @@ export interface InputProps {
   placeholder?: string;
   /** Density-aware frame size. Defaults to `"md"`. */
   size?: ControlSize;
+  /** Visual surface variant (`"default"` bordered field or `"ghost"` borderless/flat inline input). */
+  variant?: "default" | "ghost";
   /** Lowercase read-only flag matching `nsh/base`. */
   readonly?: boolean;
   /** Hides entered characters (passwords / secrets). */
@@ -90,18 +92,30 @@ export interface InputProps {
 export function Input(props: InputProps): JSX.Element {
   const field = FieldContext();
   const size = () => props.size ?? "md";
+  const isGhost = () => props.variant === "ghost";
   const isInvalid = () => Boolean(props.invalid ?? field?.invalid());
   const isDisabled = () => Boolean(props.disabled ?? field?.disabled());
   const describedBy = () => props.accessibilityDescribedBy ?? field?.describedBy() ?? null;
   const reduced = () => effectiveReducedMotion(props.reducedMotion);
 
-  const borderClass = () =>
-    isInvalid()
+  const borderClass = () => {
+    if (isGhost()) {
+      return isInvalid() ? "border border-destructive" : "border-0";
+    }
+    return isInvalid()
       ? "border-destructive focus:border-destructive focus:ring-2 focus:ring-destructive"
       : "border-transparent hover:border-border-accent focus:border-border-focus focus:ring-2 focus:ring-ring";
+  };
 
-  const surfaceClass = () => (props.readonly ? "bg-muted" : "bg-surface-2");
+  const surfaceClass = () => {
+    if (isGhost()) return "bg-transparent";
+    return props.readonly ? "bg-muted" : "bg-surface-2";
+  };
   const verticalClass = () => (props.multiline ? "py-2" : "py-1");
+  const frameClass = () =>
+    isGhost()
+      ? `text-foreground disabled:opacity-50 ${controlTextSizeClass(size())} ${verticalClass()} ${surfaceClass()} ${borderClass()} ${props.class ?? ""}`
+      : `rounded-(--radius) border text-foreground disabled:opacity-50 ${controlTextSizeClass(size())} ${controlPaddingXClass(size())} ${verticalClass()} ${surfaceClass()} ${borderClass()} ${props.class ?? ""}`;
 
   return (
     <BaseInput
@@ -133,7 +147,7 @@ export function Input(props: InputProps): JSX.Element {
       onSubmit={props.onSubmit}
       onFocus={props.onFocus}
       onBlur={props.onBlur}
-      class={`rounded-(--radius) border text-foreground disabled:opacity-50 ${controlTextSizeClass(size())} ${controlPaddingXClass(size())} ${verticalClass()} ${surfaceClass()} ${borderClass()} ${props.class ?? ""}`}
+      class={frameClass()}
       style={{
         minHeight: props.minHeight ?? controlHeight(size()),
         placeholderColor: token("muted-foreground"),

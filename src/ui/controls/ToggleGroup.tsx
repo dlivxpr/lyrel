@@ -123,6 +123,8 @@ export interface ToggleProps {
   disabled?: boolean;
   /** Density-aware frame size. */
   size?: ControlSize;
+  /** Optional minimum height override (used by segmented track items). */
+  minHeight?: number;
   /** Optional reduced-motion override for previews. */
   reducedMotion?: boolean;
   /** Accessible name when children do not provide text. */
@@ -135,6 +137,8 @@ export interface ToggleProps {
   tooltip?: JSX.Element;
   /** Optional layout-only classes. */
   class?: string;
+  /** Optional `aria-pressed:*` state classes overriding default Toggle pressed styling. */
+  pressedClass?: string;
   /** Content inside the toggle. */
   children?: JSX.Element;
   /** Fired when toggled with requested next `pressed` state. */
@@ -162,6 +166,10 @@ export function Toggle(props: ToggleProps): JSX.Element {
   const size = () => props.size ?? group?.size() ?? "md";
   const reduced = () => effectiveReducedMotion(props.reducedMotion);
 
+  const pressedClasses = () =>
+    props.pressedClass ??
+    "aria-pressed:border-border aria-pressed:bg-background aria-pressed:shadow-xs";
+
   return (
     <BaseToggle
       testID={props.testID}
@@ -178,9 +186,9 @@ export function Toggle(props: ToggleProps): JSX.Element {
       }}
       onPressDown={props.onPressDown}
       onPressUp={props.onPressUp}
-      class={`group flex-row items-center justify-center gap-1.5 rounded-(--radius) border border-transparent bg-transparent hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring aria-pressed:border-border aria-pressed:bg-background aria-pressed:shadow-xs disabled:opacity-50 ${controlPaddingXClass(size())} ${props.class ?? ""}`}
+      class={`group flex-row items-center justify-center gap-1.5 rounded-(--radius) border border-transparent bg-transparent hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring ${pressedClasses()} disabled:opacity-50 ${controlPaddingXClass(size())} ${props.class ?? ""}`}
       style={{
-        minHeight: controlHeight(size()),
+        minHeight: props.minHeight ?? controlHeight(size()),
         ...controlTransitionStyle(reduced(), "background-color, border-color, transform, opacity", "fast"),
       }}
       activeStyle={controlActiveScaleStyle(reduced())}

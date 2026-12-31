@@ -7,6 +7,8 @@ import {
   parseDeepLink,
   parseLaunchTarget,
   parseRoute,
+  routesEqual,
+  windowIdForRoute,
 } from "./routes";
 
 test("formats and parses opaque-ID routes across workspace, agent, settings, gallery, and home", () => {
@@ -38,6 +40,29 @@ test("formats and parses opaque-ID routes across workspace, agent, settings, gal
   expect(parseRoute("/schedules")).toEqual({ kind: "schedules" });
   expect(parseRoute("/schedules?tab=active")).toEqual({ kind: "schedules" });
   expect(parseRoute("/schedules/extra")).toBe(null);
+
+  expect(formatRoutePath({ kind: "plugins" })).toBe("/plugins");
+  expect(parseRoute("/plugins")).toEqual({ kind: "plugins" });
+  expect(formatRoutePath({ kind: "plugins", tab: "browse" })).toBe("/plugins?tab=browse");
+  expect(parseRoute("/plugins?tab=browse")).toEqual({ kind: "plugins", tab: "browse" });
+  expect(parseRoute("/plugins?tab=installed&pluginId=git-helper")).toEqual({
+    kind: "plugins",
+    tab: "installed",
+    pluginId: "git-helper",
+  });
+  expect(formatRoutePath({ kind: "plugins", pluginId: "git-helper" })).toBe("/plugins/git-helper");
+  expect(parseRoute("/plugins/git-helper")).toEqual({ kind: "plugins", pluginId: "git-helper" });
+  expect(formatRoutePath({ kind: "plugins", owner: "acme", slug: "git-helper", tab: "browse" })).toBe(
+    "/plugins/acme/git-helper?tab=browse",
+  );
+  expect(parseRoute("/plugins/acme/git-helper?tab=browse")).toEqual({
+    kind: "plugins",
+    owner: "acme",
+    slug: "git-helper",
+    tab: "browse",
+  });
+  expect(parseRoute("/plugins?tab=invalid")).toBe(null);
+  expect(parseRoute("/plugins/a/b/c")).toBe(null);
 });
 
 test("parses lyrel:// deep links and accepts paseo:// compatibility links", () => {
@@ -54,6 +79,13 @@ test("parses lyrel:// deep links and accepts paseo:// compatibility links", () =
   expect(formatDeepLink({ kind: "schedules" })).toBe("lyrel://schedules");
   expect(parseDeepLink("lyrel://schedules")).toEqual({ kind: "schedules" });
   expect(parseDeepLink("paseo://schedules")).toEqual({ kind: "schedules" });
+  expect(formatDeepLink({ kind: "plugins", tab: "browse" })).toBe("lyrel://plugins?tab=browse");
+  expect(parseDeepLink("lyrel://plugins?tab=browse")).toEqual({ kind: "plugins", tab: "browse" });
+  expect(parseDeepLink("paseo://plugins/acme/git-helper")).toEqual({
+    kind: "plugins",
+    owner: "acme",
+    slug: "git-helper",
+  });
   expect(parseDeepLink("lyrel://h/prod%201/agent/ag_42")).toEqual({
     kind: "agent",
     hostId: "prod 1",
@@ -97,6 +129,20 @@ test("formats titles cleanly for Web Head and Desktop windows", () => {
   expect(formatRouteTitle({ kind: "gallery" })).toBe("UI Gallery — Lyrel");
   expect(formatRouteTitle({ kind: "settings" })).toBe("Settings — Lyrel");
   expect(formatRouteTitle({ kind: "schedules" })).toBe("Schedules — Lyrel");
+  expect(formatRouteTitle({ kind: "plugins" })).toBe("Plugins — Lyrel");
+  expect(formatRouteTitle({ kind: "plugins", owner: "acme", slug: "git-helper" })).toBe(
+    "acme/git-helper — Plugins — Lyrel",
+  );
+  expect(routesEqual({ kind: "plugins", tab: "browse" }, { kind: "plugins", tab: "browse" })).toBe(
+    true,
+  );
+  expect(routesEqual({ kind: "plugins", tab: "browse" }, { kind: "plugins", tab: "installed" })).toBe(
+    false,
+  );
+  expect(windowIdForRoute({ kind: "plugins" })).toBe("win-plugins");
+  expect(windowIdForRoute({ kind: "plugins", owner: "acme", slug: "git-helper" })).toBe(
+    "win-plugins-acme-git-helper",
+  );
   expect(
     formatRouteTitle(
       { kind: "workspace", hostId: "local", workspaceId: "ws_1" },

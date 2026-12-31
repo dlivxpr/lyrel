@@ -42,8 +42,10 @@ export interface DictationControlProps {
   disabled?: boolean;
   /** Initial gesture mode preference (`"toggle"` or `"pushToTalk"`). */
   initialMode?: DictationMode;
-  /** Compact inline Paseo mode: renders only the single Mic icon button until recording/error is active. */
+  /** Compact inline Paseo mode: renders only the single Mic icon button until active, then renders Paseo's accent overlay bar. */
   compact?: boolean;
+  /** Optional callback notifying parent (`RichComposer`) when the full-width compact DictationOverlay replaces the composer box. */
+  onOverlayActiveChange?: (active: boolean) => void;
   /** Optional override for `platform.desktop` density sizing. */
   forceDesktop?: boolean;
   /** Optional override for system `reduceMotion()`. */
@@ -82,8 +84,11 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
   });
   controller.bindLevelMeter(levelAnim);
 
+  let overlayDisposed = false;
+  let lastOverlayActive: boolean | null = null;
   effect(() => {
     cleanup(() => {
+      overlayDisposed = true;
       controller.dispose();
     });
   });
@@ -91,6 +96,18 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
   effect(() => props.onToggleReady?.(() => {
     if (!props.disabled || controller.phase() === "recording") controller.handlePress();
   }));
+
+  effect(() => {
+    if (!props.compact || !props.onOverlayActiveChange) return;
+    const isActive =
+      controller.phase() !== "idle" || controller.committedSegments().length > 0;
+    if (isActive === lastOverlayActive) return;
+    lastOverlayActive = isActive;
+    const notify = props.onOverlayActiveChange;
+    queueMicrotask(() => {
+      if (!overlayDisposed) notify(isActive);
+    });
+  });
 
   const micLabel = (): string => {
     const phase = controller.phase();
@@ -150,89 +167,97 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
       testID={props.testID ?? "dictation-control"}
       class={props.compact ? "min-w-0 flex-col gap-1.5" : "w-full min-w-0 flex-col gap-1.5"}
     >
-      {/* Inline toolbar triggers: mic button (+ optional dual mode toggle in non-compact mode) */}
-      <View class="flex-row flex-wrap items-center gap-1">
-        <Button
-          testID="dictation-mic-btn"
-          variant={micVariant()}
-          size={controlSize()}
-          selected={controller.phase() === "recording"}
-          loading={isBusy()}
-          disabled={
-            Boolean(props.disabled) &&
-            controller.phase() === "idle"
-          }
-          accessibilityLabel={micLabel()}
-          accessibilityState={{
-            busy: isBusy(),
-            selected: controller.phase() === "recording",
-          }}
-          reducedMotion={props.reducedMotion}
-          onPress={() => {
-            finalAction.set("insert");
-            controller.handlePress();
-          }}
-          onPressDown={() => controller.handlePressDown()}
-          onPressUp={() => controller.handlePressUp()}
-          class={
-            props.compact
-              ? "size-8 rounded-full px-0"
-              : isDesktop()
-                ? "min-w-7 px-1.5"
-                : platform.os === "android"
-                  ? "min-w-12 px-2.5"
-                  : "min-w-11 px-2.5"
-          }
-        >
-          {() =>
-            isBusy() ? null : (
-              <Icon
-                name={micIcon()}
-                size={isDesktop() ? "sm" : "md"}
-                tone={
-                  controller.phase() === "recording"
-                    ? "primary-foreground"
-                    : controller.phase() === "error" && controller.permissionDenied()
-                      ? "destructive"
-                      : props.compact
-                        ? "muted-foreground"
-                        : "foreground"
-                }
-              />
-            )
-          }
-        </Button>
-
-        {!props.compact ? (
-          <ToggleGroup
-            testID="dictation-mode-toggle"
-            size={controlSize()}
-            value={controller.mode()}
-            onChange={(evt) => {
-              if (evt.value === "toggle" || evt.value === "pushToTalk") {
-                controller.setMode(evt.value);
+      {/* Inline toolbar triggers: mic button (hidden when compact overlay is active) */}
+      {() => {
+        const overlayTakesComposer =
+          Boolean(props.compact) &&
+          (controller.phase() !== "idle" || controller.committedSegments().length > 0);
+        if (overlayTakesComposer) return null;
+        return (
+          <View class="flex-row flex-wrap items-center gap-1">
+            <Button
+              testID="dictation-mic-btn"
+              variant={micVariant()}
+              size={controlSize()}
+              selected={controller.phase() === "recording"}
+              loading={isBusy()}
+              disabled={
+                Boolean(props.disabled) &&
+                controller.phase() === "idle"
               }
-            }}
-          >
-            <Toggle
-              testID="dictation-mode-toggle-btn"
-              value="toggle"
-              accessibilityLabel={`${t("voice.dictation.modeGroupLabel")}: ${t("voice.dictation.modeToggle")}`}
+              accessibilityLabel={micLabel()}
+              accessibilityState={{
+                busy: isBusy(),
+                selected: controller.phase() === "recording",
+              }}
               reducedMotion={props.reducedMotion}
+              onPress={() => {
+                finalAction.set("insert");
+                controller.handlePress();
+              }}
+              onPressDown={() => controller.handlePressDown()}
+              onPressUp={() => controller.handlePressUp()}
+              class={
+                props.compact
+                  ? "size-7 rounded-full px-0"
+                  : isDesktop()
+                    ? "min-w-7 px-1.5"
+                    : platform.os === "android"
+                      ? "min-w-12 px-2.5"
+                      : "min-w-11 px-2.5"
+              }
             >
-              {t("voice.dictation.modeToggle")}
-            </Toggle>
-            <Toggle
-              testID="dictation-mode-ptt-btn"
-              value="pushToTalk"
-              accessibilityLabel={`${t("voice.dictation.modeGroupLabel")}: ${t("voice.dictation.modePushToTalk")}`}
-              reducedMotion={props.reducedMotion}
-            >
-              {t("voice.dictation.modePushToTalk")}
-            </Toggle>
-          </ToggleGroup>
-        ) : null}
-      </View>
+              {() =>
+                isBusy() ? null : (
+                  <Icon
+                    name={micIcon()}
+                    size={isDesktop() ? "sm" : "md"}
+                    tone={
+                      controller.phase() === "recording"
+                        ? "primary-foreground"
+                        : controller.phase() === "error" && controller.permissionDenied()
+                          ? "destructive"
+                          : props.compact
+                            ? "muted-foreground"
+                            : "foreground"
+                    }
+                  />
+                )
+              }
+            </Button>
+
+            {!props.compact ? (
+              <ToggleGroup
+                testID="dictation-mode-toggle"
+                size={controlSize()}
+                value={controller.mode()}
+                onChange={(evt) => {
+                  if (evt.value === "toggle" || evt.value === "pushToTalk") {
+                    controller.setMode(evt.value);
+                  }
+                }}
+              >
+                <Toggle
+                  testID="dictation-mode-toggle-btn"
+                  value="toggle"
+                  accessibilityLabel={`${t("voice.dictation.modeGroupLabel")}: ${t("voice.dictation.modeToggle")}`}
+                  reducedMotion={props.reducedMotion}
+                >
+                  {t("voice.dictation.modeToggle")}
+                </Toggle>
+                <Toggle
+                  testID="dictation-mode-ptt-btn"
+                  value="pushToTalk"
+                  accessibilityLabel={`${t("voice.dictation.modeGroupLabel")}: ${t("voice.dictation.modePushToTalk")}`}
+                  reducedMotion={props.reducedMotion}
+                >
+                  {t("voice.dictation.modePushToTalk")}
+                </Toggle>
+              </ToggleGroup>
+            ) : null}
+          </View>
+        );
+      }}
 
       {/* Active recording / finalizing / permission / error strip */}
       {() => {
@@ -240,56 +265,106 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
           controller.phase() !== "idle" || controller.committedSegments().length > 0;
         if (!isVisible) return null;
 
-        // Paseo compact DictationOverlay bar (clean accent pill with X / meter / Pencil / ArrowUp icons)
-        if (props.compact && controller.phase() === "recording") {
+        // Paseo compact DictationOverlay bar: full-width brand-accent bar replacing the composer box.
+        if (props.compact) {
+          const p = controller.phase();
+          const btnSizeClass = isDesktop() ? "size-9 rounded-full px-0" : "size-11 rounded-full px-0";
           return (
             <View
               testID="dictation-status-panel"
-              class="flex-row items-center gap-2 rounded-full bg-brand-accent px-2.5 py-1"
+              class="w-full gap-1.5"
             >
-              <Button
-                testID="dictation-cancel-btn"
-                variant="ghost"
-                size="sm"
-                class="size-7 rounded-full px-0"
-                accessibilityLabel={t("voice.dictation.cancelLabel")}
-                onPress={() => void controller.cancel()}
+              <View
+                class="w-full flex-row items-center justify-between rounded-2xl bg-brand-accent px-4 py-3"
+                style={{ minHeight: isDesktop() ? 88 : 96 }}
               >
-                <Icon name="x" size="sm" tone="primary-foreground" />
-              </Button>
-              <AudioLevelMeter
-                active
-                elapsedMs={controller.elapsedMs()}
-                levelAnim={levelAnim}
-                reducedMotion={isReduced()}
-              />
-              <Button
-                testID="dictation-insert-btn"
-                variant="ghost"
-                size="sm"
-                class="size-7 rounded-full px-0"
-                accessibilityLabel={t("voice.dictation.insertAction")}
-                onPress={() => {
-                  finalAction.set("insert");
-                  void controller.finish();
-                }}
-              >
-                <Icon name="pencil" size="sm" tone="primary-foreground" />
-              </Button>
-              {props.onFinalAndSend ? (
                 <Button
-                  testID="dictation-insert-send-btn"
+                  testID="dictation-cancel-btn"
                   variant="ghost"
-                  size="sm"
-                  class="size-7 rounded-full px-0"
-                  accessibilityLabel={t("voice.dictation.insertAndSendAction")}
-                  onPress={() => {
-                    finalAction.set("send");
-                    void controller.finish();
-                  }}
+                  size={controlSize()}
+                  class={`${btnSizeClass} bg-background/15 hover:bg-background/25`}
+                  accessibilityLabel={
+                    p === "error"
+                      ? t("message.dictation.discard")
+                      : t("message.dictation.cancel")
+                  }
+                  onPress={() => void controller.cancel()}
                 >
-                  <Icon name="arrow-up" size="sm" tone="primary-foreground" />
+                  <Icon name="x" size="md" tone="primary-foreground" />
                 </Button>
+
+                <View class="min-w-0 flex-1 items-center justify-center px-2">
+                  <AudioLevelMeter
+                    variant="paseo"
+                    tone="on-accent"
+                    active={p === "recording"}
+                    elapsedMs={controller.elapsedMs()}
+                    levelAnim={levelAnim}
+                    reducedMotion={isReduced()}
+                  />
+                </View>
+
+                <View class="flex-row items-center justify-end gap-2">
+                  {p === "recording" ? (
+                    <>
+                      <Button
+                        testID="dictation-insert-btn"
+                        variant="ghost"
+                        size={controlSize()}
+                        class={`${btnSizeClass} bg-primary-foreground/25 hover:bg-primary-foreground/35`}
+                        accessibilityLabel={t("message.dictation.insert")}
+                        onPress={() => {
+                          finalAction.set("insert");
+                          void controller.finish();
+                        }}
+                      >
+                        <Icon name="pencil" size="md" tone="primary-foreground" />
+                      </Button>
+                      {props.onFinalAndSend ? (
+                        <Button
+                          testID="dictation-insert-send-btn"
+                          variant="ghost"
+                          size={controlSize()}
+                          class={`${btnSizeClass} bg-primary-foreground hover:opacity-90`}
+                          accessibilityLabel={t("message.dictation.insertAndSend")}
+                          onPress={() => {
+                            finalAction.set("send");
+                            void controller.finish();
+                          }}
+                        >
+                          <Icon name="arrow-up" size="md" tone="brand-accent" />
+                        </Button>
+                      ) : null}
+                    </>
+                  ) : p === "error" ? (
+                    <Button
+                      testID="dictation-retry-btn"
+                      variant="ghost"
+                      size={controlSize()}
+                      class={`${btnSizeClass} bg-primary-foreground hover:opacity-90`}
+                      accessibilityLabel={t("message.dictation.retry")}
+                      onPress={() => void controller.retry()}
+                    >
+                      <Icon name="rotate-ccw" size="md" tone="brand-accent" />
+                    </Button>
+                  ) : (
+                    <View class={`${btnSizeClass} items-center justify-center`}>
+                      <Icon name="loader" size="md" tone="primary-foreground" />
+                    </View>
+                  )}
+                </View>
+              </View>
+
+              {p === "error" && controller.errorInfo() ? (
+                <Text
+                  testID="dictation-error-guidance"
+                  role="alert"
+                  class="text-right text-xs text-destructive"
+                >
+                  {controller.permissionDenied()
+                    ? t("voice.dictation.permissionDeniedTitle")
+                    : controller.errorInfo()!.message}
+                </Text>
               ) : null}
             </View>
           );

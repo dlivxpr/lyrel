@@ -24,6 +24,7 @@ import {
   previewPulseSpec,
 } from "../motion";
 import { MotionPreferenceContext } from "../controls";
+import { applyPaseoTheme, PASEO_THEME_OPTIONS, type PaseoThemeId } from "../themes";
 import { ControlsSection } from "./ControlsSection";
 import { OverlaysSection } from "./OverlaysSection";
 import { FeedbackDataSection } from "./FeedbackDataSection";
@@ -148,6 +149,18 @@ const validCustomPluginSvg =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><path d="M12 8v8M8 12h8"/></svg>';
 const maliciousPluginSvg = "<svg><script/>alert(1)</svg>";
 
+const PRESET_LABEL_KEYS: Record<PaseoThemeId, () => string> = {
+  system: () => t("appearance.themes.system"),
+  light: () => t("appearance.themes.light"),
+  dark: () => t("appearance.themes.dark"),
+  zinc: () => t("appearance.themes.zinc"),
+  midnight: () => t("appearance.themes.midnight"),
+  claude: () => t("appearance.themes.claude"),
+  ghostty: () => t("appearance.themes.ghostty"),
+  nikus: () => t("appearance.themes.nikus"),
+  pureBlack: () => t("appearance.themes.pureBlack"),
+};
+
 function SectionHeading(props: { title: string }): JSX.Element {
   return (
     <Text role="header" class="text-sm font-semibold text-foreground">
@@ -191,6 +204,7 @@ export interface GalleryProps {
  * ADE semantic roles, motion tokens, platform density, and bilingual copy.
  */
 export function Gallery(props: GalleryProps): JSX.Element {
+  const activePreset = signal<PaseoThemeId>("system");
   const reducedOverride = signal<boolean | null>(null);
   const blockedCheck = validateProviderSvg(maliciousPluginSvg);
   const blockedReason = blockedCheck.ok ? null : blockedCheck.reason;
@@ -283,6 +297,27 @@ export function Gallery(props: GalleryProps): JSX.Element {
               reducedMotion={effectiveReduced()}
               onPress={() => reducedOverride.set(true)}
             />
+          </View>
+
+          <View class="flex-row flex-wrap items-center gap-1.5">
+            {PASEO_THEME_OPTIONS.map((preset) => (
+              <GalleryButton
+                testID={`gallery-preset-${preset.id}`}
+                accessibilityLabel={`Theme preset: ${preset.id}`}
+                label={
+                  preset.id in PRESET_LABEL_KEYS
+                    ? PRESET_LABEL_KEYS[preset.id as PaseoThemeId]()
+                    : preset.label ?? preset.id
+                }
+                selected={activePreset() === preset.id}
+                reducedMotion={effectiveReduced()}
+                onPress={() => {
+                  const id = preset.id as PaseoThemeId;
+                  activePreset.set(id);
+                  applyPaseoTheme(id);
+                }}
+              />
+            ))}
           </View>
         </View>
       </View>

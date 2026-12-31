@@ -50,6 +50,79 @@ export interface ChangeNodeMeta {
 /** Supported Files-tree ordering modes. */
 export type ExplorerSortMode = "name" | "modified" | "size";
 
+/** Paseo-aligned per-level tree indentation (`16px`) and indent guide center (`7.5px`). */
+export const TREE_INDENT_PER_LEVEL = 16;
+
+/** Computes pixel offsets for vertical `bg-tree-guide` ancestor lines inside a row. */
+export function treeIndentGuideOffsets(depth: number): number[] {
+  const safeDepth = Math.max(0, Math.floor(depth));
+  const chevronCenter = 7;
+  return Array.from({ length: safeDepth }, (_, level) => level * TREE_INDENT_PER_LEVEL + chevronCenter);
+}
+
+/** Normalized Git commit summary returned by `HostApi.checkoutCommitsList`. */
+export interface CommitSummaryView {
+  readonly sha: string;
+  readonly shortSha: string;
+  readonly parents: readonly string[];
+  readonly authorName: string;
+  readonly authorEmail: string;
+  readonly committedAt: string;
+  readonly subject: string;
+}
+
+/** Parses `checkout.commits.list.response` safely (never throws on malformed payloads). */
+export function parseCheckoutCommits(raw: unknown): CommitSummaryView[] {
+  if (!raw || typeof raw !== "object") return [];
+  const root = raw as Record<string, unknown>;
+  const payload =
+    root.payload && typeof root.payload === "object"
+      ? (root.payload as Record<string, unknown>)
+      : root;
+  const list = Array.isArray(payload.commits) ? payload.commits : [];
+  const out: CommitSummaryView[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const sha = typeof rec.sha === "string" ? rec.sha.trim() : "";
+    if (!sha) continue;
+    const shortSha =
+      typeof rec.shortSha === "string" && rec.shortSha.trim()
+        ? rec.shortSha.trim()
+        : sha.slice(0, 7);
+    const parents = Array.isArray(rec.parents)
+      ? rec.parents.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+      : [];
+    out.push({
+      sha,
+      shortSha,
+      parents,
+      authorName: typeof rec.authorName === "string" ? rec.authorName : "",
+      authorEmail: typeof rec.authorEmail === "string" ? rec.authorEmail : "",
+      committedAt: typeof rec.committedAt === "string" ? rec.committedAt : "",
+      subject: typeof rec.subject === "string" ? rec.subject : "",
+    });
+  }
+  return out;
+}
+
+/** Formats an ISO commit timestamp into a compact relative time label (`5m`, `2h`, `3d`). */
+export function formatRelativeCommitTime(isoDate: string, nowMs = Date.now()): string {
+  const ts = Date.parse(isoDate);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return "now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `${months}mo`;
+  return `${Math.floor(months / 12)}y`;
+}
+
 /** Pure Files-tree projection options. */
 export interface FileTreeOptions {
   readonly sortMode?: ExplorerSortMode;

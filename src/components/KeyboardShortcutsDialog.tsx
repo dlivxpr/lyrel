@@ -5,6 +5,7 @@ import { COMMAND_IDS, commandBus, formatShortcutLabel } from "../actions";
 import { listPluginCommands } from "../plugins";
 import { normalizeShortcutOverride, resetShortcutOverrides, setShortcutOverride, shortcutConflicts, shortcutOverride, shortcutStrokes } from "../store/shortcuts_store";
 import { AdaptiveModalSheet, Button, Input, ShortcutInput } from "../ui";
+import { Shortcut } from "../ui/data";
 import { shortcutsDialogWindow } from "./command_center_state";
 
 const GIT_ACTIONS = [
@@ -49,12 +50,16 @@ export function shortcutRows(query: string): ShortcutRow[] {
   }).sort((a, b) => groups.indexOf(a.group) - groups.indexOf(b.group));
 }
 
-export function ShortcutList(props: { editable?: boolean }): JSX.Element {
-  const query = signal("");
+function ShortcutRowsBody(props: {
+  editable?: boolean;
+  hideResetAll?: boolean;
+  query: () => string;
+}): JSX.Element {
   const editing = signal<string | null>(null);
   const strokes = signal<string[]>([]);
   const error = signal("");
   const saving = signal(false);
+
   const save = async (row: ShortcutRow, value: string | null) => {
     if (saving()) return;
     const binding = value === null ? row.defaultBinding ?? "" : normalizeShortcutOverride(value);
@@ -78,17 +83,10 @@ export function ShortcutList(props: { editable?: boolean }): JSX.Element {
       saving.set(false);
     }
   };
+
   return (
-    <View class="gap-3">
-      <Input
-        testID={props.editable ? "shortcut-settings-search" : "keyboard-shortcuts-search"}
-        autoFocus={!props.editable}
-        value={query()}
-        placeholder={t("shortcutsV23.searchShortcuts")}
-        accessibilityLabel={t("shortcutsV23.searchShortcuts")}
-        onChange={({ value }) => query.set(value)}
-      />
-      {props.editable ? (
+    <View class="gap-4">
+      {props.editable && !props.hideResetAll ? (
         <Button
           testID="shortcut-settings-reset-all"
           variant="ghost"
@@ -99,52 +97,113 @@ export function ShortcutList(props: { editable?: boolean }): JSX.Element {
         </Button>
       ) : null}
       {() => {
-        const rows = shortcutRows(query());
-        if (!rows.length) return <Text class="py-4 text-sm text-muted-foreground">{t("shell.commandCenter.empty")}</Text>;
-        return rows.map((row, index) => (
-          <View class="gap-1">
-            {rows[index - 1]?.group !== row.group ? <Text role="header" class="pt-2 text-sm font-semibold text-foreground">{row.group}</Text> : null}
-            <View class="min-h-8 flex-row items-center justify-between gap-2">
-              <Text class="min-w-0 flex-1 text-sm text-foreground">{row.label}</Text>
-              {props.editable && row.editable ? (
-                <Button
-                  variant="ghost" size="sm" testID={`shortcut-edit-${row.id}`}
-                  accessibilityLabel={`${t("shortcutsV23.edit")}: ${row.label}`}
-                  onPress={() => {
-                    strokes.set(shortcutStrokes(row.binding ?? ""));
-                    error.set("");
-                    editing.set(row.id);
-                  }}
-                >{formatShortcutLabel(row.binding) ?? t("shortcutsV23.unset")}</Button>
-              ) : <Text class="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">{formatShortcutLabel(row.binding) ?? t("shortcutsV23.unset")}</Text>}
+        const rows = shortcutRows(props.query());
+        if (!rows.length) {
+          return (
+            <Text class="py-6 text-center text-sm text-muted-foreground">
+              {t("shell.commandCenter.empty")}
+            </Text>
+          );
+        }
+        const sections: Array<{ group: string; items: ShortcutRow[] }> = [];
+        for (const row of rows) {
+          const prev = sections.at(-1);
+          if (prev && prev.group === row.group) {
+            prev.items.push(row);
+          } else {
+            sections.push({ group: row.group, items: [row] });
+          }
+        }
+        return sections.map((section) => (
+          <View class="gap-2">
+            <Text role="header" class="text-xs font-medium text-muted-foreground">
+              {section.group}
+            </Text>
+            <View class="overflow-hidden rounded-lg border border-border">
+              {section.items.map((row, idx) => {
+                const isHelpShortcut =
+                  row.id === COMMAND_IDS.keyboardShortcuts || row.binding === "shift+/";
+                const formatted = isHelpShortcut ? "?" : formatShortcutLabel(row.binding);
+                const note = isHelpShortcut
+                  ? t("settings.shortcuts.helpNotes.showKeyboardShortcuts")
+                  : null;
+                const isLast = idx === section.items.length - 1;
+                return (
+                  <View class={isLast ? "" : "border-b border-border"}>
+                    <View
+                      testID={`shortcut-help-row-${row.id}`}
+                      class="flex-row items-center justify-between gap-3 px-4 py-3"
+                    >
+                      <View class="min-w-0 flex-1 gap-0.5">
+                        <Text class="text-sm text-foreground">{row.label}</Text>
+                        {note ? (
+                          <Text class="text-xs text-muted-foreground">{note}</Text>
+                        ) : null}
+                      </View>
+                      {props.editable && row.editable ? (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          testID={`shortcut-edit-${row.id}`}
+                          accessibilityLabel={`${t("shortcutsV23.edit")}: ${row.label}`}
+                          onPress={() => {
+                            strokes.set(shortcutStrokes(row.binding ?? ""));
+                            error.set("");
+                            editing.set(row.id);
+                          }}
+                        >
+                          {formatted ?? t("shortcutsV23.unset")}
+                        </Button>
+                      ) : formatted ? (
+                        <Shortcut chord={formatted} />
+                      ) : (
+                        <Text class="text-sm text-muted-foreground">{t("shortcutsV23.unset")}</Text>
+                      )}
+                    </View>
+                    {() =>
+                      props.editable && editing() === row.id ? (
+                        <View class="gap-2 border-t border-border bg-surface-1 px-4 py-2.5">
+                          <View class="flex-row flex-wrap items-center gap-2">
+                            {strokes().slice(0, -1).map((stroke) => (
+                              <Shortcut chord={formatShortcutLabel(stroke) ?? stroke} />
+                            ))}
+                            <ShortcutInput
+                              testID="shortcut-settings-recorder"
+                              value={strokes().at(-1) ?? ""}
+                              placeholder={t("shortcutsV23.record")}
+                              accessibilityLabel={row.label}
+                              invalid={Boolean(error())}
+                              disabled={saving()}
+                              onChange={({ value }) => {
+                                error.set("");
+                                strokes.update((previous) =>
+                                  value ? [...previous.slice(0, -1), value] : previous.slice(0, -1),
+                                );
+                              }}
+                            />
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={strokes().length === 0 || !strokes().at(-1) || strokes().length >= 3}
+                              onPress={() => strokes.update((prev) => [...prev, ""])}
+                            >
+                              {t("shortcutsV23.addStroke")}
+                            </Button>
+                          </View>
+                          {error() ? <Text class="text-xs text-destructive">{error()}</Text> : null}
+                          <View class="flex-row flex-wrap items-center gap-2">
+                            <Button size="sm" loading={saving()} disabled={!strokes().at(-1)} onPress={() => void save(row, strokes().join(" "))}>{t("shortcutsV23.save")}</Button>
+                            <Button size="sm" variant="ghost" disabled={saving()} onPress={() => void save(row, "")}>{t("shortcutsV23.clear")}</Button>
+                            <Button size="sm" variant="ghost" disabled={saving() || shortcutOverride(row.id) === undefined} onPress={() => void save(row, null)}>{t("shortcutsV23.reset")}</Button>
+                            <Button size="sm" variant="ghost" onPress={() => editing.set(null)}>{t("shortcutsV23.cancel")}</Button>
+                          </View>
+                        </View>
+                      ) : null
+                    }
+                  </View>
+                );
+              })}
             </View>
-            {() => props.editable && editing() === row.id ? (
-              <View class="gap-2 rounded-md border border-border p-2">
-                <View class="flex-row flex-wrap items-center gap-2">
-                  {strokes().slice(0, -1).map((stroke) => <Text class="font-mono text-sm text-foreground">{formatShortcutLabel(stroke)}</Text>)}
-                  <ShortcutInput
-                    testID="shortcut-settings-recorder"
-                    value={strokes().at(-1) ?? ""}
-                    placeholder={t("shortcutsV23.record")}
-                    accessibilityLabel={row.label}
-                    invalid={Boolean(error())}
-                    disabled={saving()}
-                    onChange={({ value }) => {
-                      error.set("");
-                      strokes.update((previous) => value ? [...previous.slice(0, -1), value] : previous.slice(0, -1));
-                    }}
-                  />
-                  <Button variant="ghost" size="sm" disabled={strokes().length === 0 || !strokes().at(-1) || strokes().length >= 3} onPress={() => strokes.update((prev) => [...prev, ""])}>{t("shortcutsV23.addStroke")}</Button>
-                </View>
-                {error() ? <Text class="text-xs text-destructive">{error()}</Text> : null}
-                <View class="flex-row flex-wrap items-center gap-2">
-                  <Button size="sm" loading={saving()} disabled={!strokes().at(-1)} onPress={() => void save(row, strokes().join(" "))}>{t("shortcutsV23.save")}</Button>
-                  <Button size="sm" variant="ghost" disabled={saving()} onPress={() => void save(row, "")}>{t("shortcutsV23.clear")}</Button>
-                  <Button size="sm" variant="ghost" disabled={saving() || shortcutOverride(row.id) === undefined} onPress={() => void save(row, null)}>{t("shortcutsV23.reset")}</Button>
-                  <Button size="sm" variant="ghost" onPress={() => editing.set(null)}>{t("shortcutsV23.cancel")}</Button>
-                </View>
-              </View>
-            ) : null}
           </View>
         ));
       }}
@@ -152,16 +211,44 @@ export function ShortcutList(props: { editable?: boolean }): JSX.Element {
   );
 }
 
+export function ShortcutList(props: { editable?: boolean; hideResetAll?: boolean }): JSX.Element {
+  const query = signal("");
+  return (
+    <View class="gap-3">
+      <Input
+        testID={props.editable ? "shortcut-settings-search" : "keyboard-shortcuts-search"}
+        autoFocus={!props.editable}
+        value={query()}
+        placeholder={t("shortcutsV23.searchShortcuts")}
+        accessibilityLabel={t("shortcutsV23.searchShortcuts")}
+        onChange={({ value }) => query.set(value)}
+      />
+      <ShortcutRowsBody editable={props.editable} hideResetAll={props.hideResetAll} query={query} />
+    </View>
+  );
+}
+
 export function KeyboardShortcutsDialog(): JSX.Element {
   const window = currentWindow();
+  const query = signal("");
   const open = () => shortcutsDialogWindow() === window.id;
-  const close = () => { if (open()) shortcutsDialogWindow.set(null); };
+  const close = () => {
+    if (open()) {
+      query.set("");
+      shortcutsDialogWindow.set(null);
+    }
+  };
   effect(() => {
     if (!open()) return;
     let active = true;
     let remove: (() => void) | undefined;
-    queueMicrotask(() => { if (active) remove = commandBus.pushOverlay({ id: "keyboard-shortcuts", dismiss: close }); });
-    return () => { active = false; remove?.(); };
+    queueMicrotask(() => {
+      if (active) remove = commandBus.pushOverlay({ id: "keyboard-shortcuts", dismiss: close });
+    });
+    return () => {
+      active = false;
+      remove?.();
+    };
   });
   return (
     <AdaptiveModalSheet
@@ -170,9 +257,22 @@ export function KeyboardShortcutsDialog(): JSX.Element {
       title={t("shortcutsV23.keyboardShortcuts")}
       maxWidth={520}
       height={Math.min(560, windowSize().height * 0.85)}
-      onOpenChange={({ open: next }) => { if (!next) close(); }}
+      search={
+        <Input
+          testID="keyboard-shortcuts-search"
+          autoFocus
+          size="sm"
+          value={query()}
+          placeholder={t("shortcutsV23.searchShortcuts")}
+          accessibilityLabel={t("shortcutsV23.searchShortcuts")}
+          onChange={({ value }) => query.set(value)}
+        />
+      }
+      onOpenChange={({ open: next }) => {
+        if (!next) close();
+      }}
     >
-      {() => open() ? <ShortcutList /> : null}
+      {() => (open() ? <ShortcutRowsBody query={query} /> : null)}
     </AdaptiveModalSheet>
   );
 }

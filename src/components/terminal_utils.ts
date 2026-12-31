@@ -239,3 +239,17 @@ export function applyStickyModifiers(
   }
   return modifiers.alt && result.length > 0 ? `\x1b${result}` : result;
 }
+
+export interface TerminalAiCliPreset {
+  readonly id: "claude" | "codex" | "opencode" | "pi";
+  readonly label: string;
+  readonly command: string;
+}
+
+/** Built-in Paseo AI CLI presets offered in the terminal quick-launch menu. */
+export const AI_CLI_TERMINAL_PRESETS: readonly TerminalAiCliPreset[] = [
+  { id: "claude", label: "Claude Code", command: "claude" },
+  { id: "codex", label: "Codex", command: "codex" },
+  { id: "opencode", label: "OpenCode", command: "opencode" },
+  { id: "pi", label: "Pi", command: "pi" },
+];

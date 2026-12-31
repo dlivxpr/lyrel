@@ -3,13 +3,23 @@ import {
   BROWSER_VIEWPORT_PRESETS,
   getBrowserViewportPreset,
   normalizeBrowserViewportId,
+  normalizeBrowserZoom,
+  parseBrowserCustomDimension,
   resolveBrowserFeatureCapabilities,
+  resolveBrowserViewportIcon,
+  resolveViewportFrameDimensions,
 } from "./viewport";
 import {
   ensureBrowserTab,
+  getBrowserOpenTabCount,
+  getBrowserProfileColor,
   getBrowserTab,
   resetBrowserStore,
+  setBrowserProfileColor,
+  setBrowserTabCustomViewport,
+  setBrowserTabProfile,
   setBrowserTabViewport,
+  setBrowserTabZoom,
 } from "./store";
 
 test("browser viewport projection exposes the complete 14-preset device set", () => {
@@ -25,9 +35,14 @@ test("browser viewport projection exposes the complete 14-preset device set", ()
   expect(getBrowserViewportPreset("iphone-14").width).toBe(390);
   expect(getBrowserViewportPreset("ipad-pro-12-9").height).toBe(1366);
   expect(normalizeBrowserViewportId("future-device")).toBe("responsive");
+  expect(resolveBrowserViewportIcon("responsive")).toBe("maximize");
+  expect(resolveBrowserViewportIcon("iphone-14")).toBe("smartphone");
+  expect(resolveBrowserViewportIcon("ipad-air")).toBe("tablet");
+  expect(resolveBrowserViewportIcon("desktop-1080p")).toBe("monitor");
+  expect(resolveBrowserViewportIcon("custom")).toBe("monitor");
 });
 
-test("browser native feature projection only advertises implemented Windows commands", () => {
+test("browser native feature projection enables desktop native surfaces on Windows, macOS, and Linux", () => {
   expect(resolveBrowserFeatureCapabilities("windows")).toEqual({
     nativeSurface: true,
     viewportPresets: true,
@@ -35,11 +50,19 @@ test("browser native feature projection only advertises implemented Windows comm
     elementAnnotation: false,
     devtools: false,
   });
-  expect(resolveBrowserFeatureCapabilities("macos").nativeSurface).toBe(false);
+  expect(resolveBrowserFeatureCapabilities("macos")).toEqual({
+    nativeSurface: true,
+    viewportPresets: true,
+    screenshot: false,
+    elementAnnotation: false,
+    devtools: false,
+  });
+  expect(resolveBrowserFeatureCapabilities("linux").nativeSurface).toBe(true);
+  expect(resolveBrowserFeatureCapabilities("web").nativeSurface).toBe(false);
   expect(resolveBrowserFeatureCapabilities("web").screenshot).toBe(false);
 });
 
-test("browser tab viewport state persists per tab and normalizes unknown ids", () => {
+test("browser tab viewport, custom dimensions, zoom, profile color, and open tab count state work accurately", () => {
   resetBrowserStore();
   ensureBrowserTab({
     tabId: "browser:test",
@@ -49,6 +72,36 @@ test("browser tab viewport state persists per tab and normalizes unknown ids", (
     viewportId: "pixel-7",
   });
   expect(getBrowserTab("browser:test")?.viewportId).toBe("pixel-7");
+  expect(getBrowserOpenTabCount("host:workspace", "default")).toBe(1);
+
   setBrowserTabViewport("browser:test", "future-device");
   expect(getBrowserTab("browser:test")?.viewportId).toBe("responsive");
+
+  expect(parseBrowserCustomDimension("640")).toBe(640);
+  expect(parseBrowserCustomDimension("100")).toBeNull();
+  expect(parseBrowserCustomDimension("5000")).toBeNull();
+  expect(parseBrowserCustomDimension("abc")).toBeNull();
+
+  setBrowserTabCustomViewport("browser:test", 640, 480);
+  setBrowserTabZoom("browser:test", 0.75);
+  expect(getBrowserTab("browser:test")?.viewportMode).toBe("custom");
+  expect(getBrowserTab("browser:test")?.zoom).toBe(0.75);
+  expect(normalizeBrowserZoom(0.73)).toBe(0.75);
+
+  expect(
+    resolveViewportFrameDimensions({
+      viewportMode: "custom",
+      customWidth: 640,
+      customHeight: 480,
+      zoom: 0.75,
+    }),
+  ).toEqual({ width: 480, height: 360, zoom: 0.75 });
+
+  expect(getBrowserProfileColor("host:workspace", "default")).toBeNull();
+  setBrowserProfileColor("host:workspace", "work", "emerald");
+  expect(getBrowserProfileColor("host:workspace", "work")).toBe("emerald");
+
+  setBrowserTabProfile("browser:test", "work");
+  expect(getBrowserOpenTabCount("host:workspace", "default")).toBe(0);
+  expect(getBrowserOpenTabCount("host:workspace", "work")).toBe(1);
 });

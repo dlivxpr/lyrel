@@ -283,10 +283,10 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
   );
 
   return (
-    <Surface testID={baseId()} variant="card" class="gap-4 p-4">
-      <View class="flex-row flex-wrap items-start justify-between gap-3">
+    <View testID={baseId()} class="gap-6">
+      <View class="flex-row flex-wrap items-center justify-between gap-3 px-1">
         <View class="min-w-0 flex-1 gap-0.5">
-          <Text role="header" class="text-sm font-semibold text-foreground">
+          <Text role="header" class="text-xs font-medium text-muted-foreground">
             {t("about.heading")}
           </Text>
           <Text class="text-xs text-muted-foreground">{t("about.subtitle")}</Text>
@@ -310,8 +310,8 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
       {/* Version & Shell Runtime info */}
       <Surface
         testID={`${baseId()}-version-card`}
-        variant="muted"
-        class="gap-1 border border-border p-3"
+        variant="card"
+        class="gap-1 border border-border p-4"
       >
         <Text role="header" class="text-xs font-semibold text-foreground">
           {t("about.versionHeading")}
@@ -373,8 +373,8 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
       {/* Desktop Updater & Sidecar Parity */}
       <Surface
         testID={`${baseId()}-updater-card`}
-        variant="muted"
-        class="gap-3 border border-border p-3"
+        variant="card"
+        class="gap-3 border border-border p-4"
       >
         <View class="flex-row flex-wrap items-center justify-between gap-2">
           <Text role="header" class="text-xs font-semibold text-foreground">
@@ -668,6 +668,6 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
           />
         ))}
       </View>
-    </Surface>
+    </View>
   );
 }

@@ -9,10 +9,12 @@ export interface AdaptiveModalSheetProps {
   readonly open: boolean;
   readonly title: string;
   readonly description?: string;
+  readonly subtitle?: string;
   readonly back?: JSX.Element;
   readonly leading?: JSX.Element;
   readonly titleAccessory?: JSX.Element;
   readonly actions?: JSX.Element;
+  readonly headerActions?: JSX.Element;
   readonly search?: JSX.Element;
   readonly hideHeader?: boolean;
   readonly hideCloseButton?: boolean;
@@ -34,6 +36,9 @@ export interface AdaptiveModalSheetProps {
 export function AdaptiveModalSheet(props: AdaptiveModalSheetProps): JSX.Element {
   const compact = () => currentDensity().layout.compact;
   const close = () => props.onOpenChange({ open: false, reason: "closeButton" });
+  const subtitleText = () => props.subtitle ?? props.description;
+  const headerActionsNode = () => props.headerActions ?? props.actions;
+  const bodyFlexClass = () => (props.height === undefined ? "min-h-0 shrink" : "min-h-0 flex-1");
 
   const renderHeader = () => (
     <View class="shrink-0 border-b border-border">
@@ -42,44 +47,52 @@ export function AdaptiveModalSheet(props: AdaptiveModalSheetProps): JSX.Element 
         style={{ minHeight: 60 }}
       >
         <View class="min-w-0 flex-1 flex-row items-center gap-2.5">
-          {props.back}
-          {props.leading}
+          {() => props.back ?? null}
+          {() => props.leading ?? null}
           <View class="min-w-0 flex-1 gap-0.5">
             <View class="flex-row items-center gap-2">
               <Text role="header" class="truncate text-base font-medium text-foreground">
                 {props.title}
               </Text>
-              {props.titleAccessory}
+              {() => props.titleAccessory ?? null}
             </View>
-            {props.description ? (
-              <Text class="line-clamp-2 text-xs text-muted-foreground">
-                {props.description}
-              </Text>
-            ) : null}
+            {() =>
+              subtitleText() ? (
+                <Text class="line-clamp-2 text-xs text-muted-foreground">
+                  {subtitleText()}
+                </Text>
+              ) : null
+            }
           </View>
         </View>
         <View class="shrink-0 flex-row items-center gap-1.5">
-          {props.actions}
-          {props.hideCloseButton ? null : (
-            <IconButton
-              testID={props.testID ? `${props.testID}-close` : undefined}
-              icon="x"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("ui.dismiss")}
-              onPress={close}
-            />
-          )}
+          {() => headerActionsNode() ?? null}
+          {() =>
+            props.hideCloseButton ? null : (
+              <IconButton
+                testID={props.testID ? `${props.testID}-close` : undefined}
+                icon="x"
+                size="sm"
+                variant="ghost"
+                accessibilityLabel={t("ui.dismiss")}
+                onPress={close}
+              />
+            )
+          }
         </View>
       </View>
-      {props.search ? <View class="px-6 pb-3">{props.search}</View> : null}
+      {() => (props.search ? <View class="px-6 pb-3">{props.search}</View> : null)}
     </View>
   );
 
   const body = (includeFooter: boolean) => (
-    <View class="min-h-0 flex-1 overflow-hidden">
+    <View
+      testID={props.testID ? `${props.testID}-body` : undefined}
+      class={`${bodyFlexClass()} overflow-hidden`}
+    >
       <Scroll
-        class="min-h-0 flex-1"
+        testID={props.testID ? `${props.testID}-scroll` : undefined}
+        class={bodyFlexClass()}
         contentClass={
           props.bodyPadding === "none"
             ? ""
@@ -88,11 +101,22 @@ export function AdaptiveModalSheet(props: AdaptiveModalSheetProps): JSX.Element 
               : "gap-4 p-6"
         }
       >
-        {props.children}
+        {() =>
+          typeof props.children === "function"
+            ? (props.children as () => JSX.Element)()
+            : props.children
+        }
       </Scroll>
-      {includeFooter && props.footer ? (
-        <View class="shrink-0 border-t border-border px-6 py-3">{props.footer}</View>
-      ) : null}
+      {() =>
+        includeFooter && props.footer ? (
+          <View
+            testID={props.testID ? `${props.testID}-footer` : undefined}
+            class="shrink-0 border-t border-border px-6 py-3"
+          >
+            {props.footer}
+          </View>
+        ) : null
+      }
     </View>
   );
 
@@ -113,7 +137,7 @@ export function AdaptiveModalSheet(props: AdaptiveModalSheetProps): JSX.Element 
             backdropClass="bg-overlay-backdrop"
             onOpenChange={(event) => props.onOpenChange({ open: event.open, reason: event.reason })}
           >
-            {props.hideHeader ? null : renderHeader()}
+            {() => (props.hideHeader ? null : renderHeader())}
             {body(false)}
           </Sheet>
         ) : (
@@ -121,8 +145,8 @@ export function AdaptiveModalSheet(props: AdaptiveModalSheetProps): JSX.Element 
             testID={props.testID}
             open={props.open}
             accessibilityLabel={props.title}
-            accessibilityDescription={props.description}
-            animation="fade"
+            accessibilityDescription={subtitleText()}
+            animation="none"
             class="m-auto flex w-full flex-col overflow-hidden rounded-xl border border-border-accent bg-surface-0 shadow-lg"
             style={{
               maxWidth: props.maxWidth ?? 520,
@@ -132,7 +156,7 @@ export function AdaptiveModalSheet(props: AdaptiveModalSheetProps): JSX.Element 
             backdropClass="bg-overlay-backdrop"
             onOpenChange={(event) => props.onOpenChange({ open: event.open, reason: event.reason })}
           >
-            {props.hideHeader ? null : renderHeader()}
+            {() => (props.hideHeader ? null : renderHeader())}
             {body(true)}
           </Dialog>
         )

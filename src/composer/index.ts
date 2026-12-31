@@ -1,7 +1,9 @@
 export {
+  projectComposerControlPresentation,
   projectComposerDensity,
   resolveComposerDensity,
   stepComposerDensity,
+  type ComposerControlPresentation,
   type ComposerDensityProjection,
   type ComposerResponseDensity,
 } from "./composer_density";
@@ -18,6 +20,24 @@ export {
   ModelBrowserPopover,
   type ModelBrowserPopoverProps,
 } from "./ModelBrowserPopover";
+export {
+  CombinedModelSelector,
+  type CombinedModelSelectorProps,
+} from "./CombinedModelSelector";
+export {
+  AgentSkillsSelectionSheet,
+  isSkillSelected,
+  type AgentSkillSelection,
+  type AgentSkillsSaveResult,
+  type AgentSkillsSelectionSheetProps,
+} from "./AgentSkillsSelectionSheet";
+export {
+  deleteLegacyAgentSkillsSelection,
+  LEGACY_SKILL_SELECTION_STORAGE_KEY,
+  migrateLegacyAgentSkillsSelection,
+  readLegacyAgentSkillsSelection,
+  type LegacySkillsSelectionClient,
+} from "./legacy_skills_migration";
 export {
   focusActiveComposer,
   registerActiveComposerFocus,

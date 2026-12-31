@@ -66,6 +66,66 @@ export function projectComposerDensity(
   }
 }
 
+export interface ComposerControlPresentation {
+  readonly showCarets: boolean;
+  readonly showThinkingLabel: boolean;
+  readonly showModeLabel: boolean;
+  readonly aggregateFeatures: boolean;
+  /** Thinking, mode, and feature controls fold into the compact controls drawer/sheet. */
+  readonly foldControls: boolean;
+  readonly showModelLabel: boolean;
+}
+
+const CONTROL_PRESENTATIONS: Record<ComposerResponseDensity, ComposerControlPresentation> = {
+  full: {
+    showCarets: true,
+    showThinkingLabel: true,
+    showModeLabel: true,
+    aggregateFeatures: false,
+    foldControls: false,
+    showModelLabel: true,
+  },
+  condensed: {
+    showCarets: false,
+    showThinkingLabel: false,
+    showModeLabel: true,
+    aggregateFeatures: true,
+    foldControls: false,
+    showModelLabel: true,
+  },
+  tight: {
+    showCarets: false,
+    showThinkingLabel: false,
+    showModeLabel: false,
+    aggregateFeatures: true,
+    foldControls: false,
+    showModelLabel: true,
+  },
+  compact: {
+    showCarets: false,
+    showThinkingLabel: true,
+    showModeLabel: false,
+    aggregateFeatures: true,
+    foldControls: true,
+    showModelLabel: true,
+  },
+  iconOnly: {
+    showCarets: false,
+    showThinkingLabel: false,
+    showModeLabel: false,
+    aggregateFeatures: true,
+    foldControls: true,
+    showModelLabel: false,
+  },
+};
+
+/** Projects the 5-level Paseo density into fine-grained AgentControls visibility flags. */
+export function projectComposerControlPresentation(
+  density: ComposerResponseDensity,
+): ComposerControlPresentation {
+  return CONTROL_PRESENTATIONS[density];
+}
+
 /** Returns the adjacent density in the requested direction. */
 export function stepComposerDensity(
   density: ComposerResponseDensity,

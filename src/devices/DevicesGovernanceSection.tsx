@@ -9,16 +9,19 @@ import type {
 } from "lyrel-native";
 import { hostsMirror, refreshDirectoryMirror } from "../components/directory_state";
 import {
+  Alert,
   AlertDialog,
   Badge,
   Button,
   Field,
   Icon,
   Input,
-  Separator,
+  SettingsCard,
+  SettingsCollapsibleRow,
+  SettingsRow,
+  SettingsSection,
   Spinner,
   StatusPill,
-  Surface,
   Switch,
   Toggle,
   ToggleGroup,
@@ -229,7 +232,9 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
 
       relayStatus.set(relay);
       relayEnabledDraft.set(relay.enabled);
-      relayEndpointDraft.set(relay.endpoint);
+      relayEndpointDraft.set(
+        !relay.enabled && relay.endpoint === "relay.paseo.sh:443" ? "" : relay.endpoint,
+      );
       relayUseTlsDraft.set(relay.useTls);
       relayPublicUseTlsDraft.set(relay.publicUseTls);
 
@@ -529,222 +534,268 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
   const relayAuthLocked = () => Boolean(accessPolicy()?.relayRequiresAuth);
 
   return (
-    <View testID="devices-governance-section" class="gap-4">
-      <Surface variant="card" class="gap-4 p-4">
-        <View class="flex-row flex-wrap items-start justify-between gap-3">
-          <View class="min-w-0 flex-1 gap-1">
-            <Text role="header" class="text-sm font-semibold text-foreground">
-              {t("devices.heading")}
-            </Text>
-            <Text class="text-xs text-muted-foreground">{t("devices.desc")}</Text>
-          </View>
-          {() => {
-            if (!hasClientSource()) return null;
-            return (
-              <View class="flex-row items-center gap-2">
-                <Button
-                  testID="devices-refresh-btn"
-                  variant="outline"
-                  size="sm"
-                  loading={loading()}
-                  onPress={() => void refreshAll()}
-                >
+    <View testID="devices-governance-section" class="gap-6">
+      {() =>
+        hasClientSource() ? (
+          <View class="flex-row flex-wrap items-center justify-between gap-3">
+            <Text class="min-w-0 flex-1 text-xs text-muted-foreground">{t("devices.desc")}</Text>
+            <View class="shrink-0 flex-row items-center gap-2">
+              <Button
+                testID="devices-refresh-btn"
+                variant="outline"
+                size="sm"
+                loading={loading()}
+                onPress={() => void refreshAll()}
+              >
+                <Icon name="rotate-cw" size="sm" tone="muted-foreground" />
+                <Text class="text-xs font-medium text-foreground">
                   {loading() ? t("devices.refreshing") : t("devices.refresh")}
-                </Button>
-                <Button
-                  testID="devices-open-invite-overlay-btn"
-                  variant="primary"
-                  size="sm"
-                  onPress={() => inviteOverlayOpen.set(true)}
-                >
-                  {t("devices.invitations.createButton")}
-                </Button>
-              </View>
-            );
-          }}
-        </View>
-
-        {() => {
-          const rejection = securityRejection();
-          return rejection ? (
-            <SecurityRejectionAlert
-              rejection={rejection}
-              onDismiss={() => securityRejection.set(null)}
-            />
-          ) : null;
-        }}
-
-        {() =>
-          noticeMsg() ? (
-            <Surface testID="devices-notice-banner" variant="muted" class="p-2.5">
-              <View role="status" class="flex-row items-center gap-1.5">
-                <Icon name="check-circle" size="sm" tone="success" />
-                <Text class="text-xs text-foreground">{noticeMsg()}</Text>
-              </View>
-            </Surface>
-          ) : null
-        }
-
-        {() =>
-          errorMsg() ? (
-            <Surface testID="devices-error-banner" variant="muted" class="border-destructive bg-destructive/10 p-2.5">
-              <View role="alert" class="flex-row items-center gap-1.5">
-                <Icon name="alert-circle" size="sm" tone="destructive" />
-                <Text class="text-xs text-destructive">{errorMsg()}</Text>
-              </View>
-            </Surface>
-          ) : null
-        }
-
-        {() => {
-          if (!hasClientSource()) {
-            return (
-              <Surface variant="muted" class="p-3">
-                <Text class="text-xs text-muted-foreground">{t("devices.noConnectedHost")}</Text>
-              </Surface>
-            );
-          }
-
-          return (
-            <View class="gap-4">
-              {() =>
-                loading() && !relayStatus() && !accessPolicy() ? (
-                  <View class="flex-row items-center gap-2 py-2">
-                    <Spinner size="sm" />
-                    <Text class="text-xs text-muted-foreground">{t("ui.loading")}</Text>
-                  </View>
-                ) : null
-              }
-              {/* --- 1. Opt-in Relay Configuration --- */}
-              <View class="gap-3 rounded-(--radius) border border-border bg-muted/20 p-3">
-                <View class="flex-row flex-wrap items-center justify-between gap-2">
-                  <View class="gap-0.5">
-                    <Text role="header" class="text-xs font-semibold text-foreground">
-                      {t("devices.relay.heading")}
-                    </Text>
-                    <Text class="text-xs text-muted-foreground">{t("devices.relay.desc")}</Text>
-                  </View>
-                  {() => {
-                    const meta = relayStateMeta(relayStatus()?.state ?? "disabled");
-                    return (
-                      <StatusPill testID="devices-relay-status-pill" size="sm" dot tone={meta.tone}>
-                        {t(meta.labelKey)}
-                      </StatusPill>
-                    );
-                  }}
-                </View>
-
-                <Switch
-                  testID="devices-relay-enabled-switch"
-                  size="sm"
-                  checked={relayEnabledDraft()}
-                  onChange={({ checked }) => {
-                    relayEnabledDraft.set(checked);
-                    relayFormError.set(null);
-                  }}
-                >
-                  {t("devices.relay.enabledLabel")}
-                </Switch>
-
-                <Field
-                  label={t("devices.relay.endpointLabel")}
-                  error={relayFormError() ?? undefined}
-                  loading={relaySaving()}
-                  onSubmit={handleSaveRelay}
-                >
-                  <Input
-                    testID="devices-relay-endpoint-input"
-                    size="sm"
-                    value={relayEndpointDraft()}
-                    placeholder={t("devices.relay.endpointPlaceholder")}
-                    onChange={({ value }) => {
-                      relayEndpointDraft.set(value);
-                      relayFormError.set(null);
-                    }}
-                  />
-                </Field>
-
-                <View class="gap-2">
-                  <View class="gap-0.5">
-                    <Switch
-                      testID="devices-relay-use-tls-switch"
-                      size="sm"
-                      checked={relayUseTlsDraft()}
-                      onChange={({ checked }) => relayUseTlsDraft.set(checked)}
-                    >
-                      {t("devices.relay.useTlsLabel")}
-                    </Switch>
-                    <Text class="text-xs text-muted-foreground">{t("devices.relay.useTlsDesc")}</Text>
-                  </View>
-
-                  <View class="gap-0.5">
-                    <Switch
-                      testID="devices-relay-public-use-tls-switch"
-                      size="sm"
-                      checked={relayPublicUseTlsDraft()}
-                      onChange={({ checked }) => relayPublicUseTlsDraft.set(checked)}
-                    >
-                      {t("devices.relay.publicUseTlsLabel")}
-                    </Switch>
-                    <Text class="text-xs text-muted-foreground">
-                      {t("devices.relay.publicUseTlsDesc")}
-                    </Text>
-                  </View>
-                </View>
-
-                {() => {
-                  const err = relayStatus()?.lastError;
-                  return err ? (
-                    <Text class="text-xs text-destructive">{redactSecretsInMessage(err)}</Text>
-                  ) : null;
-                }}
-
-                {() => {
-                  const pairingUrl = relayStatus()?.pairingUrl;
-                  return pairingUrl ? (
-                    <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-background px-2.5 py-2">
-                      <View class="min-w-0 flex-1 gap-0.5">
-                        <Text class="text-xs font-medium text-foreground">
-                          {t("devices.relay.pairingUrlLabel")}
-                        </Text>
-                        <Text class="text-xs font-mono text-muted-foreground">{pairingUrl}</Text>
-                      </View>
-                      <Button
-                        testID="devices-relay-copy-url-btn"
-                        variant="outline"
-                        size="sm"
-                        onPress={() => void handleCopyRelayUrl(pairingUrl)}
-                      >
-                        {relayCopied() ? t("devices.copied") : t("devices.relay.copyPairingUrl")}
-                      </Button>
-                    </View>
-                  ) : null;
-                }}
-
-                <View class="flex-row justify-end">
-                  <Button
-                    testID="devices-relay-save-btn"
-                    variant="primary"
-                    size="sm"
-                    loading={relaySaving()}
-                    disabled={relaySaving()}
-                    onPress={() => void handleSaveRelay()}
-                  >
-                    {relaySaving() ? t("devices.relay.saving") : t("devices.relay.saveAction")}
-                  </Button>
-                </View>
-              </View>
-
-              <Separator />
-
-              {/* --- 2. Access Policy & One-way relay_requires_auth Lock --- */}
-              <View class="gap-3 rounded-(--radius) border border-border bg-muted/20 p-3">
-                <Text role="header" class="text-xs font-semibold text-foreground">
-                  {t("devices.policy.heading")}
                 </Text>
+              </Button>
+              <Button
+                testID="devices-open-invite-overlay-btn"
+                variant="primary"
+                size="sm"
+                onPress={() => inviteOverlayOpen.set(true)}
+              >
+                <Icon name="qr-code" size="sm" tone="primary-foreground" />
+                <Text class="text-xs font-medium text-primary-foreground">
+                  {t("devices.invitations.createButton")}
+                </Text>
+              </Button>
+            </View>
+          </View>
+        ) : null
+      }
 
-                <View class="flex-row flex-wrap items-center gap-3">
-                  <Text class="text-xs text-muted-foreground">{t("devices.policy.modeLabel")}</Text>
+      {() => {
+        if (!hasClientSource()) return null;
+        const isProtected = accessPolicy()?.mode === "protected" || relayAuthLocked();
+        return isProtected ? (
+          <SettingsCard testID="devices-sign-in-banner">
+            <SettingsRow
+              leading={<Icon name="lock" size="sm" tone="muted-foreground" />}
+              label={t("devices.signIn.inviteRequired")}
+              hint={t("devices.signIn.inviteRequiredHint")}
+            />
+          </SettingsCard>
+        ) : (
+          <SettingsCard testID="devices-sign-in-banner">
+            <SettingsRow
+              leading={<Icon name="lock-open" size="sm" tone="muted-foreground" />}
+              label={t("devices.signIn.notRequired")}
+              hint={t("devices.signIn.notRequiredHint")}
+            />
+          </SettingsCard>
+        );
+      }}
+
+      {() => {
+        const rejection = securityRejection();
+        return rejection ? (
+          <SecurityRejectionAlert
+            rejection={rejection}
+            onDismiss={() => securityRejection.set(null)}
+          />
+        ) : null;
+      }}
+
+      {() =>
+        noticeMsg() ? (
+          <Alert testID="devices-notice-banner" variant="success">
+            {noticeMsg()}
+          </Alert>
+        ) : null
+      }
+
+      {() =>
+        errorMsg() ? (
+          <Alert testID="devices-error-banner" variant="error">
+            {errorMsg()}
+          </Alert>
+        ) : null
+      }
+
+      {() => {
+        if (!hasClientSource()) {
+          return (
+            <SettingsCard>
+              <View class="px-4 py-3.5">
+                <Text class="text-xs text-muted-foreground">{t("devices.noConnectedHost")}</Text>
+              </View>
+            </SettingsCard>
+          );
+        }
+
+        return (
+          <View class="gap-6">
+            {() =>
+              loading() && !relayStatus() && !accessPolicy() ? (
+                <View class="flex-row items-center gap-2 py-2">
+                  <Spinner size="sm" />
+                  <Text class="text-xs text-muted-foreground">{t("ui.loading")}</Text>
+                </View>
+              ) : null
+            }
+
+            {/* --- 1. Opt-in Relay Configuration --- */}
+            <SettingsSection
+              title={t("devices.relay.heading")}
+              info={t("devices.relay.desc")}
+            >
+              <SettingsCard>
+                <SettingsRow
+                  leading={<Icon name="radio" size="sm" tone="muted-foreground" />}
+                  label={t("devices.relay.heading")}
+                  control={
+                    <View>
+                      {() => {
+                        const meta = relayStateMeta(relayStatus()?.state ?? "disabled");
+                        return (
+                          <StatusPill
+                            testID="devices-relay-status-pill"
+                            size="sm"
+                            dot
+                            tone={meta.tone}
+                          >
+                            {t(meta.labelKey)}
+                          </StatusPill>
+                        );
+                      }}
+                    </View>
+                  }
+                />
+
+                <SettingsRow
+                  label={t("devices.relay.enabledLabel")}
+                  control={
+                    <Switch
+                      testID="devices-relay-enabled-switch"
+                      size="sm"
+                      checked={relayEnabledDraft()}
+                      accessibilityLabel={t("devices.relay.enabledLabel")}
+                      onChange={({ checked }) => {
+                        relayEnabledDraft.set(checked);
+                        relayFormError.set(null);
+                      }}
+                    />
+                  }
+                />
+
+                {() =>
+                  relayEnabledDraft() || relayStatus()?.enabled || relayFormError() ? (
+                    <View class="border-t border-border bg-surface-0">
+                      <View class="gap-3 border-b border-border px-4 py-3.5">
+                        <Field
+                          label={t("devices.relay.endpointLabel")}
+                          error={relayFormError() ?? undefined}
+                          loading={relaySaving()}
+                          onSubmit={handleSaveRelay}
+                        >
+                          <Input
+                            testID="devices-relay-endpoint-input"
+                            size="sm"
+                            value={relayEndpointDraft()}
+                            placeholder={t("devices.relay.endpointPlaceholder")}
+                            onChange={({ value }) => {
+                              relayEndpointDraft.set(value);
+                              relayFormError.set(null);
+                            }}
+                          />
+                        </Field>
+                      </View>
+
+                      <SettingsRow
+                        label={t("devices.relay.useTlsLabel")}
+                        hint={t("devices.relay.useTlsDesc")}
+                        control={
+                          <Switch
+                            testID="devices-relay-use-tls-switch"
+                            size="sm"
+                            checked={relayUseTlsDraft()}
+                            accessibilityLabel={t("devices.relay.useTlsLabel")}
+                            onChange={({ checked }) => relayUseTlsDraft.set(checked)}
+                          />
+                        }
+                      />
+
+                      <SettingsRow
+                        label={t("devices.relay.publicUseTlsLabel")}
+                        hint={t("devices.relay.publicUseTlsDesc")}
+                        control={
+                          <Switch
+                            testID="devices-relay-public-use-tls-switch"
+                            size="sm"
+                            checked={relayPublicUseTlsDraft()}
+                            accessibilityLabel={t("devices.relay.publicUseTlsLabel")}
+                            onChange={({ checked }) => relayPublicUseTlsDraft.set(checked)}
+                          />
+                        }
+                      />
+
+                      {() => {
+                        const err = relayStatus()?.lastError;
+                        return err ? (
+                          <View class="border-b border-border px-4 py-3">
+                            <Alert variant="error">{redactSecretsInMessage(err)}</Alert>
+                          </View>
+                        ) : null;
+                      }}
+
+                      {() => {
+                        const pairingUrl = relayStatus()?.pairingUrl;
+                        return pairingUrl ? (
+                          <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-0 px-4 py-3">
+                            <View class="min-w-0 flex-1 gap-0.5">
+                              <Text class="text-xs font-medium text-foreground">
+                                {t("devices.relay.pairingUrlLabel")}
+                              </Text>
+                              <Text class="text-xs font-mono text-muted-foreground">{pairingUrl}</Text>
+                            </View>
+                            <Button
+                              testID="devices-relay-copy-url-btn"
+                              variant="outline"
+                              size="sm"
+                              onPress={() => void handleCopyRelayUrl(pairingUrl)}
+                            >
+                              <Icon
+                                name={relayCopied() ? "check" : "copy"}
+                                size="sm"
+                                tone="muted-foreground"
+                              />
+                              <Text class="text-xs font-medium text-foreground">
+                                {relayCopied() ? t("devices.copied") : t("devices.relay.copyPairingUrl")}
+                              </Text>
+                            </Button>
+                          </View>
+                        ) : null;
+                      }}
+
+                      <View class="flex-row justify-end px-4 py-3">
+                        <Button
+                          testID="devices-relay-save-btn"
+                          variant="primary"
+                          size="sm"
+                          loading={relaySaving()}
+                          disabled={relaySaving()}
+                          onPress={() => void handleSaveRelay()}
+                        >
+                          {relaySaving() ? t("devices.relay.saving") : t("devices.relay.saveAction")}
+                        </Button>
+                      </View>
+                    </View>
+                  ) : null
+                }
+              </SettingsCard>
+            </SettingsSection>
+
+            {/* --- 2. Access Policy & One-way relay_requires_auth Lock --- */}
+            <SettingsSection title={t("devices.policy.heading")}>
+              <SettingsCard>
+                <View class="flex-row flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3.5">
+                  <Text class="text-sm font-medium text-foreground">
+                    {t("devices.policy.modeLabel")}
+                  </Text>
                   <ToggleGroup
                     testID="devices-policy-mode-group"
                     size="sm"
@@ -765,20 +816,24 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
                   </ToggleGroup>
                 </View>
 
-                <View class="gap-1">
-                  <Switch
-                    testID="devices-policy-relay-auth-switch"
-                    size="sm"
-                    checked={relayAuthLocked() || relayRequiresAuthDraft()}
-                    disabled={relayAuthLocked()}
-                    onChange={({ checked }) => {
-                      if (!relayAuthLocked()) {
-                        relayRequiresAuthDraft.set(checked);
-                      }
-                    }}
-                  >
-                    {t("devices.policy.relayRequiresAuthLabel")}
-                  </Switch>
+                <SettingsRow
+                  label={t("devices.policy.relayRequiresAuthLabel")}
+                  control={
+                    <Switch
+                      testID="devices-policy-relay-auth-switch"
+                      size="sm"
+                      checked={relayAuthLocked() || relayRequiresAuthDraft()}
+                      disabled={relayAuthLocked()}
+                      accessibilityLabel={t("devices.policy.relayRequiresAuthLabel")}
+                      onChange={({ checked }) => {
+                        if (!relayAuthLocked()) {
+                          relayRequiresAuthDraft.set(checked);
+                        }
+                      }}
+                    />
+                  }
+                />
+                <View class="border-b border-border px-4 py-2">
                   <Text testID="devices-policy-relay-auth-hint" class="text-xs text-muted-foreground">
                     {relayAuthLocked()
                       ? t("devices.policy.relayRequiresAuthLocked")
@@ -786,7 +841,7 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
                   </Text>
                 </View>
 
-                <View class="flex-row justify-end">
+                <View class="flex-row justify-end px-4 py-3">
                   <Button
                     testID="devices-policy-save-btn"
                     variant="outline"
@@ -798,136 +853,153 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
                     {t("devices.policy.saveAction")}
                   </Button>
                 </View>
-              </View>
+              </SettingsCard>
+            </SettingsSection>
 
-              <Separator />
-
-              {/* --- 3. Authorized Principals & Device Credentials --- */}
-              <View class="gap-2.5">
-                <Text role="header" class="text-xs font-semibold text-foreground">
-                  {t("devices.accounts.heading")}
-                </Text>
-
-                {() => {
-                  const list = accounts();
-                  if (list.length === 0) {
-                    return (
-                      <Text class="text-xs text-muted-foreground">
-                        {t("devices.accounts.empty")}
-                      </Text>
-                    );
-                  }
-                  return list.map((acc) => (
-                    <View
-                      testID={`devices-account-row-${acc.id}`}
-                      class="gap-2 rounded-(--radius) border border-border bg-muted/30 p-3"
-                    >
-                      <View class="flex-row flex-wrap items-center justify-between gap-2">
-                        <View class="flex-row flex-wrap items-center gap-2">
-                          <Text class="text-sm font-medium text-foreground">{acc.label}</Text>
-                          <Text class="text-xs font-mono text-muted-foreground">{acc.id}</Text>
+            {/* --- 3. Authorized Principals & Device Credentials --- */}
+            <SettingsSection title={t("devices.accounts.heading")}>
+              {() => {
+                const list = accounts();
+                if (list.length === 0) {
+                  return (
+                    <SettingsCard>
+                      <View class="px-4 py-3.5">
+                        <Text class="text-xs text-muted-foreground">
+                          {t("devices.accounts.empty")}
+                        </Text>
+                      </View>
+                    </SettingsCard>
+                  );
+                }
+                return (
+                  <SettingsCard>
+                    {list.map((acc) => (
+                      <SettingsCollapsibleRow
+                        testID={`devices-account-row-${acc.id}`}
+                        defaultExpanded
+                        leading={
+                          <Icon
+                            name={acc.service ? "server" : "laptop"}
+                            size="sm"
+                            tone="muted-foreground"
+                          />
+                        }
+                        label={acc.label}
+                        hint={acc.id}
+                        labelAccessory={
                           <Badge variant={acc.service ? "info" : "secondary"} size="sm">
                             {acc.service
                               ? t("devices.accounts.serviceBadge")
                               : t("devices.accounts.principalBadge")}
                           </Badge>
-                        </View>
-                        <View class="flex-row flex-wrap items-center gap-1.5">
-                          <Button
-                            testID={`devices-evict-account-${acc.id}`}
-                            variant="outline"
-                            size="sm"
-                            onPress={() => void handleEvictAccountSessions(acc)}
-                          >
-                            {t("devices.accounts.evictAccountSessions")}
-                          </Button>
-                          <Button
-                            testID={`devices-revoke-account-${acc.id}`}
-                            variant="destructive"
-                            size="sm"
-                            onPress={() => void handleRevokeAccount(acc)}
-                          >
-                            {t("devices.accounts.revokeAccount")}
-                          </Button>
-                        </View>
-                      </View>
-
-                      <View class="flex-row flex-wrap gap-1">
-                        {acc.permissions && acc.permissions.length > 0 ? (
-                          acc.permissions.map((perm) => (
-                            <Badge variant="outline" size="sm">
-                              {perm}
-                            </Badge>
-                          ))
-                        ) : (
-                          <Text class="text-xs text-muted-foreground">
-                            {t("devices.accounts.noPermissions")}
-                          </Text>
-                        )}
-                      </View>
-
-                      <View class="gap-1.5 pt-1">
-                        <Text class="text-xs font-medium text-muted-foreground">
-                          {t("devices.accounts.credentialsHeading")}
-                        </Text>
-                        {acc.credentials && acc.credentials.length > 0 ? (
-                          acc.credentials.map((cred) => (
-                            <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-background px-2.5 py-2">
-                              <View class="min-w-0 flex-1 gap-0.5">
-                                <View class="flex-row flex-wrap items-center gap-1.5">
-                                  <Text class="text-xs font-medium text-foreground">
-                                    {cred.label}
-                                  </Text>
-                                  <Badge variant="secondary" size="sm">
-                                    {cred.clientType || cred.alg}
+                        }
+                        summary={
+                          acc.credentials?.length ? String(acc.credentials.length) : undefined
+                        }
+                      >
+                        <View class="gap-3 px-4 py-3">
+                          <View class="flex-row flex-wrap items-start justify-between gap-2">
+                            <View
+                              testID={`devices-account-permissions-${acc.id}`}
+                              class="min-w-0 flex-1 flex-row flex-wrap gap-1"
+                            >
+                              {acc.permissions && acc.permissions.length > 0 ? (
+                                acc.permissions.map((perm) => (
+                                  <Badge variant="outline" size="sm">
+                                    {perm}
                                   </Badge>
-                                </View>
-                                <Text class="text-xs text-muted-foreground tabular-nums">
-                                  {t("devices.accounts.lastUsed", { time: cred.lastUsedAt || "—" })}
+                                ))
+                              ) : (
+                                <Text class="text-xs text-muted-foreground">
+                                  {t("devices.accounts.noPermissions")}
                                 </Text>
-                              </View>
+                              )}
+                            </View>
+                            <View class="shrink-0 flex-row flex-wrap items-center gap-1.5">
                               <Button
-                                testID={`devices-revoke-credential-${cred.id}`}
+                                testID={`devices-evict-account-${acc.id}`}
+                                variant="outline"
+                                size="sm"
+                                onPress={() => void handleEvictAccountSessions(acc)}
+                              >
+                                {t("devices.accounts.evictAccountSessions")}
+                              </Button>
+                              <Button
+                                testID={`devices-revoke-account-${acc.id}`}
                                 variant="destructive"
                                 size="sm"
-                                onPress={() => void handleRevokeCredential(cred)}
+                                onPress={() => void handleRevokeAccount(acc)}
                               >
-                                {t("devices.accounts.revokeCredential")}
+                                {t("devices.accounts.revokeAccount")}
                               </Button>
                             </View>
-                          ))
-                        ) : (
-                          <Text class="text-xs text-muted-foreground">
-                            {t("devices.accounts.noCredentials")}
-                          </Text>
-                        )}
-                      </View>
-                    </View>
-                  ));
-                }}
-              </View>
+                          </View>
 
-              <Separator />
+                          <View class="gap-1.5">
+                            <Text class="text-xs font-medium text-muted-foreground">
+                              {t("devices.accounts.credentialsHeading")}
+                            </Text>
+                            {acc.credentials && acc.credentials.length > 0 ? (
+                              acc.credentials.map((cred) => (
+                                <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-surface-1 px-3 py-2">
+                                  <View class="min-w-0 flex-1 gap-0.5">
+                                    <View class="flex-row flex-wrap items-center gap-1.5">
+                                      <Icon name="lock" size="xs" tone="muted-foreground" />
+                                      <Text class="text-xs font-medium text-foreground">
+                                        {cred.label}
+                                      </Text>
+                                      <Badge variant="secondary" size="sm">
+                                        {cred.clientType || cred.alg}
+                                      </Badge>
+                                    </View>
+                                    <Text class="text-xs text-muted-foreground tabular-nums">
+                                      {t("devices.accounts.lastUsed", {
+                                        time: cred.lastUsedAt || "—",
+                                      })}
+                                    </Text>
+                                  </View>
+                                  <Button
+                                    testID={`devices-revoke-credential-${cred.id}`}
+                                    variant="destructive"
+                                    size="sm"
+                                    onPress={() => void handleRevokeCredential(cred)}
+                                  >
+                                    {t("devices.accounts.revokeCredential")}
+                                  </Button>
+                                </View>
+                              ))
+                            ) : (
+                              <Text class="text-xs text-muted-foreground">
+                                {t("devices.accounts.noCredentials")}
+                              </Text>
+                            )}
+                          </View>
+                        </View>
+                      </SettingsCollapsibleRow>
+                    ))}
+                  </SettingsCard>
+                );
+              }}
+            </SettingsSection>
 
-              {/* --- 4. Active Sessions & Scope Controls --- */}
-              <View class="gap-2.5">
-                <Text role="header" class="text-xs font-semibold text-foreground">
-                  {t("devices.sessions.heading")}
-                </Text>
-
+            {/* --- 4. Active Sessions & Scope Controls --- */}
+            <SettingsSection title={t("devices.sessions.heading")}>
+              <SettingsCard>
                 {() => {
                   const sessions = props.activeSessions ?? [];
                   if (sessions.length === 0) {
                     return (
-                      <Text class="text-xs text-muted-foreground">
-                        {t("devices.sessions.empty")}
-                      </Text>
+                      <View class="border-b border-border px-4 py-3">
+                        <Text class="text-xs text-muted-foreground">
+                          {t("devices.sessions.empty")}
+                        </Text>
+                      </View>
                     );
                   }
                   return sessions.map((sess) => (
                     <View
                       testID={`devices-session-row-${sess.sessionId}`}
-                      class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-muted/30 px-3 py-2"
+                      class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3"
                     >
                       <View class="min-w-0 flex-1 gap-0.5">
                         <View class="flex-row flex-wrap items-center gap-2">
@@ -956,7 +1028,7 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
                   ));
                 }}
 
-                <View class="gap-2 rounded-(--radius) border border-border bg-muted/20 p-3">
+                <View class="gap-3 bg-surface-0 px-4 py-3.5">
                   <Field
                     label={t("devices.sessions.sessionIdLabel")}
                     error={sessionError() ?? undefined}
@@ -1035,28 +1107,27 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
                     </Button>
                   </View>
                 </View>
-              </View>
+              </SettingsCard>
+            </SettingsSection>
 
-              <Separator />
-
-              {/* --- 5. Active Pairing Invitations --- */}
-              <View class="gap-2">
-                <Text role="header" class="text-xs font-semibold text-foreground">
-                  {t("devices.invitations.heading")}
-                </Text>
+            {/* --- 5. Active Pairing Invitations --- */}
+            <SettingsSection title={t("devices.invitations.heading")}>
+              <SettingsCard>
                 {() => {
                   const list = invitations();
                   if (list.length === 0) {
                     return (
-                      <Text class="text-xs text-muted-foreground">
-                        {t("devices.invitations.empty")}
-                      </Text>
+                      <View class="px-4 py-3.5">
+                        <Text class="text-xs text-muted-foreground">
+                          {t("devices.invitations.empty")}
+                        </Text>
+                      </View>
                     );
                   }
                   return list.map((inv) => (
                     <View
                       testID={`devices-invitation-row-${inv.id}`}
-                      class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-muted/30 px-3 py-2"
+                      class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3 last:border-b-0"
                     >
                       <View class="min-w-0 flex-1 gap-0.5">
                         <Text class="text-xs font-medium text-foreground">
@@ -1083,11 +1154,11 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
                     </View>
                   ));
                 }}
-              </View>
-            </View>
-          );
-        }}
-      </Surface>
+              </SettingsCard>
+            </SettingsSection>
+          </View>
+        );
+      }}
 
       <PairingInvitationOverlay
         open={inviteOverlayOpen() && hasClientSource()}

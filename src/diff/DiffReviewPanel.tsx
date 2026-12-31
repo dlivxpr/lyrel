@@ -8,7 +8,7 @@
  * Composes strictly from `src/ui/` controls (zero direct `nsh/base` imports,
  * zero raw colors or palette classes). Component body runs once.
  */
-import { cleanup, effect, linkedSignal, platform, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, effect, keymap, linkedSignal, platform, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type { DiffEntryDto, DiffFileBodyDto, DiffSnapshotDto } from "lyrel-native";
 import {
@@ -247,6 +247,22 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
   let diffRef: DiffViewRef | undefined;
   let loadSeq = 0;
   let disposed = false;
+  let stopInlineReviewKeys: (() => void) | null = null;
+
+  const clearInlineReviewKeys = () => {
+    stopInlineReviewKeys?.();
+    stopInlineReviewKeys = null;
+  };
+
+  const bindInlineReviewKeys = (onSave: () => void, onCancel: () => void) => {
+    clearInlineReviewKeys();
+    const stopSave = keymap.bind("mod+enter", onSave, { forFocus: true });
+    const stopEsc = keymap.bind("escape", onCancel, { forFocus: true });
+    stopInlineReviewKeys = () => {
+      stopSave();
+      stopEsc();
+    };
+  };
 
   // Invalidate any in-flight on-demand loader when snapshot revision changes.
   effect(() => {
@@ -257,6 +273,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
   cleanup(() => {
     disposed = true;
     loadSeq += 1;
+    clearInlineReviewKeys();
   });
 
   const isTwoTextMode = (): boolean =>
@@ -668,7 +685,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
         testID={`review-annotation-${safeId}`}
         variant="card"
         bordered
-        class="my-1 gap-1.5 px-2.5 py-2"
+        class="my-1 gap-1.5 rounded-lg border-border-accent bg-surface-2 px-3 py-2"
       >
         {() => {
           const current = draft();
@@ -698,7 +715,12 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                       reducedMotion={props.reducedMotion}
                       onPress={() => startEditComment(current)}
                     >
-                      {t("diffReview.editComment")}
+                      <View class="flex-row items-center gap-1">
+                        <Icon name="pencil" size="xs" tone="muted-foreground" />
+                        <Text class="text-xs font-medium text-foreground">
+                          {t("diffReview.editComment")}
+                        </Text>
+                      </View>
                     </Button>
                     <Button
                       testID={`review-delete-${safeId}`}
@@ -708,7 +730,12 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                       accessibilityLabel={`${t("diffReview.deleteComment")} ${current.filePath}:${current.lineNumber}`}
                       onPress={() => deleteComment(current.id)}
                     >
-                      {t("diffReview.deleteComment")}
+                      <View class="flex-row items-center gap-1">
+                        <Icon name="trash" size="xs" tone="destructive" />
+                        <Text class="text-xs font-medium text-destructive">
+                          {t("diffReview.deleteComment")}
+                        </Text>
+                      </View>
                     </Button>
                   </View>
                 )}
@@ -724,6 +751,14 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                     accessibilityLabel={t("diffReview.commentPlaceholder")}
                     invalid={Boolean(editError())}
                     reducedMotion={props.reducedMotion}
+                    onFocus={() =>
+                      bindInlineReviewKeys(saveEditedComment, () => {
+                        editingDraftId.set(null);
+                        editBody.set("");
+                        editError.set(null);
+                      })
+                    }
+                    onBlur={clearInlineReviewKeys}
                     onChange={({ value }) => {
                       editBody.set(value);
                       if (editError()) editError.set(null);
@@ -777,7 +812,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
       testID={props.testID ?? "diff-review-panel"}
       role="region"
       accessibilityLabel={t("diffReview.accessibilityLabel")}
-      class={`flex-1 gap-2 bg-background p-3 ${props.class ?? ""}`}
+      class={`min-w-0 flex-1 gap-2 bg-background p-3 ${props.class ?? ""}`}
     >
       {/* Toolbar: hidden when empty (matches Paseo clean side-pane empty state), shown whenever diffs exist */}
       {() => {
@@ -788,8 +823,8 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
         if (!hasRenderableDiff && fallbacks.length === 0) return null;
 
         return (
-          <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-card px-2.5 py-2">
-            <View class="flex-row flex-wrap items-center gap-2">
+          <View class="w-full min-w-0 flex-col gap-2 rounded-(--radius) border border-border bg-card px-2.5 py-2">
+            <View class="w-full min-w-0 flex-row flex-wrap items-center gap-1.5">
               <Text role="header" class="text-sm font-semibold text-foreground">
                 {t("diffReview.title")}
               </Text>
@@ -809,7 +844,12 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                   value="split"
                   reducedMotion={props.reducedMotion}
                 >
-                  {t("diffReview.layoutSplit")}
+                  <View class="flex-row items-center gap-1">
+                    <Icon name="columns-2" size="xs" tone="foreground" />
+                    <Text class="text-xs font-medium text-foreground">
+                      {t("diffReview.layoutSplit")}
+                    </Text>
+                  </View>
                 </Toggle>
                 <Toggle
                   testID="diff-layout-unified"
@@ -823,31 +863,62 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                 testID="diff-ignore-whitespace-toggle"
                 variant={ignoreWhitespace() ? "secondary" : "outline"}
                 size={controlSize()}
+                selected={ignoreWhitespace()}
                 reducedMotion={props.reducedMotion}
                 onPress={() => ignoreWhitespace.update((value) => !value)}
               >
-                {t("diffReview.ignoreWhitespace")}
+                <View class="flex-row items-center gap-1">
+                  <Icon
+                    name="pilcrow"
+                    size="xs"
+                    tone={ignoreWhitespace() ? "foreground" : "muted-foreground"}
+                  />
+                  <Text class="text-xs font-medium text-foreground">
+                    {t("diffReview.ignoreWhitespace")}
+                  </Text>
+                </View>
               </Button>
               <Button
                 testID="diff-soft-wrap-toggle"
                 variant={softWrap() ? "secondary" : "outline"}
                 size={controlSize()}
+                selected={softWrap()}
                 reducedMotion={props.reducedMotion}
                 onPress={() => softWrap.update((value) => !value)}
               >
-                {t("diffReview.softWrap")}
+                <View class="flex-row items-center gap-1">
+                  <Icon
+                    name="text-wrap"
+                    size="xs"
+                    tone={softWrap() ? "foreground" : "muted-foreground"}
+                  />
+                  <Text class="text-xs font-medium text-foreground">
+                    {t("diffReview.softWrap")}
+                  </Text>
+                </View>
               </Button>
 
               <Button
                 testID="diff-expand-toggle"
-                variant="outline"
+                variant={expandAll() ? "secondary" : "outline"}
                 size={controlSize()}
+                selected={expandAll()}
                 reducedMotion={props.reducedMotion}
+                class="min-w-28"
                 onPress={handleToggleExpandAll}
               >
-                {() =>
-                  expandAll() ? t("diffReview.collapseAll") : t("diffReview.expandAll")
-                }
+                {() => (
+                  <View class="flex-row items-center justify-center gap-1">
+                    <Icon
+                      name={expandAll() ? "list-chevrons-down-up" : "list-chevrons-up-down"}
+                      size="xs"
+                      tone={expandAll() ? "foreground" : "muted-foreground"}
+                    />
+                    <Text class="text-xs font-medium text-foreground">
+                      {expandAll() ? t("diffReview.collapseAll") : t("diffReview.expandAll")}
+                    </Text>
+                  </View>
+                )}
               </Button>
 
               <Button
@@ -873,29 +944,27 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
               </Button>
             </View>
 
-            <View class="flex-row flex-wrap items-center gap-2">
-              <Text
-                testID="diff-stats-summary"
-                class="font-mono text-xs text-muted-foreground tabular-nums"
-              >
+            <View class="w-full min-w-0 flex-row flex-wrap items-center gap-1.5">
+              <View class="flex-row items-center gap-1.5">
                 {() => {
                   const snap = props.snapshot;
-                  if (snap) {
-                    const totals = computeSnapshotTotals(snap, activeLoadedPathsSet());
-                    return t("diffReview.statsSummary", {
-                      added: totals.added,
-                      deleted: totals.deleted,
-                      files: totals.files,
-                    });
-                  }
-                  const s = stats();
-                  return t("diffReview.statsSummary", {
-                    added: s.added,
-                    deleted: s.deleted,
-                    files: 1,
-                  });
+                  const counts = snap
+                    ? computeSnapshotTotals(snap, activeLoadedPathsSet())
+                    : { added: stats().added, deleted: stats().deleted, files: 1 };
+                  return (
+                    <Text
+                      testID="diff-stats-summary"
+                      class="font-mono text-xs text-muted-foreground tabular-nums"
+                    >
+                      {t("diffReview.statsSummary", {
+                        added: counts.added,
+                        deleted: counts.deleted,
+                        files: counts.files,
+                      })}
+                    </Text>
+                  );
                 }}
-              </Text>
+              </View>
 
               <Button
                 testID="diff-add-comment-btn"
@@ -914,6 +983,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                   value={reviewTarget()}
                   items={[...props.reviewTargets]}
                   accessibilityLabel={t("diffReview.targetAgentLabel")}
+                  class="min-w-28 max-w-44"
                   onChange={({ value }) => {
                     if (value) reviewTarget.set(value);
                   }}
@@ -925,6 +995,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                   value={reviewTarget()}
                   placeholder={t("diffReview.targetAgentPlaceholder")}
                   accessibilityLabel={t("diffReview.targetAgentLabel")}
+                  class="min-w-24 max-w-40"
                   onChange={({ value }) => reviewTarget.set(value)}
                 />
               )}
@@ -1034,14 +1105,14 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
         const activeSel = selectedFilePath();
 
         return (
-          <Scroll horizontal testID="diff-file-strip">
-            <View
-              role="group"
-              accessibilityLabel={t("diffReview.fileListLabel")}
-              class="flex-row items-center gap-1.5 pb-0.5"
-            >
-              <Button
-                testID="diff-file-all"
+          <View
+            testID="diff-file-strip"
+            role="group"
+            accessibilityLabel={t("diffReview.fileListLabel")}
+            class="min-w-0 flex-row flex-wrap items-center gap-1.5 pb-0.5"
+          >
+            <Button
+              testID="diff-file-all"
                 variant={activeSel === null ? "secondary" : "ghost"}
                 selected={activeSel === null}
                 size={controlSize()}
@@ -1095,8 +1166,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                   </Button>
                 );
               })}
-            </View>
-          </Scroll>
+          </View>
         );
       }}
 
@@ -1136,6 +1206,14 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
               })}
               invalid={Boolean(addError())}
               reducedMotion={props.reducedMotion}
+              onFocus={() =>
+                bindInlineReviewKeys(saveNewComment, () => {
+                  pendingAdd.set(null);
+                  addBody.set("");
+                  addError.set(null);
+                })
+              }
+              onBlur={clearInlineReviewKeys}
               onChange={({ value }) => {
                 addBody.set(value);
                 if (addError()) addError.set(null);
@@ -1174,6 +1252,71 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
         );
       }}
 
+      {/* Non-overlapping hunk actions bar (shown only for editable two-text / revert-accept diffs) */}
+      {() => {
+        const twoText = isTwoTextMode();
+        const hasHunkHandlers = twoText || Boolean(props.onRevertHunk) || Boolean(props.onAcceptHunk);
+        const bounds = hunkBounds();
+        if (!hasHunkHandlers || bounds.length === 0) return null;
+        return (
+          <View
+            testID="diff-hunk-actions-bar"
+            class="min-w-0 flex-row flex-wrap items-center gap-2 rounded-(--radius) border border-border bg-surface-1 px-2.5 py-1.5"
+          >
+            {bounds.map((h) => {
+              const decision = hunkDecisions()[String(h.index)];
+              const hunkPayload: DiffHunk = {
+                file: 0,
+                index: h.index,
+                oldStart: h.index + 1,
+                oldLines: 1,
+                newStart: h.index + 1,
+                newLines: 1,
+              };
+              return (
+                <View
+                  testID={`diff-hunk-actions-${h.index}`}
+                  class="flex-row items-center gap-1 rounded-md border border-border bg-card px-1.5 py-0.5"
+                >
+                  <Text class="font-mono text-xs text-muted-foreground tabular-nums">
+                    {`#${h.index + 1}`}
+                  </Text>
+                  {decision ? (
+                    <Badge
+                      testID={`diff-hunk-decision-${h.index}`}
+                      variant={decision === "accepted" ? "success" : "warning"}
+                      size="sm"
+                    >
+                      {decision === "accepted"
+                        ? t("diffReview.hunkAcceptedBadge")
+                        : t("diffReview.hunkRevertedBadge")}
+                    </Badge>
+                  ) : null}
+                  <Button
+                    testID={`diff-hunk-revert-${h.index}`}
+                    variant="ghost"
+                    size="sm"
+                    reducedMotion={props.reducedMotion}
+                    onPress={() => handleRevertHunk(hunkPayload)}
+                  >
+                    {t("diffReview.revertHunk")}
+                  </Button>
+                  <Button
+                    testID={`diff-hunk-accept-${h.index}`}
+                    variant="ghost"
+                    size="sm"
+                    reducedMotion={props.reducedMotion}
+                    onPress={() => handleAcceptHunk(hunkPayload)}
+                  >
+                    {t("diffReview.acceptHunk")}
+                  </Button>
+                </View>
+              );
+            })}
+          </View>
+        );
+      }}
+
       {/* Main DiffView + hunkBounds overview ruler */}
       {() => {
         const twoText = isTwoTextMode();
@@ -1196,7 +1339,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
         }
 
         return (
-          <View class="min-h-60 flex-1 flex-row gap-2">
+          <View class="relative min-h-60 flex-1 flex-row gap-2">
             <DiffView
               ref={(r) => {
                 diffRef = r;
@@ -1247,46 +1390,6 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                 >
                   <Icon name="plus" size="sm" tone="primary" />
                 </Button>
-              )}
-              renderHunkActions={(hunk) => (
-                <View
-                  testID={`diff-hunk-actions-${hunk.index}`}
-                  class="flex-row items-center gap-1 px-1 py-0"
-                >
-                  {() => {
-                    const decision = hunkDecisions()[String(hunk.index)];
-                    if (!decision) return null;
-                    return (
-                      <Badge
-                        testID={`diff-hunk-decision-${hunk.index}`}
-                        variant={decision === "accepted" ? "success" : "warning"}
-                        size="sm"
-                      >
-                        {decision === "accepted"
-                          ? t("diffReview.hunkAcceptedBadge")
-                          : t("diffReview.hunkRevertedBadge")}
-                      </Badge>
-                    );
-                  }}
-                  <Button
-                    testID={`diff-hunk-revert-${hunk.index}`}
-                    variant="ghost"
-                    size="sm"
-                    reducedMotion={props.reducedMotion}
-                    onPress={() => handleRevertHunk(hunk)}
-                  >
-                    {t("diffReview.revertHunk")}
-                  </Button>
-                  <Button
-                    testID={`diff-hunk-accept-${hunk.index}`}
-                    variant="ghost"
-                    size="sm"
-                    reducedMotion={props.reducedMotion}
-                    onPress={() => handleAcceptHunk(hunk)}
-                  >
-                    {t("diffReview.acceptHunk")}
-                  </Button>
-                </View>
               )}
               renderSeparator={(sep: DiffSeparator) => (
                 <Button
@@ -1362,6 +1465,41 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                 diffRef?.goToHunk(index);
               }}
             />
+
+            {/* Floating Paseo-style bottom-center handoff pill when review drafts exist */}
+            {() => {
+              const draftsCount = workspaceDrafts().length;
+              if (draftsCount === 0) return null;
+              const targetReady = Boolean(reviewTarget().trim());
+              return (
+                <View class="pointer-events-none absolute bottom-4 left-0 right-12 items-center">
+                  <View class="pointer-events-auto">
+                    <Button
+                      testID="diff-floating-feedback-pill"
+                      variant="primary"
+                      size={controlSize()}
+                      disabled={!targetReady && !props.onDirectSendReview}
+                      reducedMotion={props.reducedMotion}
+                      class="rounded-full shadow-md"
+                      onPress={() => {
+                        if (props.onDirectSendReview && targetReady) {
+                          void handleDirectSend();
+                        } else {
+                          handlePackageToComposer();
+                        }
+                      }}
+                    >
+                      <View class="flex-row items-center gap-1.5">
+                        <Icon name="send" size="xs" tone="primary-foreground" />
+                        <Text class="text-xs font-medium text-primary-foreground">
+                          {t("review.feedback.send", { count: draftsCount })}
+                        </Text>
+                      </View>
+                    </Button>
+                  </View>
+                </View>
+              );
+            }}
           </View>
         );
       }}

@@ -177,11 +177,12 @@ export function HeartbeatPill(props: HeartbeatPillProps): JSX.Element {
             variant="outline"
             size="sm"
             disabled={props.disabled}
+            class="h-8 rounded-2xl border-border-accent bg-surface-1 px-3 hover:bg-surface-2"
             onPress={openDialog}
           >
-            <View class="flex-row items-center gap-1.5">
-              <Icon name="sparkles" size="sm" tone="primary" />
-              <Text class="text-xs font-medium text-foreground tabular-nums">
+            <View class="flex-row items-center gap-2">
+              <Icon name="heart-pulse" size="sm" tone="muted-foreground" />
+              <Text class="text-xs font-medium text-muted-foreground tabular-nums">
                 {() => t("composerTracks.heartbeatPill", { count: props.heartbeats.length })}
               </Text>
             </View>

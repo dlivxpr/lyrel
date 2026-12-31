@@ -741,10 +741,18 @@ fn normalize_compare_path(path: &std::path::Path) -> String {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn managed_daemon_spawn_args(executable: &str, home: &str, listen: &str) -> Vec<String> {
-    let is_multi_role_cli = std::path::Path::new(executable)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("lyrel"));
+    let file_name = executable.rsplit(['/', '\\']).next().unwrap_or("");
+    let stem = if file_name
+        .len()
+        .checked_sub(4)
+        .and_then(|idx| file_name.as_bytes().get(idx..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(b".exe"))
+    {
+        &file_name[..file_name.len() - 4]
+    } else {
+        file_name
+    };
+    let is_multi_role_cli = stem.eq_ignore_ascii_case("lyrel");
     let role_arg = if is_multi_role_cli {
         "--daemon"
     } else {
@@ -1477,6 +1485,23 @@ mod tests {
             [
                 "--home",
                 r"C:\temp\home",
+                "--listen",
+                "127.0.0.1:6789",
+                "--desktop-managed"
+            ]
+        );
+
+        let unix_cli_args = managed_daemon_spawn_args(
+            "/Applications/Lyrel.app/Contents/MacOS/sidecar/lyrel",
+            "/tmp/home",
+            "127.0.0.1:6789",
+        );
+        assert_eq!(unix_cli_args[0], "--daemon");
+        assert_eq!(
+            unix_cli_args[1..],
+            [
+                "--home",
+                "/tmp/home",
                 "--listen",
                 "127.0.0.1:6789",
                 "--desktop-managed"

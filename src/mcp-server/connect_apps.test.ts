@@ -2,7 +2,9 @@ import { expect, test } from "nsh/test";
 import {
   buildConnectSnippet,
   buildGenericHttpMcpConfig,
+  CONNECT_APPS,
   generateConnectGuides,
+  resolveConnectAppGuide,
   shellWord,
   TOKEN_PLACEHOLDER,
   validatePublicUrl,
@@ -260,4 +262,63 @@ test("buildConnectSnippet safely escapes URL and token for Claude Code, Codex, G
   expect(guides.length).toBeGreaterThanOrEqual(3);
   const claudeGuide = guides.find((g) => g.clientId === "claude-code");
   expect(claudeGuide?.snippet).toContain(shellWord(`Authorization: Bearer ${TOKEN_PLACEHOLDER}`));
+});
+
+test("CONNECT_APPS and resolveConnectAppGuide enforce public/OAuth prerequisites and return accurate steps", () => {
+  expect(CONNECT_APPS.map((a) => a.id)).toEqual([
+    "claude",
+    "chatgpt",
+    "poke",
+    "grok",
+    "claude-code",
+    "codex",
+    "cursor",
+    "openclaw",
+    "hermes",
+    "other",
+  ]);
+
+  // Remote client (Claude) blocks loopback HTTP as needs_public.
+  const localBlocked = resolveConnectAppGuide({
+    appId: "claude",
+    url: "http://127.0.0.1:6789/mcp",
+    bearerTokens: true,
+    oauth: true,
+  });
+  expect(localBlocked.blocker).toBe("needs_public");
+
+  // Remote client (ChatGPT) blocks public URL when OAuth is off as needs_signin.
+  const oauthBlocked = resolveConnectAppGuide({
+    appId: "chatgpt",
+    url: "https://tunnel.example.com/mcp",
+    bearerTokens: true,
+    oauth: false,
+    oauthSupported: true,
+  });
+  expect(oauthBlocked.blocker).toBe("needs_signin");
+
+  // Remote client (Grok) with public URL + OAuth yields copyable OAuth prompt message.
+  const grokReady = resolveConnectAppGuide({
+    appId: "grok",
+    url: "https://tunnel.example.com/mcp",
+    bearerTokens: false,
+    oauth: true,
+    oauthSupported: true,
+  });
+  expect(grokReady.blocker).toBeNull();
+  expect(grokReady.copyLabelKind).toBe("message");
+  expect(grokReady.copyValue).toContain("https://tunnel.example.com/mcp");
+
+  // Cursor local guide emits valid JSON config and token steps when bearerTokens enabled.
+  const cursorGuide = resolveConnectAppGuide({
+    appId: "cursor",
+    url: "http://127.0.0.1:6789/mcp",
+    bearerTokens: true,
+    oauth: false,
+  });
+  expect(cursorGuide.blocker).toBeNull();
+  expect(cursorGuide.stepsKey).toBe("mcpServer.connect.tokenSteps.cursor");
+  expect(JSON.parse(cursorGuide.snippet ?? "{}").mcpServers.paseo.url).toBe(
+    "http://127.0.0.1:6789/mcp",
+  );
 });

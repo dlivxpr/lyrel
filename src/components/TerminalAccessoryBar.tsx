@@ -102,7 +102,7 @@ function AccessoryBarContent(props: TerminalAccessoryBarProps): JSX.Element {
     if (control === "paste") {
       return (
         <Button testID="terminal-acc-paste" variant="secondary" size="md" disabled={props.disabled} accessibilityLabel={t("terminal.accessory.paste")} class="min-w-11 px-1.5" onPress={() => { if (props.disabled) return; props.onPaste(); props.onClearInput(); }}>
-          <View class="flex-row items-center gap-1"><Icon name="copy" size="sm" tone="secondary-foreground" /><Text class="text-xs font-medium text-secondary-foreground">{t("terminal.accessory.paste")}</Text></View>
+          <View class="flex-row items-center gap-1"><Icon name="clipboard-paste" size="sm" tone="secondary-foreground" /><Text class="text-xs font-medium text-secondary-foreground">{t("terminal.accessory.paste")}</Text></View>
         </Button>
       );
     }

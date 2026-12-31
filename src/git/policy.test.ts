@@ -1,5 +1,16 @@
 import { expect, test } from "nsh/test";
-import { buildGitActions, selectGitPrimaryAction, type GitActionHandlers, type GitPolicySnapshot } from "./policy";
+import {
+  GIT_ACTION_IDS,
+  buildGitActions,
+  selectGitPrimaryAction,
+  type GitActionHandlers,
+  type GitPolicySnapshot,
+} from "./policy";
+
+test("GIT_ACTION_IDS preserves the exact 15 Paseo split-button policy actions", () => {
+  expect(GIT_ACTION_IDS.length).toBe(15);
+  expect(new Set(GIT_ACTION_IDS).size).toBe(15);
+});
 
 const allHandlers: GitActionHandlers = {
   commit: () => { }, pull: () => { }, push: () => { }, "pull-and-push": () => { }, pr: () => { },

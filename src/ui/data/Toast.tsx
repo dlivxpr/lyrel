@@ -1,4 +1,4 @@
-import { cleanup, signal, Text, View, type JSX } from "nsh";
+import { cleanup, Overlay, signal, Text, View, type JSX } from "nsh";
 import {
   Toast as BaseToast,
   ToastManager,
@@ -431,9 +431,27 @@ export interface ToastStackProps {
   onCancel?: () => void;
 }
 
+function toastOverlayAnchorClass(placement: Anchor): string {
+  switch (placement) {
+    case "topLeft":
+      return "pointer-events-box-none absolute left-4 top-4 items-start";
+    case "topCenter":
+      return "pointer-events-box-none absolute inset-x-0 top-3 items-center";
+    case "topRight":
+      return "pointer-events-box-none absolute right-4 top-4 items-end";
+    case "bottomLeft":
+      return "pointer-events-box-none absolute left-4 bottom-4 items-start";
+    case "bottomCenter":
+      return "pointer-events-box-none absolute inset-x-0 bottom-3 items-center";
+    case "bottomRight":
+    default:
+      return "pointer-events-box-none absolute right-4 bottom-4 items-end";
+  }
+}
+
 /**
  * Styled 1:1 wrapper around `nsh/base` `ToastStack` adapting placement and motion
- * for Desktop vs Mobile and reduced-motion preferences.
+ * for Desktop vs Mobile and reduced-motion preferences, anchored cleanly via `Overlay`.
  */
 export function ToastStack(props: ToastStackProps): JSX.Element {
   const reduced = () => effectiveReducedMotion(props.reducedMotion);
@@ -444,16 +462,18 @@ export function ToastStack(props: ToastStackProps): JSX.Element {
     currentDensity().family === "mobile" ? "w-full px-3" : "w-88 max-w-full";
 
   return (
-    <BaseToastStack
-      testID={props.testID}
-      placement={placement()}
-      closeOnEscape={props.closeOnEscape ?? true}
-      motion={buildToastMotion(reduced(), props.motion)}
-      onExpandedChange={props.onExpandedChange}
-      onCancel={props.onCancel}
-      class={`${widthClass()} ${props.class ?? ""}`}
-    >
-      {props.children}
-    </BaseToastStack>
+    <Overlay class={toastOverlayAnchorClass(placement())}>
+      <BaseToastStack
+        testID={props.testID}
+        placement={placement()}
+        closeOnEscape={props.closeOnEscape ?? true}
+        motion={buildToastMotion(reduced(), props.motion)}
+        onExpandedChange={props.onExpandedChange}
+        onCancel={props.onCancel}
+        class={`${widthClass()} ${props.class ?? ""}`}
+      >
+        {props.children}
+      </BaseToastStack>
+    </Overlay>
   );
 }

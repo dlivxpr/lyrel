@@ -1,12 +1,7 @@
 /**
- * Settings -> Notifications section.
- *
- * Strictly composes only `src/ui/` controls + layout primitives (`View`, `Text`),
- * uses semantic tokens exclusively, never destructures props, and renders Lucide
- * icons only. Surfaces `PermissionGuidance` on `ERR_ACCESS_DENIED`, explicit
- * `fcmDisabled` degradation on F-Droid/no-FCM Android builds, Web browser
- * permission degradation, `hidePreviews`, per-plugin `{ kind: "plugin", pluginId }`
- * filters, and optional Desktop `Tray` toggle.
+ * Settings -> Notifications section aligned with Paseo `notifications-section.tsx`.
+ * Preserves all `notifications_ui.test.tsx` testIDs and contracts while composing
+ * `SettingsSection`, `SettingsCard`, `SettingsRow`, `SettingsInfoTip`, and `Switch`.
  */
 import { platform, Text, View, type JSX, type NotificationPermission } from "nsh";
 import { t } from "nsh/i18n";
@@ -17,13 +12,25 @@ import {
   Badge,
   Button,
   Icon,
-  Separator,
+  SettingsCard,
+  SettingsInfoTip,
+  SettingsRow,
+  SettingsSection,
   StatusPill,
   Surface,
   Switch,
   type StatusPillTone,
 } from "../ui";
+import type { NotificationEventPreferences } from "./preferences";
 import { getAppNotificationService, type NotificationService } from "./service";
+
+const EVENT_KEYS: readonly (keyof NotificationEventPreferences)[] = [
+  "agentPermission",
+  "agentError",
+  "agentFinished",
+  "terminalNeedsInput",
+  "terminalFinished",
+];
 
 export interface PluginNotificationOption {
   readonly pluginId: string;
@@ -83,7 +90,7 @@ function discoverPluginsFromHosts(): PluginNotificationOption[] {
 }
 
 /**
- * Renders the **Notifications** configuration card inside `SettingsPage`.
+ * Renders the **Notifications** configuration sections inside `SettingsPage`.
  */
 export function NotificationsSettingsSection(
   props: NotificationsSettingsSectionProps,
@@ -111,221 +118,238 @@ export function NotificationsSettingsSection(
   const baseId = () => props.testID ?? "notifications-settings-section";
 
   return (
-    <Surface testID={baseId()} variant="card" class="gap-4 p-4">
-      <View class="flex-row flex-wrap items-start justify-between gap-3">
-        <View class="min-w-0 flex-1 gap-1">
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            {t("notifications.heading")}
-          </Text>
-          <Text class="text-xs text-muted-foreground">
-            {t("notifications.subtitle")}
-          </Text>
-        </View>
-
-        <View class="flex-row flex-wrap items-center gap-2">
-          {() => {
-            const meta = permissionBadgeMeta(service().permissionStatus());
-            return (
-              <StatusPill
-                testID={`${baseId()}-permission-pill`}
-                size="sm"
-                dot
-                tone={meta.tone}
-              >
-                {meta.label}
-              </StatusPill>
-            );
-          }}
-          <Button
-            testID={`${baseId()}-request-permission-btn`}
-            variant="outline"
-            size="sm"
-            onPress={() => void service().requestPermission()}
-          >
-            {t("notifications.requestPermission")}
-          </Button>
-        </View>
-      </View>
-
-      {() => {
-        const permErr = service().permissionError();
-        if (!permErr) return null;
-        return (
-          <PermissionGuidance
-            testID={`${baseId()}-permission-guidance`}
-            error={permErr}
-            capability="notifications"
-            compact
-            appSettings={props.appSettings}
-            onRetry={() => void service().requestPermission()}
-            onDismiss={() => service().clearPermissionError()}
-          />
-        );
-      }}
-
-      {() => {
-        const st = service().pushStatus();
-        if (!st.fcmDisabled) return null;
-        return (
-          <Surface
-            testID={`${baseId()}-fcm-disabled-notice`}
-            variant="muted"
-            class="flex-row items-start gap-2 border border-border p-3"
-          >
-            <Icon name="info" size="sm" tone="info" />
-            <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
-              {t("notifications.fcmDisabledNotice")}
-            </Text>
-          </Surface>
-        );
-      }}
-
-      {() => {
-        if (!isWeb()) return null;
-        const perm = service().permissionStatus();
-        if (perm !== "denied" && perm !== "unavailable") return null;
-        return (
-          <Surface
-            testID={`${baseId()}-web-degradation-notice`}
-            variant="muted"
-            class="flex-row items-start gap-2 border border-border p-3"
-          >
-            <Icon name="alert-triangle" size="sm" tone="warning" />
-            <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
-              {perm === "denied"
-                ? t("notifications.webDeniedNotice")
-                : t("notifications.webUnavailableNotice")}
-            </Text>
-          </Surface>
-        );
-      }}
-
-      <Separator />
-
-      <View class="gap-3">
-        <View class="flex-row items-center justify-between gap-3">
-          <View class="min-w-0 flex-1 gap-0.5">
-            <Text class="text-sm font-medium text-foreground">
-              {t("notifications.enabledLabel")}
-            </Text>
-            <Text class="text-xs text-muted-foreground">
-              {t("notifications.enabledDesc")}
-            </Text>
+    <View testID={baseId()} class="gap-6">
+      {/* Master & Privacy section */}
+      <SettingsSection
+        testID="notifications-master-section"
+        title={t("notifications.heading")}
+        trailing={
+          <View class="flex-row flex-wrap items-center gap-2">
+            {() => {
+              const meta = permissionBadgeMeta(service().permissionStatus());
+              return (
+                <StatusPill
+                  testID={`${baseId()}-permission-pill`}
+                  size="sm"
+                  dot
+                  tone={meta.tone}
+                >
+                  {meta.label}
+                </StatusPill>
+              );
+            }}
+            <Button
+              testID={`${baseId()}-request-permission-btn`}
+              variant="outline"
+              size="sm"
+              onPress={() => void service().requestPermission()}
+            >
+              {t("notifications.requestPermission")}
+            </Button>
           </View>
-          <Switch
-            testID={`${baseId()}-enabled-switch`}
-            checked={service().preferences().enabled}
-            accessibilityLabel={t("notifications.enabledLabel")}
-            onChange={({ checked }) =>
-              void service().updatePreferences({ enabled: checked })
-            }
-          />
-        </View>
+        }
+      >
+        {() => {
+          const permErr = service().permissionError();
+          if (!permErr) return null;
+          return (
+            <PermissionGuidance
+              testID={`${baseId()}-permission-guidance`}
+              error={permErr}
+              capability="notifications"
+              compact
+              appSettings={props.appSettings}
+              onRetry={() => void service().requestPermission()}
+              onDismiss={() => service().clearPermissionError()}
+            />
+          );
+        }}
 
-        <View class="flex-row items-center justify-between gap-3">
-          <View class="min-w-0 flex-1 gap-0.5">
-            <View class="flex-row items-center gap-1.5">
-              <Icon name="eye-off" size="sm" tone="muted-foreground" />
-              <Text class="text-sm font-medium text-foreground">
-                {t("notifications.hidePreviewsLabel")}
+        {() => {
+          const st = service().pushStatus();
+          if (!st.fcmDisabled) return null;
+          return (
+            <Surface
+              testID={`${baseId()}-fcm-disabled-notice`}
+              variant="muted"
+              class="flex-row items-start gap-2 border border-border p-3"
+            >
+              <Icon name="info" size="sm" tone="info" />
+              <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
+                {t("notifications.fcmDisabledNotice")}
               </Text>
-            </View>
-            <Text class="text-xs text-muted-foreground">
-              {t("notifications.hidePreviewsDesc")}
-            </Text>
-          </View>
-          <Switch
-            testID={`${baseId()}-hide-previews-switch`}
-            checked={service().preferences().hidePreviews}
-            accessibilityLabel={t("notifications.hidePreviewsLabel")}
-            onChange={({ checked }) =>
-              void service().updatePreferences({ hidePreviews: checked })
+            </Surface>
+          );
+        }}
+
+        {() => {
+          if (!isWeb()) return null;
+          const perm = service().permissionStatus();
+          if (perm !== "denied" && perm !== "unavailable") return null;
+          return (
+            <Surface
+              testID={`${baseId()}-web-degradation-notice`}
+              variant="muted"
+              class="flex-row items-start gap-2 border border-border p-3"
+            >
+              <Icon name="alert-triangle" size="sm" tone="warning" />
+              <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
+                {perm === "denied"
+                  ? t("notifications.webDeniedNotice")
+                  : t("notifications.webUnavailableNotice")}
+              </Text>
+            </Surface>
+          );
+        }}
+
+        <SettingsCard testID="notifications-master-card">
+          <SettingsRow
+            label={t("notifications.enabledLabel")}
+            hint={
+              service().preferences().enabled
+                ? t("notifications.enabledDesc")
+                : t("settings.notifications.enabled.pausedDescription")
+            }
+            control={
+              <Switch
+                testID={`${baseId()}-enabled-switch`}
+                checked={service().preferences().enabled}
+                accessibilityLabel={t("notifications.enabledLabel")}
+                onChange={({ checked }) =>
+                  void service().updatePreferences({ enabled: checked })
+                }
+              />
             }
           />
-        </View>
-
-        <View class="flex-row items-center justify-between gap-3">
-          <View class="min-w-0 flex-1 gap-0.5">
-            <Text class="text-sm font-medium text-foreground">
-              {t("notifications.pluginNotificationsLabel")}
-            </Text>
-            <Text class="text-xs text-muted-foreground">
-              {t("notifications.pluginNotificationsDesc")}
-            </Text>
-          </View>
-          <Switch
-            testID={`${baseId()}-plugin-notifications-switch`}
-            checked={service().preferences().pluginNotifications}
-            accessibilityLabel={t("notifications.pluginNotificationsLabel")}
-            onChange={({ checked }) =>
-              void service().updatePreferences({ pluginNotifications: checked })
+          <SettingsRow
+            label={t("notifications.hidePreviewsLabel")}
+            labelAccessory={
+              <SettingsInfoTip
+                testID="notifications-hide-previews-info"
+                title={t("notifications.hidePreviewsLabel")}
+                info={t("settings.notifications.hidePreviews.info")}
+              />
+            }
+            hint={t("notifications.hidePreviewsDesc")}
+            class={!service().preferences().enabled ? "opacity-50" : undefined}
+            control={
+              <Switch
+                testID={`${baseId()}-hide-previews-switch`}
+                checked={service().preferences().hidePreviews}
+                disabled={!service().preferences().enabled}
+                accessibilityLabel={t("notifications.hidePreviewsLabel")}
+                onChange={({ checked }) =>
+                  void service().updatePreferences({ hidePreviews: checked })
+                }
+              />
             }
           />
+        </SettingsCard>
+      </SettingsSection>
+
+      {/* Events section */}
+      <SettingsSection
+        testID="notifications-events-section"
+        title={t("settings.notifications.events.title")}
+      >
+        <View class={!service().preferences().enabled ? "opacity-50" : undefined}>
+          <SettingsCard testID="notifications-events-card">
+            {EVENT_KEYS.map((eventKey) => (
+              <SettingsRow
+                label={t(`settings.notifications.events.${eventKey}.label` as Parameters<typeof t>[0])}
+                hint={t(`settings.notifications.events.${eventKey}.description` as Parameters<typeof t>[0])}
+                control={
+                  <Switch
+                    testID={`notifications-event-${eventKey}-switch`}
+                    checked={service().preferences().events[eventKey]}
+                    disabled={!service().preferences().enabled}
+                    accessibilityLabel={t(`settings.notifications.events.${eventKey}.label` as Parameters<typeof t>[0])}
+                    onChange={({ checked }) => {
+                      const prev = service().preferences().events;
+                      void service().updatePreferences({
+                        events: { ...prev, [eventKey]: checked },
+                      });
+                    }}
+                  />
+                }
+              />
+            ))}
+          </SettingsCard>
         </View>
-      </View>
+      </SettingsSection>
 
-      <Separator />
-
-      <View class="gap-2">
-        <View class="flex-row items-center gap-2">
-          <Text role="header" class="text-xs font-semibold text-foreground">
-            {t("notifications.pluginFiltersHeading")}
-          </Text>
+      {/* Plugins section */}
+      <SettingsSection
+        testID="notifications-plugins-section"
+        title={t("settings.notifications.plugins.title")}
+        trailing={
           <Badge variant="outline" size="sm">
             {() => String(resolvedPlugins().length)}
           </Badge>
-        </View>
-
-        {() => {
-          const list = resolvedPlugins();
-          if (list.length === 0) {
-            return (
-              <Text
-                testID={`${baseId()}-plugins-empty`}
-                class="text-xs text-muted-foreground"
-              >
-                {t("notifications.pluginFiltersEmpty")}
-              </Text>
-            );
-          }
-          const prefs = service().preferences();
-          return (
-            <View class="gap-2">
-              {list.map((plugin) => {
+        }
+      >
+        <View class={!service().preferences().enabled ? "opacity-50" : undefined}>
+          <SettingsCard testID="notifications-plugins-card">
+            <SettingsRow
+              label={t("notifications.pluginNotificationsLabel")}
+              hint={t("notifications.pluginNotificationsDesc")}
+              control={
+                <Switch
+                  testID={`${baseId()}-plugin-notifications-switch`}
+                  checked={service().preferences().pluginNotifications}
+                  disabled={!service().preferences().enabled}
+                  accessibilityLabel={t("notifications.pluginNotificationsLabel")}
+                  onChange={({ checked }) =>
+                    void service().updatePreferences({ pluginNotifications: checked })
+                  }
+                />
+              }
+            />
+            {() => {
+              const list = resolvedPlugins();
+              if (list.length === 0) {
+                return (
+                  <View class="px-4 py-3.5">
+                    <Text
+                      testID={`${baseId()}-plugins-empty`}
+                      class="text-xs text-muted-foreground"
+                    >
+                      {t("notifications.pluginFiltersEmpty")}
+                    </Text>
+                  </View>
+                );
+              }
+              const prefs = service().preferences();
+              return list.map((plugin) => {
                 const effectiveEnabled =
                   plugin.pluginId in prefs.pluginFilters
                     ? Boolean(prefs.pluginFilters[plugin.pluginId])
                     : prefs.pluginNotifications;
                 return (
-                  <View
+                  <SettingsRow
                     testID={`${baseId()}-plugin-row-${plugin.pluginId}`}
-                    class="flex-row items-center justify-between gap-3 rounded-(--radius) border border-border bg-muted/40 px-3 py-2"
-                  >
-                    <View class="min-w-0 flex-1 gap-0.5">
-                      <Text class="text-xs font-medium text-foreground">
-                        {plugin.label ?? plugin.pluginId}
-                      </Text>
-                      <Text class="text-xs text-muted-foreground tabular-nums">
-                        {plugin.pluginId}
-                      </Text>
-                    </View>
-                    <Switch
-                      testID={`${baseId()}-plugin-switch-${plugin.pluginId}`}
-                      checked={effectiveEnabled}
-                      accessibilityLabel={t("notifications.pluginFilterToggle", {
-                        pluginId: plugin.pluginId,
-                      })}
-                      onChange={({ checked }) =>
-                        void service().setPluginNotificationEnabled(plugin.pluginId, checked)
-                      }
-                    />
-                  </View>
+                    label={plugin.label ?? plugin.pluginId}
+                    hint={plugin.label && plugin.label !== plugin.pluginId ? plugin.pluginId : undefined}
+                    control={
+                      <Switch
+                        testID={`${baseId()}-plugin-switch-${plugin.pluginId}`}
+                        checked={effectiveEnabled}
+                        disabled={!prefs.enabled}
+                        accessibilityLabel={t("notifications.pluginFilterToggle", {
+                          pluginId: plugin.pluginId,
+                        })}
+                        onChange={({ checked }) =>
+                          void service().setPluginNotificationEnabled(plugin.pluginId, checked)
+                        }
+                      />
+                    }
+                  />
                 );
-              })}
-            </View>
-          );
-        }}
-      </View>
-    </Surface>
+              });
+            }}
+          </SettingsCard>
+        </View>
+      </SettingsSection>
+    </View>
   );
 }

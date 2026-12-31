@@ -18,10 +18,25 @@ export {
 } from "./dictationStore";
 export {
   DesktopRealtimeVoiceHost,
+  RealtimeVoiceOverlay,
   RealtimeVoicePanel,
   type DesktopRealtimeVoiceHostProps,
+  type RealtimeVoiceOverlayProps,
   type RealtimeVoicePanelProps,
 } from "./RealtimeVoicePanel";
+export {
+  buildThinkingCueWav,
+  disposeThinkingCue,
+  playThinkingCue,
+  type ThinkingCueOptions,
+} from "./thinkingCue";
+export {
+  SpeechProviderSheet,
+  type ModelActionError,
+  type SpeechProviderId,
+  type SpeechProviderSheetProps,
+  type SpeechSiteId,
+} from "./SpeechProviderSheet";
 export {
   createHostSpeechSettingsClient,
   formatModelSize,

@@ -6,10 +6,21 @@ import antigravityIcon from "./assets/provider/antigravity.svg";
 import claudeIcon from "./assets/provider/claude.svg";
 import codexIcon from "./assets/provider/codex.svg";
 import copilotIcon from "./assets/provider/copilot.svg";
+import cursorIcon from "./assets/provider/cursor.svg";
+import fxIcon from "./assets/provider/fx.svg";
+import geminiIcon from "./assets/provider/gemini.svg";
 import genericIcon from "./assets/provider/generic.svg";
+import gooseIcon from "./assets/provider/goose.svg";
+import hermesIcon from "./assets/provider/hermes.svg";
+import hopliteIcon from "./assets/provider/hoplite.svg";
+import kimiIcon from "./assets/provider/kimi.svg";
+import kiroIcon from "./assets/provider/kiro.svg";
+import museIcon from "./assets/provider/muse.svg";
 import ompIcon from "./assets/provider/omp.svg";
 import opencodeIcon from "./assets/provider/opencode.svg";
 import piIcon from "./assets/provider/pi.svg";
+import traeIcon from "./assets/provider/trae.svg";
+import vibeIcon from "./assets/provider/vibe.svg";
 
 /** Built-in static SVG marks for core Provider and Usage source identifiers. */
 export const PROVIDER_ICON_ASSETS = {
@@ -20,6 +31,17 @@ export const PROVIDER_ICON_ASSETS = {
   pi: piIcon,
   omp: ompIcon,
   antigravity: antigravityIcon,
+  vibe: vibeIcon,
+  muse: museIcon,
+  fx: fxIcon,
+  trae: traeIcon,
+  hoplite: hopliteIcon,
+  cursor: cursorIcon,
+  kimi: kimiIcon,
+  goose: gooseIcon,
+  hermes: hermesIcon,
+  kiro: kiroIcon,
+  gemini: geminiIcon,
   generic: genericIcon,
 } satisfies Record<string, ImageAsset>;
 
@@ -40,9 +62,29 @@ const PROVIDER_ALIASES: Record<string, BuiltinProviderIconName> = {
   opencode: "opencode",
   "open-code": "opencode",
   pi: "pi",
+  "pi-acp": "pi",
   omp: "omp",
   "oh-my-pi": "omp",
   antigravity: "antigravity",
+  agy: "antigravity",
+  vibe: "vibe",
+  "mistral-vibe": "vibe",
+  mistral: "vibe",
+  muse: "muse",
+  "muse-code": "muse",
+  fx: "fx",
+  trae: "trae",
+  traecli: "trae",
+  "trae-cli": "trae",
+  hoplite: "hoplite",
+  cursor: "cursor",
+  kimi: "kimi",
+  moonshot: "kimi",
+  goose: "goose",
+  hermes: "hermes",
+  kiro: "kiro",
+  gemini: "gemini",
+  google: "gemini",
   generic: "generic",
 };
 

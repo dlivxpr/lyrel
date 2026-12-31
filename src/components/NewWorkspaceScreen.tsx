@@ -1,4 +1,5 @@
-import { cleanup, effect, platform, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, colorScheme, effect, platform, Scroll, signal, Text, View, type JSX } from "nsh";
+import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
   DesktopDaemon,
@@ -27,17 +28,22 @@ import {
 } from "./directory_state";
 import {
   Button,
+  deriveIdentityColorId,
   Icon,
   IconButton,
+  identityForeground,
+  identityTint,
+  Input,
   Menu,
   MenuItem,
   MenuSeparator,
   ProviderIcon,
   Select,
   Spinner,
-  Input,
+  Textarea,
   WindowDragBar,
 } from "../ui";
+import { projectInitials } from "./ProjectEditSheet";
 
 export interface NewWorkspaceLaunchedEvent {
   readonly workspace: DirectoryWorkspaceView;
@@ -166,6 +172,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
   const selectedHostId = signal<string>("");
   const launchMode = signal<"chat" | "terminal">("chat");
   const terminalProfile = signal("default-shell");
+  const terminalCommand = signal("");
   const isolation = signal<"project_directory" | "new_worktree" | "existing_worktree">("project_directory");
   const branchAction = signal<"branchOff" | "checkOut">("branchOff");
   const baseRef = signal("");
@@ -284,43 +291,46 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
 
     const seq = ++fetchSeq;
     queueMicrotask(() => {
-      if (!disposed && seq === fetchSeq) loadingCatalogs.set(true);
-    });
-    let api: HostApi | null = null;
-    try {
-      api = HostRuntime.getApi(hostId);
-      const apiRef = api;
-      void apiRef
-        .getProvidersSnapshot(null, null, null)
-        .then((raw: unknown) => {
-          if (disposed || seq !== fetchSeq) return;
-          const parsed = parseProviderSnapshots(raw);
-          catalogs.set(parsed);
-          const flat = flattenModelOptions(parsed);
-          const currentExists = flat.some((o) => o.key === selectedModelKey());
-          if (!currentExists) {
-            const def = pickDefaultModelOption(flat);
-            if (def) {
-              selectedModelKey.set(def.key);
-              selectedThinking.set(
-                resolveDefaultThinkingId(parsed, def.provider, def.modelId),
-              );
+      if (disposed || seq !== fetchSeq) return;
+      loadingCatalogs.set(true);
+      let api: HostApi | null = null;
+      try {
+        api = HostRuntime.getApi(hostId);
+        const apiRef = api;
+        void apiRef
+          .getProvidersSnapshot(null, null, null)
+          .then((raw: unknown) => {
+            if (disposed || seq !== fetchSeq) return;
+            const parsed = parseProviderSnapshots(raw);
+            catalogs.set(parsed);
+            const flat = flattenModelOptions(parsed);
+            const currentExists = flat.some((o) => o.key === selectedModelKey());
+            if (!currentExists) {
+              const def = pickDefaultModelOption(flat);
+              if (def) {
+                selectedModelKey.set(def.key);
+                selectedThinking.set(
+                  resolveDefaultThinkingId(parsed, def.provider, def.modelId),
+                );
+              }
             }
-          }
-        })
-        .catch(() => {
-          // Offline or provider catalog still warming up.
-        })
-        .finally(() => {
-          apiRef.dispose();
-          if (!disposed && seq === fetchSeq) {
-            loadingCatalogs.set(false);
-          }
-        });
-    } catch {
-      api?.dispose();
-      loadingCatalogs.set(false);
-    }
+          })
+          .catch(() => {
+            // Offline or provider catalog still warming up.
+          })
+          .finally(() => {
+            apiRef.dispose();
+            if (!disposed && seq === fetchSeq) {
+              loadingCatalogs.set(false);
+            }
+          });
+      } catch {
+        api?.dispose();
+        if (!disposed && seq === fetchSeq) {
+          loadingCatalogs.set(false);
+        }
+      }
+    });
   });
 
   const activeHost = () => {
@@ -633,14 +643,18 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
       testID="new-workspace-screen"
       class="min-h-0 flex-1 bg-background text-foreground"
     >
-      {/* Top 40px draggable window bar (shows sidebar reopen icons only when sidebar collapsed) */}
+      {/* Top 36pt draggable window bar (shows sidebar reopen icons only when sidebar collapsed) */}
       <WindowDragBar
         testID="new-workspace-top-bar"
         safeLeft={!props.sidebarOpen}
         safeRight
-        class="justify-between px-3"
+        minPaddingLeft={16}
+        class="justify-between"
       >
-        <View class="flex-row items-center gap-1">
+        <View
+          desktop={desktopAvailable ? { windowDrag: false } : undefined}
+          class="flex-row items-center gap-1"
+        >
           {() =>
             !props.sidebarOpen ? (
               <>
@@ -693,6 +707,12 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                     })),
                     { value: "__add_project__", title: `+ ${t("composerDeep.addProjectButton")}` },
                   ];
+                  const selectedProject = selectedProjectId()
+                    ? hostProjects.find((p) => p.projectId === selectedProjectId()) ?? null
+                    : null;
+                  const projColorId = selectedProject && host
+                    ? deriveIdentityColorId(`${host.hostId}:${selectedProject.projectId}`)
+                    : null;
                   return (
                     <Select
                       testID="new-workspace-project-select"
@@ -700,11 +720,25 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                       size="sm"
                       presentation="auto"
                       leadingIcon={
-                        <Icon
-                          name={selectedProjectId() ? "folder" : "folder-dashed"}
-                          size="sm"
-                          tone="muted-foreground"
-                        />
+                        selectedProject && projColorId ? (
+                          <View
+                            class="size-4 items-center justify-center rounded"
+                            style={{ backgroundColor: identityTint(projColorId, colorScheme()) }}
+                          >
+                            <Text
+                              class="text-[10px] font-semibold"
+                              style={{ color: identityForeground(projColorId, colorScheme()) }}
+                            >
+                              {projectInitials(selectedProject.customName ?? selectedProject.displayName).slice(0, 1)}
+                            </Text>
+                          </View>
+                        ) : (
+                          <Icon
+                            name="folder-dashed"
+                            size="sm"
+                            tone="muted-foreground"
+                          />
+                        )
                       }
                       value={selectedProjectId() ?? "__no_project__"}
                       accessibilityLabel={t("newWorkspace.projectLabel")}
@@ -746,10 +780,10 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                       size="sm"
                       presentation="auto"
                       leadingIcon={
-                        <View class="flex-row items-center gap-1">
+                        <View class="relative size-4 items-center justify-center">
                           <Icon name="laptop" size="sm" tone="muted-foreground" />
                           <View
-                            class={`size-1.5 rounded-full ${isConn
+                            class={`absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full border border-background ${isConn
                               ? "bg-status-dot-success"
                               : "bg-muted-foreground/50"
                               }`}
@@ -777,10 +811,11 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                   const project = selectedProjectId()
                     ? projectsMirror().find((item) => item.hostId === host?.hostId && item.projectId === selectedProjectId())
                     : null;
+                  if (!project) return null;
                   const externalWorktrees = worktreeOptions().filter((entry) => !entry.isMain && !entry.managed);
                   const isolationItems = [
                     { value: "project_directory", title: t("composerDeep.isolationProjectDir") },
-                    ...(project ? [{ value: "new_worktree", title: t("composerDeep.worktreeSubModeNew") }] : []),
+                    { value: "new_worktree", title: t("composerDeep.worktreeSubModeNew") },
                     ...(externalWorktrees.length > 0 ? [{ value: "existing_worktree", title: t("composerDeep.worktreeSubModeExisting") }] : []),
                   ];
                   return (
@@ -928,17 +963,30 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
               const host = activeHost();
               if (launchMode() === "terminal") {
                 return (
-                  <View class="flex-row items-center justify-end rounded-2xl border border-dashed border-border bg-surface-1 px-4 py-3">
-                    <Button
-                      testID="new-workspace-terminal-launch-btn"
-                      variant="primary"
+                  <View class="gap-2 rounded-2xl border border-border bg-surface-0 px-4 py-3 shadow-xs">
+                    <Textarea
+                      testID="new-workspace-terminal-command-input"
                       size="sm"
-                      loading={submitting()}
-                      disabled={!host || host.state !== "connected" || submitting()}
-                      onPress={() => void handleCreate()}
-                    >
-                      {t("terminal.title")}
-                    </Button>
+                      class="min-h-[44px] border-0 bg-transparent px-0 py-0 focus:ring-0"
+                      value={terminalCommand()}
+                      placeholder={t("newWorkspace.launch.commandPlaceholder")}
+                      accessibilityLabel={t("newWorkspace.launch.commandPlaceholder")}
+                      onChange={({ value }) => terminalCommand.set(value)}
+                      onSubmit={() => void handleCreate(terminalCommand())}
+                    />
+                    <View class="flex-row items-center justify-end">
+                      <IconButton
+                        testID="new-workspace-terminal-launch-btn"
+                        icon="corner-down-left"
+                        variant="primary"
+                        size="sm"
+                        class="rounded-full"
+                        loading={submitting()}
+                        disabled={!host || host.state !== "connected" || submitting()}
+                        accessibilityLabel={t("newWorkspace.launch.submit")}
+                        onPress={() => void handleCreate(terminalCommand())}
+                      />
+                    </View>
                   </View>
                 );
               }
@@ -949,6 +997,8 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                   paseoCompact
                   flush
                   autoFocus
+                  submitIcon="return"
+                  allowEmptySubmit
                   cwd={host?.hostId ? projectsMirror().find((item) => item.hostId === host.hostId && item.projectId === selectedProjectId())?.rootPath : undefined}
                   getApi={() => getOwnedComposerApi(host?.state === "connected" ? host.hostId : null)}
                   apiReady={Boolean(host && host.state === "connected")}

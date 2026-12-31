@@ -1,4 +1,4 @@
-import { Image, Scroll, signal, Text, View, type JSX } from "nsh";
+import { Image, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type {
   AccessAccountDto,
@@ -6,19 +6,19 @@ import type {
   AccessInvitationSummaryDto,
 } from "lyrel-native";
 import {
+  AdaptiveModalSheet,
+  Alert,
   AlertDialog,
   Badge,
   Button,
   Checkbox,
   currentDensity,
-  Dialog,
   Field,
   Icon,
   Input,
   Select,
   Separator,
-  Sheet,
-  Surface,
+  SettingsCard,
   Toggle,
   ToggleGroup,
 } from "../ui";
@@ -57,8 +57,8 @@ export interface PairingInvitationOverlayProps {
 
 /**
  * Cross-platform **Pairing invitation** generator & active-invitation manager.
- * - Desktop renders a centered `Dialog`.
- * - Mobile renders a bottom `Sheet` with detents and pinned footer.
+ * - Uses `AdaptiveModalSheet` (centered `surface-0` `Dialog` on desktop, bottom `Sheet` on mobile).
+ * - Renders QR code with a crisp 224x224 quiet-zone tile plus copyable invite URIs and one-time token/PIN.
  * - Owner / Operator / Viewer presets immediately expand into the 9 explicit
  *   additive semantic permission checkboxes (role names are NEVER submitted).
  */
@@ -181,7 +181,10 @@ export function PairingInvitationOverlay(props: PairingInvitationOverlayProps): 
     copiedKey.set(null);
   };
 
-  const closeOverlay = () => props.onOpenChange(false);
+  const closeOverlay = () => {
+    copiedKey.set(null);
+    props.onOpenChange(false);
+  };
 
   const renderLinkRow = (
     key: string,
@@ -189,7 +192,7 @@ export function PairingInvitationOverlay(props: PairingInvitationOverlayProps): 
     value: string | null | undefined,
     unavailableText?: string,
   ): JSX.Element => (
-    <View class="gap-1 rounded-(--radius) border border-border bg-muted/40 p-2.5">
+    <View class="gap-1.5 border-b border-border px-4 py-3 last:border-b-0">
       <View class="flex-row items-center justify-between gap-2">
         <Text class="text-xs font-medium text-foreground">{label}</Text>
         {value ? (
@@ -201,7 +204,7 @@ export function PairingInvitationOverlay(props: PairingInvitationOverlayProps): 
           >
             {() => (
               <View class="flex-row items-center gap-1">
-                <Icon name={copiedKey() === key ? "check" : "copy"} size="sm" tone="foreground" />
+                <Icon name={copiedKey() === key ? "check" : "copy"} size="xs" tone="foreground" />
                 <Text class="text-xs text-foreground">
                   {copiedKey() === key
                     ? t("devices.copied")
@@ -215,7 +218,10 @@ export function PairingInvitationOverlay(props: PairingInvitationOverlayProps): 
         ) : null}
       </View>
       {value ? (
-        <Text testID={`devices-link-value-${key}`} class="text-xs font-mono text-muted-foreground">
+        <Text
+          testID={`devices-link-value-${key}`}
+          class="font-mono text-xs text-muted-foreground"
+        >
           {value}
         </Text>
       ) : (
@@ -226,61 +232,56 @@ export function PairingInvitationOverlay(props: PairingInvitationOverlayProps): 
     </View>
   );
 
-  const renderBody = (bodyTestID?: string): JSX.Element => (
-    <Scroll testID={bodyTestID} fadingEdgeLength={12} class="max-h-96 px-4 py-3">
-      <View class="gap-4">
-        <View class="gap-1">
-          <Text role="header" class="text-base font-semibold text-foreground">
-            {t("devices.invitations.dialogTitle")}
-          </Text>
-          <Text class="text-xs text-muted-foreground">
-            {t("devices.invitations.dialogDesc")}
-          </Text>
-        </View>
+  const renderBody = (bodyTestID: string): JSX.Element => (
+    <View testID={bodyTestID} class="gap-4">
+      {() =>
+        actionNotice() ? (
+          <Alert variant="success" density="xs" description={actionNotice()!} />
+        ) : null
+      }
 
-        {() =>
-          actionNotice() ? (
-            <Surface variant="muted" class="p-2.5">
-              <Text class="text-xs text-foreground">{actionNotice()}</Text>
-            </Surface>
-          ) : null
-        }
+      {() => {
+        const created = createdResult();
+        if (created) {
+          return (
+            <View testID="devices-invitation-created-view" class="gap-4">
+              <View class="flex-row flex-wrap items-center justify-between gap-2">
+                <Badge variant="success" size="sm" testID="devices-invitation-security-badge">
+                  {t("devices.invitations.securityBadge")}
+                </Badge>
+                <Text class="text-xs text-muted-foreground tabular-nums">
+                  {t("devices.invitations.qrHint", { time: created.invitation.expiresAt })}
+                </Text>
+              </View>
 
-        {() => {
-          const created = createdResult();
-          if (created) {
-            return (
-              <View testID="devices-invitation-created-view" class="gap-3">
-                <View class="flex-row flex-wrap items-center justify-between gap-2">
-                  <Badge variant="success" size="sm" testID="devices-invitation-security-badge">
-                    {t("devices.invitations.securityBadge")}
-                  </Badge>
-                  <Text class="text-xs text-muted-foreground">
-                    {t("devices.invitations.qrHint", { time: created.invitation.expiresAt })}
-                  </Text>
+              {created.qrDataUrl ? (
+                <View
+                  testID="devices-invitation-qr-tile"
+                  class="self-center overflow-hidden rounded-xl border border-border"
+                  style={{ width: 224, height: 224 }}
+                >
+                  <Image
+                    testID="devices-invitation-qr-image"
+                    src={created.qrDataUrl}
+                    accessibilityLabel={t("devices.invitations.qrAlt")}
+                    style={{ width: 224, height: 224, objectFit: "contain" }}
+                  />
                 </View>
-
-                {created.qrDataUrl ? (
-                  <Surface variant="card" class="items-center justify-center p-4">
-                    <Image
-                      testID="devices-invitation-qr-image"
-                      src={created.qrDataUrl}
-                      accessibilityLabel={t("devices.invitations.qrAlt")}
-                      style={{ width: 208, height: 208, objectFit: "contain" }}
-                    />
-                  </Surface>
-                ) : (
-                  <Surface variant="muted" class="p-3">
+              ) : (
+                <SettingsCard>
+                  <View class="p-4">
                     <Text class="text-xs text-muted-foreground">
                       {t("devices.invitations.qrUnavailable")}
                     </Text>
-                  </Surface>
-                )}
+                  </View>
+                </SettingsCard>
+              )}
 
-                <View class="gap-2">
-                  <Text class="text-xs font-semibold text-foreground">
-                    {t("devices.invitations.linksHeading")}
-                  </Text>
+              <View class="gap-2">
+                <Text class="text-xs font-medium text-muted-foreground">
+                  {t("devices.invitations.linksHeading")}
+                </Text>
+                <SettingsCard>
                   {renderLinkRow("app", t("devices.invitations.linkApp"), created.links.app)}
                   {renderLinkRow("relay", t("devices.invitations.linkRelay"), created.links.relay)}
                   {renderLinkRow(
@@ -289,163 +290,168 @@ export function PairingInvitationOverlay(props: PairingInvitationOverlayProps): 
                     created.links.direct,
                     t("devices.invitations.directUnavailable"),
                   )}
-                </View>
-
-                <View class="flex-row flex-wrap items-center gap-2">
-                  <Button
-                    testID="devices-invitation-create-another"
-                    variant="outline"
-                    size="sm"
-                    onPress={resetForNew}
-                  >
-                    {t("devices.invitations.createAnother")}
-                  </Button>
-                </View>
+                  {created.token
+                    ? renderLinkRow("token", t("mcpServer.approvalCodes.codeLabel"), created.token)
+                    : null}
+                </SettingsCard>
               </View>
-            );
-          }
 
-          const accountOptions = props.accounts.map((acc) => ({
-            value: acc.id,
-            title: `${acc.label} (${acc.id})`,
-          }));
-          const expirationOptions = INVITATION_EXPIRATION_OPTIONS.map((opt) => ({
-            value: opt.value,
-            title: t(opt.labelKey),
-          }));
-
-          return (
-            <View class="gap-3">
-              <View class="gap-1.5">
-                <Text class="text-xs font-medium text-foreground">
-                  {t("devices.invitations.targetKindLabel")}
-                </Text>
-                <ToggleGroup
-                  testID="devices-invitation-target-kind"
+              <View class="flex-row flex-wrap items-center gap-2">
+                <Button
+                  testID="devices-invitation-create-another"
+                  variant="outline"
                   size="sm"
-                  value={targetKind()}
-                  onChange={({ value }) => {
-                    targetKind.set(
-                      value === "existing_account" ? "existing_account" : "new_account",
-                    );
-                    formError.set(null);
-                  }}
+                  onPress={resetForNew}
                 >
-                  <Toggle value="new_account" testID="devices-target-new">
-                    {t("devices.invitations.targetKindNew")}
-                  </Toggle>
-                  <Toggle value="existing_account" testID="devices-target-existing">
-                    {t("devices.invitations.targetKindExisting")}
-                  </Toggle>
-                </ToggleGroup>
+                  {t("devices.invitations.createAnother")}
+                </Button>
               </View>
+            </View>
+          );
+        }
 
-              {() =>
-                targetKind() === "new_account" ? (
-                  <Field
-                    label={t("devices.invitations.deviceLabel")}
-                    required
-                    error={formError() ?? undefined}
-                    loading={submitting()}
-                    onSubmit={handleGenerate}
-                  >
-                    <Input
-                      testID="devices-invitation-label-input"
-                      size="sm"
-                      value={deviceLabel()}
-                      placeholder={t("devices.invitations.deviceLabelPlaceholder")}
-                      onChange={({ value }) => {
-                        deviceLabel.set(value);
-                        formError.set(null);
-                      }}
-                    />
-                  </Field>
-                ) : (
-                  <Field
-                    label={t("devices.invitations.existingAccountLabel")}
-                    required
-                    error={formError() ?? undefined}
-                    loading={submitting()}
-                  >
-                    <Select
-                      testID="devices-invitation-account-select"
-                      size="sm"
-                      items={accountOptions}
-                      value={targetAccountId() || null}
-                      placeholder={t("devices.invitations.existingAccountLabel")}
-                      onChange={({ value }) => {
-                        targetAccountId.set(value ?? "");
-                        formError.set(null);
-                      }}
-                    />
-                  </Field>
-                )
-              }
+        const accountOptions = props.accounts.map((acc) => ({
+          value: acc.id,
+          title: `${acc.label} (${acc.id})`,
+        }));
+        const expirationOptions = INVITATION_EXPIRATION_OPTIONS.map((opt) => ({
+          value: opt.value,
+          title: t(opt.labelKey),
+        }));
 
-              <Field label={t("devices.invitations.expirationLabel")}>
-                <Select
-                  testID="devices-invitation-expiration-select"
-                  size="sm"
-                  items={expirationOptions}
-                  value={expiresInMs()}
-                  onChange={({ value }) => {
-                    if (value) expiresInMs.set(value);
-                  }}
-                />
-              </Field>
+        return (
+          <View class="gap-3">
+            <View class="gap-1.5">
+              <Text class="text-xs font-medium text-foreground">
+                {t("devices.invitations.targetKindLabel")}
+              </Text>
+              <ToggleGroup
+                testID="devices-invitation-target-kind"
+                size="sm"
+                value={targetKind()}
+                onChange={({ value }) => {
+                  targetKind.set(
+                    value === "existing_account" ? "existing_account" : "new_account",
+                  );
+                  formError.set(null);
+                }}
+              >
+                <Toggle value="new_account" testID="devices-target-new">
+                  {t("devices.invitations.targetKindNew")}
+                </Toggle>
+                <Toggle value="existing_account" testID="devices-target-existing">
+                  {t("devices.invitations.targetKindExisting")}
+                </Toggle>
+              </ToggleGroup>
+            </View>
 
-              {() =>
-                targetKind() === "new_account" ? (
-                  <View class="gap-2">
-                    <View class="flex-row flex-wrap items-center justify-between gap-2">
-                      <Text class="text-xs font-semibold text-foreground">
-                        {t("devices.permissions.heading")}
-                      </Text>
-                      <Text testID="devices-permission-count" class="text-xs text-muted-foreground tabular-nums">
-                        {t("devices.permissions.selectedCount", {
-                          count: String(permissions().length),
-                        })}
-                      </Text>
-                    </View>
+            {() =>
+              targetKind() === "new_account" ? (
+                <Field
+                  label={t("devices.invitations.deviceLabel")}
+                  required
+                  error={formError() ?? undefined}
+                  loading={submitting()}
+                  onSubmit={handleGenerate}
+                >
+                  <Input
+                    testID="devices-invitation-label-input"
+                    size="sm"
+                    value={deviceLabel()}
+                    placeholder={t("devices.invitations.deviceLabelPlaceholder")}
+                    onChange={({ value }) => {
+                      deviceLabel.set(value);
+                      formError.set(null);
+                    }}
+                  />
+                </Field>
+              ) : (
+                <Field
+                  label={t("devices.invitations.existingAccountLabel")}
+                  required
+                  error={formError() ?? undefined}
+                  loading={submitting()}
+                >
+                  <Select
+                    testID="devices-invitation-account-select"
+                    size="sm"
+                    items={accountOptions}
+                    value={targetAccountId() || null}
+                    placeholder={t("devices.invitations.existingAccountLabel")}
+                    onChange={({ value }) => {
+                      targetAccountId.set(value ?? "");
+                      formError.set(null);
+                    }}
+                  />
+                </Field>
+              )
+            }
 
-                    <View class="flex-row flex-wrap items-center gap-1.5">
-                      <Text class="text-xs text-muted-foreground">
-                        {t("devices.permissions.presetLabel")}
-                      </Text>
-                      <Button
-                        testID="devices-preset-owner"
-                        variant="outline"
-                        size="sm"
-                        selected={selectedPreset() === "owner"}
-                        onPress={() => applyPreset("owner")}
-                      >
-                        {t("devices.permissions.presetOwner")}
-                      </Button>
-                      <Button
-                        testID="devices-preset-operator"
-                        variant="outline"
-                        size="sm"
-                        selected={selectedPreset() === "operator"}
-                        onPress={() => applyPreset("operator")}
-                      >
-                        {t("devices.permissions.presetOperator")}
-                      </Button>
-                      <Button
-                        testID="devices-preset-viewer"
-                        variant="outline"
-                        size="sm"
-                        selected={selectedPreset() === "viewer"}
-                        onPress={() => applyPreset("viewer")}
-                      >
-                        {t("devices.permissions.presetViewer")}
-                      </Button>
-                    </View>
+            <Field label={t("devices.invitations.expirationLabel")}>
+              <Select
+                testID="devices-invitation-expiration-select"
+                size="sm"
+                items={expirationOptions}
+                value={expiresInMs()}
+                onChange={({ value }) => {
+                  if (value) expiresInMs.set(value);
+                }}
+              />
+            </Field>
 
-                    <Text class="text-xs text-muted-foreground">
-                      {t("devices.permissions.presetHint")}
+            {() =>
+              targetKind() === "new_account" ? (
+                <View class="gap-2">
+                  <View class="flex-row flex-wrap items-center justify-between gap-2">
+                    <Text class="text-xs font-semibold text-foreground">
+                      {t("devices.permissions.heading")}
                     </Text>
+                    <Text testID="devices-permission-count" class="text-xs text-muted-foreground tabular-nums">
+                      {t("devices.permissions.selectedCount", {
+                        count: String(permissions().length),
+                      })}
+                    </Text>
+                  </View>
 
-                    <View class="gap-1.5 rounded-(--radius) border border-border bg-muted/30 p-2.5">
+                  <View class="flex-row flex-wrap items-center gap-1.5">
+                    <Text class="text-xs text-muted-foreground">
+                      {t("devices.permissions.presetLabel")}
+                    </Text>
+                    <Button
+                      testID="devices-preset-owner"
+                      variant="outline"
+                      size="sm"
+                      selected={selectedPreset() === "owner"}
+                      onPress={() => applyPreset("owner")}
+                    >
+                      {t("devices.permissions.presetOwner")}
+                    </Button>
+                    <Button
+                      testID="devices-preset-operator"
+                      variant="outline"
+                      size="sm"
+                      selected={selectedPreset() === "operator"}
+                      onPress={() => applyPreset("operator")}
+                    >
+                      {t("devices.permissions.presetOperator")}
+                    </Button>
+                    <Button
+                      testID="devices-preset-viewer"
+                      variant="outline"
+                      size="sm"
+                      selected={selectedPreset() === "viewer"}
+                      onPress={() => applyPreset("viewer")}
+                    >
+                      {t("devices.permissions.presetViewer")}
+                    </Button>
+                  </View>
+
+                  <Text class="text-xs text-muted-foreground">
+                    {t("devices.permissions.presetHint")}
+                  </Text>
+
+                  <SettingsCard>
+                    <View class="gap-1.5 p-3">
                       {ALL_DAEMON_PERMISSIONS.map((perm) => (
                         <Checkbox
                           testID={`devices-perm-checkbox-${perm}`}
@@ -458,35 +464,39 @@ export function PairingInvitationOverlay(props: PairingInvitationOverlayProps): 
                             <Text class="text-xs font-medium text-foreground">
                               {t(PERMISSION_I18N_KEYS[perm])}
                             </Text>
-                            <Text class="text-xs font-mono text-muted-foreground">{perm}</Text>
+                            <Text class="font-mono text-xs text-muted-foreground">{perm}</Text>
                           </View>
                         </Checkbox>
                       ))}
                     </View>
-                  </View>
-                ) : null
-              }
-            </View>
-          );
-        }}
+                  </SettingsCard>
+                </View>
+              ) : null
+            }
+          </View>
+        );
+      }}
 
-        <Separator />
+      <Separator />
 
-        <View class="gap-2">
-          <Text class="text-xs font-semibold text-foreground">
-            {t("devices.invitations.listHeading")}
-          </Text>
+      <View class="gap-2">
+        <Text class="text-xs font-medium text-muted-foreground">
+          {t("devices.invitations.listHeading")}
+        </Text>
+        <SettingsCard>
           {() => {
             const list = props.invitations;
             if (list.length === 0) {
               return (
-                <Text class="text-xs text-muted-foreground">
-                  {t("devices.invitations.empty")}
-                </Text>
+                <View class="px-4 py-3">
+                  <Text class="text-xs text-muted-foreground">
+                    {t("devices.invitations.empty")}
+                  </Text>
+                </View>
               );
             }
             return list.map((inv) => (
-              <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-muted/40 px-3 py-2">
+              <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3 last:border-b-0">
                 <View class="min-w-0 flex-1 gap-0.5">
                   <Text class="text-xs font-medium text-foreground">
                     {inv.targetKind === "existing_account"
@@ -512,9 +522,9 @@ export function PairingInvitationOverlay(props: PairingInvitationOverlayProps): 
               </View>
             ));
           }}
-        </View>
+        </SettingsCard>
       </View>
-    </Scroll>
+    </View>
   );
 
   const renderFooter = (): JSX.Element => (
@@ -542,36 +552,31 @@ export function PairingInvitationOverlay(props: PairingInvitationOverlayProps): 
   );
 
   return (
-    <>
-      {() =>
-        isMobile() ? (
-          <Sheet
-            testID="devices-invitation-sheet"
-            open={props.open}
-            side="bottom"
-            detents={["large"]}
-            grabber
-            accessibilityLabel={t("devices.invitations.dialogTitle")}
-            onOpenChange={({ open }) => props.onOpenChange(open)}
-            footer={renderFooter()}
-          >
-            {renderBody("devices-invitation-sheet-body")}
-          </Sheet>
-        ) : (
-          <Dialog
-            testID="devices-invitation-dialog"
-            open={props.open}
-            reducedMotion={props.reducedMotion}
-            accessibilityLabel={t("devices.invitations.dialogTitle")}
-            onOpenChange={({ open }) => props.onOpenChange(open)}
-          >
-            <View class="overflow-hidden">
-              {renderBody("devices-invitation-dialog-body")}
-              <View class="border-t border-border bg-popover px-4 py-3">{renderFooter()}</View>
-            </View>
-          </Dialog>
-        )
-      }
-    </>
+    <AdaptiveModalSheet
+      testID={isMobile() ? "devices-invitation-sheet" : "devices-invitation-dialog"}
+      open={props.open}
+      title={t("devices.invitations.dialogTitle")}
+      description={t("devices.invitations.dialogDesc")}
+      maxWidth={480}
+      height="80%"
+      maxHeight="85%"
+      footer={renderFooter()}
+      onOpenChange={({ open }) => {
+        if (!open) copiedKey.set(null);
+        props.onOpenChange(open);
+      }}
+    >
+      <View>
+        {() =>
+          props.open
+            ? renderBody(
+                isMobile()
+                  ? "devices-invitation-sheet-body"
+                  : "devices-invitation-dialog-body",
+              )
+            : null
+        }
+      </View>
+    </AdaptiveModalSheet>
   );
 }

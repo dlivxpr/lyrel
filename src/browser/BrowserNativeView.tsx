@@ -21,6 +21,8 @@ export interface BrowserReadyEvent {
 export interface BrowserNavigationStateEvent {
   url?: string;
   ok?: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
   profileId?: string;
 }
 

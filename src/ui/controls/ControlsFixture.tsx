@@ -8,7 +8,10 @@ import { IconButton } from "./IconButton";
 import { Input } from "./Input";
 import { Radio, RadioGroup } from "./RadioGroup";
 import { Select } from "./Select";
+import { SegmentedControl } from "./SegmentedControl";
 import { ShortcutInput } from "./ShortcutInput";
+import { SettingsCard, SettingsInput, SettingsSelect, SettingsSwitch } from "../settings";
+import { SteppedSlider } from "./SteppedSlider";
 import { Switch } from "./Switch";
 import { Textarea } from "./Textarea";
 import { Toggle, ToggleGroup } from "./ToggleGroup";
@@ -38,6 +41,8 @@ function ControlsFixture() {
   const checked = signal(false);
   const mixed = signal(true);
   const switched = signal(false);
+  const thinkingStep = signal("medium");
+  const segmentVal = signal("a");
   const radioValue = signal("plan");
   const toggleSingle = signal("list");
   const toggleMulti = signal<string[]>(["bold"]);
@@ -47,6 +52,11 @@ function ControlsFixture() {
   const comboConfirmed = signal<string[]>([]);
   const comboLoading = signal(false);
   const shortcut = signal("ctrl+k");
+  const settingsSwitchChecked = signal(false);
+  const settingsSelectVal = signal<string | null>("claude-sonnet");
+  const settingsInputVal = signal("alpha");
+  const settingsBusy = signal(false);
+  const settingsError = signal<string | null>(null);
   let resolvePending: (() => void) | null = null;
 
   return (
@@ -214,6 +224,45 @@ function ControlsFixture() {
           <Switch testID="sw-disabled" checked disabled>
             Locked setting
           </Switch>
+          <Switch testID="sw-unknown" checked={null} accessibilityLabel="Unknown switch" />
+        </View>
+
+        <View class="gap-2">
+          <SteppedSlider
+            testID="stepped-thinking"
+            accessibilityLabel="Thinking effort"
+            value={thinkingStep()}
+            onChange={({ value }) => thinkingStep.set(value)}
+            options={[
+              { value: "low", label: "Low" },
+              { value: "medium", label: "Medium" },
+              { value: "high", label: "High" },
+              { value: "max", label: "Max" },
+            ]}
+          />
+          <SteppedSlider
+            testID="stepped-disabled"
+            accessibilityLabel="Disabled slider"
+            disabled
+            value="low"
+            options={[
+              { value: "low", label: "Low" },
+              { value: "high", label: "High" },
+            ]}
+          />
+          <SegmentedControl
+            testID="segment-sm"
+            size="sm"
+            value={segmentVal()}
+            onChange={({ value }) => segmentVal.set(value)}
+            items={[
+              { value: "a", label: "Alpha" },
+              { value: "b", label: "Beta" },
+            ]}
+          />
+          <Text testID="stepped-status" class="text-sm text-foreground">
+            {`Thinking: ${thinkingStep()} | Segment: ${segmentVal()}`}
+          </Text>
         </View>
 
         <RadioGroup
@@ -323,6 +372,61 @@ function ControlsFixture() {
 
         <Text testID="picker-status" class="text-sm text-foreground">
           {`Model: ${model() ?? "none"} | Events: ${selectEvents().join(",")} | Tags: ${comboValues().join(",")} | Confirmed: ${comboConfirmed().join(",")} | Shortcut: ${shortcut()}`}
+        </Text>
+      </View>
+
+      <View class="gap-3">
+        <SettingsCard testID="settings-reactive-card" title="Reactive settings">
+          <SettingsSwitch
+            testID="settings-sw-reactive"
+            label="Reactive toggle"
+            checked={settingsSwitchChecked()}
+            disabled={settingsBusy()}
+            error={settingsError()}
+            onChange={({ checked: next }) => settingsSwitchChecked.set(next)}
+          />
+          <SettingsSelect
+            testID="settings-sel-reactive"
+            label="Reactive select"
+            items={MODEL_ITEMS}
+            value={settingsSelectVal()}
+            disabled={settingsBusy()}
+            onChange={({ value }) => settingsSelectVal.set(value)}
+          />
+          <SettingsInput
+            testID="settings-inp-reactive"
+            label="Reactive input"
+            value={settingsInputVal()}
+            disabled={settingsBusy()}
+            error={settingsError()}
+            onChange={({ value }) => settingsInputVal.set(value)}
+          />
+        </SettingsCard>
+        <View class="flex-row flex-wrap gap-2">
+          <Button
+            testID="btn-mutate-settings-props"
+            variant="outline"
+            size="sm"
+            onPress={() => {
+              settingsSwitchChecked.set(true);
+              settingsSelectVal.set("gpt-5");
+              settingsInputVal.set("beta");
+              settingsError.set("Sync failed");
+            }}
+          >
+            Mutate settings props
+          </Button>
+          <Button
+            testID="btn-toggle-settings-busy"
+            variant="outline"
+            size="sm"
+            onPress={() => settingsBusy.update((b) => !b)}
+          >
+            Toggle settings busy
+          </Button>
+        </View>
+        <Text testID="settings-reactive-status" class="text-sm text-foreground">
+          {`SettingsSwitch: ${settingsSwitchChecked()} | SettingsSelect: ${settingsSelectVal()} | SettingsInput: ${settingsInputVal()} | Busy: ${settingsBusy()}`}
         </Text>
       </View>
       </View>

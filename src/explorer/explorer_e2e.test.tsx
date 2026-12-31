@@ -127,12 +127,45 @@ test("Desktop windows 1280x800 E2E: Explorer Files tree keyboard nav, filter, pr
     await app.waitFor("id:fixture-explorer-file-row-README.md");
     await app.waitFor("id:fixture-explorer-file-row-src");
 
-    // Keyboard navigation on the Files tree (ArrowDown / Home / End).
+    // Keyboard navigation on the Files tree (ArrowDown / Home / End) + 3x expand/collapse stability.
     await app.press("id:fixture-explorer-file-row-src");
     await app.keyboard.press("arrowRight");
     await app.waitFor("id:fixture-explorer-file-row-src/alpha.ts");
+    await app.waitFor("id:tree-indent-guide");
+
+    // Collapse & re-expand `src` 3 consecutive times: children must remain visible and ordered after README/src without blank gaps.
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      await app.press("id:fixture-explorer-file-row-src");
+      await app.keyboard.press("arrowLeft");
+      await app.waitUntil(() => !app.shows("id:fixture-explorer-file-row-src/alpha.ts"));
+      await app.keyboard.press("arrowRight");
+      await app.waitFor("id:fixture-explorer-file-row-src/alpha.ts");
+      await app.waitFor("id:fixture-explorer-file-row-src/beta.rs");
+    }
+    const srcLayout = app.layout("id:fixture-explorer-file-row-src");
+    const alphaLayout = app.layout("id:fixture-explorer-file-row-src/alpha.ts");
+    const betaLayout = app.layout("id:fixture-explorer-file-row-src/beta.rs");
+    expect(srcLayout).not.toBeNull();
+    expect(alphaLayout).not.toBeNull();
+    expect(betaLayout).not.toBeNull();
+    expect(alphaLayout!.y).toBeGreaterThan(srcLayout!.y);
+    expect(betaLayout!.y).toBeGreaterThan(alphaLayout!.y);
+
     await app.keyboard.press("home");
     await app.keyboard.press("end");
+
+    // Toggle show-hidden and switch sort mode -> verify Commits tab renders real commit log.
+    await app.press("id:fixture-explorer-show-hidden-toggle");
+    await app.press("id:fixture-explorer-show-hidden-toggle");
+    await app.press("id:fixture-explorer-sort-select");
+    await app.press("Size");
+    await app.press("id:fixture-explorer-sort-select");
+    await app.press("Name");
+
+    await app.press("id:fixture-explorer-tab-commits");
+    await app.waitFor("id:fixture-explorer-commits-list");
+    await app.press("id:fixture-explorer-tab-files");
+    await app.waitFor("id:fixture-explorer-file-row-README.md");
 
     // Filter preserves ancestor folder `src` for `beta.rs`.
     await app.type("id:fixture-explorer-filter-input", "beta");

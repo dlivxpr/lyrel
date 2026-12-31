@@ -1,11 +1,20 @@
-import { signal, Text, View, type JSX } from "nsh";
+import { colorScheme, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type { HostApi } from "lyrel-native";
-import { AdaptiveModalSheet, Button, Field, Input, Radio, RadioGroup } from "../ui";
+import {
+  AdaptiveModalSheet,
+  Alert,
+  Button,
+  Field,
+  Icon,
+  Input,
+} from "../ui";
 import {
   IDENTITY_COLORS,
   identityColor,
   identityColorLabel,
+  identityForeground,
+  identityTint,
   type IdentityColorId,
 } from "../ui/identity-colors";
 
@@ -32,6 +41,9 @@ export function ProjectEditSheet(props: ProjectEditSheetProps): JSX.Element {
   const color = signal<IdentityColorId>(props.initialColor ?? "violet");
   const saving = signal(false);
   const error = signal<string | null>(null);
+
+  const isDirty = () =>
+    name().trim() !== props.initialName.trim() || color() !== (props.initialColor ?? "violet");
 
   const save = async () => {
     if (saving()) return;
@@ -62,13 +74,16 @@ export function ProjectEditSheet(props: ProjectEditSheetProps): JSX.Element {
       title={t("composerDeep.projectEditTitle")}
       description={t("composerDeep.projectEditDescription")}
       maxWidth={440}
-      onOpenChange={({ open }) => props.onOpenChange(open)}
+      onOpenChange={({ open }) => {
+        if (!saving()) props.onOpenChange(open);
+      }}
       footer={
         <View class="flex-row justify-end gap-2">
           <Button
             testID="project-edit-cancel"
-            variant="outline"
+            variant="secondary"
             size="sm"
+            disabled={saving()}
             onPress={() => props.onOpenChange(false)}
           >
             {t("composerDeep.projectEditCancel")}
@@ -77,7 +92,7 @@ export function ProjectEditSheet(props: ProjectEditSheetProps): JSX.Element {
             testID="project-edit-save"
             variant="primary"
             size="sm"
-            disabled={saving()}
+            disabled={!isDirty() || saving()}
             loading={saving()}
             onPress={() => void save()}
           >
@@ -87,48 +102,76 @@ export function ProjectEditSheet(props: ProjectEditSheetProps): JSX.Element {
       }
     >
       <View class="gap-4">
-        <Field label={t("composerDeep.projectEditNameLabel")}>
-          <Input
-            testID="project-edit-name"
-            size="sm"
-            value={name()}
-            accessibilityLabel={t("composerDeep.projectEditNameLabel")}
-            onChange={({ value }) => name.set(value)}
-          />
-        </Field>
-        <Field label={t("composerDeep.projectEditColorLabel")}>
-          <RadioGroup
-            testID="project-edit-color-group"
-            axis="horizontal"
-            value={color()}
-            accessibilityLabel={t("composerDeep.projectEditColorLabel")}
-            onChange={({ value }) => color.set(value as IdentityColorId)}
-            class="flex-row flex-wrap gap-2"
+        <View class="flex-row items-center gap-3">
+          <View
+            class="size-10 shrink-0 items-center justify-center rounded-lg"
+            style={{ backgroundColor: identityTint(color(), colorScheme()) }}
           >
-            {IDENTITY_COLORS.map((entry) => (
-              <Radio
-                testID={`project-edit-color-${entry.id}`}
-                value={entry.id}
-                accessibilityLabel={t("composerDeep.projectEditColorOption", { color: identityColorLabel(entry.id) })}
-                class="size-8 items-center justify-center rounded-full"
-              >
+            <Text
+              class="text-base font-medium"
+              style={{ color: identityForeground(color(), colorScheme()) }}
+            >
+              {projectInitials(name() || props.initialName).slice(0, 1)}
+            </Text>
+          </View>
+          <View class="min-w-0 flex-1">
+            <Field label={t("composerDeep.projectEditNameLabel")}>
+              <Input
+                testID="project-edit-name"
+                autoFocus
+                size="sm"
+                value={name()}
+                readonly={saving()}
+                accessibilityLabel={t("composerDeep.projectEditNameLabel")}
+                onChange={({ value }) => name.set(value)}
+                onSubmit={() => {
+                  if (isDirty()) void save();
+                }}
+              />
+            </Field>
+          </View>
+        </View>
+
+        <Field label={t("composerDeep.projectEditColorLabel")}>
+          <View
+            testID="project-edit-color-group"
+            role="radiogroup"
+            accessibilityLabel={t("composerDeep.projectEditColorLabel")}
+            class="flex-row flex-wrap items-center gap-1.5"
+          >
+            {IDENTITY_COLORS.map((entry) => {
+              const selected = () => color() === entry.id;
+              return (
                 <View
-                  class="size-6 items-center justify-center rounded-full"
-                  style={{ backgroundColor: identityColor(entry.id) }}
+                  testID={`project-edit-color-${entry.id}`}
+                  role="radio"
+                  focusable
+                  accessibilityState={{ checked: selected() }}
+                  accessibilityLabel={t("composerDeep.projectEditColorOption", {
+                    color: identityColorLabel(entry.id),
+                  })}
+                  onPress={() => color.set(entry.id)}
+                  class={`size-7 items-center justify-center rounded-full border-2 ${
+                    selected() ? "border-ring" : "border-transparent"
+                  }`}
                 >
-                  <Text class="text-xs font-semibold text-primary-foreground">
-                    {projectInitials(name()).slice(0, 1)}
-                  </Text>
+                  <View
+                    class="size-5 items-center justify-center rounded-full"
+                    style={{ backgroundColor: identityColor(entry.id) }}
+                  >
+                    {selected() ? (
+                      <Icon name="check" size="xs" tone="primary-foreground" />
+                    ) : null}
+                  </View>
                 </View>
-              </Radio>
-            ))}
-          </RadioGroup>
+              );
+            })}
+          </View>
         </Field>
+
         {() =>
           error() ? (
-            <Text testID="project-edit-error" class="text-xs text-destructive">
-              {error()}
-            </Text>
+            <Alert testID="project-edit-error" variant="error" density="xs" description={error()!} />
           ) : null
         }
       </View>

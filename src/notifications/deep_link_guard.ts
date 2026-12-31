@@ -110,6 +110,7 @@ export function defaultDirectoryTargetExists(route: AppRoute): boolean {
     case "schedules":
     case "gallery":
     case "plugin":
+    case "plugins":
       return true;
     case "workspace":
       return Boolean(findWorkspaceByIds(route.hostId, route.workspaceId));

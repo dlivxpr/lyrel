@@ -22,4 +22,8 @@ test("context arc path uses exact start, large-arc and full-circle geometry", ()
   const full = contextArcPath(1);
   expect(full).toContain("A 7 7 0 1 1 8 15");
   expect(full).toContain("A 7 7 0 1 1 8 1");
+
+  const compact14 = contextArcPath(1, 5, 7);
+  expect(compact14).toContain("M 7 2");
+  expect(compact14).toContain("A 5 5 0 1 1 7 12");
 });

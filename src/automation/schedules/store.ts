@@ -1,4 +1,5 @@
 import { batch, signal } from "nsh";
+import { t } from "nsh/i18n";
 import type {
   ScheduleActionResultDto,
   ScheduleCreateInputDto,
@@ -645,4 +646,116 @@ export function resetSchedulesStore(): void {
     selectedLogsLoadingSignal.set(false);
     selectedLogsErrorSignal.set(null);
   });
+}
+
+const DAY_LABEL_KEYS = [
+  "schedules.sunday",
+  "schedules.monday",
+  "schedules.tuesday",
+  "schedules.wednesday",
+  "schedules.thursday",
+  "schedules.friday",
+  "schedules.saturday",
+] as const;
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+/** Formats common 5-field cron expressions into localized human-readable cadence labels. */
+export function describeCronExpression(
+  expression: string,
+  timezone?: string | null,
+): string | null {
+  const trimmed = expression.trim();
+  if (!isValidCron5Field(trimmed)) return null;
+  const [minute, hour, dayOfMonth, month, dayOfWeek] = trimmed.split(/\s+/);
+  if (month !== "*" || dayOfMonth !== "*") return null;
+
+  if (minute === "*" && hour === "*" && dayOfWeek === "*") {
+    return t("schedules.minute");
+  }
+
+  if (!/^\d+$/.test(minute)) return null;
+  const minuteNum = Number.parseInt(minute, 10);
+  if (minuteNum < 0 || minuteNum > 59) return null;
+
+  if (hour === "*") {
+    if (dayOfWeek !== "*") return null;
+    return minuteNum === 0
+      ? t("schedules.hour")
+      : t("schedules.hourAt", { minute: pad2(minuteNum) });
+  }
+
+  if (!/^\d+$/.test(hour)) return null;
+  const hourNum = Number.parseInt(hour, 10);
+  if (hourNum < 0 || hourNum > 23) return null;
+
+  let dayLabel: string | null = null;
+  if (dayOfWeek === "*") dayLabel = t("schedules.daily");
+  else if (dayOfWeek === "1-5") dayLabel = t("schedules.weekdays");
+  else if (dayOfWeek === "0,6" || dayOfWeek === "6,0") dayLabel = t("schedules.weekends");
+  else if (/^[0-7]$/.test(dayOfWeek)) {
+    const idx = dayOfWeek === "7" ? 0 : Number.parseInt(dayOfWeek, 10);
+    dayLabel = t(DAY_LABEL_KEYS[idx]);
+  }
+  if (!dayLabel) return null;
+
+  return t("schedules.at", {
+    day: dayLabel,
+    time: `${pad2(hourNum)}:${pad2(minuteNum)}`,
+    timezone: timezone?.trim() || "UTC",
+  });
+}
+
+/** Human-readable cadence label for table rows (falls back cleanly for custom/legacy cadences). */
+export function formatScheduleCadenceLabel(record: ScheduleRecordDto): string {
+  const cadence = projectScheduleCadence(record);
+  if (cadence.kind === "cron" && cadence.expression) {
+    return (
+      describeCronExpression(cadence.expression, cadence.timezone) ??
+      `${cadence.expression} (${cadence.timezone ?? "UTC"})`
+    );
+  }
+  if (cadence.kind === "every_ms" && cadence.expression) {
+    return t("schedules.cadence.legacyEveryMs", { ms: cadence.expression });
+  }
+  if (cadence.kind === "once") {
+    return cadence.expression
+      ? `${t("schedules.cadence.once")} · ${cadence.expression}`
+      : t("schedules.cadence.once");
+  }
+  return "—";
+}
+
+/** Formats an ISO timestamp into a localized relative string (e.g. `in 15h`, `2h ago`, `即将运行`). */
+export function formatRelativeScheduleTimestamp(
+  iso: string | null | undefined,
+  direction: "past" | "future",
+): string | null {
+  if (!iso) return null;
+  const target = Date.parse(iso);
+  if (Number.isNaN(target)) return null;
+  const diffMs = direction === "future" ? target - Date.now() : Date.now() - target;
+  if (diffMs < 60_000) {
+    return direction === "future"
+      ? t("schedules.relative.soon")
+      : t("schedules.relative.justNow");
+  }
+  const mins = Math.round(diffMs / 60_000);
+  if (mins < 60) {
+    return direction === "future"
+      ? t("schedules.relative.inMinutes", { count: mins })
+      : t("schedules.relative.minutesAgo", { count: mins });
+  }
+  const hours = Math.round(diffMs / 3_600_000);
+  if (hours < 24) {
+    return direction === "future"
+      ? t("schedules.relative.inHours", { count: hours })
+      : t("schedules.relative.hoursAgo", { count: hours });
+  }
+  const days = Math.round(diffMs / 86_400_000);
+  return direction === "future"
+    ? t("schedules.relative.inDays", { count: days })
+    : t("schedules.relative.daysAgo", { count: days });
 }

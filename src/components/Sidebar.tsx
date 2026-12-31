@@ -1,4 +1,5 @@
-import { List, signal, Text, View, type JSX } from "nsh";
+import { Clipboard, colorScheme, List, signal, Text, View, windowSize, type JSX } from "nsh";
+import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { HostRuntime } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
@@ -6,42 +7,47 @@ import { isMultiWindowSupported, navigate } from "../router";
 import { reopenOnboarding } from "../onboarding";
 import { openImportSessionSheet } from "./AppShell";
 import {
+  clearWorkspaceSelection,
   getHostBadgeMode,
   hostFilter,
+  manualWorkspaceOrder,
   resolveHostBadgeMode,
   resolveLabelsForWorkspace,
+  selectedWorkspaceIds,
   setHostFilter,
+  setManualWorkspaceOrder,
+  setShellStatusBanner,
   setShowHostBadges,
+  setSidebarDisplayPreferences,
+  setSidebarFilters,
+  setSidebarGroupMode,
   setSidebarSearch,
   setSidebarSortMode,
   setSidebarTitleSource,
-  setSidebarDisplayPreferences,
-  setSidebarFilters,
   showHostBadges,
-  sidebarSearch,
-  sidebarSortMode,
-  sidebarGroupMode,
-  setSidebarGroupMode,
-  sidebarTitleSource,
   sidebarDisplayPreferences,
   sidebarFilters,
-  manualWorkspaceOrder,
-  selectedWorkspaceIds,
-  clearWorkspaceSelection,
+  sidebarGroupMode,
+  sidebarSearch,
+  sidebarSortMode,
+  sidebarTitleSource,
+  sidebarWidth,
   toggleWorkspaceSelection,
   uiFontFamily,
   uiFontSize,
-  setShellStatusBanner,
 } from "../store";
 import {
+  AlertDialog,
   Button,
   ContextMenu,
+  deriveIdentityColorId,
   Dialog,
   Icon,
   IconButton,
+  identityForeground,
+  identityTint,
   Input,
   LabelChip,
-  Submenu,
   Menu,
   MenuItem,
   MenuSeparator,
@@ -49,8 +55,11 @@ import {
   Select,
   Separator,
   Spinner,
+  Submenu,
   Switch,
+  Tooltip,
   WindowDragBar,
+  type IconName,
 } from "../ui";
 import { UsageSidebarItem } from "../usage";
 import {
@@ -74,15 +83,47 @@ import {
   type DirectoryProjectView,
   type DirectoryWorkspaceView,
 } from "./directory_state";
+import { projectInitials } from "./ProjectEditSheet";
+import { WorkspaceHoverCard } from "./WorkspaceHoverCard";
 import { WorkspaceLabelManagerModal } from "./WorkspaceLabelManagerModal";
-import { filterSidebarWorkspaces, projectSidebarWorkspaceDisplay, sortSidebarWorkspaces, sidebarWorkspaceTitle } from "../store/sidebar_view_store";
+import { WorktreeSetupCallout } from "./WorktreeSetupCallout";
+import {
+  filterSidebarWorkspaces,
+  projectSidebarWorkspaceDisplay,
+  sidebarWorkspaceTitle,
+  sortSidebarWorkspaces,
+} from "../store/sidebar_view_store";
 
-const META_ROWS = ["branch", "project", "host", "pullRequest", "checks", "services", "labels", "plugins"] as const;
+const META_ROWS = [
+  { id: "branch", icon: "git-branch" },
+  { id: "project", icon: "folder" },
+  { id: "host", icon: "server" },
+  { id: "pullRequest", icon: "git-pull-request" },
+  { id: "checks", icon: "circle-check" },
+  { id: "services", icon: "globe" },
+  { id: "labels", icon: "tag" },
+  { id: "plugins", icon: "blocks" },
+] as const;
+
 const CHECK_PRESENTATION = {
   success: { icon: "check-circle", tone: "success", label: "shell.sidebar.checksPassed" },
   failure: { icon: "alert-circle", tone: "destructive", label: "shell.sidebar.checksFailed" },
   pending: { icon: "clock", tone: "warning", label: "shell.sidebar.checksPending" },
 } as const;
+
+const STATUS_GROUP_ICON: Record<string, { icon: IconName; tone: "destructive" | "warning" | "success" | "info" | "muted-foreground" }> = {
+  needs_input: { icon: "circle-alert", tone: "warning" },
+  failed: { icon: "circle-x", tone: "destructive" },
+  error: { icon: "circle-x", tone: "destructive" },
+  attention: { icon: "circle-check", tone: "success" },
+  running: { icon: "circle-dot", tone: "info" },
+  waiting: { icon: "clock", tone: "warning" },
+  done: { icon: "circle-check", tone: "muted-foreground" },
+  idle: { icon: "circle-dashed", tone: "muted-foreground" },
+};
+
+const MAX_PINNED_VISIBLE = 20;
+const MAX_GROUP_VISIBLE = 7;
 
 export interface SidebarProps {
   /** Called when a user opens a workspace row. */
@@ -105,38 +146,57 @@ export interface SidebarProps {
   onToggleSidebar?: () => void;
   /** Whether the sidebar occupies the top-left window corner (adds macOS traffic light inset). */
   safeLeft?: boolean;
+  /** Active workspace getter for contextual sidebar callouts. */
+  activeWorkspace?: () => DirectoryWorkspaceView | null;
 }
 
 const NO_PROJECT_GROUP_ID = "__no_project__";
+const PINNED_GROUP_ID = "__pinned__";
 
 /** Discriminated row item fed to the virtualized Sidebar `<List>` (STD-11). */
 export type SidebarFlatRow =
   | {
-    readonly kind: "groupHeader";
-    readonly key: string;
-    readonly groupId: string;
-    readonly title: string;
-    readonly isNoProject: boolean;
-    readonly projectId: string | null;
-  }
+      readonly kind: "groupHeader";
+      readonly key: string;
+      readonly groupId: string;
+      readonly title: string;
+      readonly isNoProject: boolean;
+      readonly projectId: string | null;
+      readonly statusBucket?: string;
+    }
   | {
-    readonly kind: "workspace";
-    readonly key: string;
-    readonly ws: DirectoryWorkspaceView;
-    readonly indented: boolean;
-  }
+      readonly kind: "workspace";
+      readonly key: string;
+      readonly ws: DirectoryWorkspaceView;
+      readonly indented: boolean;
+      readonly outsideProjectGroup?: boolean;
+    }
   | {
-    readonly kind: "emptyWorkspaces";
-    readonly key: string;
-  }
+      readonly kind: "groupMore";
+      readonly key: string;
+      readonly groupId: string;
+      readonly hiddenCount: number;
+      readonly expanded: boolean;
+    }
   | {
-    readonly kind: "emptyFiltered";
-    readonly key: string;
-  }
+      readonly kind: "emptyWorkspaces";
+      readonly key: string;
+    }
   | {
-    readonly kind: "pinnedMore";
-    readonly key: string;
-  };
+      readonly kind: "emptyFiltered";
+      readonly key: string;
+    }
+  | {
+      readonly kind: "pinnedMore";
+      readonly key: string;
+    }
+  | {
+      readonly kind: "projectNewWorkspace";
+      readonly key: string;
+      readonly groupId: string;
+      readonly projectId: string;
+      readonly title: string;
+    };
 
 /**
  * Pure flattened row builder for the virtualized Sidebar `<List>`.
@@ -151,29 +211,63 @@ export function buildSidebarFlatRows(
   hasActiveFilter = false,
   groupMode: "project" | "status" | "none" = grouped ? "project" : "none",
   showAllPinned = false,
+  expandedGroups: Readonly<Record<string, boolean>> = {},
+  workspacesSectionCollapsed = false,
 ): SidebarFlatRow[] {
   if (rows.length === 0 && hasActiveFilter) {
     return [{ kind: "emptyFiltered", key: "empty:filtered" }];
   }
   const allPinned = rows.filter((ws) => ws.pinned);
-  const pinned = showAllPinned ? allPinned : allPinned.slice(0, 20);
+  const pinned = showAllPinned ? allPinned : allPinned.slice(0, MAX_PINNED_VISIBLE);
   const pinnedOverflow = !showAllPinned && allPinned.length > pinned.length;
   const visibleRows = rows.filter((ws) => !ws.pinned);
-  const pinnedRows: SidebarFlatRow[] = pinned.length > 0
-    ? [
-      { kind: "groupHeader", key: "grp:pinned", groupId: "__pinned__", title: "Pinned", isNoProject: false, projectId: null },
-      ...pinned.map((ws) => ({ kind: "workspace" as const, key: `ws:${ws.hostId}:${ws.workspaceId}`, ws, indented: false })),
-      ...(pinnedOverflow ? [{ kind: "pinnedMore" as const, key: "pinned:more" }] : []),
-    ]
-    : [];
+  const pinnedCollapsed = Boolean(collapsedGroups[PINNED_GROUP_ID]);
+  const pinnedRows: SidebarFlatRow[] =
+    allPinned.length > 0
+      ? [
+          {
+            kind: "groupHeader",
+            key: "grp:pinned",
+            groupId: PINNED_GROUP_ID,
+            title: "Pinned",
+            isNoProject: false,
+            projectId: null,
+          },
+          ...(pinnedCollapsed
+            ? []
+            : [
+                ...pinned.map((ws) => ({
+                  kind: "workspace" as const,
+                  key: `ws:${ws.hostId}:${ws.workspaceId}`,
+                  ws,
+                  indented: false,
+                  outsideProjectGroup: true,
+                })),
+                ...(pinnedOverflow
+                  ? [{ kind: "pinnedMore" as const, key: "pinned:more" }]
+                  : []),
+              ]),
+        ]
+      : [];
+
+  if (workspacesSectionCollapsed) {
+    return pinnedRows;
+  }
+
   if (!grouped || groupMode === "none") {
-    if (visibleRows.length === 0 && pinnedRows.length === 0) return [{ kind: "emptyWorkspaces", key: "empty:all" }];
-    return [...pinnedRows, ...visibleRows.map((ws) => ({
-      kind: "workspace" as const,
-      key: `ws:${ws.hostId}:${ws.workspaceId}`,
-      ws,
-      indented: false,
-    }))];
+    if (visibleRows.length === 0 && pinnedRows.length === 0) {
+      return [{ kind: "emptyWorkspaces", key: "empty:all" }];
+    }
+    return [
+      ...pinnedRows,
+      ...visibleRows.map((ws) => ({
+        kind: "workspace" as const,
+        key: `ws:${ws.hostId}:${ws.workspaceId}`,
+        ws,
+        indented: false,
+        outsideProjectGroup: true,
+      })),
+    ];
   }
   rows = visibleRows;
 
@@ -186,7 +280,7 @@ export function buildSidebarFlatRows(
   const byStatus = new Map<string, DirectoryWorkspaceView[]>();
   for (const ws of rows) {
     const pKey = ws.projectId ? `${ws.hostId}:${ws.projectId}` : null;
-    const status = ws.kind ?? "idle";
+    const status = ws.status ?? ws.kind ?? "idle";
     const statusBucket = byStatus.get(status) ?? [];
     statusBucket.push(ws);
     byStatus.set(status, statusBucket);
@@ -200,24 +294,63 @@ export function buildSidebarFlatRows(
   }
 
   if (rows.length === 0 && projects.length === 0) {
-    return [{ kind: "emptyWorkspaces", key: "empty:all" }];
+    return pinnedRows.length > 0 ? pinnedRows : [{ kind: "emptyWorkspaces", key: "empty:all" }];
   }
+
   const out: SidebarFlatRow[] = [...pinnedRows];
+  const appendGroupRows = (
+    groupId: string,
+    groupRows: DirectoryWorkspaceView[],
+    outsideProjectGroup: boolean,
+  ) => {
+    const expanded = Boolean(expandedGroups[groupId]);
+    const capped =
+      expanded || groupRows.length <= MAX_GROUP_VISIBLE
+        ? groupRows
+        : groupRows.filter((ws, index) => index < MAX_GROUP_VISIBLE || ws.kind !== "done");
+    for (const ws of capped) {
+      out.push({
+        kind: "workspace",
+        key: `ws:${ws.hostId}:${ws.workspaceId}`,
+        ws,
+        indented: true,
+        outsideProjectGroup,
+      });
+    }
+    const hiddenCount = groupRows.length - capped.length;
+    if (hiddenCount > 0 || expanded) {
+      out.push({
+        kind: "groupMore",
+        key: `more:${groupId}`,
+        groupId,
+        hiddenCount,
+        expanded,
+      });
+    }
+  };
+
   if (groupMode === "status") {
     for (const [status, statusRows] of byStatus) {
       const groupId = `status:${status}`;
-      out.push({ kind: "groupHeader", key: `grp:${groupId}`, groupId, title: status, isNoProject: false, projectId: null });
-      const visibleStatusRows = statusRows.length <= 7 ? statusRows : statusRows.filter((ws, index) => index < 7 || ws.kind !== "done");
-      if (!collapsedGroups[groupId]) for (const ws of visibleStatusRows) out.push({ kind: "workspace", key: `ws:${ws.hostId}:${ws.workspaceId}`, ws, indented: true });
+      out.push({
+        kind: "groupHeader",
+        key: `grp:${groupId}`,
+        groupId,
+        title: status,
+        isNoProject: false,
+        projectId: null,
+        statusBucket: status,
+      });
+      if (!collapsedGroups[groupId]) {
+        appendGroupRows(groupId, statusRows, true);
+      }
     }
     return out.length > 0 ? out : [{ kind: "emptyWorkspaces", key: "empty:all" }];
   }
+
   for (const p of projects) {
     const pKey = `${p.hostId}:${p.projectId}`;
     const pRows = byProject.get(pKey) ?? [];
-    const visibleProjectRows = pRows.length <= 7
-      ? pRows
-      : pRows.filter((ws, index) => index < 7 || ws.kind !== "done");
     out.push({
       kind: "groupHeader",
       key: `grp:${p.hostId}:${p.projectId}`,
@@ -227,13 +360,16 @@ export function buildSidebarFlatRows(
       projectId: p.projectId,
     });
     if (!collapsedGroups[pKey] && !collapsedGroups[p.projectId]) {
-      for (const ws of visibleProjectRows) {
+      if (pRows.length === 0 && !hasActiveFilter) {
         out.push({
-          kind: "workspace",
-          key: `ws:${ws.hostId}:${ws.workspaceId}`,
-          ws,
-          indented: true,
+          kind: "projectNewWorkspace",
+          key: `new:${pKey}`,
+          groupId: pKey,
+          projectId: p.projectId,
+          title: p.customName ?? p.displayName,
         });
+      } else {
+        appendGroupRows(pKey, pRows, false);
       }
     }
   }
@@ -247,17 +383,7 @@ export function buildSidebarFlatRows(
       projectId: null,
     });
     if (!collapsedGroups[NO_PROJECT_GROUP_ID]) {
-      const visibleNoProjectRows = noProjectRows.length <= 7
-        ? noProjectRows
-        : noProjectRows.filter((ws, index) => index < 7 || ws.kind !== "done");
-      for (const ws of visibleNoProjectRows) {
-        out.push({
-          kind: "workspace",
-          key: `ws:${ws.hostId}:${ws.workspaceId}`,
-          ws,
-          indented: true,
-        });
-      }
+      appendGroupRows(NO_PROJECT_GROUP_ID, noProjectRows, true);
     }
   }
   return out;
@@ -277,6 +403,31 @@ function formatRelativeTime(iso: string | null | undefined): string {
   if (days < 30) return `${days}d`;
   const months = Math.floor(days / 30);
   return `${months}mo`;
+}
+
+function ProjectInitialTile(props: {
+  readonly hostId: string;
+  readonly projectId: string;
+  readonly name: string;
+  readonly testID?: string;
+}): JSX.Element {
+  const colorId = () => deriveIdentityColorId(`${props.hostId}:${props.projectId}`);
+  const letter = () => projectInitials(props.name).slice(0, 1);
+
+  return (
+    <View
+      testID={props.testID}
+      class="size-4 shrink-0 items-center justify-center rounded"
+      style={{ backgroundColor: identityTint(colorId(), colorScheme()) }}
+    >
+      <Text
+        class="text-[10px] font-semibold"
+        style={{ color: identityForeground(colorId(), colorScheme()) }}
+      >
+        {letter()}
+      </Text>
+    </View>
+  );
 }
 
 /** Single-slot **Service** health indicator rendered on each Sidebar **Workspace** row. */
@@ -354,16 +505,27 @@ function SidebarRowDisplayMenu(): JSX.Element {
       testID="sidebar-row-display-menu"
       popupClass="min-w-52"
       trigger={
-        <Button testID="sidebar-row-display-trigger" variant="ghost" size="sm" class="w-full justify-between" hasPopup>
-          <Text>{rowDisplayLabel}</Text>
+        <View
+          testID="sidebar-row-display-trigger"
+          role="button"
+          accessibilityLabel={rowDisplayLabel}
+          class="min-h-[30px] w-full flex-row items-center justify-between rounded-md px-2 py-1 hover:bg-accent/60"
+        >
+          <Text class="text-xs text-foreground">{t("sidebar.display.show.label")}</Text>
           <Icon name="chevron-right" size="sm" tone="muted-foreground" />
-        </Button>
+        </View>
       }
     >
       <Submenu testID="sidebar-title-source" trigger={titleLabel} backLabel={rowDisplayLabel}>
-        {(["title", "branch"] as const).map((value) => (
+        {(
+          [
+            { value: "title", icon: "type" },
+            { value: "branch", icon: "git-branch" },
+          ] as const
+        ).map(({ value, icon }) => (
           <MenuItem
             role="menuitemradio"
+            icon={icon}
             checked={sidebarTitleSource() === value}
             onSelect={() => setSidebarTitleSource(value)}
           >
@@ -372,23 +534,35 @@ function SidebarRowDisplayMenu(): JSX.Element {
         ))}
       </Submenu>
       <Submenu testID="sidebar-meta-rows" trigger={metaRowsLabel} backLabel={rowDisplayLabel}>
-        {META_ROWS.map((item) => {
+        {META_ROWS.map(({ id: item, icon }) => {
           const checked = () => {
             const prefs = sidebarDisplayPreferences();
-            return prefs.metaRows[item] && (item !== "plugins" || prefs.pluginBadges) && (item !== "checks" || prefs.ciStyle !== "none");
+            return (
+              prefs.metaRows[item] &&
+              (item !== "plugins" || prefs.pluginBadges) &&
+              (item !== "checks" || prefs.ciStyle !== "none")
+            );
           };
           return (
             <MenuItem
               testID={`sidebar-meta-${item}`}
+              icon={icon}
               checked={checked()}
               closeOnSelect={false}
               onSelect={() => {
                 const next = !checked();
                 const metaRows = { [item]: next };
-                if (item === "plugins") setSidebarDisplayPreferences({ metaRows, pluginBadges: next });
-                else if (item === "checks" && next && sidebarDisplayPreferences().ciStyle === "none") {
+                if (item === "plugins") {
+                  setSidebarDisplayPreferences({ metaRows, pluginBadges: next });
+                } else if (
+                  item === "checks" &&
+                  next &&
+                  sidebarDisplayPreferences().ciStyle === "none"
+                ) {
                   setSidebarDisplayPreferences({ metaRows, ciStyle: "iconAndText" });
-                } else setSidebarDisplayPreferences({ metaRows });
+                } else {
+                  setSidebarDisplayPreferences({ metaRows });
+                }
               }}
             >
               {t(`shell.sidebar.metaItems.${item}`)}
@@ -397,20 +571,39 @@ function SidebarRowDisplayMenu(): JSX.Element {
         })}
       </Submenu>
       <Submenu testID="sidebar-ci-style" trigger={ciLabel} backLabel={rowDisplayLabel}>
-        {(["iconAndText", "icon", "none"] as const).map((value) => (
+        {(
+          [
+            { value: "iconAndText", icon: "captions" },
+            { value: "icon", icon: "circle-check" },
+            { value: "none", icon: "eye-off" },
+          ] as const
+        ).map(({ value, icon }) => (
           <MenuItem
             role="menuitemradio"
-            checked={(sidebarDisplayPreferences().metaRows.checks ? sidebarDisplayPreferences().ciStyle : "none") === value}
-            onSelect={() => setSidebarDisplayPreferences({ ciStyle: value, metaRows: { checks: value !== "none" } })}
+            icon={icon}
+            checked={
+              (sidebarDisplayPreferences().metaRows.checks
+                ? sidebarDisplayPreferences().ciStyle
+                : "none") === value
+            }
+            onSelect={() =>
+              setSidebarDisplayPreferences({ ciStyle: value, metaRows: { checks: value !== "none" } })
+            }
           >
             {t(`shell.sidebar.ciStyles.${value}`)}
           </MenuItem>
         ))}
       </Submenu>
       <Submenu testID="sidebar-row-trailing" trigger={trailingLabel} backLabel={rowDisplayLabel}>
-        {(["diff", "timestamp"] as const).map((value) => (
+        {(
+          [
+            { value: "diff", icon: "diff" },
+            { value: "timestamp", icon: "clock" },
+          ] as const
+        ).map(({ value, icon }) => (
           <MenuItem
             role="menuitemradio"
+            icon={icon}
             checked={sidebarDisplayPreferences().trailing === value}
             onSelect={() => setSidebarDisplayPreferences({ trailing: value })}
           >
@@ -424,20 +617,26 @@ function SidebarRowDisplayMenu(): JSX.Element {
 
 /**
  * Paseo-aligned full-height Left Sidebar:
- * - Top 40px draggable bar: `[PanelLeft]` left, `[Search]` + `[Plus]` right
- * - `工作区` section header + `[SlidersHorizontal]` Display Preferences popover
- * - Collapsible Project groups (`无项目` + user projects with `+` quick create)
- * - Clean single-line Workspace rows (status dot + title + relative timestamp)
- * - Pinned footer: `UsageSidebarItem` (`使用情况`) + compact icon strip
- *   (`[FolderPlus]`, `[Server]`, `[CalendarClock]`, `[Archive]` ... `[HelpCircle]`, `[Settings]`)
+ * - Top 36pt draggable bar: `[PanelLeft]` left (clearing macOS traffic lights), `[Search]` + `[Plus]` right
+ * - Collapsible `Pinned` & `Workspaces` sections + `Display preferences` (`settings-2`) popover
+ * - Project groups with colored initial tiles, hover edit/`+`, overflow `Show more`, and ContextMenu
+ * - Workspace rows with `WorkspaceHoverCard`, inline rename (`>= 992pt`), multi-select, manual drag reorder, and hover quick Archive / `⋯`
+ * - `WorktreeSetupCallout` + `UsageSidebarItem` + pinned footer icon strip
  */
 export function Sidebar(props: SidebarProps): JSX.Element {
   const displayPrefsOpen = signal(false);
   const hostsPopoverOpen = signal(false);
+  const hostSearchQuery = signal("");
   const collapsedGroups = signal<Record<string, boolean>>({});
+  const expandedGroups = signal<Record<string, boolean>>({});
+  const workspacesSectionCollapsed = signal(false);
+  const sectionHovered = signal(false);
+  const hoveredGroupId = signal<string | null>(null);
   const connectingHostId = signal<string | null>(null);
   const renamingWorkspace = signal<DirectoryWorkspaceView | null>(null);
+  const inlineRenameKey = signal<string | null>(null);
   const renameDraft = signal("");
+  const hoveredRowKey = signal<string | null>(null);
   const labelManagerOpen = signal(false);
   const pinnedExpanded = signal(false);
 
@@ -450,11 +649,20 @@ export function Sidebar(props: SidebarProps): JSX.Element {
   };
   const visibleHostCount = () => visibleHosts().length;
 
+  const hasActiveFilter = () =>
+    Boolean(
+      sidebarSearch().trim() ||
+        hostFilter() ||
+        sidebarFilters().hostIds.length ||
+        sidebarFilters().projectIds.length ||
+        sidebarFilters().labels.length,
+    );
+
   const filteredWorkspaces = (): DirectoryWorkspaceView[] => {
     const filters = sidebarFilters();
     const query = sidebarSearch().trim().toLowerCase();
     const raw = filterSidebarWorkspaces(workspacesMirror(), {
-      hostIds: filters.hostIds.length > 0 ? filters.hostIds : (hostFilter() ? [hostFilter()!] : []),
+      hostIds: filters.hostIds.length > 0 ? filters.hostIds : hostFilter() ? [hostFilter()!] : [],
       projectIds: filters.projectIds,
       labels: filters.labels,
       showBackground: filters.showBackground,
@@ -473,9 +681,17 @@ export function Sidebar(props: SidebarProps): JSX.Element {
     }));
   };
 
+  const toggleGroupExpanded = (groupId: string) => {
+    expandedGroups.update((prev) => ({
+      ...prev,
+      [groupId]: !prev[groupId],
+    }));
+  };
+
   const canUseNativePathActions = (hostId: string): boolean =>
     HostRuntime.listHosts().some(
-      (host) => host.hostId === hostId && host.transport === "localIpc" && host.state === "connected",
+      (host) =>
+        host.hostId === hostId && host.transport === "localIpc" && host.state === "connected",
     );
 
   const runNativePathAction = async (
@@ -487,197 +703,155 @@ export function Sidebar(props: SidebarProps): JSX.Element {
       return;
     }
     try {
-      const opened = action === "open"
-        ? await openWithDefaultApplication(ws.hostId, ws.cwd)
-        : await revealWithDefaultFileManager(ws.hostId, ws.cwd);
+      const opened =
+        action === "open"
+          ? await openWithDefaultApplication(ws.hostId, ws.cwd)
+          : await revealWithDefaultFileManager(ws.hostId, ws.cwd);
       if (!opened) setShellStatusBanner(t("workspaceHeader.externalTargetsUnavailable"));
     } catch (error) {
       setShellStatusBanner(`${t("workspaceHeader.externalTargetsUnavailable")} ${String(error)}`);
     }
   };
 
-  const renderWorkspaceRow = (ws: DirectoryWorkspaceView): JSX.Element => {
-    const rowId = `sidebar-ws-${ws.hostId}-${ws.workspaceId}`;
+  const beginRename = (ws: DirectoryWorkspaceView) => {
     const wsKey = `${ws.hostId}:${ws.workspaceId}`;
-    const selected = selectedWorkspaceKey() === wsKey;
-    const prefs = sidebarDisplayPreferences();
-    const display = projectSidebarWorkspaceDisplay(ws, sidebarTitleSource(), prefs);
-    const badgeMode = prefs.metaRows.host
-      ? resolveHostBadgeMode(visibleHostCount(), showHostBadges(), getHostBadgeMode(ws.hostId)) : null;
-    const projectName = prefs.metaRows.project && ws.projectId
-      ? ws.projectName ?? projectsMirror().find((project) => project.hostId === ws.hostId && project.projectId === ws.projectId)?.displayName
-      : undefined;
-    const resolvedLabels = prefs.metaRows.labels && ws.labels.length > 0
-      ? resolveLabelsForWorkspace(ws.hostId, ws.labels, mergedLabelsMirror()) : undefined;
-    const pluginBadge = display.showPluginBadge ? resolveWorkspaceRowPluginBadge({
-      hostId: ws.hostId,
-      workspaceId: ws.workspaceId,
-      cwd: ws.cwd,
-      labels: ws.labels,
-    }) : null;
-    const check = display.checks ? CHECK_PRESENTATION[display.checks] : undefined;
-    const checkLabel = check ? t(check.label) : undefined;
-    const timeText = formatRelativeTime(display.timestamp);
+    renameDraft.set(ws.title ?? ws.displayName);
+    if (windowSize().width >= 992) {
+      inlineRenameKey.set(wsKey);
+    } else {
+      renamingWorkspace.set(ws);
+    }
+  };
 
+  const commitInlineRename = (ws: DirectoryWorkspaceView) => {
+    const title = renameDraft().trim();
+    inlineRenameKey.set(null);
+    if (!title || title === (ws.title ?? ws.displayName)) return;
+    void HostRuntime.getApi(ws.hostId)
+      .setWorkspaceTitle(ws.workspaceId, title)
+      .then(() => refreshDirectoryMirror())
+      .catch((err) => setShellStatusBanner(String(err)));
+  };
+
+  const handleRemoveProject = async (project: DirectoryProjectView) => {
+    const name = project.customName ?? project.displayName;
+    const confirmed = await AlertDialog.show({
+      title: t("sidebar.project.confirmations.removeTitle"),
+      description: t("sidebar.project.confirmations.removeMessage", { projectName: name }),
+      actions: [
+        { id: "cancel", label: t("sidebar.project.confirmations.cancel"), role: "cancel" },
+        { id: "remove", label: t("sidebar.project.confirmations.removeConfirm"), role: "destructive" },
+      ],
+    });
+    if (confirmed.action !== "remove") return;
+    let api;
+    try {
+      api = HostRuntime.getApi(project.hostId);
+      await api.removeProject(project.projectId);
+      await refreshDirectoryMirror();
+    } catch (err) {
+      setShellStatusBanner(String(err));
+    } finally {
+      api?.dispose();
+    }
+  };
+
+  const renderWorkspaceMenuItems = (ws: DirectoryWorkspaceView, wsKey: string): JSX.Element => {
+    const hostLabels = mergedLabelsMirror().filter((l) => l.hostId === ws.hostId);
     return (
-      <ContextMenu
-        trigger={
-          <Button
-            testID={`${rowId}-trigger`}
-            variant="ghost"
-            size="sm"
-            selected={selected || selectedWorkspaceIds().includes(wsKey)}
-            class={`min-h-8 w-full justify-start rounded-md px-2 py-1 ${selected
-              ? "bg-sidebar-accent text-sidebar-accent-foreground"
-              : "text-sidebar-foreground/85 hover:bg-sidebar-accent/55 hover:text-sidebar-accent-foreground"
-              }`}
-            accessibilityLabel={display.title}
-            onPress={() => props.onOpenWorkspace(ws)}
-          >
-            <View testID={rowId} class="min-w-0 flex-1 flex-row items-center gap-2">
-              {prefs.metaRows.services ? (
-                <WorkspaceServiceSlot
-                  rowId={rowId}
-                  hostId={ws.hostId}
-                  workspaceId={ws.workspaceId}
-                  fallbackHealth={ws.serviceHealth}
-                />
-              ) : null}
-
-              <View class="min-w-0 flex-1 gap-0.5">
-                <View class="min-w-0 flex-row items-center gap-1.5">
-                  <Text
-                    style={{
-                      fontSize: Math.max(11, uiFontSize() - 1),
-                      ...(uiFontFamily() ? { fontFamily: uiFontFamily() } : {}),
-                    }}
-                    class={`min-w-0 flex-1 truncate ${selected
-                      ? "font-medium text-sidebar-accent-foreground"
-                      : "text-sidebar-foreground"
-                      }`}
-                  >
-                    {display.title}
-                  </Text>
-                  {pluginBadge ? (
-                    <Text
-                      testID={`${rowId}-plugin-badge`}
-                      class="shrink-0 rounded bg-sidebar-accent px-1 py-0.5 text-xs text-muted-foreground"
-                    >
-                      {pluginBadge.label}
-                    </Text>
-                  ) : null}
-                </View>
-                {display.branch || projectName || badgeMode || display.changeRequest || check || resolvedLabels?.length ? (
-                  <View class="min-w-0 flex-row flex-wrap items-center gap-1.5 pt-0.5">
-                    {display.branch ? (
-                      <View class="min-w-0 max-w-full flex-row items-center gap-1">
-                        <Icon name="git-branch" size="sm" tone="muted-foreground" />
-                        <Text testID={`${rowId}-branch`} class="min-w-0 shrink truncate text-xs text-muted-foreground">{display.branch}</Text>
-                      </View>
-                    ) : null}
-                    {projectName ? (
-                      <View class="min-w-0 max-w-full flex-row items-center gap-1">
-                        <Icon name="folder" size="sm" tone="muted-foreground" />
-                        <Text testID={`${rowId}-project`} class="min-w-0 shrink truncate text-xs text-muted-foreground">{projectName}</Text>
-                      </View>
-                    ) : null}
-                    {badgeMode === "name" ? (
-                      <Text
-                        testID={`${rowId}-host-badge`}
-                        class="shrink-0 rounded bg-sidebar-accent px-1.5 py-0.5 text-xs font-medium text-muted-foreground"
-                      >
-                        {ws.hostLabel}
-                      </Text>
-                    ) : badgeMode === "icon" ? (
-                      <View testID={`${rowId}-host-badge-icon`} accessibilityLabel={ws.hostLabel}>
-                        <Icon name="laptop" size="sm" tone="muted-foreground" />
-                      </View>
-                    ) : null}
-                    {display.changeRequest ? (
-                      <View class="shrink-0 flex-row items-center gap-1">
-                        <Icon name="git-fork" size="sm" tone="muted-foreground" />
-                        <Text testID={`${rowId}-change-request`} class="text-xs text-muted-foreground">
-                          {`#${display.changeRequest.number}`}
-                        </Text>
-                      </View>
-                    ) : null}
-                    {check ? (
-                      <View testID={`${rowId}-checks`} class="shrink-0 flex-row items-center gap-1">
-                        <Icon name={check.icon} size="sm" tone={check.tone} accessibilityLabel={display.showCheckText ? undefined : checkLabel} />
-                        {display.showCheckText ? <Text class="text-xs text-muted-foreground">{checkLabel}</Text> : null}
-                      </View>
-                    ) : null}
-                    {resolvedLabels?.map((lbl) => (
-                      <LabelChip
-                        testID={`${rowId}-label-${lbl.name}`}
-                        name={lbl.name}
-                        color={lbl.color}
-                      />
-                    ))}
-                  </View>
-                ) : null}
-              </View>
-
-              {display.diff ? (
-                <View testID={`${rowId}-diff`} class="shrink-0 flex-row items-center gap-1">
-                  <Text class="text-xs tabular-nums text-success">{`+${display.diff.additions}`}</Text>
-                  <Text class="text-xs tabular-nums text-destructive">{`−${display.diff.deletions}`}</Text>
-                </View>
-              ) : timeText ? (
-                <Text testID={`${rowId}-timestamp`} class="shrink-0 text-xs text-muted-foreground tabular-nums">
-                  {timeText}
-                </Text>
-              ) : null}
-            </View>
-          </Button>
-        }
-      >
-        <MenuItem onSelect={() => props.onOpenWorkspace(ws)}>
+      <>
+        <MenuItem icon="arrow-up-right" onSelect={() => props.onOpenWorkspace(ws)}>
           {t("shell.sidebar.openWorkspace")}
         </MenuItem>
         {isMultiWindowSupported() && props.onOpenWorkspaceInNewWindow ? (
-          <MenuItem onSelect={() => props.onOpenWorkspaceInNewWindow?.(ws)}>
+          <MenuItem icon="external-link" onSelect={() => props.onOpenWorkspaceInNewWindow?.(ws)}>
             {t("shell.workspaceView.openNewWindow")}
           </MenuItem>
         ) : null}
         {props.onCopyWorkspaceLink ? (
-          <MenuItem onSelect={() => props.onCopyWorkspaceLink?.(ws)}>
+          <MenuItem icon="link" onSelect={() => props.onCopyWorkspaceLink?.(ws)}>
             {t("shell.workspaceView.copyDeepLink")}
           </MenuItem>
         ) : null}
-        <MenuItem onSelect={() => {
-          renameDraft.set(ws.title ?? ws.displayName);
-          renamingWorkspace.set(ws);
-        }}>{t("shell.sidebar.renameWorkspace")}</MenuItem>
-        <MenuItem onSelect={() => {
-          void HostRuntime.getApi(ws.hostId).setWorkspacePin(ws.workspaceId, !ws.pinned).then(() => refreshDirectoryMirror());
-        }}>{ws.pinned ? t("shell.sidebar.unpin") : t("shell.sidebar.pin")}</MenuItem>
-        <MenuItem onSelect={() => toggleWorkspaceSelection(wsKey)}>{t("shell.sidebar.selectWorkspaces")}</MenuItem>
         <MenuItem
+          icon="copy"
+          onSelect={() => {
+            void Clipboard.writeText(ws.cwd).catch(() => {});
+            setShellStatusBanner(t("sidebar.workspace.toasts.pathCopied"));
+          }}
+        >
+          {t("sidebar.workspace.actions.copyPath")}
+        </MenuItem>
+        {ws.branch ? (
+          <MenuItem
+            icon="git-branch"
+            onSelect={() => {
+              if (!ws.branch) return;
+              void Clipboard.writeText(ws.branch).catch(() => {});
+              setShellStatusBanner(t("sidebar.workspace.toasts.branchNameCopied"));
+            }}
+          >
+            {t("sidebar.workspace.actions.copyBranchName")}
+          </MenuItem>
+        ) : null}
+        <MenuSeparator />
+        <MenuItem icon="pencil" onSelect={() => beginRename(ws)}>
+          {t("shell.sidebar.renameWorkspace")}
+        </MenuItem>
+        <MenuItem
+          icon={ws.pinned ? "pin-off" : "pin"}
+          onSelect={() => {
+            void HostRuntime.getApi(ws.hostId)
+              .setWorkspacePin(ws.workspaceId, !ws.pinned)
+              .then(() => refreshDirectoryMirror());
+          }}
+        >
+          {ws.pinned ? t("shell.sidebar.unpin") : t("shell.sidebar.pin")}
+        </MenuItem>
+        <MenuItem icon="square-check-big" onSelect={() => toggleWorkspaceSelection(wsKey)}>
+          {t("shell.sidebar.selectWorkspaces")}
+        </MenuItem>
+        <MenuItem
+          icon="app-window"
           disabled={!canUseNativePathActions(ws.hostId)}
           onSelect={() => void runNativePathAction(ws, "open")}
         >
           {t("workspaceHeader.openInDefaultApp")}
         </MenuItem>
         <MenuItem
+          icon="folder-open"
           disabled={!canUseNativePathActions(ws.hostId)}
           onSelect={() => void runNativePathAction(ws, "reveal")}
         >
           {t("workspaceHeader.showInFileManager")}
         </MenuItem>
-        {ws.labels.length > 0 ? (
+        {hostLabels.length > 0 ? (
           <Submenu trigger={t("shell.sidebar.labels")} backLabel={t("shell.sidebar.back")}>
-            {ws.labels.map((label) => (
-              <MenuItem checked onSelect={() => {
-                void HostRuntime.getApi(ws.hostId).setWorkspaceLabelAssignment(ws.workspaceId, label, false).then(() => refreshDirectoryMirror());
-              }}>{label}</MenuItem>
-            ))}
+            {hostLabels.map((lbl) => {
+              const assigned = ws.labels.some(
+                (name) => name.toLowerCase() === lbl.name.toLowerCase(),
+              );
+              return (
+                <MenuItem
+                  checked={assigned}
+                  closeOnSelect={false}
+                  onSelect={() => {
+                    void HostRuntime.getApi(ws.hostId)
+                      .setWorkspaceLabelAssignment(ws.workspaceId, lbl.name, !assigned)
+                      .then(() => refreshDirectoryMirror());
+                  }}
+                >
+                  {lbl.name}
+                </MenuItem>
+              );
+            })}
           </Submenu>
         ) : null}
         {props.onArchiveWorkspace ? (
           <>
             <MenuSeparator />
             <MenuItem
+              icon="archive"
               destructive
               onSelect={() => props.onArchiveWorkspace?.(ws)}
             >
@@ -685,7 +859,324 @@ export function Sidebar(props: SidebarProps): JSX.Element {
             </MenuItem>
           </>
         ) : null}
-      </ContextMenu>
+      </>
+    );
+  };
+
+  const renderWorkspaceRow = (
+    ws: DirectoryWorkspaceView,
+    outsideProjectGroup = false,
+  ): JSX.Element => {
+    const rowId = `sidebar-ws-${ws.hostId}-${ws.workspaceId}`;
+    const wsKey = `${ws.hostId}:${ws.workspaceId}`;
+    const selected = selectedWorkspaceKey() === wsKey;
+    const isSelectionMode = selectedWorkspaceIds().length > 0;
+    const isBulkSelected = selectedWorkspaceIds().includes(wsKey);
+    const isRenaming = inlineRenameKey() === wsKey;
+    const isHovered = hoveredRowKey() === wsKey && !isRenaming;
+    const prefs = sidebarDisplayPreferences();
+    const display = projectSidebarWorkspaceDisplay(ws, sidebarTitleSource(), prefs);
+    const badgeMode = prefs.metaRows.host
+      ? resolveHostBadgeMode(visibleHostCount(), showHostBadges(), getHostBadgeMode(ws.hostId))
+      : null;
+    const projectObj = ws.projectId
+      ? projectsMirror().find(
+          (project) => project.hostId === ws.hostId && project.projectId === ws.projectId,
+        )
+      : undefined;
+    const projectName =
+      prefs.metaRows.project && ws.projectId
+        ? ws.projectName ?? projectObj?.customName ?? projectObj?.displayName
+        : undefined;
+    const resolvedLabels =
+      prefs.metaRows.labels && ws.labels.length > 0
+        ? resolveLabelsForWorkspace(ws.hostId, ws.labels, mergedLabelsMirror())
+        : undefined;
+    const pluginBadge = display.showPluginBadge
+      ? resolveWorkspaceRowPluginBadge({
+          hostId: ws.hostId,
+          workspaceId: ws.workspaceId,
+          cwd: ws.cwd,
+          labels: ws.labels,
+        })
+      : null;
+    const check = display.checks ? CHECK_PRESENTATION[display.checks] : undefined;
+    const checkLabel = check ? t(check.label) : undefined;
+    const timeText = formatRelativeTime(display.timestamp);
+    const canDragManual = sidebarSortMode() === "manual" && !hasActiveFilter() && !isSelectionMode && !isRenaming;
+    const showHoverActions = isHovered && !isSelectionMode && Boolean(props.onArchiveWorkspace);
+
+    const rowButton = (
+      <View
+        class="relative"
+        dragValue={canDragManual ? ws.workspaceId : undefined}
+        canDrop={
+          canDragManual
+            ? (val) => typeof val === "string" && val !== ws.workspaceId
+            : undefined
+        }
+        onDrop={
+          canDragManual
+            ? ({ value, y, height }) => {
+                if (typeof value !== "string") return;
+                const currentOrder = filteredWorkspaces().map((item) => item.workspaceId);
+                const from = currentOrder.indexOf(value);
+                const toRaw = currentOrder.indexOf(ws.workspaceId);
+                if (from < 0 || toRaw < 0 || from === toRaw) return;
+                const insertion = y < height / 2 ? toRaw : toRaw + 1;
+                const to = from < insertion ? insertion - 1 : insertion;
+                const next = [...currentOrder];
+                const [moved] = next.splice(from, 1);
+                next.splice(to, 0, moved);
+                setManualWorkspaceOrder(next);
+              }
+            : undefined
+        }
+        onMouseEnter={() => hoveredRowKey.set(wsKey)}
+        onMouseLeave={() => {
+          if (hoveredRowKey() === wsKey) hoveredRowKey.set(null);
+        }}
+      >
+        <ContextMenu
+          trigger={
+            <Button
+              testID={`${rowId}-trigger`}
+              variant="ghost"
+              size="sm"
+              selected={selected || isBulkSelected}
+              class={`min-h-8 w-full justify-start rounded-lg px-2 py-1.5 ${
+                selected || isBulkSelected
+                  ? "bg-surface-sidebar-selected text-sidebar-accent-foreground"
+                  : "text-sidebar-foreground/85 hover:bg-surface-sidebar-hover hover:text-sidebar-accent-foreground"
+              }`}
+              accessibilityLabel={display.title}
+              onPress={() => {
+                if (isRenaming) return;
+                if (isSelectionMode) {
+                  toggleWorkspaceSelection(wsKey);
+                  return;
+                }
+                props.onOpenWorkspace(ws);
+              }}
+            >
+              <View testID={rowId} class="min-w-0 flex-1 flex-row items-start gap-2">
+                {/* Leading 16pt visual rail */}
+                <View class="h-5 w-4 shrink-0 items-center justify-center">
+                  {isSelectionMode ? (
+                    <View
+                      testID={`sidebar-workspace-checkbox-${wsKey}`}
+                      class={`size-3.5 items-center justify-center rounded border ${
+                        isBulkSelected
+                          ? "border-primary bg-primary"
+                          : "border-muted-foreground/60 bg-transparent"
+                      }`}
+                    >
+                      {isBulkSelected ? (
+                        <Icon name="check" size="xs" tone="primary-foreground" />
+                      ) : null}
+                    </View>
+                  ) : outsideProjectGroup && ws.projectId ? (
+                    <ProjectInitialTile
+                      testID={`sidebar-row-project-icon-${wsKey}`}
+                      hostId={ws.hostId}
+                      projectId={ws.projectId}
+                      name={projectName ?? projectObj?.displayName ?? display.title}
+                    />
+                  ) : prefs.metaRows.services ? (
+                    <WorkspaceServiceSlot
+                      rowId={rowId}
+                      hostId={ws.hostId}
+                      workspaceId={ws.workspaceId}
+                      fallbackHealth={ws.serviceHealth}
+                    />
+                  ) : (
+                    <View class="size-1.5 rounded-full bg-muted-foreground/45" />
+                  )}
+                </View>
+
+                <View class="min-w-0 flex-1 gap-0.5">
+                  <View class="min-h-5 min-w-0 flex-row items-center gap-1.5">
+                    {isRenaming ? (
+                      <View
+                        class="min-w-0 flex-1"
+                        captureKeys={["escape"]}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") inlineRenameKey.set(null);
+                        }}
+                      >
+                        <Input
+                          testID="sidebar-inline-rename-input"
+                          size="sm"
+                          autoFocus
+                          value={renameDraft()}
+                          accessibilityLabel={t("shell.sidebar.workspaceName")}
+                          onChange={({ value }) => renameDraft.set(value)}
+                          onSubmit={() => commitInlineRename(ws)}
+                          onBlur={() => inlineRenameKey.set(null)}
+                        />
+                      </View>
+                    ) : (
+                      <Text
+                        style={{
+                          fontSize: Math.max(11, uiFontSize()),
+                          ...(uiFontFamily() ? { fontFamily: uiFontFamily() } : {}),
+                        }}
+                        class={`min-w-0 flex-1 truncate ${
+                          selected
+                            ? "font-medium text-sidebar-accent-foreground"
+                            : "text-sidebar-foreground"
+                        }`}
+                      >
+                        {display.title}
+                      </Text>
+                    )}
+                    {pluginBadge && !isRenaming ? (
+                      <Text
+                        testID={`${rowId}-plugin-badge`}
+                        class="shrink-0 rounded bg-sidebar-accent px-1 py-0.5 text-xs text-muted-foreground"
+                      >
+                        {pluginBadge.label}
+                      </Text>
+                    ) : null}
+                  </View>
+
+                  {display.branch ||
+                  projectName ||
+                  badgeMode ||
+                  display.changeRequest ||
+                  check ||
+                  resolvedLabels?.length ? (
+                    <View class="min-w-0 flex-row flex-wrap items-center gap-1.5 pt-0.5">
+                      {display.branch ? (
+                        <View class="min-w-0 max-w-full flex-row items-center gap-1">
+                          <Icon name="git-branch" size="xs" tone="muted-foreground" />
+                          <Text
+                            testID={`${rowId}-branch`}
+                            class="min-w-0 shrink truncate text-xs text-muted-foreground"
+                          >
+                            {display.branch}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {projectName ? (
+                        <View class="min-w-0 max-w-full flex-row items-center gap-1">
+                          <Icon name="folder" size="xs" tone="muted-foreground" />
+                          <Text
+                            testID={`${rowId}-project`}
+                            class="min-w-0 shrink truncate text-xs text-muted-foreground"
+                          >
+                            {projectName}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {badgeMode === "name" ? (
+                        <Text
+                          testID={`${rowId}-host-badge`}
+                          class="shrink-0 rounded bg-sidebar-accent px-1.5 py-0.5 text-xs font-medium text-muted-foreground"
+                        >
+                          {ws.hostLabel}
+                        </Text>
+                      ) : badgeMode === "icon" ? (
+                        <View testID={`${rowId}-host-badge-icon`} accessibilityLabel={ws.hostLabel}>
+                          <Icon name="laptop" size="xs" tone="muted-foreground" />
+                        </View>
+                      ) : null}
+                      {display.changeRequest ? (
+                        <View class="shrink-0 flex-row items-center gap-1">
+                          <Icon name="git-pull-request" size="xs" tone="muted-foreground" />
+                          <Text
+                            testID={`${rowId}-change-request`}
+                            class="text-xs text-muted-foreground tabular-nums"
+                          >
+                            {`#${display.changeRequest.number}`}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {check ? (
+                        <View testID={`${rowId}-checks`} class="shrink-0 flex-row items-center gap-1">
+                          <Icon
+                            name={check.icon}
+                            size="xs"
+                            tone={check.tone}
+                            accessibilityLabel={display.showCheckText ? undefined : checkLabel}
+                          />
+                          {display.showCheckText ? (
+                            <Text class="text-xs text-muted-foreground">{checkLabel}</Text>
+                          ) : null}
+                        </View>
+                      ) : null}
+                      {resolvedLabels?.map((lbl) => (
+                        <LabelChip
+                          testID={`${rowId}-label-${lbl.name}`}
+                          name={lbl.name}
+                          color={lbl.color}
+                        />
+                      ))}
+                    </View>
+                  ) : null}
+                </View>
+
+                {/* Trailing slot: diff/timestamp at rest, reserved width so hover actions overlay cleanly */}
+                {!isRenaming ? (
+                  <View class="h-5 min-w-[18px] shrink-0 items-end justify-center">
+                    {showHoverActions ? null : display.diff ? (
+                      <View testID={`${rowId}-diff`} class="shrink-0 flex-row items-center gap-1">
+                        <Text class="text-xs tabular-nums text-success">{`+${display.diff.additions}`}</Text>
+                        <Text class="text-xs tabular-nums text-destructive">{`−${display.diff.deletions}`}</Text>
+                      </View>
+                    ) : timeText ? (
+                      <Text
+                        testID={`${rowId}-timestamp`}
+                        class="shrink-0 text-xs text-muted-foreground tabular-nums"
+                      >
+                        {timeText}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+            </Button>
+          }
+        >
+          {renderWorkspaceMenuItems(ws, wsKey)}
+        </ContextMenu>
+
+        {/* Pointer hover trailing quick actions (Archive + More menu), rendered without nesting buttons */}
+        {showHoverActions ? (
+          <View class="absolute top-1.5 right-1.5 flex-row items-center gap-0.5 rounded-md bg-surface-sidebar-hover pl-2">
+            <IconButton
+              testID={`${rowId}-hover-archive`}
+              icon="archive"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("sidebar.workspace.actions.archive")}
+              onPress={() => props.onArchiveWorkspace?.(ws)}
+            />
+            <Menu
+              testID={`${rowId}-hover-menu`}
+              placement="bottom"
+              align="end"
+              trigger={
+                <View
+                  role="button"
+                  accessibilityLabel={t("sidebar.workspace.actions.menu")}
+                  class="size-6 items-center justify-center rounded-md hover:bg-sidebar-accent/70"
+                >
+                  <Icon name="ellipsis" size="sm" tone="muted-foreground" />
+                </View>
+              }
+            >
+              {renderWorkspaceMenuItems(ws, wsKey)}
+            </Menu>
+          </View>
+        ) : null}
+      </View>
+    );
+
+    return (
+      <WorkspaceHoverCard workspace={ws} disabled={isRenaming || isSelectionMode}>
+        {rowButton}
+      </WorkspaceHoverCard>
     );
   };
 
@@ -705,61 +1196,101 @@ export function Sidebar(props: SidebarProps): JSX.Element {
     }
   };
 
+  const activeFiltersCount = () =>
+    (hostFilter() ? 1 : 0) +
+    sidebarFilters().hostIds.length +
+    sidebarFilters().projectIds.length +
+    sidebarFilters().labels.length;
+
   return (
-    <View
-      testID="sidebar-panel"
-      class="min-h-0 flex-1 bg-sidebar text-sidebar-foreground"
-    >
-      {/* Top 40px bar: [PanelLeft] left, [Search] + [Plus] right */}
+    <View testID="sidebar-panel" class="min-h-0 flex-1 bg-sidebar text-sidebar-foreground">
+      {/* Top 36pt bar: [PanelLeft] left, [Search] + [Plus] right */}
       <WindowDragBar
         testID="sidebar-top-bar"
         safeLeft={props.safeLeft}
-        minPaddingLeft={10}
-        minPaddingRight={10}
+        minPaddingLeft={16}
+        minPaddingRight={12}
         class="justify-between"
       >
-        <IconButton
-          testID="sidebar-toggle-btn"
-          icon="panel-left"
-          size="sm"
-          variant="ghost"
-          accessibilityLabel={t("shell.titleBar.toggleSidebar")}
-          onPress={() => {
-            if (props.onToggleSidebar) {
-              props.onToggleSidebar();
-            } else {
-              void commandBus.execute(COMMAND_IDS.sidebarToggle, "button");
-            }
-          }}
-        />
-        <View class="flex-row items-center gap-0.5">
+        <View
+          desktop={desktopAvailable ? { windowDrag: false } : undefined}
+          tooltip={<Tooltip placement="bottom">{t("shell.titleBar.toggleSidebar")}</Tooltip>}
+        >
           <IconButton
-            testID="sidebar-search-btn"
-            icon="search"
+            testID="sidebar-toggle-btn"
+            icon="panel-left"
             size="sm"
             variant="ghost"
-            accessibilityLabel={t("shell.titleBar.commandCenter")}
-            onPress={() =>
-              void commandBus.execute(COMMAND_IDS.commandCenterOpen, "button")
-            }
+            accessibilityLabel={t("shell.titleBar.toggleSidebar")}
+            onPress={() => {
+              if (props.onToggleSidebar) {
+                props.onToggleSidebar();
+              } else {
+                void commandBus.execute(COMMAND_IDS.sidebarToggle, "button");
+              }
+            }}
           />
-          <IconButton
-            testID="sidebar-new-workspace-btn"
-            icon="plus"
-            size="sm"
-            variant="ghost"
-            accessibilityLabel={t("shell.sidebar.itemNewWorkspace")}
-            onPress={() => props.onNewWorkspace?.(null)}
-          />
+        </View>
+        <View
+          desktop={desktopAvailable ? { windowDrag: false } : undefined}
+          class="flex-row items-center gap-0.5"
+        >
+          <View tooltip={<Tooltip placement="bottom">{t("shell.titleBar.commandCenter")}</Tooltip>}>
+            <IconButton
+              testID="sidebar-search-btn"
+              icon="search"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("shell.titleBar.commandCenter")}
+              onPress={() => void commandBus.execute(COMMAND_IDS.commandCenterOpen, "button")}
+            />
+          </View>
+          <View tooltip={<Tooltip placement="bottom">{t("shell.sidebar.itemNewWorkspace")}</Tooltip>}>
+            <IconButton
+              testID="sidebar-new-workspace-btn"
+              icon="plus"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("shell.sidebar.itemNewWorkspace")}
+              onPress={() => props.onNewWorkspace?.(null)}
+            />
+          </View>
         </View>
       </WindowDragBar>
 
       {/* Workspaces section header + Display Preferences popover */}
-      <View class="flex-row items-center justify-between px-3 pt-2 pb-1">
+      <View
+        class="flex-row items-center justify-between pr-3 pl-4 pt-2 pb-1"
+        onMouseEnter={() => sectionHovered.set(true)}
+        onMouseLeave={() => sectionHovered.set(false)}
+      >
         <View class="flex-row items-center gap-1.5">
-          <Text role="header" class="text-xs font-medium text-muted-foreground">
-            {t("shell.sidebar.title")}
-          </Text>
+          <Button
+            testID="sidebar-section-workspaces-toggle"
+            variant="ghost"
+            size="sm"
+            class="h-auto min-h-5 rounded px-0 py-0 hover:bg-transparent"
+            accessibilityLabel={t("shell.sidebar.title")}
+            onPress={() => workspacesSectionCollapsed.update((v) => !v)}
+          >
+            <View class="flex-row items-center gap-1">
+              <Text
+                role="header"
+                class={`text-xs font-normal ${sectionHovered() ? "text-foreground" : "text-muted-foreground"}`}
+              >
+                {t("shell.sidebar.title")}
+              </Text>
+              {() =>
+                sectionHovered() || workspacesSectionCollapsed() ? (
+                  <Icon
+                    name={workspacesSectionCollapsed() ? "chevron-right" : "chevron-down"}
+                    size="xs"
+                    tone="muted-foreground"
+                  />
+                ) : null
+              }
+            </View>
+          </Button>
           {() => (directoryLoading() ? <Spinner size="sm" /> : null)}
         </View>
 
@@ -767,23 +1298,25 @@ export function Sidebar(props: SidebarProps): JSX.Element {
           testID="sidebar-configure-btn"
           open={displayPrefsOpen()}
           onOpenChange={({ open }) => displayPrefsOpen.set(open)}
-          placement="bottom"
+          placement="right"
           align="start"
           trigger={
             <View
               accessibilityLabel={t("shell.sidebar.displayPrefs")}
-              class={`size-7 items-center justify-center rounded-md hover:bg-sidebar-accent/70 ${displayPrefsOpen() ? "bg-sidebar-accent" : ""
-                }`}
+              class={`relative size-7 items-center justify-center rounded-md hover:bg-sidebar-accent/70 ${
+                displayPrefsOpen() ? "bg-sidebar-accent" : ""
+              }`}
             >
-              <Icon name="sliders-horizontal" size="sm" tone="muted-foreground" />
+              <Icon name="settings-2" size="sm" tone="muted-foreground" />
+              {() =>
+                activeFiltersCount() > 0 ? (
+                  <View class="absolute top-1 right-1 size-1.5 rounded-full bg-primary" />
+                ) : null
+              }
             </View>
           }
         >
-          <View class="w-64 gap-3 p-1">
-            <Text role="header" class="text-xs font-semibold text-foreground">
-              {t("shell.sidebar.displayPrefs")}
-            </Text>
-
+          <View class="w-[232px] gap-1 p-1">
             <Input
               testID="sidebar-search-input"
               size="sm"
@@ -793,48 +1326,81 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               onChange={({ value }) => setSidebarSearch(value)}
             />
 
-            <View class="gap-1">
-              <Text class="text-xs text-muted-foreground">{t("shell.sidebar.groupByProject")}</Text>
-              <Select
-                testID="sidebar-group-select"
-                size="sm"
-                presentation="auto"
-                value={sidebarGroupMode()}
-                accessibilityLabel={t("shell.sidebar.groupWorkspaces")}
-                items={[
-                  { value: "project", title: t("shell.sidebar.groupProject") },
-                  { value: "status", title: t("shell.sidebar.groupStatus") },
-                  { value: "none", title: t("shell.sidebar.groupNone") },
-                ]}
-                onChange={({ value }) => {
-                  if (value === "project" || value === "status" || value === "none") setSidebarGroupMode(value);
-                }}
-              />
-            </View>
+            <View class="gap-0.5 pt-0.5">
+              <View class="min-h-[30px] flex-row items-center justify-between gap-2 rounded-md px-2 hover:bg-accent/50">
+                <Text class="text-xs text-foreground">{t("sidebar.display.grouping.label")}</Text>
+                <Select
+                  testID="sidebar-group-select"
+                  variant="ghost"
+                  size="sm"
+                  presentation="auto"
+                  value={sidebarGroupMode()}
+                  accessibilityLabel={t("sidebar.display.grouping.label")}
+                  items={[
+                    { value: "project", title: t("sidebar.display.grouping.project") },
+                    { value: "status", title: t("sidebar.display.grouping.status") },
+                    { value: "none", title: t("sidebar.display.grouping.none") },
+                  ]}
+                  onChange={({ value }) => {
+                    if (value === "project" || value === "status" || value === "none") {
+                      setSidebarGroupMode(value);
+                    }
+                  }}
+                />
+              </View>
 
-            <View class="gap-1">
-              <Text class="text-xs text-muted-foreground">
-                {t("shell.sidebar.itemSort")}
-              </Text>
-              <Select
-                testID="sidebar-sort-select"
-                size="sm"
-                presentation="auto"
-                value={sidebarSortMode()}
-                accessibilityLabel={t("shell.sidebar.itemSort")}
-                items={[
-                  { value: "manual", title: t("shell.sidebar.sortManual") },
-                  { value: "created", title: t("shell.sidebar.sortCreated") },
-                  { value: "lastPrompt", title: t("shell.sidebar.sortLastPrompt") },
-                  { value: "status", title: t("shell.sidebar.sortStatus") },
-                  { value: "statusChange", title: t("shell.sidebar.sortStatusChange") },
-                ]}
-                onChange={({ value }) => {
-                  if (value === "manual" || value === "created" || value === "lastPrompt" || value === "status" || value === "statusChange") {
-                    setSidebarSortMode(value);
-                  }
-                }}
-              />
+              <View class="min-h-[30px] flex-row items-center justify-between gap-2 rounded-md px-2 hover:bg-accent/50">
+                <Text class="text-xs text-foreground">{t("sidebar.display.sort.label")}</Text>
+                <Select
+                  testID="sidebar-sort-select"
+                  variant="ghost"
+                  size="sm"
+                  presentation="auto"
+                  value={sidebarSortMode()}
+                  accessibilityLabel={t("sidebar.display.sort.label")}
+                  items={[
+                    { value: "manual", title: t("sidebar.display.sort.manual") },
+                    { value: "created", title: t("sidebar.display.sort.created") },
+                    { value: "lastPrompt", title: t("sidebar.display.sort.lastPrompt") },
+                    { value: "status", title: t("sidebar.display.sort.status") },
+                    { value: "statusChange", title: t("sidebar.display.sort.statusChange") },
+                  ]}
+                  onChange={({ value }) => {
+                    if (
+                      value === "manual" ||
+                      value === "created" ||
+                      value === "lastPrompt" ||
+                      value === "status" ||
+                      value === "statusChange"
+                    ) {
+                      setSidebarSortMode(value);
+                    }
+                  }}
+                />
+              </View>
+
+              <View class="min-h-[30px] flex-row items-center justify-between gap-2 rounded-md px-2 hover:bg-accent/50">
+                <Text class="text-xs text-foreground">{t("sidebar.display.titleSource.label")}</Text>
+                <Select
+                  testID="sidebar-title-source-select"
+                  variant="ghost"
+                  size="sm"
+                  presentation="auto"
+                  value={sidebarTitleSource()}
+                  accessibilityLabel={t("sidebar.display.titleSource.label")}
+                  items={[
+                    { value: "title", title: t("sidebar.display.titleSource.title") },
+                    { value: "branch", title: t("sidebar.display.titleSource.branch") },
+                  ]}
+                  onChange={({ value }) => {
+                    if (value === "title" || value === "branch") {
+                      setSidebarTitleSource(value);
+                    }
+                  }}
+                />
+              </View>
+
+              <SidebarRowDisplayMenu />
             </View>
 
             {() => {
@@ -842,18 +1408,19 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               if (allHosts.length <= 1) return null;
               return (
                 <>
-                  <View class="gap-1">
-                    <Text class="text-xs text-muted-foreground">
-                      {t("shell.sidebar.itemHostFilter")}
+                  <View class="min-h-[30px] flex-row items-center justify-between gap-2 rounded-md px-2 hover:bg-accent/50">
+                    <Text class="text-xs text-foreground">
+                      {t("sidebar.display.hostFilter.label")}
                     </Text>
                     <Select
                       testID="sidebar-host-filter-select"
+                      variant="ghost"
                       size="sm"
                       presentation="auto"
                       value={hostFilter() ?? "__all__"}
-                      accessibilityLabel={t("shell.sidebar.itemHostFilter")}
+                      accessibilityLabel={t("sidebar.display.hostFilter.label")}
                       items={[
-                        { value: "__all__", title: t("shell.sidebar.allHosts") },
+                        { value: "__all__", title: t("sidebar.display.hostFilter.all") },
                         ...allHosts.map((h) => ({ value: h.hostId, title: h.label })),
                       ]}
                       onChange={({ value }) => {
@@ -862,7 +1429,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                     />
                   </View>
 
-                  <View class="flex-row items-center justify-between gap-2">
+                  <View class="min-h-[30px] flex-row items-center justify-between gap-2 px-2">
                     <Text class="text-xs text-foreground">
                       {t("shell.sidebar.showHostBadges")}
                     </Text>
@@ -876,13 +1443,113 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                 </>
               );
             }}
-            <SidebarRowDisplayMenu />
+
+            {() => {
+              const allProjects = projectsMirror();
+              if (allProjects.length <= 1) return null;
+              const selectedProj = sidebarFilters().projectIds[0] ?? "__all__";
+              return (
+                <View class="min-h-[30px] flex-row items-center justify-between gap-2 rounded-md px-2 hover:bg-accent/50">
+                  <Text class="text-xs text-foreground">
+                    {t("sidebar.display.projectFilter.label")}
+                  </Text>
+                  <Select
+                    testID="sidebar-project-filter-select"
+                    variant="ghost"
+                    size="sm"
+                    presentation="auto"
+                    value={selectedProj}
+                    accessibilityLabel={t("sidebar.display.projectFilter.label")}
+                    items={[
+                      { value: "__all__", title: t("sidebar.display.projectFilter.all") },
+                      ...allProjects.map((p) => ({
+                        value: p.projectId,
+                        title: p.customName ?? p.displayName,
+                      })),
+                    ]}
+                    onChange={({ value }) => {
+                      setSidebarFilters({
+                        projectIds: !value || value === "__all__" ? [] : [value],
+                      });
+                    }}
+                  />
+                </View>
+              );
+            }}
+
+            {() => {
+              const labels = mergedLabelsMirror();
+              const activeLabels = sidebarFilters().labels;
+              if (labels.length === 0 && activeLabels.length === 0) return null;
+              return (
+                <View class="gap-1 px-2 py-1">
+                  <View class="flex-row items-center justify-between">
+                    <Text class="text-xs text-muted-foreground">{t("workspaceLabels.title")}</Text>
+                    {activeLabels.length > 0 ? (
+                      <Button
+                        testID="sidebar-label-filter-clear"
+                        variant="ghost"
+                        size="sm"
+                        class="h-auto min-h-5 px-1 py-0 text-xs"
+                        onPress={() => setSidebarFilters({ labels: [] })}
+                      >
+                        {t("workspaceLabels.filter.clear")}
+                      </Button>
+                    ) : null}
+                  </View>
+                  <View class="flex-row flex-wrap gap-1">
+                    {labels.map((lbl) => {
+                      const active = activeLabels.includes(lbl.name);
+                      return (
+                        <Button
+                          testID={`sidebar-label-filter-${lbl.name}`}
+                          variant={active ? "secondary" : "outline"}
+                          size="sm"
+                          onPress={() => {
+                            const next = active
+                              ? activeLabels.filter((n) => n !== lbl.name)
+                              : [...activeLabels, lbl.name];
+                            setSidebarFilters({ labels: next });
+                          }}
+                        >
+                          <View class="flex-row items-center gap-1.5">
+                            <View
+                              class="size-2 rounded-full"
+                              style={{ backgroundColor: lbl.color }}
+                            />
+                            <Text class="text-xs text-foreground">{lbl.name}</Text>
+                          </View>
+                        </Button>
+                      );
+                    })}
+                  </View>
+                </View>
+              );
+            }}
+
+            <Separator />
+
+            <View class="min-h-[30px] flex-row items-center justify-between gap-2 px-2">
+              <Text class="text-xs text-foreground">
+                {t("sidebar.display.showBackground")}
+              </Text>
+              <Switch
+                testID="sidebar-show-background-switch"
+                checked={sidebarFilters().showBackground}
+                accessibilityLabel={t("sidebar.display.showBackground")}
+                onChange={({ checked }) => setSidebarFilters({ showBackground: checked })}
+              />
+            </View>
+
             <Button
               testID="sidebar-manage-labels-btn"
               variant="ghost"
               size="sm"
-              class="w-full justify-start"
-              onPress={() => { displayPrefsOpen.set(false); labelManagerOpen.set(true); }}
+              class="min-h-[30px] w-full justify-start px-2"
+              onPress={() => {
+                displayPrefsOpen.set(false);
+                labelManagerOpen.set(true);
+              }}
             >
               {t("shell.sidebar.manageLabels")}
             </Button>
@@ -903,9 +1570,11 @@ export function Sidebar(props: SidebarProps): JSX.Element {
           sidebarGroupMode() !== "none",
           collapsedGroups(),
           t("shell.sidebar.noProject"),
-          Boolean(sidebarSearch().trim() || hostFilter() || sidebarFilters().hostIds.length || sidebarFilters().projectIds.length || sidebarFilters().labels.length),
+          hasActiveFilter(),
           sidebarGroupMode(),
           pinnedExpanded(),
+          expandedGroups(),
+          workspacesSectionCollapsed(),
         )}
       >
         {(item) => {
@@ -915,24 +1584,31 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                 const row = item();
                 if (row.kind === "emptyFiltered") {
                   return (
-                    <View
-                      testID="sidebar-empty-filtered"
-                      class="gap-2 px-2 py-4"
-                    >
-                      <Text class="text-xs text-muted-foreground">
-                        {t("shell.sidebar.emptyWorkspaces")}
-                      </Text>
+                    <View testID="sidebar-empty-filtered" class="gap-1.5 px-1 py-2">
                       <Button
                         testID="sidebar-clear-filters-btn"
-                        variant="outline"
+                        variant="ghost"
                         size="sm"
+                        class="h-auto w-full justify-start rounded-lg px-2 py-2 hover:bg-surface-sidebar-hover"
                         onPress={() => {
                           setSidebarSearch("");
                           setHostFilter(null);
                           setSidebarFilters({ projectIds: [], labels: [] });
                         }}
                       >
-                        {t("explorer.clearSearch")}
+                        <View class="min-w-0 flex-1 flex-row items-start gap-2">
+                          <View class="h-5 w-4 shrink-0 items-center justify-center">
+                            <Icon name="funnel-x" size="md" tone="muted-foreground" />
+                          </View>
+                          <View class="min-w-0 flex-1 gap-0.5">
+                            <Text class="text-sm text-foreground">
+                              {t("sidebar.filterEmpty.clear")}
+                            </Text>
+                            <Text class="text-xs text-muted-foreground">
+                              {t("sidebar.filterEmpty.title")}
+                            </Text>
+                          </View>
+                        </View>
                       </Button>
                     </View>
                   );
@@ -950,29 +1626,62 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                     </Button>
                   );
                 }
+                if (row.kind === "projectNewWorkspace") {
+                  return (
+                    <Button
+                      testID={`sidebar-project-empty-new-${row.groupId}`}
+                      variant="ghost"
+                      size="sm"
+                      class="min-h-[30px] w-full justify-start rounded-lg px-2 py-1 pl-6 hover:bg-surface-sidebar-hover"
+                      onPress={() => props.onNewWorkspace?.(row.projectId)}
+                    >
+                      <View class="flex-row items-center gap-2">
+                        <Icon name="plus" size="sm" tone="muted-foreground" />
+                        <Text class="text-[13px] text-muted-foreground">
+                          {t("sidebar.actions.newWorkspace")}
+                        </Text>
+                      </View>
+                    </Button>
+                  );
+                }
+                if (row.kind === "groupMore") {
+                  return (
+                    <Button
+                      testID={`sidebar-group-more-${row.groupId}`}
+                      variant="ghost"
+                      size="sm"
+                      class="w-full justify-start px-2 text-xs text-muted-foreground"
+                      onPress={() => toggleGroupExpanded(row.groupId)}
+                    >
+                      {row.expanded
+                        ? t("sidebar.workspace.actions.showLess")
+                        : t("sidebar.workspace.actions.showMoreCount", { count: row.hiddenCount })}
+                    </Button>
+                  );
+                }
                 if (row.kind === "emptyWorkspaces") {
                   const showQuickStart =
                     projectsMirror().length === 0 && !sidebarSearch().trim();
                   return (
-                    <View class="gap-2 px-1 py-3">
+                    <View class="gap-1.5 px-1 py-2">
                       {showQuickStart ? (
                         <>
                           <Button
                             testID="sidebar-empty-add-project-card"
                             variant="ghost"
                             size="sm"
-                            class="h-auto w-full justify-start rounded-xl border border-border/70 bg-card/60 px-3 py-2.5 text-left hover:bg-sidebar-accent/60"
+                            class="h-auto w-full justify-start rounded-lg px-2 py-2 text-left hover:bg-surface-sidebar-hover"
                             onPress={() => {
                               displayPrefsOpen.set(false);
                               props.onAddProject?.();
                             }}
                           >
-                            <View class="min-w-0 flex-1 flex-row items-start gap-2.5">
-                              <View class="pt-0.5">
-                                <Icon name="folder-plus" size="sm" tone="foreground" />
+                            <View class="min-w-0 flex-1 flex-row items-start gap-2">
+                              <View class="h-5 w-4 shrink-0 items-center justify-center">
+                                <Icon name="folder-plus" size="md" tone="muted-foreground" />
                               </View>
                               <View class="min-w-0 flex-1 gap-0.5">
-                                <Text class="text-xs font-medium text-foreground">
+                                <Text class="text-sm text-foreground">
                                   {t("shell.sidebar.emptyAddProjectTitle")}
                                 </Text>
                                 <Text class="text-xs text-muted-foreground">
@@ -985,15 +1694,15 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                             testID="sidebar-empty-import-session-card"
                             variant="ghost"
                             size="sm"
-                            class="h-auto w-full justify-start rounded-xl border border-border/70 bg-card/60 px-3 py-2.5 text-left hover:bg-sidebar-accent/60"
+                            class="h-auto w-full justify-start rounded-lg px-2 py-2 text-left hover:bg-surface-sidebar-hover"
                             onPress={() => openImportSessionSheet()}
                           >
-                            <View class="min-w-0 flex-1 flex-row items-start gap-2.5">
-                              <View class="pt-0.5">
-                                <Icon name="download" size="sm" tone="foreground" />
+                            <View class="min-w-0 flex-1 flex-row items-start gap-2">
+                              <View class="h-5 w-4 shrink-0 items-center justify-center">
+                                <Icon name="import" size="md" tone="muted-foreground" />
                               </View>
                               <View class="min-w-0 flex-1 gap-0.5">
-                                <Text class="text-xs font-medium text-foreground">
+                                <Text class="text-sm text-foreground">
                                   {t("newWorkspace.importSession")}
                                 </Text>
                                 <Text class="text-xs text-muted-foreground">
@@ -1003,72 +1712,104 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                             </View>
                           </Button>
                         </>
-                      ) : null}
-                      <Text class="px-1.5 pt-1 text-xs text-muted-foreground">
-                        {t("shell.sidebar.emptyWorkspaces")}
-                      </Text>
+                      ) : (
+                        <Text class="px-2 pt-1 text-xs text-muted-foreground">
+                          {t("shell.sidebar.emptyWorkspaces")}
+                        </Text>
+                      )}
                     </View>
                   );
                 }
                 if (row.kind === "groupHeader") {
                   const collapsed = Boolean(collapsedGroups()[row.groupId]);
-                  return (
+                  const project =
+                    !row.isNoProject && row.projectId
+                      ? projectsMirror().find(
+                          (entry) =>
+                            entry.projectId === row.projectId &&
+                            `${entry.hostId}:${entry.projectId}` === row.groupId,
+                        )
+                      : undefined;
+                  const statusMeta = row.statusBucket
+                    ? STATUS_GROUP_ICON[row.statusBucket] ?? STATUS_GROUP_ICON.idle
+                    : null;
+
+                  const groupHovered = () => hoveredGroupId() === row.groupId;
+                  const headerRow = (
                     <View
                       testID={`sidebar-group-${row.groupId}`}
-                      class="flex-row items-center justify-between gap-1 rounded-md px-1.5 py-1 hover:bg-sidebar-accent/40"
+                      class="min-h-[30px] flex-row items-center justify-between gap-1 rounded-lg px-2 py-1 hover:bg-surface-sidebar-hover"
+                      onMouseEnter={() => hoveredGroupId.set(row.groupId)}
+                      onMouseLeave={() => {
+                        if (hoveredGroupId() === row.groupId) hoveredGroupId.set(null);
+                      }}
                     >
                       <Button
                         testID={`sidebar-group-toggle-${row.groupId}`}
                         variant="ghost"
                         size="sm"
-                        class="min-h-6 flex-1 justify-start gap-1.5 px-1 py-0.5"
+                        class="min-h-6 flex-1 justify-start gap-2 px-0 py-0 hover:bg-transparent"
                         accessibilityLabel={row.title}
-                        onPress={() => toggleGroupCollapsed(item().kind === "groupHeader" ? (item() as Extract<SidebarFlatRow, { kind: "groupHeader" }>).groupId : row.groupId)}
+                        onPress={() => {
+                          const cur = item();
+                          toggleGroupCollapsed(
+                            cur.kind === "groupHeader" ? cur.groupId : row.groupId,
+                          );
+                        }}
                       >
-                        <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-                          <Icon
-                            name={row.isNoProject ? "folder-dashed" : "folder"}
-                            size="sm"
-                            tone="muted-foreground"
-                          />
-                          <Text class="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground">
+                        <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                          {row.groupId === PINNED_GROUP_ID ? (
+                            <Icon name="pin" size="sm" tone="muted-foreground" />
+                          ) : row.isNoProject ? (
+                            <Icon name="folder-dashed" size="sm" tone="muted-foreground" />
+                          ) : statusMeta ? (
+                            <Icon name={statusMeta.icon} size="sm" tone={statusMeta.tone} />
+                          ) : project ? (
+                            <ProjectInitialTile
+                              hostId={project.hostId}
+                              projectId={project.projectId}
+                              name={row.title}
+                            />
+                          ) : (
+                            <Icon name="folder" size="sm" tone="muted-foreground" />
+                          )}
+                          <Text class="min-w-0 flex-1 truncate text-[13px] font-medium text-muted-foreground">
                             {row.title}
                           </Text>
                         </View>
                       </Button>
                       <View class="flex-row items-center gap-0.5">
-                        {() => {
-                          if (row.isNoProject || !row.projectId) return null;
-                          const project = projectsMirror().find(
-                            (entry) =>
-                              entry.projectId === row.projectId &&
-                              `${entry.hostId}:${entry.projectId}` === row.groupId,
-                          );
-                          if (!project) return null;
-                          return (
-                            <IconButton
-                              testID={`sidebar-group-edit-${row.groupId}`}
-                              icon="pencil"
-                              size="sm"
-                              variant="ghost"
-                              accessibilityLabel={t("shell.sidebar.editProject")}
-                              onPress={() => props.onEditProject?.(project)}
-                            />
-                          );
-                        }}
-                        <IconButton
-                          testID={`sidebar-group-new-${row.groupId}`}
-                          icon="plus"
-                          size="sm"
-                          variant="ghost"
-                          accessibilityLabel={`${t("shell.sidebar.itemNewWorkspace")} ${row.title}`}
-                          onPress={() => {
-                            const cur = item();
-                            props.onNewWorkspace?.(
-                              cur.kind === "groupHeader" ? cur.projectId : row.projectId,
-                            );
-                          }}
-                        />
+                        {() =>
+                          groupHovered() ? (
+                            <>
+                              {row.groupId !== PINNED_GROUP_ID && !row.statusBucket ? (
+                                <IconButton
+                                  testID={`sidebar-group-new-${row.groupId}`}
+                                  icon="plus"
+                                  size="sm"
+                                  variant="ghost"
+                                  accessibilityLabel={`${t("shell.sidebar.itemNewWorkspace")} ${row.title}`}
+                                  onPress={() => {
+                                    const cur = item();
+                                    props.onNewWorkspace?.(
+                                      cur.kind === "groupHeader" ? cur.projectId : row.projectId,
+                                    );
+                                  }}
+                                />
+                              ) : null}
+                              {project ? (
+                                <IconButton
+                                  testID={`sidebar-group-edit-${row.groupId}`}
+                                  icon="pencil"
+                                  size="sm"
+                                  variant="ghost"
+                                  accessibilityLabel={t("shell.sidebar.editProject")}
+                                  onPress={() => props.onEditProject?.(project)}
+                                />
+                              ) : null}
+                            </>
+                          ) : null
+                        }
                         <IconButton
                           icon={collapsed ? "chevron-right" : "chevron-down"}
                           size="sm"
@@ -1084,10 +1825,45 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                       </View>
                     </View>
                   );
+
+                  if (!project) return headerRow;
+                  return (
+                    <ContextMenu trigger={headerRow}>
+                      <MenuItem
+                        icon="pencil"
+                        onSelect={() => props.onEditProject?.(project)}
+                      >
+                        {t("shell.sidebar.editProject")}
+                      </MenuItem>
+                      <MenuItem
+                        icon="settings"
+                        onSelect={() => navigate({ kind: "settings", section: "projects" })}
+                      >
+                        {t("sidebar.project.actions.openSettings")}
+                      </MenuItem>
+                      <MenuItem
+                        icon="folder-open"
+                        disabled={!canUseNativePathActions(project.hostId)}
+                        onSelect={() => {
+                          void revealWithDefaultFileManager(project.hostId, project.rootPath);
+                        }}
+                      >
+                        {t("sidebar.project.actions.openFolder")}
+                      </MenuItem>
+                      <MenuSeparator />
+                      <MenuItem
+                        icon="trash"
+                        destructive
+                        onSelect={() => void handleRemoveProject(project)}
+                      >
+                        {t("sidebar.project.actions.remove")}
+                      </MenuItem>
+                    </ContextMenu>
+                  );
                 }
                 return (
                   <View class={row.indented ? "pl-1" : ""}>
-                    {renderWorkspaceRow(row.ws)}
+                    {renderWorkspaceRow(row.ws, Boolean(row.outsideProjectGroup))}
                   </View>
                 );
               }}
@@ -1110,9 +1886,9 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               const label =
                 typeof rawTitle === "function"
                   ? rawTitle({
-                    hostIds: entry.hostIds,
-                    t: (k, p) => translatePlugin(entry.pluginId, k, p),
-                  })
+                      hostIds: entry.hostIds,
+                      t: (k, p) => translatePlugin(entry.pluginId, k, p),
+                    })
                   : translatePlugin(entry.pluginId, rawTitle);
               return (
                 <Button
@@ -1141,24 +1917,48 @@ export function Sidebar(props: SidebarProps): JSX.Element {
         const selected = selectedWorkspaceIds();
         if (selected.length === 0) return null;
         return (
-          <View testID="workspace-selection-toast" class="mx-2 mb-1 flex-row items-center gap-2 rounded-lg border border-border bg-card px-3 py-2">
-            <Text class="min-w-0 flex-1 text-xs text-foreground">{t("shell.sidebar.selectedCount", { count: selected.length })}</Text>
+          <View
+            testID="workspace-selection-toast"
+            class="mx-2 mb-1 flex-row items-center gap-2 rounded-lg border border-border bg-card px-3 py-2"
+          >
+            <Text class="min-w-0 flex-1 text-xs text-foreground">
+              {t("shell.sidebar.selectedCount", { count: selected.length })}
+            </Text>
             <Button
               testID="workspace-selection-archive"
               variant="destructive"
               size="sm"
               onPress={() => {
                 if (props.onArchiveWorkspace) {
-                  // The shell callback owns the existing archive confirmation flow; Sidebar never calls HostApi directly here.
-                  for (const workspace of workspacesMirror()) if (selected.includes(`${workspace.hostId}:${workspace.workspaceId}`)) props.onArchiveWorkspace(workspace);
+                  for (const workspace of workspacesMirror()) {
+                    if (selected.includes(`${workspace.hostId}:${workspace.workspaceId}`)) {
+                      props.onArchiveWorkspace(workspace);
+                    }
+                  }
                 }
                 clearWorkspaceSelection();
               }}
-            >{t("shell.sidebar.archiveSelected")}</Button>
-            <IconButton icon="x" size="sm" variant="ghost" accessibilityLabel={t("shell.sidebar.clearSelection")} onPress={() => clearWorkspaceSelection()} />
+            >
+              {t("shell.sidebar.archiveSelected")}
+            </Button>
+            <IconButton
+              icon="x"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("shell.sidebar.clearSelection")}
+              onPress={() => clearWorkspaceSelection()}
+            />
           </View>
         );
       }}
+
+      {/* Worktree setup callout above footer */}
+      {props.activeWorkspace ? (
+        <WorktreeSetupCallout
+          activeWorkspace={props.activeWorkspace}
+          onOpenProjectSettings={() => navigate({ kind: "settings", section: "projects" })}
+        />
+      ) : null}
 
       {/* Pinned Paseo Sidebar Footer: Usage row + bottom icon toolbar */}
       <View class="shrink-0 gap-1 px-2 pt-1 pb-2">
@@ -1185,17 +1985,19 @@ export function Sidebar(props: SidebarProps): JSX.Element {
           );
         }}
 
-        <View class="flex-row items-center justify-between px-0.5 pt-0.5">
-          {/* Left icon group: Add Project, Hosts, Schedules, Archived */}
+        <View class="flex-row items-center justify-between px-1 pt-0.5">
+          {/* Left icon group: Add Project, Hosts, Schedules, Archived, Plugins (overflows on narrow width) */}
           <View class="flex-row items-center gap-0.5">
-            <IconButton
-              testID="sidebar-add-project-btn"
-              icon="folder-plus"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("composerDeep.addProjectButton")}
-              onPress={() => props.onAddProject?.()}
-            />
+            <View tooltip={<Tooltip placement="top">{t("composerDeep.addProjectButton")}</Tooltip>}>
+              <IconButton
+                testID="sidebar-add-project-btn"
+                icon="folder-plus"
+                size="sm"
+                variant="ghost"
+                accessibilityLabel={t("composerDeep.addProjectButton")}
+                onPress={() => props.onAddProject?.()}
+              />
+            </View>
 
             <Popover
               testID="sidebar-hosts-btn"
@@ -1206,8 +2008,9 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               trigger={
                 <View
                   accessibilityLabel={t("shell.sidebar.hostsLabel")}
-                  class={`size-7 items-center justify-center rounded-md hover:bg-sidebar-accent/70 ${hostsPopoverOpen() ? "bg-sidebar-accent" : ""
-                    }`}
+                  class={`size-7 items-center justify-center rounded-md hover:bg-sidebar-accent/70 ${
+                    hostsPopoverOpen() ? "bg-sidebar-accent" : ""
+                  }`}
                 >
                   <Icon name="server" size="sm" tone="muted-foreground" />
                 </View>
@@ -1217,8 +2020,23 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                 <Text role="header" class="text-xs font-semibold text-foreground">
                   {t("shell.sidebar.hostsLabel")}
                 </Text>
+                {() =>
+                  hosts().length > 4 ? (
+                    <Input
+                      testID="sidebar-hosts-search-input"
+                      size="sm"
+                      value={hostSearchQuery()}
+                      placeholder={t("sidebar.host.searchPlaceholder")}
+                      accessibilityLabel={t("sidebar.host.searchPlaceholder")}
+                      onChange={({ value }) => hostSearchQuery.set(value)}
+                    />
+                  ) : null
+                }
                 {() => {
-                  const list = hosts();
+                  const q = hostSearchQuery().trim().toLowerCase();
+                  const list = hosts().filter(
+                    (h) => !q || h.label.toLowerCase().includes(q) || h.url.toLowerCase().includes(q),
+                  );
                   if (list.length === 0) {
                     return (
                       <Text class="text-xs text-muted-foreground">
@@ -1234,12 +2052,13 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                           <View class="flex-row items-center justify-between gap-2 rounded-md px-2 py-1.5 hover:bg-accent/50">
                             <View class="min-w-0 flex-1 flex-row items-center gap-2">
                               <View
-                                class={`size-2 shrink-0 rounded-full ${isConn
-                                  ? "bg-status-dot-success"
-                                  : h.state === "error"
-                                    ? "bg-status-dot-danger"
-                                    : "bg-muted-foreground/45"
-                                  }`}
+                                class={`size-2 shrink-0 rounded-full ${
+                                  isConn
+                                    ? "bg-status-dot-success"
+                                    : h.state === "error"
+                                      ? "bg-status-dot-danger"
+                                      : "bg-muted-foreground/45"
+                                }`}
                               />
                               <View class="min-w-0 flex-1">
                                 <Text class="truncate text-xs font-medium text-foreground">
@@ -1282,31 +2101,88 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               </View>
             </Popover>
 
-            <IconButton
-              testID="sidebar-schedules-btn"
-              icon="calendar-clock"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("schedules.navLabel")}
-              onPress={() =>
-                void commandBus.execute(COMMAND_IDS.navSchedules, "button")
-              }
-            />
+            {() => {
+              const narrow = sidebarWidth() <= 236;
+              if (narrow) return null;
+              return (
+                <>
+                  <View tooltip={<Tooltip placement="top">{t("schedules.navLabel")}</Tooltip>}>
+                    <IconButton
+                      testID="sidebar-schedules-btn"
+                      icon="calendar-clock"
+                      size="sm"
+                      variant="ghost"
+                      accessibilityLabel={t("schedules.navLabel")}
+                      onPress={() => void commandBus.execute(COMMAND_IDS.navSchedules, "button")}
+                    />
+                  </View>
 
-            <IconButton
-              testID="sidebar-archived-btn"
-              icon="archive"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("shell.archive.dialogTitle")}
-              onPress={() => props.onOpenArchived?.()}
-            />
+                  <View tooltip={<Tooltip placement="top">{t("shell.archive.dialogTitle")}</Tooltip>}>
+                    <IconButton
+                      testID="sidebar-archived-btn"
+                      icon="archive"
+                      size="sm"
+                      variant="ghost"
+                      accessibilityLabel={t("shell.archive.dialogTitle")}
+                      onPress={() => props.onOpenArchived?.()}
+                    />
+                  </View>
+
+                  <View tooltip={<Tooltip placement="top">{t("sidebar.plugins.title")}</Tooltip>}>
+                    <IconButton
+                      testID="sidebar-plugins-btn"
+                      icon="blocks"
+                      size="sm"
+                      variant="ghost"
+                      accessibilityLabel={t("sidebar.plugins.title")}
+                      onPress={() => navigate({ kind: "plugins" })}
+                    />
+                  </View>
+                </>
+              );
+            }}
           </View>
 
-          {/* Right icon group: Help & Support, Settings */}
+          {/* Right icon group: Overflow (when narrow), Help & Support, Settings */}
           <View class="flex-row items-center gap-0.5">
+            {() =>
+              sidebarWidth() <= 236 ? (
+                <Menu
+                  testID="sidebar-footer-overflow-btn"
+                  placement="top"
+                  align="end"
+                  trigger={
+                    <View
+                      accessibilityLabel={t("sidebar.actions.moreActions")}
+                      class="size-7 items-center justify-center rounded-md hover:bg-sidebar-accent/70"
+                    >
+                      <Icon name="more-horizontal" size="sm" tone="muted-foreground" />
+                    </View>
+                  }
+                >
+                  <MenuItem
+                    icon="calendar-clock"
+                    onSelect={() => void commandBus.execute(COMMAND_IDS.navSchedules, "menu")}
+                  >
+                    {t("schedules.navLabel")}
+                  </MenuItem>
+                  <MenuItem icon="archive" onSelect={() => props.onOpenArchived?.()}>
+                    {t("shell.archive.dialogTitle")}
+                  </MenuItem>
+                  <MenuItem
+                    icon="blocks"
+                    onSelect={() => navigate({ kind: "plugins" })}
+                  >
+                    {t("sidebar.plugins.title")}
+                  </MenuItem>
+                </Menu>
+              ) : null
+            }
+
             <Menu
               testID="sidebar-help-btn"
+              placement="top"
+              align="end"
               trigger={
                 <View
                   accessibilityLabel={t("shell.sidebar.helpSupport")}
@@ -1316,32 +2192,47 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                 </View>
               }
             >
-              <MenuItem onSelect={() => reopenOnboarding()}>
-                {t("shell.sidebar.reopenWelcome")}
+              <MenuItem
+                icon="keyboard"
+                shortcut="?"
+                onSelect={() => void commandBus.execute(COMMAND_IDS.keyboardShortcuts, "menu")}
+              >
+                {t("sidebar.help.shortcuts")}
               </MenuItem>
-              <MenuItem onSelect={() => navigate({ kind: "settings", section: "about" })}>
+              <MenuItem
+                icon="stethoscope"
+                onSelect={() => navigate({ kind: "settings", section: "about" })}
+              >
                 {t("shell.sidebar.diagnostics")}
+              </MenuItem>
+              <MenuItem
+                icon="sparkles"
+                onSelect={() => navigate({ kind: "settings", section: "about" })}
+              >
+                {t("sidebar.help.whatsNew")}
+              </MenuItem>
+              <MenuItem icon="rotate-ccw" onSelect={() => reopenOnboarding()}>
+                {t("shell.sidebar.reopenWelcome")}
               </MenuItem>
               <MenuSeparator />
               <MenuItem
-                onSelect={() =>
-                  void commandBus.execute(COMMAND_IDS.navGallery, "menu")
-                }
+                icon="palette"
+                onSelect={() => void commandBus.execute(COMMAND_IDS.navGallery, "menu")}
               >
                 {t("shell.sidebar.itemGallery")}
               </MenuItem>
             </Menu>
 
-            <IconButton
-              testID="sidebar-settings-btn"
-              icon="settings"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("shell.sidebar.itemSettings")}
-              onPress={() =>
-                void commandBus.execute(COMMAND_IDS.navSettings, "button")
-              }
-            />
+            <View tooltip={<Tooltip placement="top">{t("shell.sidebar.itemSettings")}</Tooltip>}>
+              <IconButton
+                testID="sidebar-settings-btn"
+                icon="settings"
+                size="sm"
+                variant="ghost"
+                accessibilityLabel={t("shell.sidebar.itemSettings")}
+                onPress={() => void commandBus.execute(COMMAND_IDS.navSettings, "button")}
+              />
+            </View>
           </View>
         </View>
       </View>
@@ -1352,10 +2243,14 @@ export function Sidebar(props: SidebarProps): JSX.Element {
         accessibilityLabel={t("shell.sidebar.renameWorkspace")}
         closeOnEscape
         class="m-auto w-full max-w-md rounded-xl border border-border bg-background p-4 shadow-lg"
-        onOpenChange={({ open }) => { if (!open) renamingWorkspace.set(null); }}
+        onOpenChange={({ open }) => {
+          if (!open) renamingWorkspace.set(null);
+        }}
       >
         <View class="gap-3">
-          <Text role="header" class="text-base font-semibold text-foreground">{t("shell.sidebar.renameWorkspace")}</Text>
+          <Text role="header" class="text-base font-semibold text-foreground">
+            {t("shell.sidebar.renameWorkspace")}
+          </Text>
           <Input
             testID="sidebar-rename-input"
             value={renameDraft()}
@@ -1363,20 +2258,33 @@ export function Sidebar(props: SidebarProps): JSX.Element {
             onChange={({ value }) => renameDraft.set(value)}
           />
           <View class="flex-row justify-end gap-2">
-            <Button variant="ghost" size="sm" onPress={() => renamingWorkspace.set(null)}>{t("shell.sidebar.cancel")}</Button>
-            <Button variant="primary" size="sm" onPress={() => {
-              const ws = renamingWorkspace();
-              const title = renameDraft().trim();
-              if (!ws || !title) return;
-              void HostRuntime.getApi(ws.hostId).setWorkspaceTitle(ws.workspaceId, title).then(() => {
-                renamingWorkspace.set(null);
-                void refreshDirectoryMirror();
-              });
-            }}>{t("shell.sidebar.save")}</Button>
+            <Button variant="ghost" size="sm" onPress={() => renamingWorkspace.set(null)}>
+              {t("shell.sidebar.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              onPress={() => {
+                const ws = renamingWorkspace();
+                const title = renameDraft().trim();
+                if (!ws || !title) return;
+                void HostRuntime.getApi(ws.hostId)
+                  .setWorkspaceTitle(ws.workspaceId, title)
+                  .then(() => {
+                    renamingWorkspace.set(null);
+                    void refreshDirectoryMirror();
+                  });
+              }}
+            >
+              {t("shell.sidebar.save")}
+            </Button>
           </View>
         </View>
       </Dialog>
-      <WorkspaceLabelManagerModal open={labelManagerOpen()} onClose={() => labelManagerOpen.set(false)} />
+      <WorkspaceLabelManagerModal
+        open={labelManagerOpen()}
+        onClose={() => labelManagerOpen.set(false)}
+      />
     </View>
   );
 }

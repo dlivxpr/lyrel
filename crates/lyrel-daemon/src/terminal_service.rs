@@ -1277,6 +1277,14 @@ impl TerminalService {
             env.extend(hook_env);
         }
 
+        let inherited_term = std::env::var("TERM").ok();
+        let inherited_colorterm = std::env::var("COLORTERM").ok();
+        lyrel_terminal_worker::pty_manager::normalize_pty_terminal_env(
+            &mut env,
+            inherited_term.as_deref(),
+            inherited_colorterm.as_deref(),
+        );
+
         let resp = worker
             .rpc(
                 ControlMessage::CreateTerminal {

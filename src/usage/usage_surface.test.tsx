@@ -245,10 +245,17 @@ test("Desktop (windows): Usage modal renders Dialog, plots, USD <$1 precision, h
   await app.press("id:usage-sidebar-item");
   await app.waitFor("id:usage-modal-dialog");
 
-  // Semantic plot wrappers rendered.
-  expect(app.shows("id:usage-modal-distribution-chart")).toBe(true);
+  // Per-provider cards & semantic plot wrappers rendered without an overlapping multi-provider chart above cards.
+  expect(app.shows("id:usage-modal-distribution-chart")).toBe(false);
   expect(app.shows("id:usage-gauge-rep_claude_work")).toBe(true);
   expect(app.shows("id:usage-bar-chart-rep_claude_work")).toBe(true);
+
+  // Options popover exposes labeled "Show Usage in sidebar" switch + SegmentedControl display mode.
+  await app.press("id:usage-modal-options-btn");
+  await app.waitFor("id:usage-modal-display-segmented");
+  await app.waitFor("id:usage-modal-sidebar-switch");
+  expect(app.shows("text:Show Usage in sidebar")).toBe(true);
+  await app.press("id:usage-modal-options-btn");
 
   // USD < $1 keeps 4 decimals ($0.0123), compact sidebar shows $14 / $1.2K.
   expect(app.shows("text:Used: $0.0123")).toBe(true);

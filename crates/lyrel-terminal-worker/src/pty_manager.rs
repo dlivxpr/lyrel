@@ -225,7 +225,15 @@ impl PtyManager {
         if let Some(ref cwd) = normalized_cwd {
             cmd.cwd(cwd);
         }
-        for (key, value) in &params.env {
+        let mut env = params.env.clone();
+        let inherited_term = std::env::var("TERM").ok();
+        let inherited_colorterm = std::env::var("COLORTERM").ok();
+        normalize_pty_terminal_env(
+            &mut env,
+            inherited_term.as_deref(),
+            inherited_colorterm.as_deref(),
+        );
+        for (key, value) in &env {
             cmd.env(key, value);
         }
 
@@ -557,6 +565,35 @@ fn default_shell() -> String {
     }
 }
 
+/// Ensures PTY child processes never inherit a missing, empty, or `"dumb"` `TERM`,
+/// defaulting `TERM` to `"xterm-256color"` and `COLORTERM` to `"truecolor"` when unset.
+pub fn normalize_pty_terminal_env(
+    env: &mut BTreeMap<String, String>,
+    inherited_term: Option<&str>,
+    inherited_colorterm: Option<&str>,
+) {
+    let effective_term = env.get("TERM").map(String::as_str).or(inherited_term);
+    let needs_default_term = match effective_term {
+        None => true,
+        Some(t) => {
+            let trimmed = t.trim();
+            trimmed.is_empty() || trimmed.eq_ignore_ascii_case("dumb")
+        }
+    };
+    if needs_default_term {
+        env.insert("TERM".to_owned(), "xterm-256color".to_owned());
+    }
+
+    let effective_colorterm = env
+        .get("COLORTERM")
+        .map(String::as_str)
+        .or(inherited_colorterm);
+    let needs_default_colorterm = effective_colorterm.is_none_or(|c| c.trim().is_empty());
+    if needs_default_colorterm {
+        env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,6 +659,108 @@ mod tests {
         assert!(
             combined.contains("CWD_MATCH_OK"),
             "expected shell to start in fixture directory, got: {combined:?}"
+        );
+    }
+
+    #[test]
+    fn normalize_pty_terminal_env_replaces_missing_empty_or_dumb_term() {
+        let mut missing = BTreeMap::new();
+        normalize_pty_terminal_env(&mut missing, None, None);
+        assert_eq!(missing.get("TERM").map(String::as_str), Some("xterm-256color"));
+        assert_eq!(missing.get("COLORTERM").map(String::as_str), Some("truecolor"));
+
+        let mut inherited_dumb = BTreeMap::new();
+        normalize_pty_terminal_env(&mut inherited_dumb, Some("dumb"), None);
+        assert_eq!(
+            inherited_dumb.get("TERM").map(String::as_str),
+            Some("xterm-256color")
+        );
+        assert_eq!(
+            inherited_dumb.get("COLORTERM").map(String::as_str),
+            Some("truecolor")
+        );
+
+        let mut explicit_dumb = BTreeMap::from([
+            ("TERM".to_owned(), "dumb".to_owned()),
+            ("COLORTERM".to_owned(), "24bit".to_owned()),
+        ]);
+        normalize_pty_terminal_env(&mut explicit_dumb, Some("xterm-256color"), Some("truecolor"));
+        assert_eq!(
+            explicit_dumb.get("TERM").map(String::as_str),
+            Some("xterm-256color")
+        );
+        assert_eq!(
+            explicit_dumb.get("COLORTERM").map(String::as_str),
+            Some("24bit")
+        );
+
+        let mut explicit_empty = BTreeMap::from([("TERM".to_owned(), "  ".to_owned())]);
+        normalize_pty_terminal_env(&mut explicit_empty, Some("xterm-256color"), Some("24bit"));
+        assert_eq!(
+            explicit_empty.get("TERM").map(String::as_str),
+            Some("xterm-256color")
+        );
+        assert!(!explicit_empty.contains_key("COLORTERM"));
+
+        let mut custom = BTreeMap::from([("TERM".to_owned(), "screen-256color".to_owned())]);
+        normalize_pty_terminal_env(&mut custom, Some("dumb"), Some("24bit"));
+        assert_eq!(
+            custom.get("TERM").map(String::as_str),
+            Some("screen-256color")
+        );
+        assert!(!custom.contains_key("COLORTERM"));
+    }
+
+    #[test]
+    fn spawn_overrides_dumb_term_to_xterm_256color() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let captured_cb = Arc::clone(&captured);
+        let on_output: OutputCallback = Arc::new(move |frame| {
+            captured_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(&frame.data);
+        });
+        let on_exit: ExitCallback = Arc::new(|_| {});
+
+        let mgr = PtyManager::new(on_output, on_exit);
+        let term = mgr
+            .spawn(SpawnTerminalParams {
+                terminal_id: Some("term-dumb-env-test".to_owned()),
+                command: None,
+                args: Vec::new(),
+                cwd: Some(tmp.path().to_string_lossy().into_owned()),
+                env: BTreeMap::from([("TERM".to_owned(), "dumb".to_owned())]),
+                cols: 120,
+                rows: 30,
+                title: Some("term-env-test".to_owned()),
+            })
+            .expect("spawn terminal");
+
+        #[cfg(windows)]
+        let probe = "echo TERM=%TERM%\r\n";
+        #[cfg(not(windows))]
+        let probe = "printf 'TERM=%s\\n' \"$TERM\"\n";
+
+        mgr.write_input_by_slot(term.terminal_slot, probe.as_bytes())
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut combined = String::new();
+        while std::time::Instant::now() < deadline {
+            combined = String::from_utf8_lossy(&captured.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_owned();
+            if combined.contains("TERM=xterm-256color") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = mgr.kill(&term.terminal_id);
+
+        assert!(
+            combined.contains("TERM=xterm-256color"),
+            "expected TERM=xterm-256color in PTY output, got: {combined:?}"
         );
     }
 }

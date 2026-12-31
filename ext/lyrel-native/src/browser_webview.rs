@@ -1349,25 +1349,25 @@ mod windows_impl {
 }
 
 /// Deferred macOS `WKWebView` implementation boundary.
+///
+/// Deferred to macOS host verification.
+///
+/// Planned native APIs:
+/// - Per-`(route, profile)` isolation via `WKWebsiteDataStore(forIdentifier:)`.
+/// - Remote host SOCKS5 proxy via `WKWebViewConfiguration.proxyConfigurations` (`NWProxyConfig`).
+/// - Controlled child popup via `WKUIDelegate.webView(_:createWebViewWith:for:windowFeatures:)`.
+/// - Guest-first keyboard isolation in `WKWebView` subclass `performKeyEquivalent(with:)`.
 #[cfg(target_os = "macos")]
-pub mod macos_contract {
-    //! Deferred to macOS host verification.
-    //!
-    //! Planned native APIs:
-    //! - Per-`(route, profile)` isolation via `WKWebsiteDataStore(forIdentifier:)`.
-    //! - Remote host SOCKS5 proxy via `WKWebViewConfiguration.proxyConfigurations` (`NWProxyConfig`).
-    //! - Controlled child popup via `WKUIDelegate.webView(_:createWebViewWith:for:windowFeatures:)`.
-    //! - Guest-first keyboard isolation in `WKWebView` subclass `performKeyEquivalent(with:)`.
-}
+pub mod macos_contract {}
 
 /// Deferred Linux `WebKitGTK` implementation boundary.
+///
+/// Deferred to Linux host verification.
+///
+/// Planned native APIs:
+/// - Per-`(route, profile)` isolation via `WebKitNetworkSession::new(data_dir, cache_dir)`.
+/// - Remote host SOCKS5 proxy via `WebKitNetworkProxySettings` (`socks5://127.0.0.1:<port>`).
+/// - Controlled child popup via `WebKitWebView::create` signal.
+/// - Guest-first keyboard isolation via GTK key event controller (capture phase).
 #[cfg(target_os = "linux")]
-pub mod linux_contract {
-    //! Deferred to Linux host verification.
-    //!
-    //! Planned native APIs:
-    //! - Per-`(route, profile)` isolation via `WebKitNetworkSession::new(data_dir, cache_dir)`.
-    //! - Remote host SOCKS5 proxy via `WebKitNetworkProxySettings` (`socks5://127.0.0.1:<port>`).
-    //! - Controlled child popup via `WebKitWebView::create` signal.
-    //! - Guest-first keyboard isolation via GTK key event controller (capture phase).
-}
+pub mod linux_contract {}

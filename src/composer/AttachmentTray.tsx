@@ -155,10 +155,17 @@ export function AttachmentTray(props: AttachmentTrayProps): JSX.Element {
         // Paseo auto-collapse: when more than 4 attachments exist, collapse into a single summary chip + popover list.
         if (list.length > 4) {
           const imgCount = list.filter((a) => a.kind === "image").length;
-          const summary =
-            imgCount > 0
-              ? `${list.length} attachments · ${imgCount} ${imgCount === 1 ? "image" : "images"}`
-              : `${list.length} attachments`;
+          const countText =
+            list.length === 1
+              ? t("composer.queue.attachmentCount_one", { count: 1 })
+              : t("composer.queue.attachmentCount_other", { count: list.length });
+          const imageText =
+            imgCount === 1
+              ? t("composer.attachments.kindImage_one", { count: 1 })
+              : imgCount > 1
+                ? t("composer.attachments.kindImage_other", { count: imgCount })
+                : null;
+          const summary = imageText ? `${countText} · ${imageText}` : countText;
           return (
             <View
               testID="composer-attachment-tray"
@@ -168,8 +175,12 @@ export function AttachmentTray(props: AttachmentTrayProps): JSX.Element {
               <Popover
                 placement="top"
                 align="start"
+                offset={8}
                 trigger={
-                  <View class="h-7 flex-row items-center gap-1.5 rounded-md border border-border bg-surface-2 px-2.5 hover:bg-surface-hover">
+                  <View
+                    testID="composer-attachment-summary-chip"
+                    class="h-7 flex-row items-center gap-1.5 rounded-md border border-border bg-surface-2 px-2.5 hover:bg-surface-hover"
+                  >
                     <Icon name="paperclip" size="xs" tone="muted-foreground" />
                     <Text class="text-xs font-medium text-foreground">{summary}</Text>
                     <Icon name="chevron-down" size="xs" tone="muted-foreground" />

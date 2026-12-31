@@ -777,19 +777,55 @@ impl AgentManager {
         limit: usize,
         include_background: bool,
     ) -> Result<Vec<AgentRecord>, AgentManagerError> {
-        Ok(self.db.read(|conn| {
-            let mut stmt = conn.prepare(
+        Self::query_archived_in_db(&self.db, Some(limit), include_background)
+    }
+
+    /// Lists all persisted archived agents from `db` without a head limit.
+    pub fn list_all_archived_in_db(
+        db: &DaemonDatabase,
+    ) -> Result<Vec<AgentRecord>, AgentManagerError> {
+        Self::query_archived_in_db(db, None, true)
+    }
+
+    fn query_archived_in_db(
+        db: &DaemonDatabase,
+        limit: Option<usize>,
+        include_background: bool,
+    ) -> Result<Vec<AgentRecord>, AgentManagerError> {
+        Ok(db.read(|conn| {
+            let sql = if limit.is_some() {
                 "SELECT record_json FROM agents
                  WHERE archived_at IS NOT NULL
                  ORDER BY archived_at DESC, id ASC
-                 LIMIT ?1",
-            )?;
-            let items: Vec<AgentRecord> = stmt
-                .query_map(params![limit as i64], |r| r.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-                .filter_map(|s| serde_json::from_str::<AgentRecord>(&s).ok())
-                .filter(|a| include_background || !a.background)
-                .collect();
+                 LIMIT ?1"
+            } else {
+                "SELECT record_json FROM agents
+                 WHERE archived_at IS NOT NULL
+                 ORDER BY archived_at DESC, id ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let mut items = Vec::new();
+            if let Some(limit) = limit {
+                let mut rows = stmt.query(params![limit as i64])?;
+                while let Some(row) = rows.next()? {
+                    if let Ok(raw) = row.get::<_, String>(0)
+                        && let Ok(record) = serde_json::from_str::<AgentRecord>(&raw)
+                        && (include_background || !record.background)
+                    {
+                        items.push(record);
+                    }
+                }
+            } else {
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    if let Ok(raw) = row.get::<_, String>(0)
+                        && let Ok(record) = serde_json::from_str::<AgentRecord>(&raw)
+                        && (include_background || !record.background)
+                    {
+                        items.push(record);
+                    }
+                }
+            }
             Ok(items)
         })?)
     }

@@ -105,8 +105,12 @@ test("Desktop (windows): Pairing invitation Dialog expands Owner/Operator/Viewer
 
   await app.waitFor("id:devices-invitation-created-view");
   await app.waitFor("id:devices-invitation-security-badge");
+  await app.waitFor("id:devices-invitation-qr-tile");
   await app.waitFor("id:devices-invitation-qr-image");
   await app.waitFor("id:devices-link-unavailable-direct");
+  if (app.shows("id:devices-link-value-token")) {
+    await app.press("id:devices-copy-link-token");
+  }
 
   // Confirm onChanged() -> refreshAll() completed and updated invitations(), while keeping the
   // overlay mounted with its generated QR & createdResult intact.
@@ -277,6 +281,35 @@ test("Mobile (ios): Renders bottom Sheet for Pairing invitation and falls back g
   await app.waitFor("text:Camera scanning unavailable");
 });
 
+test("Desktop (windows): Collapsible account credential row supports 3x consecutive toggle without state corruption", async () => {
+  const app = await open("./DevicesTestFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+  });
+
+  await app.waitFor("id:devices-sign-in-banner");
+  expect(textOf(app, "id:devices-sign-in-banner")).toContain("No sign-in required");
+  await app.waitFor("id:devices-account-permissions-acc_owner");
+  expect(textOf(app, "id:devices-account-permissions-acc_owner")).toContain("daemon.read");
+  expect(textOf(app, "id:devices-account-permissions-acc_owner")).toContain("workspace.read");
+
+  await app.waitFor("id:devices-account-row-acc_owner-toggle");
+  await app.waitFor("id:devices-revoke-credential-cred_laptop");
+
+  // 1st press: collapse -> credentials hidden.
+  await app.press("id:devices-account-row-acc_owner-toggle");
+  await app.waitUntil(() => !app.shows("id:devices-revoke-credential-cred_laptop"));
+
+  // 2nd press: expand -> credentials restored.
+  await app.press("id:devices-account-row-acc_owner-toggle");
+  await app.waitFor("id:devices-revoke-credential-cred_laptop");
+
+  // 3rd press: collapse -> cleanly collapses again.
+  await app.press("id:devices-account-row-acc_owner-toggle");
+  await app.waitUntil(() => !app.shows("id:devices-revoke-credential-cred_laptop"));
+});
+
 test("Mobile (android): Camera permission denial displays graceful fallback banner pointing to paste link or QR image", async () => {
   const app = await open("./DevicesTestFixture.tsx", {
     platform: "android",
@@ -289,4 +322,33 @@ test("Mobile (android): Camera permission denial displays graceful fallback bann
   await app.press("id:devices-scan-camera-btn");
   await app.waitFor("id:devices-scanner-fallback-banner");
   await app.waitFor("text:Camera scanning unavailable");
+});
+
+test("Desktop (windows): Collapsible account credential row supports 3x consecutive toggle without state corruption", async () => {
+  const app = await open("./DevicesTestFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+  });
+
+  await app.waitFor("id:devices-sign-in-banner");
+  expect(textOf(app, "id:devices-sign-in-banner")).toContain("No sign-in required");
+  await app.waitFor("id:devices-account-permissions-acc_owner");
+  expect(textOf(app, "id:devices-account-permissions-acc_owner")).toContain("daemon.read");
+  expect(textOf(app, "id:devices-account-permissions-acc_owner")).toContain("workspace.read");
+
+  await app.waitFor("id:devices-account-row-acc_owner-toggle");
+  await app.waitFor("id:devices-revoke-credential-cred_laptop");
+
+  // 1st press: collapse -> credentials hidden.
+  await app.press("id:devices-account-row-acc_owner-toggle");
+  await app.waitUntil(() => !app.shows("id:devices-revoke-credential-cred_laptop"));
+
+  // 2nd press: expand -> credentials restored.
+  await app.press("id:devices-account-row-acc_owner-toggle");
+  await app.waitFor("id:devices-revoke-credential-cred_laptop");
+
+  // 3rd press: collapse -> cleanly collapses again.
+  await app.press("id:devices-account-row-acc_owner-toggle");
+  await app.waitUntil(() => !app.shows("id:devices-revoke-credential-cred_laptop"));
 });

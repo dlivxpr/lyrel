@@ -1,10 +1,21 @@
-import { cleanup, Clipboard, effect, Scroll, signal, Text, View, type JSX } from "nsh";
+import {
+  cleanup,
+  Clipboard,
+  effect,
+  Scroll,
+  signal,
+  Text,
+  View,
+  type JSX,
+} from "nsh";
 import { t } from "nsh/i18n";
 import type { ScriptStatusEntryDto } from "lyrel-native";
 import {
+  Alert,
   Badge,
   Button,
   createToastQueue,
+  currentMotionTokens,
   Empty,
   Icon,
   Select,
@@ -148,8 +159,8 @@ async function defaultCopyUrl(url: string): Promise<boolean> {
 /**
  * Cross-platform management panel for **Workspace scripts** and long-running
  * **Services**, supporting Start/Stop/Restart, allocated port readout,
- * bounded output previews, `ScriptHealthMonitor` health pills, and **Service**
- * public tunnel controls.
+ * bounded output/log previews with 3x toggle stability, `ScriptHealthMonitor`
+ * health pills, and **Service** public tunnel controls.
  */
 export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.Element {
   const expandedOutputs = signal<Record<string, boolean>>({});
@@ -243,16 +254,20 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
     expandedOutputs.update((prev) => ({ ...prev, [name]: !prev[name] }));
   };
 
-  const copyTunnelUrl = async (url: string) => {
+  const copyText = async (
+    value: string,
+    successTitle: string,
+    successDesc: string,
+  ) => {
     try {
       const ok = props.onCopyUrl
-        ? await props.onCopyUrl(url)
-        : await defaultCopyUrl(url);
+        ? await props.onCopyUrl(value)
+        : await defaultCopyUrl(value);
       if (ok) {
         toasts.show({
           variant: "success",
-          title: t("scripts.tunnel.copiedToastTitle"),
-          description: t("scripts.tunnel.copiedToastDesc", { url }),
+          title: successTitle,
+          description: successDesc,
         });
       } else {
         toasts.show({
@@ -270,6 +285,13 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
     }
   };
 
+  const copyTunnelUrl = (url: string) =>
+    copyText(
+      url,
+      t("scripts.tunnel.copiedToastTitle"),
+      t("scripts.tunnel.copiedToastDesc", { url }),
+    );
+
   const renderOutputDrawer = (entry: ScriptStatusEntryDto): JSX.Element | null => {
     const isOpen = () => Boolean(expandedOutputs()[entry.name]);
     return (
@@ -283,16 +305,40 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
               variant="muted"
               bordered
               padded
-              class="gap-2"
+              class="gap-2 rounded-lg bg-surface-0"
             >
               <View class="flex-row flex-wrap items-center justify-between gap-2">
-                <Text class="text-xs font-medium text-foreground">
-                  {t("scripts.output.heading")}
-                </Text>
-                {preview.terminalId ? (
-                  <Badge testID={`script-output-terminal-${entry.name}`} variant="outline" size="sm">
-                    {t("scripts.output.terminalNote", { id: preview.terminalId })}
-                  </Badge>
+                <View class="flex-row flex-wrap items-center gap-2">
+                  <Text class="text-xs font-medium text-foreground">
+                    {t("scripts.output.heading")}
+                  </Text>
+                  {preview.terminalId ? (
+                    <Badge testID={`script-output-terminal-${entry.name}`} variant="outline" size="sm">
+                      {t("scripts.output.terminalNote", { id: preview.terminalId })}
+                    </Badge>
+                  ) : null}
+                </View>
+                {preview.lines.length > 0 ? (
+                  <Button
+                    testID={`script-output-copy-${entry.name}`}
+                    variant="ghost"
+                    size="sm"
+                    accessibilityLabel={t("scripts.output.copyLogs")}
+                    onPress={() =>
+                      void copyText(
+                        preview.lines.join("\n"),
+                        t("scripts.output.copiedLogs"),
+                        `${entry.name} (${preview.lines.length})`,
+                      )
+                    }
+                  >
+                    <View class="flex-row items-center gap-1">
+                      <Icon name="copy" size="xs" tone="muted-foreground" />
+                      <Text class="text-xs text-muted-foreground">
+                        {t("scripts.output.copyLogs")}
+                      </Text>
+                    </View>
+                  </Button>
                 ) : null}
               </View>
               <Text class="text-xs text-muted-foreground">
@@ -305,8 +351,9 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
               ) : null}
               <Scroll
                 testID={`script-output-scroll-${entry.name}`}
+                fadingEdgeLength={12}
                 style={{ maxHeight: 160 }}
-                class="rounded-(--radius) border border-border bg-background p-2"
+                class="rounded-(--radius) border border-border bg-background p-2.5"
               >
                 {preview.lines.length === 0 ? (
                   <Text class="font-mono text-xs text-muted-foreground">
@@ -451,7 +498,7 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
           const current = tunnel();
           if (!current) return null;
           return (
-            <Surface variant="muted" bordered class="gap-1.5 p-2">
+            <Surface variant="muted" bordered class="gap-1.5 rounded-lg p-2.5">
               {current.url ? (
                 <View class="flex-row flex-wrap items-center justify-between gap-2">
                   <View class="min-w-0 flex-1 gap-0.5">
@@ -485,18 +532,22 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
                 <Text class="text-xs text-muted-foreground">{current.detail}</Text>
               ) : null}
               {current.error ? (
-                <View class="flex-row flex-wrap items-center justify-between gap-2">
-                  <Text class="flex-1 text-xs text-destructive">{current.error}</Text>
-                  <Button
-                    testID={`service-tunnel-retry-${entry.name}`}
-                    variant="outline"
-                    size="sm"
-                    disabled={pending() !== null || !running()}
-                    onPress={openTunnel}
-                  >
-                    {t("scripts.tunnel.retry")}
-                  </Button>
-                </View>
+                <Alert
+                  variant="danger"
+                  density="xs"
+                  description={current.error}
+                  actions={
+                    <Button
+                      testID={`service-tunnel-retry-${entry.name}`}
+                      variant="outline"
+                      size="sm"
+                      disabled={pending() !== null || !running()}
+                      onPress={openTunnel}
+                    >
+                      {t("scripts.tunnel.retry")}
+                    </Button>
+                  }
+                />
               ) : null}
             </Surface>
           );
@@ -507,20 +558,17 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
           if (!err) return null;
           const permissionDenied = isTunnelPermissionError(err);
           return (
-            <Surface
+            <Alert
               testID={`service-tunnel-error-${entry.name}`}
-              variant="muted"
-              bordered
-              class="gap-1.5 border-destructive/50 p-2"
-            >
-              <View class="flex-row items-start gap-2">
-                <Icon name="alert-circle" size="sm" tone="destructive" />
-                <View class="min-w-0 flex-1 gap-0.5">
-                  <Text class="text-xs font-semibold text-destructive">
-                    {permissionDenied
-                      ? t("scripts.tunnel.permissionTitle")
-                      : err.userTitle}
-                  </Text>
+              variant="danger"
+              density="xs"
+              title={
+                permissionDenied
+                  ? t("scripts.tunnel.permissionTitle")
+                  : err.userTitle
+              }
+              description={
+                <View class="gap-0.5">
                   <Text class="text-xs text-foreground">
                     {permissionDenied
                       ? t("scripts.tunnel.permissionDesc")
@@ -530,9 +578,9 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
                     {t("scripts.tunnel.errorCodeLabel", { code: err.code })}
                   </Text>
                 </View>
-              </View>
-              {!permissionDenied ? (
-                <View class="self-start">
+              }
+              actions={
+                !permissionDenied ? (
                   <Button
                     testID={`service-tunnel-retry-${entry.name}`}
                     variant="outline"
@@ -542,9 +590,9 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
                   >
                     {t("scripts.tunnel.retry")}
                   </Button>
-                </View>
-              ) : null}
-            </Surface>
+                ) : undefined
+              }
+            />
           );
         }}
       </View>
@@ -582,35 +630,50 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
         variant="card"
         bordered
         padded
-        class="gap-2.5"
+        class="gap-2.5 rounded-lg bg-surface-1"
       >
         <View class="flex-row flex-wrap items-start justify-between gap-2">
-          <View class="min-w-0 flex-1 gap-0.5">
-            <View class="flex-row flex-wrap items-center gap-2">
-              <Text class="text-sm font-semibold text-foreground">{entry.name}</Text>
-              <StatusPill
-                testID={`script-lifecycle-${entry.name}`}
+          <View class="min-w-0 flex-1 flex-row items-start gap-2.5">
+            <View class="w-5 shrink-0 items-center justify-center pt-0.5">
+              <Icon
+                name={isService ? "globe" : "square-terminal"}
                 size="sm"
-                dot
-                tone={lifecycleTone(entry.status)}
-              >
-                {lifecycleLabel(entry.status)}
-              </StatusPill>
-              {isService && health ? (
+                tone={
+                  isService && health?.tone === "destructive"
+                    ? "destructive"
+                    : active
+                      ? "info"
+                      : "muted-foreground"
+                }
+              />
+            </View>
+            <View class="min-w-0 flex-1 gap-0.5">
+              <View class="flex-row flex-wrap items-center gap-2">
+                <Text class="text-sm font-semibold text-foreground">{entry.name}</Text>
                 <StatusPill
-                  testID={`service-health-${entry.name}`}
+                  testID={`script-lifecycle-${entry.name}`}
                   size="sm"
-                  icon={health.icon}
-                  tone={health.tone}
-                  accessibilityLabel={`${t("scripts.health.label")}: ${health.label}`}
+                  dot
+                  tone={lifecycleTone(entry.status)}
                 >
-                  {health.label}
+                  {lifecycleLabel(entry.status)}
                 </StatusPill>
+                {isService && health ? (
+                  <StatusPill
+                    testID={`service-health-${entry.name}`}
+                    size="sm"
+                    icon={health.icon}
+                    tone={health.tone}
+                    accessibilityLabel={`${t("scripts.health.label")}: ${health.label}`}
+                  >
+                    {health.label}
+                  </StatusPill>
+                ) : null}
+              </View>
+              {entry.command ? (
+                <Text class="font-mono text-xs text-muted-foreground">{entry.command}</Text>
               ) : null}
             </View>
-            {entry.command ? (
-              <Text class="font-mono text-xs text-muted-foreground">{entry.command}</Text>
-            ) : null}
           </View>
 
           <View class="flex-row flex-wrap items-center gap-1.5">
@@ -641,41 +704,34 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
         {isService && entry.healthDetail ? (
           <Text
             testID={`service-health-detail-${entry.name}`}
-            class={
+            class={`pl-7 text-xs ${
               entry.health === "unhealthy"
-                ? "text-xs text-destructive"
-                : "text-xs text-muted-foreground"
-            }
+                ? "text-destructive"
+                : "text-muted-foreground"
+            }`}
           >
             {entry.healthDetail}
           </Text>
         ) : null}
 
         {entry.error ? (
-          <Surface variant="muted" bordered class="flex-row items-start gap-2 border-destructive/50 p-2">
-            <Icon name="alert-circle" size="sm" tone="destructive" />
-            <Text class="flex-1 text-xs text-destructive">{entry.error}</Text>
-          </Surface>
+          <Alert variant="danger" density="xs" description={entry.error} />
         ) : null}
 
         {() => {
           const err = actionErr();
           if (!err) return null;
           return (
-            <Surface
+            <Alert
               testID={`script-error-${entry.name}`}
-              variant="muted"
-              bordered
-              class="flex-row items-start gap-2 border-destructive/50 p-2"
-            >
-              <Icon name="alert-circle" size="sm" tone="destructive" />
-              <Text class="flex-1 text-xs text-destructive">
-                {`${err.userTitle}: ${err.userDetail}`}
-              </Text>
-            </Surface>
+              variant="danger"
+              density="xs"
+              description={`${err.userTitle}: ${err.userDetail}`}
+            />
           );
         }}
 
+        {/* Fixed-width Output/Logs toggle guarantees 0px shift across 3 consecutive toggles */}
         <View class="flex-row flex-wrap items-center gap-2">
           <Button
             testID={`script-start-${entry.name}`}
@@ -712,16 +768,22 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
             variant="ghost"
             size="sm"
             expanded={outputOpen()}
+            selected={outputOpen()}
+            class="min-w-24 justify-center"
             onPress={() => toggleOutput(entry.name)}
           >
-            <View class="flex-row items-center gap-1">
-              <Icon
-                name={outputOpen() ? "chevron-down" : "chevron-right"}
-                size="sm"
-                tone="muted-foreground"
-              />
+            <View class="flex-row items-center gap-1.5">
+              <View
+                style={{
+                  transform: [{ rotate: outputOpen() ? "90deg" : "0deg" }],
+                  transitionProperty: "transform",
+                  transitionDuration: `${currentMotionTokens().duration.fast}ms`,
+                }}
+              >
+                <Icon name="chevron-right" size="sm" tone="muted-foreground" />
+              </View>
               <Text class="text-xs font-medium text-foreground">
-                {outputOpen() ? t("scripts.output.hide") : t("scripts.output.show")}
+                {t("scripts.output.show")}
               </Text>
             </View>
           </Button>
@@ -782,26 +844,20 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
 
         if (error && entries.length === 0) {
           return (
-            <Surface
+            <Alert
               testID="scripts-load-error"
-              variant="muted"
-              bordered
-              padded
-              class="gap-2 border-destructive/50"
-            >
-              <View class="flex-row items-start gap-2">
-                <Icon name="alert-circle" size="md" tone="destructive" />
-                <View class="min-w-0 flex-1 gap-0.5">
-                  <Text class="text-sm font-semibold text-destructive">
-                    {t("scripts.loadErrorTitle")}
-                  </Text>
+              variant="danger"
+              density="sm"
+              title={t("scripts.loadErrorTitle")}
+              description={
+                <View class="gap-0.5">
                   <Text class="text-xs text-foreground">{error.userDetail}</Text>
                   <Text class="font-mono text-xs text-muted-foreground">
                     {t("scripts.tunnel.errorCodeLabel", { code: error.code })}
                   </Text>
                 </View>
-              </View>
-              <View class="self-start">
+              }
+              actions={
                 <Button
                   testID="scripts-retry-btn"
                   variant="outline"
@@ -810,8 +866,8 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
                 >
                   {t("scripts.retry")}
                 </Button>
-              </View>
-            </Surface>
+              }
+            />
           );
         }
 

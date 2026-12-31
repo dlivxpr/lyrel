@@ -1,6 +1,7 @@
 import {
   cleanup,
   effect,
+  keymap,
   platform,
   untracked,
   Scroll,
@@ -9,12 +10,13 @@ import {
   windowSize,
   View,
   type JSX,
+  type ViewRef,
 } from "nsh";
 import { t } from "nsh/i18n";
 import type { HostApi } from "lyrel-native";
 import { commandBus } from "../actions";
 import {
-  Badge,
+  AdaptiveModalSheet,
   Button,
   createRichEditor,
   exitSuggestion,
@@ -22,6 +24,7 @@ import {
   Icon,
   IconButton,
   insertMention,
+  Popover,
   ProviderIcon,
   replaceSuggestion,
   RichEditor,
@@ -110,6 +113,8 @@ import {
 import {
   createHostApiDictationAdapter,
   DictationControl,
+  RealtimeVoiceOverlay,
+  voiceSessionStore,
   type DictationAdapter,
   type DictationMode,
   type DictationPromptContext,
@@ -305,6 +310,12 @@ export interface RichComposerProps {
   composerHandle?: (handle: RichComposerHandle) => void;
   /** Optional override for `platform.desktop` (helpful for testing mobile behavior). */
   forceDesktop?: boolean;
+  /** Renders static dotted read-only border without losing composer surface geometry. */
+  readonly?: boolean;
+  /** Trailing submit button icon in `paseoCompact` mode (`"arrow"` default -> `arrow-up`, `"return"` -> `corner-down-left`). */
+  submitIcon?: "arrow" | "return";
+  /** Keeps the primary submit button enabled even when the draft is empty. */
+  allowEmptySubmit?: boolean;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -400,10 +411,13 @@ function inferMimeTypeFromName(filename: string): string {
 
 export function RichComposer(props: RichComposerProps): JSX.Element {
   const isDesktop = () => props.forceDesktop ?? platform.desktop;
-  const composerDensity = () =>
-    projectComposerDensity(
-      props.composerDensity ?? resolveComposerDensity(windowSize().width, props.paseoCompact ? "compact" : "full"),
+  const currentDensity = () =>
+    props.composerDensity ??
+    resolveComposerDensity(
+      windowSize().width,
+      props.paseoCompact ? "compact" : "full",
     );
+  const composerDensity = () => projectComposerDensity(currentDensity());
   const resolveDraftKey = () =>
     makeDraftKey(
       props.workspaceId ?? "default_ws",
@@ -412,6 +426,10 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
 
   const sending = signal(false);
   const inputFocused = signal(false);
+  const dictationOverlayActive = signal(false);
+  const mobileContextOpen = signal(false);
+  const composerCardAnchor = signal<ViewRef | null>(null);
+  const composerCardWidth = signal(620);
   const refreshingCatalogs = signal(false);
   const errorMessage = signal<string | null>(null);
   const noticeMessage = signal<string | null>(null);
@@ -585,7 +603,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     return true;
   });
   enterSendPlugin.captureKeys(["Enter", "Mod-Enter"], (evt?: unknown) => {
-    if (!isDesktop() || isAnySuggestionOpen()) {
+    if (props.readonly || !isDesktop() || isAnySuggestionOpen()) {
       return false;
     }
     const key =
@@ -595,6 +613,13 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
           ? String((evt as { key?: unknown }).key ?? "")
           : "";
     const lowerKey = key.toLowerCase();
+    const shift =
+      evt && typeof evt === "object" && "shiftKey" in evt
+        ? Boolean((evt as { shiftKey?: unknown }).shiftKey)
+        : lowerKey.includes("shift-") || lowerKey.includes("shift+");
+    if (shift) {
+      return false;
+    }
     const mod =
       evt && typeof evt === "object" && "modKey" in evt
         ? Boolean((evt as { modKey?: unknown }).modKey)
@@ -779,7 +804,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       if (disposed || seq !== lastMentionFetchSeq) return;
       const entries = parseDirectorySuggestionsResponse(raw);
       mentionItems.set(entries);
-      mentionIndex.set(0);
+      mentionIndex.set(Math.max(0, entries.length - 1));
       session.run(setSuggestionOpen(entries.length > 0, "mention"));
     } catch {
       if (disposed || seq !== lastMentionFetchSeq) return;
@@ -809,7 +834,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       query,
     );
     slashItems.set(merged);
-    slashIndex.set(0);
+    slashIndex.set(Math.max(0, merged.length - 1));
     session.run(setSuggestionOpen(merged.length > 0, "slash"));
   };
 
@@ -1153,7 +1178,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     }
 
     const activeAttachments = attachments();
-    if (!text && activeAttachments.length === 0) {
+    if (!text && activeAttachments.length === 0 && !props.allowEmptySubmit) {
       errorMessage.set(t("composer.emptyError"));
       return;
     }
@@ -1716,7 +1741,10 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
             onOpenSubagentDesktop={props.onOpenSubagentDesktop}
             onOpenSubagentMobile={props.onOpenSubagentMobile}
           />
-          <TasksTrack items={props.tasks ?? []} />
+          <TasksTrack
+            items={props.tasks ?? []}
+            forceDesktop={props.forceDesktop}
+          />
           {props.onCreateHeartbeat && props.onUpdateHeartbeat && props.onDeleteHeartbeat ? (
             <HeartbeatPill
               heartbeats={props.heartbeats ?? []}
@@ -1895,112 +1923,122 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
             );
           }}
 
-          {/* Dual suggestion popup (`@` file mention / `/` command list) */}
-          {() => {
-            if (mentionOpen()) {
-              const items = mentionItems();
-              const idx = mentionIndex();
-              return (
-                <Surface
-                  testID="composer-mention-popup"
-                  variant="card"
-                  class="max-h-44 gap-1 border border-border bg-popover p-1.5 shadow-md"
-                >
-                  <Text class="px-2 py-0.5 text-xs font-medium text-muted-foreground">
-                    {mentionLoading()
-                      ? t("composerDeep.mentionLoading")
-                      : t("composerDeep.mentionTitle")}
-                  </Text>
-                  {items.length === 0 && !mentionLoading() ? (
-                    <Text class="px-2 py-2 text-xs text-muted-foreground">
-                      {t("composerDeep.mentionEmpty")}
-                    </Text>
-                  ) : (
-                    <Scroll class="max-h-36">
-                      <View class="gap-0.5">
-                        {items.map((entry, i) => (
-                          <Button
-                            testID={`mention-item-${i}`}
-                            variant={i === idx ? "secondary" : "ghost"}
-                            size="sm"
-                            class="justify-start"
-                            onPress={() => selectMentionItem(entry)}
-                          >
-                            <View class="flex-row items-center gap-2">
-                              <Icon
-                                name={entry.kind === "directory" ? "folder" : "file"}
+          {/* Floating anchored `@` mention / `/` slash command popover above Composer with 0px layout shift */}
+          <Popover
+            open={mentionOpen() || slashOpen()}
+            anchor={composerCardAnchor()}
+            placement="top"
+            align="start"
+            offset={6}
+            closeOnEscape={false}
+            closeOnPressOutside={false}
+            popupClass="p-0"
+          >
+            {() => {
+              if (mentionOpen()) {
+                const items = mentionItems();
+                const idx = mentionIndex();
+                return (
+                  <View style={{ width: composerCardWidth() }}>
+                    <Surface
+                      testID="composer-mention-popup"
+                      variant="card"
+                      class="max-h-52 gap-0.5 rounded-lg border border-border-accent bg-popover p-1 shadow-lg"
+                    >
+                      {mentionLoading() ? (
+                        <Text class="px-2.5 py-2 text-xs text-muted-foreground">
+                          {t("composerDeep.mentionLoading")}
+                        </Text>
+                      ) : items.length === 0 ? (
+                        <Text class="px-2.5 py-2 text-xs text-muted-foreground">
+                          {t("composerDeep.mentionEmpty")}
+                        </Text>
+                      ) : (
+                        <Scroll class="max-h-48">
+                          <View class="gap-0.5">
+                            {items.map((entry, i) => (
+                              <Button
+                                testID={`mention-item-${i}`}
+                                variant="ghost"
                                 size="sm"
-                                tone="muted-foreground"
-                              />
-                              <Text class="font-mono text-xs text-foreground">
-                                {entry.path}
-                              </Text>
-                            </View>
-                          </Button>
-                        ))}
-                      </View>
-                    </Scroll>
-                  )}
-                </Surface>
-              );
-            }
-
-            if (slashOpen()) {
-              const items = slashItems();
-              const idx = slashIndex();
-              return (
-                <Surface
-                  testID="composer-slash-popup"
-                  variant="card"
-                  class="max-h-44 gap-1 border border-border bg-popover p-1.5 shadow-md"
-                >
-                  <Text class="px-2 py-0.5 text-xs font-medium text-muted-foreground">
-                    {t("composerDeep.slashTitle")}
-                  </Text>
-                  {items.length === 0 ? (
-                    <Text class="px-2 py-2 text-xs text-muted-foreground">
-                      {t("composerDeep.slashEmpty")}
-                    </Text>
-                  ) : (
-                    <Scroll class="max-h-36">
-                      <View class="gap-0.5">
-                        {items.map((cmd, i) => (
-                          <Button
-                            testID={`slash-item-${i}`}
-                            variant={i === idx ? "secondary" : "ghost"}
-                            size="sm"
-                            class="justify-between"
-                            onPress={() => void selectSlashItem(cmd)}
-                          >
-                            <View class="flex-1 flex-row items-center justify-between gap-2">
-                              <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                                <Text class="font-mono text-xs font-semibold text-foreground">
-                                  {cmd.label}
-                                </Text>
-                                <Text class="text-xs text-muted-foreground">
-                                  {cmd.description}
-                                </Text>
-                              </View>
-                              <Badge
-                                variant={cmd.source === "provider" ? "info" : "outline"}
-                                size="sm"
+                                class={`justify-start rounded-md px-2.5 py-1.5 ${
+                                  i === idx ? "bg-surface-selected" : ""
+                                }`}
+                                onPress={() => selectMentionItem(entry)}
                               >
-                                {cmd.source === "provider"
-                                  ? t("composerDeep.slashSourceProvider")
-                                  : t("composerDeep.slashSourceClient")}
-                              </Badge>
-                            </View>
-                          </Button>
-                        ))}
-                      </View>
-                    </Scroll>
-                  )}
-                </Surface>
-              );
-            }
+                                <View class="flex-row items-center gap-2">
+                                  <Icon
+                                    name={entry.kind === "directory" ? "folder" : "file"}
+                                    size="sm"
+                                    tone="muted-foreground"
+                                  />
+                                  <Text class="font-mono text-xs text-foreground">
+                                    {entry.path}
+                                  </Text>
+                                </View>
+                              </Button>
+                            ))}
+                          </View>
+                        </Scroll>
+                      )}
+                    </Surface>
+                  </View>
+                );
+              }
 
-            return null;
-          }}
+              if (slashOpen()) {
+                const items = slashItems();
+                const idx = slashIndex();
+                return (
+                  <View style={{ width: composerCardWidth() }}>
+                    <Surface
+                      testID="composer-slash-popup"
+                      variant="card"
+                      class="max-h-52 gap-0.5 rounded-lg border border-border-accent bg-popover p-1 shadow-lg"
+                    >
+                      {items.length === 0 ? (
+                        <Text class="px-2.5 py-2 text-xs text-muted-foreground">
+                          {t("composerDeep.slashEmpty")}
+                        </Text>
+                      ) : (
+                        <Scroll class="max-h-48">
+                          <View class="gap-0.5">
+                            {items.map((cmd, i) => (
+                              <Button
+                                testID={`slash-item-${i}`}
+                                variant="ghost"
+                                size="sm"
+                                class={`justify-start rounded-md px-2.5 py-1.5 ${
+                                  i === idx ? "bg-surface-selected" : ""
+                                }`}
+                                onPress={() => void selectSlashItem(cmd)}
+                              >
+                                <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                                  <Icon
+                                    name="square-slash"
+                                    size="sm"
+                                    tone="muted-foreground"
+                                  />
+                                  <Text class="shrink-0 font-mono text-xs font-semibold text-foreground">
+                                    {cmd.label}
+                                  </Text>
+                                  <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                                    {cmd.description}
+                                  </Text>
+                                </View>
+                              </Button>
+                            ))}
+                          </View>
+                        </Scroll>
+                      )}
+                    </Surface>
+                  </View>
+                );
+              }
+
+              return null;
+            }}
+          </Popover>
 
           {/* Embedded Queue track directly above AttachmentTray & RichEditor */}
           {() => {
@@ -2106,21 +2144,58 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
           }}
 
           {/* BORDERED PASEO COMPOSER BOX: strictly holds AttachmentTray + RichEditor + bottom toolbar */}
+          <View
+            ref={(node: ViewRef) => composerCardAnchor.set(node)}
+            onLayout={(evt) => {
+              if (evt.bounds.size.width > 0) composerCardWidth.set(evt.bounds.size.width);
+            }}
+            class="w-full"
+          >
           <Surface
             testID={props.testID ?? "rich-composer"}
             variant="card"
-            class={`w-full gap-3 rounded-2xl border bg-surface-1 px-4 pt-4 pb-3 transition-colors duration-150 ${
-              inputFocused() ? "border-border-focus" : "border-border"
-            }`}
+            class={
+              props.paseoCompact &&
+              (dictationOverlayActive() ||
+                (Boolean(props.agentId) &&
+                  voiceSessionStore.isActive() &&
+                  voiceSessionStore.agentId() === props.agentId))
+                ? "w-full overflow-hidden rounded-2xl border-0 bg-transparent p-0"
+                : `w-full gap-3 rounded-2xl border bg-surface-1 px-4 pt-4 pb-3 transition-colors duration-200 motion-reduce:transition-none ${
+                    props.readonly
+                      ? "border-border border-dotted opacity-85"
+                      : inputFocused()
+                        ? "border-border-focus"
+                        : "border-border"
+                  }`
+            }
           >
             {/* Horizontal Attachment tray rendered inside the top of the composer box */}
-            <AttachmentTray
-              attachments={attachments()}
-              onRemove={removeAttachment}
-            />
+            {() =>
+              props.paseoCompact &&
+              (dictationOverlayActive() ||
+                (Boolean(props.agentId) &&
+                  voiceSessionStore.isActive() &&
+                  voiceSessionStore.agentId() === props.agentId)) ? null : (
+                <AttachmentTray
+                  attachments={attachments()}
+                  onRemove={removeAttachment}
+                />
+              )
+            }
 
-          {/* Borderless RichEditor input inside the floating rounded Paseo Composer Card */}
-          <View class="min-w-0 flex-row items-start gap-2">
+          {/* Borderless RichEditor input inside the floating rounded Paseo Composer Card (hidden without unmounting during full-card voice/dictation overlay) */}
+          <View
+            class={
+              props.paseoCompact &&
+              (dictationOverlayActive() ||
+                (Boolean(props.agentId) &&
+                  voiceSessionStore.isActive() &&
+                  voiceSessionStore.agentId() === props.agentId))
+                ? "pointer-events-none h-0 overflow-hidden opacity-0"
+                : "min-w-0 flex-row items-start gap-2"
+            }
+          >
             <View
               onFocusIn={() => {
                 inputFocused.set(true);
@@ -2140,7 +2215,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                 ref={bindEditorRef}
                 testID="composer-rich-editor"
                 editor={session}
-                editable={props.connected && !sending()}
+                editable={props.connected && !sending() && !props.readonly}
                 placeholder={t("composer.placeholder")}
                 accessibilityLabel={t("composer.inputLabel")}
                 autoCorrect
@@ -2165,11 +2240,35 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                 }}
               />
             </View>
+            {() =>
+              isDesktop() &&
+              !inputFocused() &&
+              !props.readonly &&
+              draftTextMirror().length === 0 &&
+              attachments().length === 0 &&
+              props.connected ? (
+                <Text
+                  testID="composer-focus-hint"
+                  class="pointer-events-none select-none pt-1 font-mono text-xs text-muted-foreground/70"
+                >
+                  {t("composer.input.focusHint", { shortcut: keymap.label("mod+l") })}
+                </Text>
+              ) : null
+            }
           </View>
 
           {/* Capability-gated Steer hint while turn is running on a provider lacking steer */}
           {() =>
-            props.isRunning && props.onSteer && !activeSupportsSteer() ? (
+            !(
+              props.paseoCompact &&
+              (dictationOverlayActive() ||
+                (Boolean(props.agentId) &&
+                  voiceSessionStore.isActive() &&
+                  voiceSessionStore.agentId() === props.agentId))
+            ) &&
+            props.isRunning &&
+            props.onSteer &&
+            !activeSupportsSteer() ? (
               <Text
                 testID="composer-steer-unsupported-hint"
                 class="text-xs text-muted-foreground"
@@ -2182,56 +2281,128 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
           {/* Paseo-aligned bottom toolbar inside Composer card: AgentControls on left, Dictation + Voice/Send/Stop on right */}
           <View
             testID="composer-toolbar-density"
-            class="gap-1.5 pt-0.5"
+            class={
+              props.paseoCompact &&
+              (dictationOverlayActive() ||
+                (Boolean(props.agentId) &&
+                  voiceSessionStore.isActive() &&
+                  voiceSessionStore.agentId() === props.agentId))
+                ? "gap-0 pt-0"
+                : "gap-1.5 pt-0.5"
+            }
             style={{ minHeight: composerDensity().rowHeight }}
           >
-            <View class="flex-row flex-wrap items-center justify-between gap-2">
-              <AgentControls
-                catalogs={catalogs()}
-                selection={options()}
-                paseoCompact={props.paseoCompact}
-                disabled={!props.connected || sending()}
-                refreshing={refreshingCatalogs()}
-                onChangeSelection={handleOptionsChange}
-                onRefreshCatalogs={() => void fetchDaemonCatalogs(true)}
-                registerModelPickerToggle={bindModelPickerToggle}
-                onAttachFile={
-                  isDesktop()
-                    ? () => {
-                      void (async () => {
-                        try {
-                          const desktop = await import("nsh/desktop");
-                          const picked = await desktop.FileDialog.openFile({
-                            title: t("composerDeep.attachFileButton"),
-                          });
-                          const path = Array.isArray(picked) ? picked[0] : picked;
-                          if (typeof path === "string" && path.trim()) {
-                            const fsPromises = await import("fs/promises");
-                            const rawBytes = await fsPromises.readFile(path);
-                            const bytes =
-                              rawBytes instanceof Uint8Array
-                                ? rawBytes
-                                : new Uint8Array(rawBytes);
-                            const name = path.split(/[\\/]/).pop() ?? "file";
-                            await attachAndUploadFile({
-                              name,
-                              mimeType: inferMimeTypeFromName(name),
-                              bytes,
-                            });
-                          }
-                        } catch (err) {
-                          errorMessage.set(String(err));
+            {() => {
+              if (
+                props.paseoCompact &&
+                props.agentId &&
+                voiceSessionStore.isActive() &&
+                voiceSessionStore.agentId() === props.agentId
+              ) {
+                return <RealtimeVoiceOverlay reducedMotion={props.reducedMotion} />;
+              }
+              return null;
+            }}
+            <View
+              class={
+                props.paseoCompact &&
+                props.agentId &&
+                voiceSessionStore.isActive() &&
+                voiceSessionStore.agentId() === props.agentId
+                  ? "hidden"
+                  : "flex-row flex-wrap items-center justify-between gap-2"
+              }
+            >
+              {() =>
+                dictationOverlayActive() ? null : (
+                  <AgentControls
+                    catalogs={catalogs()}
+                    selection={options()}
+                    paseoCompact={props.paseoCompact}
+                    density={currentDensity()}
+                    disabled={!props.connected || sending() || props.readonly}
+                    refreshing={refreshingCatalogs()}
+                    onChangeSelection={handleOptionsChange}
+                    onRefreshCatalogs={() => void fetchDaemonCatalogs(true)}
+                    registerModelPickerToggle={bindModelPickerToggle}
+                    onAttachPhoto={
+                      isDesktop()
+                        ? () => {
+                          void (async () => {
+                            try {
+                              const desktop = await import("nsh/desktop");
+                              const picked = await desktop.FileDialog.openFile({
+                                title: t("composer.attachments.addImage"),
+                              });
+                              const path = Array.isArray(picked) ? picked[0] : picked;
+                              if (typeof path === "string" && path.trim()) {
+                                const fsPromises = await import("fs/promises");
+                                const rawBytes = await fsPromises.readFile(path);
+                                const bytes =
+                                  rawBytes instanceof Uint8Array
+                                    ? rawBytes
+                                    : new Uint8Array(rawBytes);
+                                const name = path.split(/[\\/]/).pop() ?? "image.png";
+                                await attachAndUploadFile({
+                                  name,
+                                  mimeType: inferMimeTypeFromName(name),
+                                  bytes,
+                                });
+                              }
+                            } catch (err) {
+                              errorMessage.set(String(err));
+                            }
+                          })();
                         }
-                      })();
+                        : undefined
                     }
-                    : undefined
-                }
-                onNotice={(msg) => noticeMessage.set(msg)}
-              />
+                    onAttachFile={
+                      isDesktop()
+                        ? () => {
+                          void (async () => {
+                            try {
+                              const desktop = await import("nsh/desktop");
+                              const picked = await desktop.FileDialog.openFile({
+                                title: t("composerDeep.attachFileButton"),
+                              });
+                              const path = Array.isArray(picked) ? picked[0] : picked;
+                              if (typeof path === "string" && path.trim()) {
+                                const fsPromises = await import("fs/promises");
+                                const rawBytes = await fsPromises.readFile(path);
+                                const bytes =
+                                  rawBytes instanceof Uint8Array
+                                    ? rawBytes
+                                    : new Uint8Array(rawBytes);
+                                const name = path.split(/[\\/]/).pop() ?? "file";
+                                await attachAndUploadFile({
+                                  name,
+                                  mimeType: inferMimeTypeFromName(name),
+                                  bytes,
+                                });
+                              }
+                            } catch (err) {
+                              errorMessage.set(String(err));
+                            }
+                          })();
+                        }
+                        : undefined
+                    }
+                    onNotice={(msg) => noticeMessage.set(msg)}
+                  />
+                )
+              }
 
-              <View class="flex-row flex-wrap items-center gap-1.5">
+              <View
+                class={
+                  dictationOverlayActive()
+                    ? "w-full"
+                    : "flex-row flex-wrap items-center gap-1.5"
+                }
+              >
                 {() => {
-                  if (!props.paseoCompact || !props.agentId) return null;
+                  if (dictationOverlayActive() || !props.paseoCompact || !props.agentId) {
+                    return null;
+                  }
                   const inTok = props.contextInputTokens ?? 0;
                   const outTok = props.contextOutputTokens ?? 0;
                   const maxTok = props.contextMaxTokens ?? 0;
@@ -2239,6 +2410,66 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                   const pct = maxTok > 0 ? Math.min(100, Math.round((used / maxTok) * 100)) : 0;
                   const fmt = (n: number) =>
                     n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`;
+                  const breakdownBody = () => (
+                    <View class="min-w-48 gap-1.5 p-1">
+                      <Text role="header" class="text-xs font-semibold text-foreground">
+                        {t("contextWindow.title")}
+                      </Text>
+                      {maxTok > 0 ? (
+                        <>
+                          <View class="flex-row items-center justify-between gap-4">
+                            <Text class="text-xs text-muted-foreground">
+                              {t("contextWindow.used", { percentage: pct })}
+                            </Text>
+                            <Text class="font-mono text-xs font-medium text-foreground tabular-nums">
+                              {t("contextWindow.tokens", {
+                                used: fmt(used),
+                                max: fmt(maxTok),
+                              })}
+                            </Text>
+                          </View>
+                          <View class="flex-row items-center justify-between gap-4">
+                            <Text class="text-xs text-muted-foreground">
+                              {t("composerDeep.contextInputOutputLabel")}
+                            </Text>
+                            <Text class="font-mono text-xs text-muted-foreground tabular-nums">
+                              {`${fmt(inTok)} / ${fmt(outTok)}`}
+                            </Text>
+                          </View>
+                        </>
+                      ) : (
+                        <Text class="text-xs text-muted-foreground">
+                          {t("contextWindow.noData")}
+                        </Text>
+                      )}
+                      <AgentSessionUsageCard providerId={options().provider || null} />
+                    </View>
+                  );
+                  if (!isDesktop()) {
+                    return (
+                      <>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          class="min-h-0 min-w-0 rounded-full p-0"
+                          onPress={() => mobileContextOpen.set(true)}
+                        >
+                          <ContextWindowRing
+                            inputTokens={inTok}
+                            outputTokens={outTok}
+                            maxTokens={maxTok}
+                          />
+                        </Button>
+                        <AdaptiveModalSheet
+                          open={mobileContextOpen()}
+                          onOpenChange={(evt) => mobileContextOpen.set(evt.open)}
+                          title={t("contextWindow.title")}
+                        >
+                          {breakdownBody()}
+                        </AdaptiveModalSheet>
+                      </>
+                    );
+                  }
                   return (
                     <HoverCard
                       openDelay={120}
@@ -2253,32 +2484,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                         />
                       }
                     >
-                      <View class="min-w-48 gap-1.5 p-1">
-                        <Text role="header" class="text-xs font-semibold text-foreground">
-                          {t("composerDeep.contextWindowTitle")}
-                        </Text>
-                        {maxTok > 0 ? (
-                          <>
-                            <View class="flex-row items-center justify-between gap-4">
-                              <Text class="text-xs text-muted-foreground">{t("composerDeep.contextUsedLabel")}</Text>
-                              <Text class="font-mono text-xs font-medium text-foreground tabular-nums">
-                                {`${fmt(used)} / ${fmt(maxTok)} (${pct}%)`}
-                              </Text>
-                            </View>
-                            <View class="flex-row items-center justify-between gap-4">
-                              <Text class="text-xs text-muted-foreground">{t("composerDeep.contextInputOutputLabel")}</Text>
-                              <Text class="font-mono text-xs text-muted-foreground tabular-nums">
-                                {`${fmt(inTok)} / ${fmt(outTok)}`}
-                              </Text>
-                            </View>
-                          </>
-                        ) : (
-                          <Text class="text-xs text-muted-foreground">
-                            {t("composerDeep.noContextDataYet")}
-                          </Text>
-                        )}
-                        <AgentSessionUsageCard providerId={options().provider || null} />
-                      </View>
+                      {breakdownBody()}
                     </HoverCard>
                   );
                 }}
@@ -2294,7 +2500,8 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                       await submitDraft();
                     }}
                     onToggleReady={bindDictationToggle}
-                    disabled={!props.connected || sending()}
+                    onOverlayActiveChange={(active) => dictationOverlayActive.set(active)}
+                    disabled={!props.connected || sending() || props.readonly}
                     initialMode={props.initialDictationMode}
                     forceDesktop={props.forceDesktop}
                     reducedMotion={props.reducedMotion}
@@ -2302,15 +2509,20 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                 ) : null}
 
                 {() => {
+                  if (dictationOverlayActive()) {
+                    return null;
+                  }
                   if (props.paseoCompact) {
                     const hasContent =
                       draftTextMirror().trim().length > 0 || attachments().length > 0;
+                    const submitIconName =
+                      props.submitIcon === "return" ? "corner-down-left" : "arrow-up";
                     // Single mutually-exclusive trailing action disc matching Paseo:
-                    // 1. Content present -> Accent Send disc (arrow-up)
+                    // 1. Content present (or allowEmptySubmit when idle) -> Accent Send disc
                     // 2. Empty + running -> Solid red Stop disc (white square)
                     // 3. Empty + idle + voice -> surface-3 Realtime Voice disc
                     // 4. Otherwise -> disabled Send disc
-                    if (hasContent) {
+                    if (hasContent || (props.allowEmptySubmit && !props.isRunning)) {
                       return (
                         <Button
                           testID="composer-send-btn"
@@ -2326,7 +2538,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                           class="size-7 rounded-full px-0"
                           onPress={() => void submitDraft()}
                         >
-                          <Icon name="arrow-up" size="sm" tone="primary-foreground" />
+                          <Icon name={submitIconName} size="sm" tone="primary-foreground" />
                         </Button>
                       );
                     }
@@ -2366,7 +2578,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                         accessibilityLabel={t("composer.send")}
                         class="size-7 rounded-full px-0"
                       >
-                        <Icon name="arrow-up" size="sm" tone="primary-foreground" />
+                        <Icon name={submitIconName} size="sm" tone="primary-foreground" />
                       </Button>
                     );
                   }
@@ -2461,6 +2673,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
             ) : null}
           </View>
         </Surface>
+        </View>
       </View>
     </View>
   );

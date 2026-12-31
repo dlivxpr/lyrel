@@ -2,6 +2,7 @@ import { Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type { WorkflowGateSummaryDto } from "lyrel-native";
 import {
+  Alert,
   Badge,
   Button,
   Field,
@@ -81,7 +82,7 @@ function formatEpochMs(ms?: number | null): string | null {
 /**
  * Interactive human-in-the-loop **Gate** approval card.
  * Displays title, summary, recommended choice badge, choice buttons, optional note,
- * duplicate-submit pending guard, error feedback, and clear terminal states
+ * duplicate-submit pending guard, error feedback via `Alert`, and clear terminal states
  * (`resolved` / `expired` / `cancelled`).
  */
 export function WorkflowGateCard(props: WorkflowGateCardProps): JSX.Element {
@@ -103,7 +104,7 @@ export function WorkflowGateCard(props: WorkflowGateCardProps): JSX.Element {
       padded
       role="region"
       accessibilityLabel={gate().title}
-      class="gap-3"
+      class="gap-3 rounded-lg bg-surface-1"
     >
       <View class="flex-row flex-wrap items-start justify-between gap-2">
         <View class="min-w-0 flex-1 flex-row items-center gap-2">
@@ -112,7 +113,7 @@ export function WorkflowGateCard(props: WorkflowGateCardProps): JSX.Element {
             <Text class="text-sm font-semibold text-foreground">{gate().title}</Text>
             <View class="flex-row flex-wrap items-center gap-1.5">
               <Badge variant="outline" size="sm">
-                {gate().stepId}
+                <Text class="font-mono text-xs">{gate().stepId}</Text>
               </Badge>
               {() => {
                 const exp = formatEpochMs(gate().expiresAtMs);
@@ -155,19 +156,12 @@ export function WorkflowGateCard(props: WorkflowGateCardProps): JSX.Element {
               </Field>
 
               {props.error ? (
-                <Surface
+                <Alert
                   testID={`workflow-gate-error-${g.id}`}
-                  variant="muted"
-                  bordered
-                  padded
-                  role="region"
-                  class="flex-row items-center gap-2 border-destructive"
-                >
-                  <Icon name="alert-circle" size="sm" tone="destructive" />
-                  <Text class="flex-1 text-xs font-medium text-destructive">
-                    {t("workflows.gate.submitFailed", { error: props.error })}
-                  </Text>
-                </Surface>
+                  variant="danger"
+                  density="xs"
+                  description={t("workflows.gate.submitFailed", { error: props.error })}
+                />
               ) : null}
 
               <View class="flex-row flex-wrap items-center gap-2">
@@ -211,7 +205,7 @@ export function WorkflowGateCard(props: WorkflowGateCardProps): JSX.Element {
         if (g.status === "resolved") {
           const resolvedAt = formatEpochMs(g.resolvedAtMs);
           return (
-            <Surface variant="muted" padded class="gap-1">
+            <Surface variant="muted" padded class="gap-1 rounded-lg">
               <View class="flex-row flex-wrap items-center gap-2">
                 <Icon name="check-circle" size="sm" tone="success" />
                 <Text class="text-xs font-semibold text-foreground">
@@ -241,22 +235,20 @@ export function WorkflowGateCard(props: WorkflowGateCardProps): JSX.Element {
 
         if (g.status === "expired") {
           return (
-            <Surface variant="muted" padded class="flex-row items-center gap-2">
-              <Icon name="alert-circle" size="sm" tone="warning" />
-              <Text class="text-xs text-muted-foreground">
-                {t("workflows.gate.expiredNotice")}
-              </Text>
-            </Surface>
+            <Alert
+              variant="warning"
+              density="xs"
+              description={t("workflows.gate.expiredNotice")}
+            />
           );
         }
 
         return (
-          <Surface variant="muted" padded class="flex-row items-center gap-2">
-            <Icon name="x" size="sm" tone="muted-foreground" />
-            <Text class="text-xs text-muted-foreground">
-              {t("workflows.gate.cancelledNotice")}
-            </Text>
-          </Surface>
+          <Alert
+            variant="neutral"
+            density="xs"
+            description={t("workflows.gate.cancelledNotice")}
+          />
         );
       }}
     </Surface>

@@ -60,15 +60,15 @@ const TONE_SPECS: Record<StatusPillTone, PillVisualSpec> = {
   },
   destructive: {
     container: "rounded-full bg-status-danger-tint",
-    text: "text-destructive",
+    text: "text-status-danger",
     dot: "bg-status-dot-danger",
-    iconTone: "destructive",
+    iconTone: "status-danger",
   },
   danger: {
     container: "rounded-full bg-status-danger-tint",
-    text: "text-destructive",
+    text: "text-status-danger",
     dot: "bg-status-dot-danger",
-    iconTone: "destructive",
+    iconTone: "status-danger",
   },
   merged: {
     container: "rounded-full bg-status-merged-tint",
@@ -105,14 +105,21 @@ const MODE_SPECS: Record<StatusPillMode, PillVisualSpec> = {
   },
 };
 
+/** Pure helper resolving visual token classes for a [`StatusPill`] tone or mode. */
+export function resolveStatusPillSpec(
+  tone?: StatusPillTone,
+  mode?: StatusPillMode,
+): Readonly<PillVisualSpec> {
+  return mode ? MODE_SPECS[mode] : TONE_SPECS[tone ?? "muted"];
+}
+
 /**
  * Pill indicator for ADE connection/run statuses and Agent Mode safety tiers,
  * using semantic theme tokens (`success`, `warning`, `info`, `destructive`,
  * `mode-planning`, `mode-moderate`, `mode-dangerous`).
  */
 export function StatusPill(props: StatusPillProps): JSX.Element {
-  const spec = (): PillVisualSpec =>
-    props.mode ? MODE_SPECS[props.mode] : TONE_SPECS[props.tone ?? "muted"];
+  const spec = (): PillVisualSpec => resolveStatusPillSpec(props.tone, props.mode);
   const sizeClass = () => ((props.size ?? "md") === "sm" ? "px-2 py-0.5 gap-1" : "px-2.5 py-1 gap-1.5");
 
   return (

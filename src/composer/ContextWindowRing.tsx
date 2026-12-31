@@ -65,20 +65,22 @@ export interface ContextWindowRingProps {
   inputTokens?: number | null;
   outputTokens?: number | null;
   maxTokens?: number | null;
-  /** Hit-area diameter in dp (default `28`). */
+  /** Hit-area diameter in dp (default `28`, matching Paseo `TOOLBAR_DISC_SIZE`). */
   size?: number;
-  /** Ring SVG diameter in dp (default `16`, matching Paseo). */
+  /** Ring SVG diameter in dp (default `14`, matching Paseo `SVG_SIZE`). */
   ringSize?: number;
+  /** Stroke width in dp (default `2`, matching Paseo `STROKE_WIDTH`). */
+  strokeWidth?: number;
   testID?: string;
 }
 
-/** Paseo-aligned clean 16px context usage ring drawn with NSH Canvas (zero center numeral). */
+/** Paseo-aligned clean 14px context usage ring drawn with NSH Canvas (zero center numeral). */
 export function ContextWindowRing(props: ContextWindowRingProps): JSX.Element {
   const projection = () =>
     projectContextWindow(props.inputTokens, props.outputTokens, props.maxTokens ?? 0);
   const slotSize = props.size ?? 28;
-  const ringSize = props.ringSize ?? 16;
-  const stroke = 2;
+  const ringSize = props.ringSize ?? 14;
+  const stroke = props.strokeWidth ?? 2;
   const resolvedVars = () => {
     const scheme = colorScheme() === "light" ? "light" : "dark";
     const built = buildNshThemeForPreset(themePreset());
@@ -96,11 +98,12 @@ export function ContextWindowRing(props: ContextWindowRingProps): JSX.Element {
   return (
     <View
       testID={props.testID ?? "composer-context-usage"}
-      accessibilityLabel={t("composerDeep.contextUsageA11y", {
-        percent: projection().percent,
-        used: formatTokens(projection().usedTokens),
-      })}
-      class="items-center justify-center rounded-full hover:bg-surface-hover"
+      accessibilityLabel={
+        projection().maxTokens > 0
+          ? t("contextWindow.accessibility", { percentage: projection().percent })
+          : t("contextWindow.accessibilityNoData")
+      }
+      class="items-center justify-center rounded-full hover:bg-surface-2"
       style={{ width: slotSize, height: slotSize }}
     >
       <Canvas
@@ -109,10 +112,10 @@ export function ContextWindowRing(props: ContextWindowRingProps): JSX.Element {
         draw={(cx, dimensions) => {
           const vars = resolvedVars();
           const center = dimensions.width / 2;
-          const radius = Math.max(1, center - stroke);
+          const radius = Math.max(1, center - stroke / 2);
           cx.lineWidth = stroke;
           cx.lineCap = "round";
-          cx.strokeStyle = vars["border-accent"] ?? vars.border ?? "#52525b";
+          cx.strokeStyle = vars["surface-3"] ?? vars["border-accent"] ?? vars.border ?? "#52525b";
           cx.beginPath();
           cx.arc(center, center, radius, 0, Math.PI * 2);
           cx.stroke();

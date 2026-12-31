@@ -1,6 +1,7 @@
 import { mount, Scroll, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { Button } from "../controls/Button";
+import { AdaptiveModalSheet } from "../AdaptiveModalSheet";
 import {
   Accordion,
   AccordionHeader,
@@ -43,6 +44,8 @@ function OverlaysFixture() {
   const sheetDetent = signal<"medium" | "large">("medium");
   const collapsibleOpen = signal(false);
   const accordionValue = signal<string[]>(["first"]);
+  const adaptiveOpen = signal(false);
+  const adaptiveStep = signal<1 | 2>(1);
   const commandQuery = signal("");
   const commandResult = signal("none");
   const commandCancelled = signal(0);
@@ -267,6 +270,17 @@ function OverlaysFixture() {
           >
             Open Palette
           </Button>
+          <Button
+            testID="adaptive-trigger"
+            variant="secondary"
+            hasPopup
+            onPress={() => {
+              adaptiveStep.set(1);
+              adaptiveOpen.set(true);
+            }}
+          >
+            Open Adaptive
+          </Button>
         </View>
 
         <Text testID="modal-status" class="text-sm text-foreground">
@@ -401,6 +415,66 @@ function OverlaysFixture() {
             onCancel={() => paletteOpen.set(false)}
           />
         </Dialog>
+        <AdaptiveModalSheet
+          testID="adaptive-demo"
+          open={adaptiveOpen()}
+          title={adaptiveStep() === 1 ? "Step 1: Choose" : "Step 2: Configure"}
+          subtitle={adaptiveStep() === 1 ? "Pick an entry" : "Review details"}
+          back={
+            adaptiveStep() === 2 ? (
+              <Button
+                testID="adaptive-back-btn"
+                variant="ghost"
+                size="sm"
+                onPress={() => adaptiveStep.set(1)}
+              >
+                Back
+              </Button>
+            ) : undefined
+          }
+          headerActions={
+            adaptiveStep() === 2 ? (
+              <Text testID="adaptive-step-badge" class="text-xs text-muted-foreground">
+                2/2
+              </Text>
+            ) : undefined
+          }
+          footer={
+            adaptiveStep() === 2 ? (
+              <View class="flex-row justify-end gap-2">
+                <Button
+                  testID="adaptive-footer-save"
+                  variant="primary"
+                  size="sm"
+                  onPress={() => adaptiveOpen.set(false)}
+                >
+                  Save step
+                </Button>
+              </View>
+            ) : undefined
+          }
+          onOpenChange={({ open }) => adaptiveOpen.set(open)}
+        >
+          {() =>
+            adaptiveStep() === 1 ? (
+              <View testID="adaptive-step-1" class="gap-3">
+                <Text class="text-sm text-foreground">Step 1 body content</Text>
+                <Button
+                  testID="adaptive-next-btn"
+                  variant="primary"
+                  size="sm"
+                  onPress={() => adaptiveStep.set(2)}
+                >
+                  Next step
+                </Button>
+              </View>
+            ) : (
+              <View testID="adaptive-step-2" class="gap-3">
+                <Text class="text-sm text-foreground">Step 2 body content</Text>
+              </View>
+            )
+          }
+        </AdaptiveModalSheet>
       </View>
     </Scroll>
   );

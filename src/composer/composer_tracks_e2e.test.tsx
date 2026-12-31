@@ -224,10 +224,20 @@ test("Desktop E2E: Subagents track hides Background agents, opens Side pane, and
     // Emit both a read-only provider `child_session` subagent and structured `[tasks]`.
     await api.sendPrompt(agentId, { text: "[subagent] [tasks]", attachments: [] });
 
-    // Verify Tasks track pill & checklist progress.
+    // Verify Tasks track pill & checklist progress + 3x toggle 0px layout shift stability.
     await app.waitFor("Idle");
     await app.waitFor("id:tasks-track-pill");
     await app.waitFor("Tasks (1/3)");
+    const baselineTasksPill = app.layout("id:tasks-track-pill");
+    expect(baselineTasksPill).not.toBeNull();
+    for (let cycle = 0; cycle < 3; cycle++) {
+      await app.press("id:tasks-track-pill");
+      await app.waitFor("id:tasks-track-list");
+      expect(app.layout("id:tasks-track-pill")?.y).toBe(baselineTasksPill!.y);
+      await app.press("id:tasks-track-close");
+      await app.waitUntil(() => !app.shows("id:tasks-track-list"));
+      expect(app.layout("id:tasks-track-pill")?.y).toBe(baselineTasksPill!.y);
+    }
     await app.press("id:tasks-track-pill");
     await app.waitFor("id:tasks-track-list");
     await app.waitFor("33% complete");
@@ -451,6 +461,7 @@ test("Mobile E2E (390×844): Subagents track hides Background agents and opens t
     const beforeTabs = app.texts("id:fixture-11-persistent-tabs");
     await api.sendPrompt(agentId, { text: "[subagent]", attachments: [] });
 
+    await app.waitFor("Idle");
     await app.waitFor("id:subagents-track-pill");
     await app.press("id:subagents-track-pill");
     await app.waitFor("id:subagents-track-list");

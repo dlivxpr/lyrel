@@ -2,7 +2,7 @@ import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { hostsMirror } from "../components/directory_state";
 import { redactSecretsInMessage } from "../runtime/errors";
-import { Surface, Switch } from "../ui";
+import { SettingsCard, SettingsRow, SettingsSection, Switch } from "../ui";
 import {
   createHostUsageClient,
   resolveEffectiveUsageSetting,
@@ -25,11 +25,8 @@ export interface UsageSettingsSectionProps {
 }
 
 /**
- * Host-wide **Check usage** toggle section mounted in `SettingsPage`.
- * - Respects `COMPAT(usageSetting)`: when a host does not advertise `usageSetting`,
- *   defaults enabled (`checked: true`) and disables the toggle with an honest note.
- * - Turning **Check usage** off immediately stops polling (`usageSubscribeReports(false)`)
- *   and hides the sidebar **Usage** summary & modal entry.
+ * Host-wide **Check usage** toggle section mounted in `SettingsPage`, aligned
+ * with Paseo `SettingsSection` + `SettingsCard` + `SettingsRow`.
  */
 export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Element {
   const busy = signal(false);
@@ -67,18 +64,17 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
   };
 
   effect(() => {
-    // Re-sync whenever injected client exists or connected host changes.
     const hostId = props.client ? "__injected__" : activeHostId();
     if (!hostId) return;
-    let disposed = false;
+    let cancelled = false;
     queueMicrotask(() => {
-      if (disposed) return;
+      if (cancelled) return;
       void withClient((client) =>
         syncHostUsage(client, { hostId: props.client ? undefined : hostId }),
       );
     });
     return () => {
-      disposed = true;
+      cancelled = true;
     };
   });
 
@@ -87,7 +83,6 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
     const current = usageSetting();
     if (!current.supported) return;
     const targetHostId = props.client ? null : activeHostId();
-    // Optimistically update the switch state; roll back if RPC fails.
     setUsageSetting({ ...current, enabled: nextChecked });
     busy.set(true);
     errorMsg.set(null);
@@ -130,69 +125,77 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
   };
 
   return (
-    <Surface
+    <SettingsSection
       testID={props.testID ?? "usage-settings-section"}
-      variant="card"
-      class="gap-3 p-4"
+      title={t("usage.settings.heading")}
     >
-      <Text role="header" class="text-sm font-semibold text-foreground">
-        {t("usage.settings.heading")}
-      </Text>
+      <SettingsCard>
+        {() => {
+          const hasHost = Boolean(props.client) || Boolean(activeHostId());
+          const setting = usageSetting();
 
-      {() => {
-        const hasHost = Boolean(props.client) || Boolean(activeHostId());
-        const setting = usageSetting();
+          if (!hasHost) {
+            return (
+              <View class="px-4 py-3.5">
+                <Text class="text-xs text-muted-foreground">
+                  {t("usage.settings.noHostNote")}
+                </Text>
+              </View>
+            );
+          }
 
-        if (!hasHost) {
           return (
-            <Text class="text-xs text-muted-foreground">
-              {t("usage.settings.noHostNote")}
-            </Text>
+            <>
+              <SettingsRow
+                label={t("usage.settings.checkUsageLabel")}
+                hint={t("usage.settings.checkUsageDesc")}
+                error={errorMsg()}
+                control={
+                  <Switch
+                    testID="usage-check-switch"
+                    size="sm"
+                    checked={setting.enabled}
+                    disabled={!setting.supported || busy()}
+                    accessibilityLabel={t("usage.settings.checkUsageLabel")}
+                    onChange={({ checked }) => void handleToggle(checked)}
+                  />
+                }
+              />
+              {!setting.supported ? (
+                <View class="border-t border-border px-4 py-2.5">
+                  <Text
+                    testID="usage-settings-unsupported-note"
+                    class="text-xs text-warning"
+                  >
+                    {t("usage.settings.unsupportedNote")}
+                  </Text>
+                </View>
+              ) : null}
+              {notice() ? (
+                <View class="border-t border-border px-4 py-2.5">
+                  <Text
+                    testID="usage-settings-notice"
+                    class="text-xs text-muted-foreground"
+                  >
+                    {notice()}
+                  </Text>
+                </View>
+              ) : null}
+              {errorMsg() ? (
+                <View class="border-t border-border px-4 py-2.5">
+                  <Text
+                    testID="usage-settings-error"
+                    role="alert"
+                    class="text-xs text-destructive"
+                  >
+                    {errorMsg()}
+                  </Text>
+                </View>
+              ) : null}
+            </>
           );
-        }
-
-        return (
-          <View class="gap-2">
-            <Switch
-              testID="usage-check-switch"
-              size="sm"
-              checked={setting.enabled}
-              disabled={!setting.supported || busy()}
-              onChange={({ checked }) => void handleToggle(checked)}
-            >
-              {t("usage.settings.checkUsageLabel")}
-            </Switch>
-            <Text class="text-xs text-muted-foreground">
-              {t("usage.settings.checkUsageDesc")}
-            </Text>
-            {!setting.supported ? (
-              <Text
-                testID="usage-settings-unsupported-note"
-                class="text-xs text-warning"
-              >
-                {t("usage.settings.unsupportedNote")}
-              </Text>
-            ) : null}
-            {notice() ? (
-              <Text
-                testID="usage-settings-notice"
-                class="text-xs text-muted-foreground"
-              >
-                {notice()}
-              </Text>
-            ) : null}
-            {errorMsg() ? (
-              <Text
-                testID="usage-settings-error"
-                role="alert"
-                class="text-xs text-destructive"
-              >
-                {errorMsg()}
-              </Text>
-            ) : null}
-          </View>
-        );
-      }}
-    </Surface>
+        }}
+      </SettingsCard>
+    </SettingsSection>
   );
 }

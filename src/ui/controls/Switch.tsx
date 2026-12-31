@@ -1,4 +1,4 @@
-import { Text, type Edges, type JSX, type ViewRef } from "nsh";
+import { Text, View, type Edges, type JSX, type ViewRef } from "nsh";
 import { Switch as BaseSwitch } from "nsh/base";
 import { currentDensity } from "../density";
 import { FieldContext } from "./Field";
@@ -63,18 +63,32 @@ export function Switch(props: SwitchProps): JSX.Element {
     height: isMobile() ? 26 : 20,
   });
 
+  const thumbSize = () => (isMobile() ? 22 : 16);
+  const thumbTravel = () => (isMobile() ? 18 : 14);
   const thumbClass = () =>
-    "h-4 w-4 rounded-full bg-white shadow-sm translate-x-0 checked:translate-x-3.5";
+    isMobile()
+      ? "rounded-full bg-white shadow-sm translate-x-0 checked:translate-x-[18px]"
+      : "rounded-full bg-white shadow-sm translate-x-0 checked:translate-x-3.5";
 
   const minHeight = () =>
     currentDensity().family === "mobile"
       ? currentDensity().minTouchTarget
       : currentDensity().buttons.sm;
 
+  if (props.checked === null) {
+    return (
+      <View
+        testID={props.testID}
+        class={props.class}
+        style={{ width: trackStyle().width, minHeight: trackStyle().height }}
+      />
+    );
+  }
+
   return (
     <BaseSwitch
       testID={props.testID}
-      checked={props.checked === null ? false : props.checked}
+      checked={props.checked}
       disabled={isDisabled()}
       invalid={isInvalid()}
       accessibilityLabel={props.accessibilityLabel}
@@ -87,7 +101,10 @@ export function Switch(props: SwitchProps): JSX.Element {
       trackClass={trackClass()}
       trackStyle={[trackStyle(), controlTransitionStyle(reduced(), "background-color, opacity", "fast")]}
       thumbClass={thumbClass()}
-      thumbStyle={controlTransitionStyle(reduced(), "transform, background-color", "normal")}
+      thumbStyle={[
+        { width: thumbSize(), height: thumbSize() },
+        controlTransitionStyle(reduced(), "transform, background-color", "normal"),
+      ]}
     >
       {() =>
         typeof props.children === "string" || typeof props.children === "number" ? (

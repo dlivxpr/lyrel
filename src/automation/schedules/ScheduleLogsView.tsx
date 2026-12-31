@@ -1,15 +1,15 @@
-import { platform, Scroll, Text, View, type JSX } from "nsh";
+import { Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type {
   ScheduleRecordDto,
   ScheduleRunLogEntryDto,
 } from "lyrel-native";
 import {
+  AdaptiveModalSheet,
+  Alert,
   Button,
   Empty,
-  Icon,
   IconButton,
-  Sheet,
   Spinner,
   StatusPill,
   Surface,
@@ -28,11 +28,11 @@ export interface ScheduleLogsViewProps {
   loading: boolean;
   /** Error message when `listScheduleLogs` fails. */
   error: string | null;
-  /** Optional override forcing desktop drawer vs mobile bottom sheet. */
+  /** Optional override kept for backwards compatibility. */
   forcePresentation?: "drawer" | "sheet";
   /** Refreshes logs for the current schedule. */
   onRefresh: () => void;
-  /** Closes the logs drawer/sheet. */
+  /** Closes the logs viewer. */
   onClose: () => void;
 }
 
@@ -67,16 +67,10 @@ function logStatusLabel(status: string): string {
 }
 
 /**
- * Execution log viewer for a **Schedule**.
- * Presents as a right-hand drawer (`Sheet side="right"`) on Desktop and as a
- * bottom `Sheet` (`detents={["medium", "large"]}`) on Mobile.
+ * Unified execution log viewer for a **Schedule**, rendered via `AdaptiveModalSheet`
+ * (centered `Dialog` on Desktop, native bottom `Sheet` on compact viewports).
  */
 export function ScheduleLogsView(props: ScheduleLogsViewProps): JSX.Element {
-  const isDrawer = () => {
-    if (props.forcePresentation) return props.forcePresentation === "drawer";
-    return platform.desktop;
-  };
-
   const titleName = () =>
     props.schedule ? scheduleDisplayName(props.schedule) : "—";
 
@@ -84,13 +78,25 @@ export function ScheduleLogsView(props: ScheduleLogsViewProps): JSX.Element {
     <View>
       {() =>
         props.open ? (
-          <Sheet
+          <AdaptiveModalSheet
+            testID="schedule-logs-modal"
             open
-            side={isDrawer() ? "right" : "bottom"}
-            detents={isDrawer() ? undefined : ["medium", "large"]}
-            grabber={!isDrawer()}
-            popupClass={isDrawer() ? "w-full max-w-lg" : "w-full"}
-            accessibilityLabel={t("schedules.logs.title")}
+            maxWidth={560}
+            height="75%"
+            maxHeight="85%"
+            title={t("schedules.logs.title")}
+            description={t("schedules.logs.subtitle", { name: titleName() })}
+            hideCloseButton
+            actions={
+              <IconButton
+                testID="schedule-logs-close-icon"
+                icon="x"
+                size="sm"
+                variant="ghost"
+                accessibilityLabel={t("schedules.logs.close")}
+                onPress={props.onClose}
+              />
+            }
             onOpenChange={({ open }) => {
               if (!open) props.onClose();
             }}
@@ -117,135 +123,102 @@ export function ScheduleLogsView(props: ScheduleLogsViewProps): JSX.Element {
               </View>
             }
           >
-            <View testID="schedule-logs-sheet" class="gap-3 p-4">
-              <View class="flex-row items-start justify-between gap-2">
-                <View class="min-w-0 flex-1 gap-0.5">
-                  <Text role="header" class="text-base font-semibold text-foreground">
-                    {t("schedules.logs.title")}
-                  </Text>
-                  <Text class="text-xs text-muted-foreground">
-                    {() => t("schedules.logs.subtitle", { name: titleName() })}
-                  </Text>
-                </View>
-                <IconButton
-                  testID="schedule-logs-close-icon"
-                  icon="x"
-                  size="sm"
-                  variant="ghost"
-                  accessibilityLabel={t("schedules.logs.close")}
-                  onPress={props.onClose}
-                />
-              </View>
-
-              <Scroll class={isDrawer() ? "max-h-96" : "max-h-80"}>
-                <View class="gap-2">
-                  {() => {
-                    if (props.loading && props.logs.length === 0) {
-                      return (
-                        <View
-                          testID="schedule-logs-loading"
-                          class="items-center justify-center gap-2 py-8"
+            <View testID="schedule-logs-sheet" class="gap-2.5">
+              {() => {
+                if (props.loading && props.logs.length === 0) {
+                  return (
+                    <View
+                      testID="schedule-logs-loading"
+                      class="items-center justify-center gap-2 py-8"
+                    >
+                      <Spinner accessibilityLabel={t("schedules.logs.loading")} />
+                      <Text class="text-xs text-muted-foreground">
+                        {t("schedules.logs.loading")}
+                      </Text>
+                    </View>
+                  );
+                }
+                if (props.error) {
+                  return (
+                    <Alert
+                      testID="schedule-logs-error"
+                      variant="danger"
+                      density="sm"
+                      title={t("schedules.logs.errorHeading")}
+                      description={props.error}
+                      actions={
+                        <Button
+                          testID="schedule-logs-retry-btn"
+                          variant="outline"
+                          size="sm"
+                          onPress={props.onRefresh}
                         >
-                          <Spinner accessibilityLabel={t("schedules.logs.loading")} />
-                          <Text class="text-xs text-muted-foreground">
-                            {t("schedules.logs.loading")}
-                          </Text>
-                        </View>
-                      );
-                    }
-                    if (props.error) {
-                      return (
-                        <Surface
-                          testID="schedule-logs-error"
-                          variant="muted"
-                          class="gap-2 border border-destructive/40 bg-destructive/10 p-3"
-                        >
-                          <View class="flex-row items-center gap-1.5">
-                            <Icon name="alert-circle" size="sm" tone="destructive" />
-                            <Text class="text-xs font-semibold text-destructive">
-                              {t("schedules.logs.errorHeading")}
-                            </Text>
-                          </View>
-                          <Text class="text-xs text-destructive">{props.error}</Text>
-                          <View class="pt-1">
-                            <Button
-                              testID="schedule-logs-retry-btn"
-                              variant="outline"
-                              size="sm"
-                              onPress={props.onRefresh}
-                            >
-                              {t("schedules.retryAction")}
-                            </Button>
-                          </View>
-                        </Surface>
-                      );
-                    }
-                    if (props.logs.length === 0) {
-                      return (
-                        <Empty
-                          testID="schedule-logs-empty"
-                          icon="info"
-                          title={t("schedules.logs.emptyTitle")}
-                          description={t("schedules.logs.emptyDesc")}
-                        />
-                      );
-                    }
-                    return props.logs.map((entry) => (
-                      <Surface
-                        testID={`schedule-log-row-${entry.runId}`}
-                        variant="card"
-                        class="gap-1.5 border border-border-accent bg-surface-1 p-3"
+                          {t("schedules.retryAction")}
+                        </Button>
+                      }
+                    />
+                  );
+                }
+                if (props.logs.length === 0) {
+                  return (
+                    <Empty
+                      testID="schedule-logs-empty"
+                      icon="calendar-clock"
+                      title={t("schedules.logs.emptyTitle")}
+                      description={t("schedules.logs.emptyDesc")}
+                    />
+                  );
+                }
+                return props.logs.map((entry) => (
+                  <Surface
+                    testID={`schedule-log-row-${entry.runId}`}
+                    variant="card"
+                    class="gap-2 rounded-lg border border-border bg-surface-1 p-3"
+                  >
+                    <View class="flex-row flex-wrap items-center justify-between gap-2">
+                      <Text class="font-mono text-xs font-semibold text-foreground tabular-nums">
+                        {t("schedules.logs.runIdLabel", { id: entry.runId })}
+                      </Text>
+                      <StatusPill
+                        testID={`schedule-log-status-${entry.runId}`}
+                        size="sm"
+                        dot
+                        tone={logStatusTone(entry.status)}
                       >
-                        <View class="flex-row flex-wrap items-center justify-between gap-2">
-                          <Text class="text-xs font-semibold text-foreground tabular-nums">
-                            {t("schedules.logs.runIdLabel", { id: entry.runId })}
-                          </Text>
-                          <StatusPill
-                            testID={`schedule-log-status-${entry.runId}`}
-                            size="sm"
-                            dot
-                            tone={logStatusTone(entry.status)}
-                          >
-                            {logStatusLabel(entry.status)}
-                          </StatusPill>
-                        </View>
+                        {logStatusLabel(entry.status)}
+                      </StatusPill>
+                    </View>
 
-                        <View class="gap-0.5">
-                          <Text class="text-xs text-muted-foreground tabular-nums">
-                            {t("schedules.logs.startedAt", { time: entry.startedAt })}
-                          </Text>
-                          <Text class="text-xs text-muted-foreground tabular-nums">
-                            {entry.finishedAt
-                              ? t("schedules.logs.finishedAt", {
-                                  time: entry.finishedAt,
-                                })
-                              : t("schedules.logs.runningNow")}
-                          </Text>
-                          {entry.agentId ? (
-                            <Text class="text-xs text-muted-foreground tabular-nums">
-                              {t("schedules.logs.agentIdLabel", { id: entry.agentId })}
-                            </Text>
-                          ) : null}
-                        </View>
+                    <View class="gap-0.5">
+                      <Text class="text-xs text-muted-foreground tabular-nums">
+                        {t("schedules.logs.startedAt", { time: entry.startedAt })}
+                      </Text>
+                      <Text class="text-xs text-muted-foreground tabular-nums">
+                        {entry.finishedAt
+                          ? t("schedules.logs.finishedAt", {
+                              time: entry.finishedAt,
+                            })
+                          : t("schedules.logs.runningNow")}
+                      </Text>
+                      {entry.agentId ? (
+                        <Text class="font-mono text-xs text-muted-foreground tabular-nums">
+                          {t("schedules.logs.agentIdLabel", { id: entry.agentId })}
+                        </Text>
+                      ) : null}
+                    </View>
 
-                        {entry.error ? (
-                          <View
-                            role="alert"
-                            class="flex-row items-start gap-1.5 rounded-(--radius) bg-destructive/10 px-2 py-1.5"
-                          >
-                            <Icon name="alert-circle" size="sm" tone="destructive" />
-                            <Text class="flex-1 text-xs text-destructive">
-                              {t("schedules.logs.errorLabel", { error: entry.error })}
-                            </Text>
-                          </View>
-                        ) : null}
-                      </Surface>
-                    ));
-                  }}
-                </View>
-              </Scroll>
+                    {entry.error ? (
+                      <Alert
+                        variant="danger"
+                        density="xs"
+                        description={t("schedules.logs.errorLabel", { error: entry.error })}
+                      />
+                    ) : null}
+                  </Surface>
+                ));
+              }}
             </View>
-          </Sheet>
+          </AdaptiveModalSheet>
         ) : null
       }
     </View>

@@ -133,7 +133,7 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
               testID={props.testID ?? "usage-sidebar-item"}
               variant="ghost"
               size="sm"
-              class="w-full justify-start px-1.5 py-1"
+              class="min-h-8 w-full justify-start rounded-lg px-2 py-1 hover:bg-surface-sidebar-hover"
               accessibilityLabel={t("usage.sidebar.loadingLabel")}
               onPress={handlePress}
             >
@@ -191,7 +191,7 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
               testID={props.testID ?? "usage-sidebar-item"}
               variant="ghost"
               size="sm"
-              class="w-full justify-start px-2"
+              class="min-h-8 w-full justify-start rounded-lg px-2 py-1 hover:bg-surface-sidebar-hover"
               accessibilityLabel={t("usage.sidebar.openLabel")}
               onPress={handlePress}
             >
@@ -216,7 +216,7 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
             testID={props.testID ?? "usage-sidebar-item"}
             variant="ghost"
             size="sm"
-            class="h-auto w-full justify-start px-1.5 py-1"
+            class="h-auto min-h-8 w-full justify-start rounded-lg px-2 py-1 hover:bg-surface-sidebar-hover"
             accessibilityLabel={t("usage.sidebar.openLabel")}
             onPress={handlePress}
           >

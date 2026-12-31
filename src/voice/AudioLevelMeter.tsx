@@ -10,6 +10,7 @@ import { t } from "nsh/i18n";
 import { formatElapsedMs } from "./dictationStore";
 
 const BAR_WEIGHTS = [0.48, 0.82, 1.0, 0.72, 0.42] as const;
+const PASEO_BAR_WEIGHTS = [0.68, 1.0, 0.74] as const;
 
 /** Props for the native-animated [`AudioLevelMeter`] indicator. */
 export interface AudioLevelMeterProps {
@@ -22,6 +23,10 @@ export interface AudioLevelMeterProps {
    * (zero per-frame TSX `signal.set()` calls).
    */
   levelAnim?: AnimatedValue;
+  /** Visual variant (`"default"` 5-bar meter, or `"paseo"` 3-bar Paseo VolumeMeter). */
+  variant?: "default" | "paseo";
+  /** Color tone (`"default"` semantic tokens, or `"on-accent"` for Paseo accent DictationOverlay). */
+  tone?: "default" | "on-accent";
   /** Optional override for system `reduceMotion()` (used in previews and headless tests). */
   reducedMotion?: boolean;
   /** Optional stable test identifier for the meter container. */
@@ -33,18 +38,27 @@ export interface AudioLevelMeterProps {
 /**
  * Native-animated voice level waveform meter paired with a `tabular-nums` elapsed timer.
  *
- * - Normal motion: 5 semantic-token bars scaled directly by an NSH `AnimatedValue`
+ * - Normal motion: semantic-token bars scaled directly by an NSH `AnimatedValue`
  *   interpolation graph (zero JS frame loops or per-frame `signal.set()`).
  * - Reduced motion (`reduceMotion()`): degrades cleanly to a static semantic recording
- *   dot (`bg-destructive`) and `tabular-nums` elapsed timer without bar scaling or pulsing.
+ *   dot (`bg-destructive` / `bg-primary-foreground` on accent) and `tabular-nums` elapsed timer.
  */
 export function AudioLevelMeter(props: AudioLevelMeterProps): JSX.Element {
   const fallbackLevel = createAnimatedValue(0);
   const levelNode = props.levelAnim ?? fallbackLevel;
-  const barScales = BAR_WEIGHTS.map((weight) =>
+  const isPaseo = () => props.variant === "paseo";
+  const isOnAccent = () => props.tone === "on-accent";
+
+  const defaultScales = BAR_WEIGHTS.map((weight) =>
     levelNode.interpolate({
       inputRange: [0, 1],
       outputRange: [0.18, weight],
+    }),
+  );
+  const paseoScales = PASEO_BAR_WEIGHTS.map((weight) =>
+    levelNode.interpolate({
+      inputRange: [0, 1],
+      outputRange: [0.35, weight],
     }),
   );
 
@@ -60,21 +74,54 @@ export function AudioLevelMeter(props: AudioLevelMeterProps): JSX.Element {
           ? t("voice.dictation.levelMeterReducedLabel")
           : t("voice.dictation.levelMeterLabel")
       }
-      class={`flex-row items-center gap-2 ${props.class ?? ""}`}
+      class={`flex-row items-center ${isPaseo() ? "gap-3" : "gap-2"} ${props.class ?? ""}`}
     >
-      {() =>
-        isReduced() ? (
-          <View
-            testID="audio-level-meter-static-dot"
-            accessibilityLabel={t("voice.dictation.levelMeterReducedLabel")}
-            class="h-2.5 w-2.5 shrink-0 rounded-full bg-destructive"
-          />
-        ) : (
+      {() => {
+        if (isReduced()) {
+          return (
+            <View
+              testID="audio-level-meter-static-dot"
+              accessibilityLabel={t("voice.dictation.levelMeterReducedLabel")}
+              class={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                isOnAccent() ? "bg-primary-foreground" : "bg-destructive"
+              }`}
+            />
+          );
+        }
+
+        if (isPaseo()) {
+          return (
+            <View
+              testID="audio-level-meter-bars"
+              class="h-6 w-10 flex-row items-center justify-center gap-1.5"
+            >
+              {paseoScales.map((scaleY, idx) => (
+                <View
+                  testID={`audio-level-bar-${idx}`}
+                  class={
+                    isOnAccent()
+                      ? props.active
+                        ? "h-6 w-1.5 rounded-full bg-primary-foreground"
+                        : "h-6 w-1.5 rounded-full bg-primary-foreground/50"
+                      : props.active
+                        ? "h-6 w-1.5 rounded-full bg-foreground"
+                        : "h-6 w-1.5 rounded-full bg-muted-foreground/40"
+                  }
+                  style={{
+                    transform: [{ scaleY }],
+                  }}
+                />
+              ))}
+            </View>
+          );
+        }
+
+        return (
           <View
             testID="audio-level-meter-bars"
             class="h-4 flex-row items-center gap-0.5"
           >
-            {barScales.map((scaleY, idx) => (
+            {defaultScales.map((scaleY, idx) => (
               <View
                 testID={`audio-level-bar-${idx}`}
                 class={
@@ -88,13 +135,16 @@ export function AudioLevelMeter(props: AudioLevelMeterProps): JSX.Element {
               />
             ))}
           </View>
-        )
-      }
+        );
+      }}
       <Text
         testID="audio-level-meter-elapsed"
         accessibilityLabel={t("voice.dictation.elapsedLabel", { time: elapsedLabel() })}
-        class="font-mono text-xs text-muted-foreground"
-        style={{ fontVariant: ["tabular-nums"] }}
+        class={
+          isOnAccent()
+            ? "font-mono text-base font-semibold text-primary-foreground tabular-nums"
+            : "font-mono text-xs text-muted-foreground tabular-nums"
+        }
       >
         {elapsedLabel()}
       </Text>

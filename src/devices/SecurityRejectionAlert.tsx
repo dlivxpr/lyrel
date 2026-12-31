@@ -1,6 +1,6 @@
 import { Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
-import { Badge, Button, Icon, Surface } from "../ui";
+import { Alert, Badge, Button } from "../ui";
 import type { SecurityRejectionInfo } from "./permissions";
 
 /** Props for [`SecurityRejectionAlert`]. */
@@ -33,56 +33,48 @@ function reasonMessage(kind: SecurityRejectionInfo["reasonKind"]): string {
  */
 export function SecurityRejectionAlert(props: SecurityRejectionAlertProps): JSX.Element {
   return (
-    <Surface
+    <Alert
       testID={props.testID ?? "devices-security-rejection-alert"}
-      variant="muted"
-      class="gap-2 border-destructive bg-destructive/10 p-3"
-    >
-      <View role="alert" class="gap-2">
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
-          <View class="flex-row items-center gap-2">
-            <Icon name="alert-triangle" size="sm" tone="destructive" />
-            <Text class="text-sm font-semibold text-destructive">
-              {t("devices.pairing.securityAlertTitle")}
-            </Text>
-          </View>
+      variant="danger"
+      density="sm"
+      title={t("devices.pairing.securityAlertTitle")}
+      description={
+        <View class="gap-1.5">
           {() =>
             props.rejection.closeCode !== null ? (
-              <Badge variant="destructive" size="sm" testID="devices-security-close-code">
-                {t("devices.pairing.securityAlertCloseCode", {
-                  code: String(props.rejection.closeCode),
-                })}
-              </Badge>
+              <View class="flex-row items-center gap-2">
+                <Badge variant="destructive" size="sm" testID="devices-security-close-code">
+                  {t("devices.pairing.securityAlertCloseCode", {
+                    code: String(props.rejection.closeCode),
+                  })}
+                </Badge>
+              </View>
             ) : null
           }
-        </View>
-
-        <Text class="text-xs font-medium text-foreground">
-          {() => reasonMessage(props.rejection.reasonKind)}
-        </Text>
-
-        <Text class="text-xs text-muted-foreground">
-          {t("devices.pairing.securityAlertDefault")}
-        </Text>
-
-        <Text testID="devices-security-detail" class="text-xs font-mono text-destructive">
-          {() => props.rejection.detail}
-        </Text>
-
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
-          <Text class="min-w-0 flex-1 text-xs text-foreground">
+          <Text class="text-xs font-medium text-foreground">
+            {() => reasonMessage(props.rejection.reasonKind)}
+          </Text>
+          <Text class="text-xs text-muted-foreground">
+            {t("devices.pairing.securityAlertDefault")}
+          </Text>
+          <Text testID="devices-security-detail" class="font-mono text-xs text-status-danger">
+            {() => props.rejection.detail}
+          </Text>
+          <Text class="text-xs text-foreground">
             {t("devices.pairing.securityAlertGuidance")}
           </Text>
-          <Button
-            testID="devices-security-dismiss-btn"
-            variant="outline"
-            size="sm"
-            onPress={props.onDismiss}
-          >
-            {t("devices.pairing.securityAlertDismiss")}
-          </Button>
         </View>
-      </View>
-    </Surface>
+      }
+      actions={
+        <Button
+          testID="devices-security-dismiss-btn"
+          variant="outline"
+          size="sm"
+          onPress={props.onDismiss}
+        >
+          {t("devices.pairing.securityAlertDismiss")}
+        </Button>
+      }
+    />
   );
 }

@@ -76,14 +76,15 @@ export interface DialogProps {
 /**
  * Styled 1:1 wrapper around `nsh/base` `Dialog`.
  * Note NSH `0.11.0` uses `animation: "slide" | "fade" | "none"` (no `popupClass`).
- * Desktop backdrops default to transparent per Design Guides while phones dim.
+ * Desktop defaults to `"none"` for instant opaque presentation (preventing translucent
+ * bleed-through on macOS `ModalIn` transitions), while mobile defaults to `"slide"`.
  * Focus is trapped inside and restored to the trigger on close natively.
  */
 export function Dialog(props: DialogProps): JSX.Element {
   const reduced = () => effectiveReducedMotion(props.reducedMotion);
   const animation = () => {
     if (reduced()) return "none";
-    return props.animation ?? (platform.desktop ? "fade" : "slide");
+    return props.animation ?? (platform.desktop ? "none" : "slide");
   };
   const backdropClass = () =>
     props.backdropClass ?? "bg-overlay-backdrop";

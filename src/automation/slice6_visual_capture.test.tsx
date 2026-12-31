@@ -131,6 +131,8 @@ test("Visual capture: Schedules surface and run log drawer (Light/Dark × Normal
     storage: { [SCHEDULES_FIXTURE_MODE_KEY]: "default" },
   });
   await appDark.waitFor("id:schedules-page");
+  await appDark.waitFor("id:schedule-actions-a1b2c3d4");
+  await appDark.press("id:schedule-actions-a1b2c3d4");
   await appDark.waitFor("id:schedule-logs-a1b2c3d4");
   await appDark.press("id:schedule-logs-a1b2c3d4");
   await appDark.waitFor("id:schedule-logs-sheet");

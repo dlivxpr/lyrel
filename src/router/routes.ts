@@ -21,6 +21,13 @@ export type AppRoute =
   | { readonly kind: "settings"; readonly section?: string }
   | { readonly kind: "schedules" }
   | {
+      readonly kind: "plugins";
+      readonly tab?: "installed" | "browse";
+      readonly pluginId?: string;
+      readonly owner?: string;
+      readonly slug?: string;
+    }
+  | {
       readonly kind: "plugin";
       readonly pluginId: string;
       readonly screenId?: string;
@@ -102,6 +109,22 @@ export function formatRoutePath(route: AppRoute): string {
       return route.section ? `/settings/${encodeURIComponent(route.section)}` : "/settings";
     case "schedules":
       return "/schedules";
+    case "plugins": {
+      const base =
+        route.owner && route.slug
+          ? `/plugins/${encodeURIComponent(route.owner)}/${encodeURIComponent(route.slug)}`
+          : route.pluginId
+            ? `/plugins/${encodeURIComponent(route.pluginId)}`
+            : "/plugins";
+      const params: string[] = [];
+      if (route.tab) {
+        params.push(`tab=${encodeURIComponent(route.tab)}`);
+      }
+      if (route.pluginId && route.owner && route.slug) {
+        params.push(`pluginId=${encodeURIComponent(route.pluginId)}`);
+      }
+      return params.length > 0 ? `${base}?${params.join("&")}` : base;
+    }
     case "plugin": {
       const base = route.screenId
         ? `/plugin/${encodeURIComponent(route.pluginId)}/${encodeURIComponent(route.screenId)}`
@@ -165,6 +188,45 @@ export function parseRoute(rawPath: string): AppRoute | null {
 
   if (segments[0] === "schedules") {
     return segments.length === 1 ? { kind: "schedules" } : null;
+  }
+
+  if (segments[0] === "plugins") {
+    const params = parseQueryParams(queryOnly);
+    const rawTab = params.get("tab");
+    const tab = rawTab === "installed" || rawTab === "browse" ? rawTab : undefined;
+    if (rawTab !== undefined && !tab) return null;
+    const rawPluginId = params.get("pluginId");
+    if (rawPluginId !== undefined && !isValidOpaqueId(rawPluginId)) return null;
+
+    if (segments.length === 1) {
+      return {
+        kind: "plugins",
+        ...(tab ? { tab } : {}),
+        ...(rawPluginId ? { pluginId: rawPluginId } : {}),
+      };
+    }
+    if (segments.length === 2) {
+      const pluginId = safeDecodeSegment(segments[1]);
+      if (!pluginId) return null;
+      return {
+        kind: "plugins",
+        pluginId,
+        ...(tab ? { tab } : {}),
+      };
+    }
+    if (segments.length === 3) {
+      const owner = safeDecodeSegment(segments[1]);
+      const slug = safeDecodeSegment(segments[2]);
+      if (!owner || !slug) return null;
+      return {
+        kind: "plugins",
+        owner,
+        slug,
+        ...(tab ? { tab } : {}),
+        ...(rawPluginId ? { pluginId: rawPluginId } : {}),
+      };
+    }
+    return null;
   }
 
   if (segments[0] === "plugin" && (segments.length === 2 || segments.length === 3)) {
@@ -270,6 +332,14 @@ export function formatRouteTitle(route: AppRoute, context?: RouteTitleContext): 
       return "Settings — Lyrel";
     case "schedules":
       return "Schedules — Lyrel";
+    case "plugins":
+      if (route.owner && route.slug) {
+        return `${route.owner}/${route.slug} — Plugins — Lyrel`;
+      }
+      if (route.pluginId) {
+        return `${route.pluginId} — Plugins — Lyrel`;
+      }
+      return "Plugins — Lyrel";
     case "plugin":
       return `${route.pluginId} — Lyrel`;
     case "workspace":
@@ -291,6 +361,15 @@ export function routesEqual(a: AppRoute, b: AppRoute): boolean {
       return true;
     case "settings":
       return a.section === (b as Extract<AppRoute, { kind: "settings" }>).section;
+    case "plugins": {
+      const other = b as Extract<AppRoute, { kind: "plugins" }>;
+      return (
+        a.tab === other.tab &&
+        a.pluginId === other.pluginId &&
+        a.owner === other.owner &&
+        a.slug === other.slug
+      );
+    }
     case "plugin": {
       const other = b as Extract<AppRoute, { kind: "plugin" }>;
       if (a.pluginId !== other.pluginId || a.screenId !== other.screenId) return false;
@@ -335,6 +414,11 @@ export function windowIdForRoute(route: AppRoute): string {
       return route.section ? `win-settings-${route.section}` : "win-settings";
     case "schedules":
       return "win-schedules";
+    case "plugins":
+      if (route.owner && route.slug) {
+        return `win-plugins-${route.owner}-${route.slug}`;
+      }
+      return route.pluginId ? `win-plugins-${route.pluginId}` : "win-plugins";
     case "plugin":
       return route.screenId
         ? `win-plugin-${route.pluginId}-${route.screenId}`

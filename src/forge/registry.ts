@@ -650,3 +650,48 @@ export function parseForgeCheckDetails(raw: unknown): ForgeCheckDetailsView {
     rawText: null,
   };
 }
+
+export interface ParsedForgeRpcError {
+  readonly daemonCode: string | null;
+  readonly code: string | null;
+  readonly message: string;
+  readonly isNoRemote: boolean;
+}
+
+/**
+ * Extracts structured daemon error code and user-friendly message from RPC errors,
+ * preventing raw serialized JSON blobs (`RPC_ERROR: {...}`) from leaking into the UI.
+ */
+export function parseForgeRpcError(err: unknown): ParsedForgeRpcError {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const jsonStart = raw.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart)) as Record<string, unknown>;
+      const daemonCode = typeof parsed.daemonCode === "string" ? parsed.daemonCode : null;
+      const code = typeof parsed.code === "string" ? parsed.code : null;
+      const msg = typeof parsed.message === "string" ? parsed.message.trim() : "";
+      const isNoRemote =
+        daemonCode === "forge_not_detected" ||
+        msg.toLowerCase().includes("no supported forge remote");
+      return {
+        daemonCode,
+        code,
+        message: msg || raw.replace(/^Error:\s*/i, "").replace(/^RPC_ERROR:\s*/i, "").trim(),
+        isNoRemote,
+      };
+    } catch {
+      // Fall back to prefix stripping below.
+    }
+  }
+  const cleaned = raw.replace(/^Error:\s*/i, "").replace(/^RPC_ERROR:\s*/i, "").trim();
+  const isNoRemote =
+    cleaned.includes("forge_not_detected") ||
+    cleaned.toLowerCase().includes("no supported forge remote");
+  return {
+    daemonCode: isNoRemote ? "forge_not_detected" : null,
+    code: null,
+    message: cleaned,
+    isNoRemote,
+  };
+}

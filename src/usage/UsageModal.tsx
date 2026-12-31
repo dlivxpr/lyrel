@@ -1,4 +1,4 @@
-import { cleanup, effect, Scroll, signal, Text, View, windowSize, type JSX } from "nsh";
+import { cleanup, effect, Scroll, signal, Text, View, windowSize, type JSX, type ViewRef } from "nsh";
 import { t } from "nsh/i18n";
 import type { UsageReportEntryDto } from "lyrel-native";
 import { commandBus } from "../actions";
@@ -13,6 +13,7 @@ import {
   IconButton,
   Popover,
   ProviderIcon,
+  SegmentedControl,
   Select,
   Switch,
   QuotaBarChart,
@@ -21,9 +22,7 @@ import {
   Sheet,
   StatusPill,
   Surface,
-  UsageDistributionChart,
   type QuotaBarItem,
-  type UsageSeries,
 } from "../ui";
 import { createHostUsageClient, type UsageClient } from "./api";
 import {
@@ -113,33 +112,6 @@ function buildQuotaBarItems(
       tone,
     };
   });
-}
-
-function buildDistributionSeries(
-  reports: readonly UsageReportEntryDto[],
-): UsageSeries[] {
-  const points: { label: string; value: number; valueLabel?: string }[] = [];
-  for (const report of reports) {
-    const metrics = extractReportMetrics(report);
-    for (const w of metrics.windows) {
-      const used = resolveUsedPct(w);
-      if (used === null) continue;
-      points.push({
-        label: `${report.sourceLabel} ${w.shortLabel ?? w.label}`,
-        value: Math.round(used),
-        valueLabel: `${Math.round(used)}%`,
-      });
-    }
-  }
-  if (points.length === 0) return [];
-  return [
-    {
-      id: "quota-utilization",
-      label: t("usage.modal.chartHeading"),
-      points,
-      colorToken: "chart-1",
-    },
-  ];
 }
 
 function renderStatusBanner(
@@ -275,6 +247,7 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
   const selectedSourceIds = signal<readonly string[] | null>(null);
   const localDisplayMode = signal<UsageDisplayMode>(usageDisplayMode());
   let popOverlay: (() => void) | null = null;
+  let dialogFocusRef: ViewRef | null = null;
 
   const isOpen = () => props.open ?? usageModalOpen();
   const isEnabled = () => props.enabled ?? usageSetting().enabled;
@@ -367,27 +340,46 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
     }
   };
 
+  const activeHostLabel = () => {
+    const hosts = hostsMirror();
+    if (hosts.length <= 1) return null;
+    const targetId = selectedHostId() ?? usageModalHostId();
+    const match = hosts.find((h) => h.hostId === targetId) ?? hosts.find((h) => h.state === "connected");
+    return match?.label ?? null;
+  };
+
   const renderHeader = (): JSX.Element => (
     <View class="flex-row items-center justify-between gap-3 border-b border-border px-4 py-3">
-      <View class="min-w-0 flex-1 gap-0.5">
-        <Text role="header" class="text-base font-semibold text-popover-foreground">
+      <View
+        ref={(el) => {
+          dialogFocusRef = el;
+        }}
+        focusable
+        class="min-w-0 flex-1 gap-0.5"
+      >
+        <Text role="header" testID="usage-modal-title" class="text-base font-semibold text-popover-foreground">
           {t("usage.modal.title")}
         </Text>
-        <Text class="text-xs text-muted-foreground">
-          {t("usage.modal.subtitle")}
-        </Text>
+        {() => {
+          const hostName = activeHostLabel();
+          return hostName ? (
+            <Text testID="usage-modal-host" class="text-xs text-muted-foreground">
+              {hostName}
+            </Text>
+          ) : null;
+        }}
       </View>
-      <View class="flex-row items-center gap-1.5">
-        <Button
+      <View class="flex-row items-center gap-1">
+        <IconButton
           testID="usage-modal-refresh-btn"
-          variant="outline"
+          icon="refresh-ccw"
           size="sm"
+          variant="ghost"
           loading={isLoading()}
           disabled={isLoading() || !isEnabled()}
+          accessibilityLabel={isLoading() ? t("usage.modal.refreshing") : t("usage.modal.refresh")}
           onPress={() => void handleRefresh()}
-        >
-          {isLoading() ? t("usage.modal.refreshing") : t("usage.modal.refresh")}
-        </Button>
+        />
         <Popover
           testID="usage-modal-options"
           placement="bottom"
@@ -435,40 +427,45 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
                 </Button>
               ))}
             </View>
-            <View class="gap-1">
+            <View class="flex-row items-center justify-between gap-2 border-t border-border pt-2.5">
               <Text class="text-xs font-medium text-muted-foreground">{t("usage.modal.displayOption")}</Text>
-              <View class="flex-row gap-1">
-                {(["used", "remaining"] as UsageDisplayMode[]).map((mode) => (
-                  <Button
-                    variant={localDisplayMode() === mode ? "secondary" : "ghost"}
-                    size="sm"
-                    selected={localDisplayMode() === mode}
-                    onPress={() => {
-                      localDisplayMode.set(mode);
-                      setUsageDisplayMode(mode);
-                    }}
-                  >
-                    {t(`usage.modal.${mode}Option` as Parameters<typeof t>[0])}
-                  </Button>
-                ))}
-              </View>
+              <SegmentedControl
+                testID="usage-modal-display-segmented"
+                size="sm"
+                value={localDisplayMode()}
+                items={(["used", "remaining"] as UsageDisplayMode[]).map((mode) => ({
+                  value: mode,
+                  label: t(`usage.modal.${mode}Option` as Parameters<typeof t>[0]),
+                }))}
+                onChange={({ value }) => {
+                  if (value === "used" || value === "remaining") {
+                    localDisplayMode.set(value);
+                    setUsageDisplayMode(value);
+                  }
+                }}
+              />
             </View>
-            <Switch
-              checked={usageSidebarVisible()}
-              accessibilityLabel={t("usage.modal.sidebarOption")}
-              onChange={({ checked }) => setUsageSidebarVisible(checked)}
-            />
+            <View class="flex-row items-center justify-between gap-3 border-t border-border pt-2.5">
+              <Text class="min-w-0 flex-1 text-xs font-medium text-foreground">
+                {t("usage.modal.sidebarOption")}
+              </Text>
+              <Switch
+                testID="usage-modal-sidebar-switch"
+                checked={usageSidebarVisible()}
+                accessibilityLabel={t("usage.modal.sidebarOption")}
+                onChange={({ checked }) => setUsageSidebarVisible(checked)}
+              />
+            </View>
           </View>
         </Popover>
-        <Button
+        <IconButton
           testID="usage-modal-close-btn"
-          variant="ghost"
+          icon="x"
           size="sm"
+          variant="ghost"
           accessibilityLabel={t("usage.modal.close")}
           onPress={() => setOpen(false)}
-        >
-          {t("usage.modal.close")}
-        </Button>
+        />
       </View>
     </View>
   );
@@ -536,28 +533,7 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
                 }
               />
             ) : (
-              <View class="gap-4">
-                {() => {
-                  const series = buildDistributionSeries(reports);
-                  if (series.length === 0) return null;
-                  return (
-                    <Surface variant="card" class="gap-2 p-3">
-                      <Text role="header" class="text-xs font-semibold text-foreground">
-                        {t("usage.modal.chartHeading")}
-                      </Text>
-                      <UsageDistributionChart
-                        testID="usage-modal-distribution-chart"
-                        series={series}
-                        variant="bar"
-                        height={148}
-                        formatValue={(val) => `${Math.round(val)}%`}
-                        showLegend={false}
-                        reducedMotion={props.reducedMotion}
-                      />
-                    </Surface>
-                  );
-                }}
-
+              <View class="gap-3">
                 {reports.map((report) => {
                   const metrics = extractReportMetrics(report);
                   const sourceName = formatUsageSourceName(report);
@@ -844,6 +820,7 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
             }}
             accessibilityLabel={t("usage.modal.title")}
             reducedMotion={props.reducedMotion}
+            onOpen={() => dialogFocusRef?.focus()}
             onOpenChange={({ open }) => setOpen(open)}
           >
             <View testID="usage-modal-dialog-body" class="flex-col">

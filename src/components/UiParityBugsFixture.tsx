@@ -1,9 +1,18 @@
 import { mount, signal, Storage, Text, View } from "nsh";
 import type { TimelineItemDto } from "lyrel-native";
 import { OnboardingWizard } from "../onboarding";
+import { seedDirectoryMirrorForTest } from "./directory_state";
 import { NewWorkspaceScreen } from "./NewWorkspaceScreen";
 import { RichComposer } from "../composer";
 import { AgentTimeline } from "./AgentTimeline";
+import { ArchivedAgentCallout, recordArchivedAgent, archivedAgentsForWorkspace } from "./ArchivedAgents";
+import { AttachmentLightbox, type AttachmentLightboxSource } from "./AttachmentLightbox";
+import { PaneFindBar } from "./PaneFindBar";
+import { ParentAgentCallout, ParentAgentPill } from "./ParentAgent";
+import { TurnFooterBar } from "./TimelineCards";
+import { WorkspaceScreen, type WorkspaceShortcutActions } from "./WorkspaceScreen";
+import { WorkspaceTabRenameModal, type RenamingWorkspaceTab } from "./WorkspaceTabRenameModal";
+import { focusMode, setFocusMode } from "../store";
 import { Button } from "../ui";
 
 const MODE_KEY = "lyrel.uiParityBugs.mode";
@@ -92,9 +101,92 @@ mount(() => {
   const sentTexts = signal<string[]>([]);
   const timelineItems = signal<TimelineItemDto[]>(INITIAL_ITEMS);
   const streamCount = signal(0);
+  const renamingTab = signal<RenamingWorkspaceTab | null>({
+    id: "agent:a1",
+    kind: "agent",
+    currentTitle: "Original Agent",
+  });
+  const renamedTo = signal<string>("");
+  const parentJumps = signal<number>(0);
+  const findOpen = signal(true);
+  const findEvents = signal<string[]>([]);
+  const timingRevealed = signal(false);
+  const lightboxSource = signal<AttachmentLightboxSource | null>(null);
+  let wsActions: WorkspaceShortcutActions | null = null;
+  const auditItems: TimelineItemDto[] = [
+    {
+      id: "long-u1",
+      seqStart: 1,
+      seqEnd: 1,
+      provider: "pi",
+      itemType: "user_message",
+      item: {
+        type: "user_message",
+        text: Array.from({ length: 14 }, (_, idx) => `Line ${idx + 1}: checking collapsed fade overlay`).join("\n"),
+      },
+      turnId: "t1",
+      turnTrigger: true,
+      timestamp: "2026-12-30T05:38:00Z",
+      streaming: false,
+    },
+    {
+      id: "tool-fetch-1",
+      seqStart: 2,
+      seqEnd: 2,
+      provider: "pi",
+      itemType: "tool_call",
+      item: {
+        type: "tool_call",
+        name: "fetch",
+        status: "completed",
+        title: "Fetch spec",
+        input: { url: "https://example.com/spec" },
+        detail: { type: "fetch", url: "https://example.com/spec", output: "Fetched body" },
+      },
+      turnId: "t1",
+      turnTrigger: false,
+      timestamp: "2026-12-30T05:38:01Z",
+      streaming: false,
+    },
+  ];
 
   void Storage.getItem(MODE_KEY).then((val) => {
-    mode.set(val ?? "onboarding");
+    const resolved = val ?? "onboarding";
+    if (resolved === "new-workspace" || resolved === "slice3-workspace") {
+      seedDirectoryMirrorForTest({
+        hosts: [
+          {
+            hostId: "local",
+            label: "Local",
+            url: "ipc://local",
+            transport: "localIpc",
+            state: "connected",
+            activeSubscriptions: 0,
+            hasSavedPassword: false,
+            keepsHostPassword: false,
+          },
+        ],
+        projects: [
+          {
+            hostId: "local",
+            projectId: "proj-1",
+            displayName: "Demo Project",
+            rootPath: "/tmp/demo-project",
+          },
+        ],
+      });
+    }
+    if (resolved === "slice3-components") {
+      recordArchivedAgent({
+        id: "arch-1",
+        hostId: "local",
+        workspaceId: "ws-1",
+        title: "Archived Session",
+        provider: "pi",
+        archivedAt: new Date().toISOString(),
+      });
+    }
+    mode.set(resolved);
   });
 
   return (
@@ -115,6 +207,7 @@ mount(() => {
           return (
             <NewWorkspaceScreen
               sidebarOpen
+              initialProjectId="proj-1"
               onToggleSidebar={() => {}}
               onAddProject={() => {}}
               onLaunched={() => {}}
@@ -173,6 +266,162 @@ mount(() => {
                 isRunning={false}
                 hasOlder={false}
                 reducedMotion
+              />
+            </View>
+          );
+        }
+        if (m === "slice3-components") {
+          return (
+            <View testID="slice3-components-root" class="flex-1 gap-4 p-4">
+              <Text testID="slice3-archived-count">
+                {`archived:${archivedAgentsForWorkspace("local", "ws-1").length}`}
+              </Text>
+              <Text testID="slice3-parent-jumps">{`parentJumps:${parentJumps()}`}</Text>
+              <Text testID="slice3-renamed-to">{`renamed:${renamedTo()}`}</Text>
+              <Text testID="slice3-find-events">{`find:${findEvents().join(",")}`}</Text>
+
+              <ParentAgentPill
+                parentTitle="Main Coordinator"
+                parentRunning
+                onOpenParent={() => parentJumps.update((c) => c + 1)}
+              />
+
+              <ParentAgentCallout
+                parentTitle="Main Coordinator"
+                parentProvider="pi"
+                parentRunning
+                onOpenParent={() => parentJumps.update((c) => c + 1)}
+              />
+
+              <ArchivedAgentCallout hostId="local" agentId="arch-1" workspaceId="ws-1" />
+
+              {() =>
+                findOpen() ? (
+                  <PaneFindBar
+                    query="needle"
+                    totalMatches={3}
+                    activeIndex={0}
+                    onQueryChange={(v) => findEvents.update((p) => [...p, `q:${v}`])}
+                    onPrev={() => findEvents.update((p) => [...p, "prev"])}
+                    onNext={() => findEvents.update((p) => [...p, "next"])}
+                    onClose={() => {
+                      findOpen.set(false);
+                      findEvents.update((p) => [...p, "close"]);
+                    }}
+                  />
+                ) : null
+              }
+
+              <TurnFooterBar
+                summary={{
+                  turnId: "turn-footer-test",
+                  startSeq: 1,
+                  endSeq: 2,
+                  durationMs: 2500,
+                  endedAt: "2026-12-30T05:38:02Z",
+                  copyText: "Sample reply",
+                  completed: true,
+                }}
+                timingRevealed={timingRevealed()}
+                onTimingRevealChange={(_, rev) => timingRevealed.set(rev)}
+              />
+
+              <Button
+                testID="slice3-open-rename-btn"
+                size="sm"
+                onPress={() =>
+                  renamingTab.set({
+                    id: "agent:a1",
+                    kind: "agent",
+                    currentTitle: "Original Agent",
+                  })
+                }
+              >
+                Open Rename
+              </Button>
+
+              <WorkspaceTabRenameModal
+                renamingTab={renamingTab()}
+                onClose={() => renamingTab.set(null)}
+                onSubmit={async (next) => {
+                  renamedTo.set(next);
+                }}
+              />
+            </View>
+          );
+        }
+        if (m === "slice3-audit") {
+          return (
+            <View testID="slice3-audit-root" class="min-h-0 flex-1 gap-2 p-2">
+              <Button
+                testID="slice3-open-lightbox-btn"
+                size="sm"
+                onPress={() =>
+                  lightboxSource.set({
+                    src: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII=",
+                    alt: "pixel",
+                  })
+                }
+              >
+                Open Lightbox
+              </Button>
+              <AgentTimeline
+                items={auditItems}
+                groupToolCalls={false}
+                isRunning={false}
+                hasOlder={false}
+                reducedMotion
+              />
+              <AttachmentLightbox
+                source={lightboxSource()}
+                reducedMotion
+                onClose={() => lightboxSource.set(null)}
+              />
+            </View>
+          );
+        }
+        if (m === "slice3-workspace") {
+          return (
+            <View testID="slice3-workspace-root" class="min-h-0 flex-1">
+              <View class="flex-row gap-2 border-b border-border px-2 py-1">
+                <Button
+                  testID="slice3-toggle-focus-btn"
+                  size="sm"
+                  onPress={() => setFocusMode(!focusMode())}
+                >
+                  Toggle Focus
+                </Button>
+                <Button
+                  testID="slice3-show-new-tab-menu-btn"
+                  size="sm"
+                  onPress={() => wsActions?.showNewTabMenu()}
+                >
+                  Trigger New Tab Menu
+                </Button>
+              </View>
+              <WorkspaceScreen
+                workspace={{
+                  hostId: "local",
+                  hostLabel: "Local",
+                  workspaceId: "ws-focus",
+                  projectId: "proj-1",
+                  projectName: "Demo Project",
+                  displayName: "Focus Test WS",
+                  title: "Focus Test WS",
+                  cwd: "/tmp/demo-project",
+                  labels: [],
+                  pinned: false,
+                  fromCache: false,
+                  serviceHealth: "idle",
+                }}
+                sidebarOpen
+                focusMode={focusMode()}
+                initialTabKind="terminal"
+                onDockRefChange={(_, actions) => {
+                  wsActions = actions ?? null;
+                }}
+                onToggleSidebar={() => {}}
+                onNewWorkspace={() => {}}
               />
             </View>
           );

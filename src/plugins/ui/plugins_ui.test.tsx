@@ -218,7 +218,8 @@ test("Desktop (windows 1280x800): Logs drawer (truncated, redacted, empty, Escap
   await app.waitUntil(() => app.shows("id:plugins-settings-plugin-row-hello-plugin"));
   expect(app.shows("id:plugins-settings-plugin-row-stale-ghost-plugin")).toBe(false);
 
-  // 3. Directory tab: invalid SVG falls back safely & overview Markdown is sanitized.
+  // 3. Directory tab: invalid SVG falls back safely & overview Markdown is sanitized,
+  // and 5-tab detail view switches across Overview / Scorecard / Updates / Details / Settings.
   await app.press("id:plugins-settings-tab-directory");
   await app.waitFor("id:plugins-settings-directory-card-uninstalled-widget");
   await app.press("id:plugins-settings-directory-inspect-btn-uninstalled-widget");
@@ -226,6 +227,16 @@ test("Desktop (windows 1280x800): Logs drawer (truncated, redacted, empty, Escap
   await app.waitFor("id:plugins-settings-directory-icon-fallback-notice");
   const iconDesc = app.accessibility("id:plugins-settings-directory-detail-icon-uninstalled-widget")?.description ?? "";
   expect(iconDesc.startsWith("fallback:")).toBe(true);
+
+  await app.waitFor("id:plugins-settings-directory-detail-tab-overview");
+  await app.press("id:plugins-settings-directory-detail-tab-scorecard");
+  await app.waitFor("id:plugins-settings-directory-detail-panel-scorecard");
+  await app.press("id:plugins-settings-directory-detail-tab-updates");
+  await app.waitFor("id:plugins-settings-directory-detail-panel-updates");
+  await app.press("id:plugins-settings-directory-detail-tab-details");
+  await app.waitFor("id:plugins-settings-directory-detail-panel-details");
+  await app.press("id:plugins-settings-directory-detail-tab-settings");
+  await app.waitFor("id:plugins-settings-directory-detail-panel-settings");
 });
 
 test("Mobile (ios 390x844 & android 412x915): bottom Sheet stack adapts Directory detail, Logs, and Git update preview", async () => {
@@ -283,7 +294,42 @@ test("i18n parity & inline Git shell-injection guard on desktop (windows 1280x80
 
   // Switching to zh-CN updates UI labels cleanly without raw translation keys.
   await app.press("id:fixture-locale-zh");
-  await app.waitFor("text:启用第三方 Plugins");
-  await app.waitFor("text:已安装 Plugins");
+  await app.waitFor("text:启用第三方插件");
+  await app.waitFor("text:已安装插件");
   expect(app.texts().some((s) => s.includes("plugins.settings.") || s.includes("plugins.directory."))).toBe(false);
+});
+
+test("Standalone PluginsGalleryScreen renders Installed / Browse tabs, filters, featured cards, detail page, and disabled warning", async () => {
+  const app = await open("./PluginsUiFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 900,
+    locale: "en",
+  });
+
+  await app.waitFor("id:fixture-show-gallery");
+  await app.press("id:fixture-show-gallery");
+  await app.waitFor("id:plugins-gallery-screen");
+  await app.waitFor("id:plugin-tabs");
+  await app.waitFor("id:plugin-search");
+
+  // Installed tab shows plugins-disabled warning banner & installed plugins.
+  await app.waitFor("id:plugins-gallery-disabled-alert");
+  await app.waitFor("id:plugins-gallery-installed-hello-plugin");
+
+  // Switch to Browse tab -> verify category/sort filters, featured & listing rows.
+  await app.press("text:Browse");
+  await app.waitFor("id:plugins-gallery-category-select");
+  await app.waitFor("id:plugins-gallery-sort-select");
+  await app.waitFor("id:plugin-featured-uninstalled-widget");
+  await app.waitFor("id:plugin-listing-uninstalled-widget");
+
+  // Open detail view -> verify 5-tab PluginDetailView and Back link.
+  await app.press("id:plugin-featured-open-uninstalled-widget");
+  await app.waitFor("id:plugins-gallery-screen-detail-page");
+  await app.waitFor("id:plugins-gallery-screen-detail-tab-scorecard");
+  await app.press("id:plugins-gallery-screen-detail-tab-scorecard");
+  await app.waitFor("id:plugins-gallery-screen-detail-panel-scorecard");
+  await app.press("id:plugins-gallery-screen-detail-back");
+  await app.waitFor("id:plugin-listing-uninstalled-widget");
 });

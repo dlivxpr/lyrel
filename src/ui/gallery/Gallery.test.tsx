@@ -83,6 +83,18 @@ test("Desktop Windows gallery renders tokens, toggles dark appearance, switches 
 
   await app.press("role:button[Preview motion]");
   await app.waitFor("Motion state: Reduced");
+
+  // Wave 0 Foundation parity assertions: SteppedSlider, SettingsListAndItem 3-column split, and 9 theme presets.
+  await app.waitFor("id:gallery-stepped-slider");
+  await app.waitFor("id:gallery-settings-list-and-item");
+  await app.waitFor("id:settings-list-column");
+  await app.waitFor("id:settings-item-pane-alpha");
+  await app.press("id:gallery-split-row-beta");
+  await app.waitFor("id:settings-item-pane-beta");
+  await app.waitFor("Detail view for beta");
+
+  await app.press("id:gallery-preset-pureBlack");
+  expect(app.accessibility("id:gallery-preset-pureBlack")?.selected).toBe(true);
 });
 
 test("Desktop macOS gallery honors initial dark appearance and system reducedMotion", async () => {

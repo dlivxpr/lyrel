@@ -20,7 +20,7 @@ export interface ForgeFixtureConfig {
   readonly forgeDefinitions: readonly ForgeDefinitionDto[];
 }
 
-type FixtureMode = "github" | "gitlab" | "empty";
+type FixtureMode = "github" | "gitlab" | "empty" | "no_remote";
 
 const SAMPLE_PATCH = [
   "diff --git a/src/demo.ts b/src/demo.ts",
@@ -155,6 +155,11 @@ export function ForgePanelFixture(): JSX.Element {
       forgeDefinitions: () => (c ? [...c.forgeDefinitions] : []),
       checkoutPrStatus: async () => {
         const m = mode();
+        if (m === "no_remote") {
+          throw new Error(
+            'RPC_ERROR: {"code":"RPC_ERROR","message":"no supported forge remote found for repository","serverId":"srv_mock","requestId":"req_47","daemonCode":"forge_not_detected","retryable":false}',
+          );
+        }
         if (m === "empty") {
           return {
             forge: "github",
@@ -358,6 +363,17 @@ export function ForgePanelFixture(): JSX.Element {
           }}
         >
           Empty
+        </Button>
+        <Button
+          testID="fixture-mode-no-remote"
+          variant={mode() === "no_remote" ? "primary" : "outline"}
+          size="sm"
+          onPress={() => {
+            diffTarget.set(null);
+            mode.set("no_remote");
+          }}
+        >
+          No Remote
         </Button>
         <Button
           testID="fixture-open-new-ws"

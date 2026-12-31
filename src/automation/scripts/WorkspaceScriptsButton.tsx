@@ -1,18 +1,33 @@
-import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
+import {
+  cleanup,
+  Clipboard,
+  effect,
+  openUrl,
+  signal,
+  Text,
+  View,
+  type JSX,
+} from "nsh";
 import { t } from "nsh/i18n";
 import type { ScriptStatusEntryDto } from "lyrel-native";
 import {
+  Badge,
   Button,
   Icon,
-  Menu,
-  MenuItem,
-  MenuSeparator,
+  IconButton,
+  Popover,
+  Spinner,
+  Tooltip,
+  type IconName,
+  type IconTone,
 } from "../../ui";
 import {
+  closeServiceTunnel,
   createScriptsHostClient,
   isScriptActiveStatus,
   isServiceEntry,
   loadWorkspaceScripts,
+  openServiceTunnel,
   restartScript,
   scriptPendingAction,
   scriptsForWorkspace,
@@ -20,9 +35,9 @@ import {
   startScript,
   stopScript,
   subscribeWorkspaceScripts,
-  workspaceServiceHealthSummary,
+  tunnelPendingAction,
   type ScriptsHostClient,
-  type ServiceHealthSummary,
+  type TunnelProviderOption,
 } from "./store";
 
 export interface WorkspaceScriptsButtonProps {
@@ -30,8 +45,14 @@ export interface WorkspaceScriptsButtonProps {
   hostId: string;
   /** Owning Workspace identifier. */
   workspaceId: string;
-  /** Opens the full scripts panel in the workspace tab strip. */
+  /** Opens the full scripts panel / terminal view in the workspace tab strip. */
   onOpenPanel: () => void;
+  /** Optional handler to open a localhost service URL in an in-app browser tab. */
+  onOpenUrlInBrowserTab?: (url: string) => void;
+  /** Optional handler to focus a live script terminal directly. */
+  onViewTerminal?: (scriptName: string) => void;
+  /** Optional compact header mode hiding text label. */
+  hideLabels?: boolean;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -68,48 +89,42 @@ export function projectWorkspaceScriptsMenu(
   });
 }
 
-function healthIcon(health: ServiceHealthSummary): "gauge" | "check-circle" | "alert-triangle" | "loader" {
-  switch (health) {
-    case "healthy":
-      return "check-circle";
-    case "unhealthy":
-      return "alert-triangle";
-    case "pending":
-      return "loader";
-    default:
-      return "gauge";
+function entryIconTone(entry: ScriptStatusEntryDto): IconTone {
+  const active = isScriptActiveStatus(entry.status);
+  if (!active) {
+    return entry.status.toLowerCase() === "failed" ? "destructive" : "muted-foreground";
   }
+  if (isServiceEntry(entry)) {
+    const h = (entry.health ?? "").toLowerCase();
+    if (h === "healthy") return "success";
+    if (h === "unhealthy") return "destructive";
+    return "info";
+  }
+  return "info";
 }
 
-function healthLabel(health: ServiceHealthSummary): string {
-  switch (health) {
-    case "healthy":
-      return t("scripts.health.healthy");
-    case "unhealthy":
-      return t("scripts.health.unhealthy");
-    case "pending":
-      return t("scripts.health.pending");
-    default:
-      return t("scripts.topBar.idle");
-  }
+function entryIconName(entry: ScriptStatusEntryDto): IconName {
+  return isServiceEntry(entry) ? "globe" : "square-terminal";
 }
 
-function healthTone(health: ServiceHealthSummary): "foreground" | "success" | "destructive" | "warning" {
-  switch (health) {
-    case "healthy":
-      return "success";
-    case "unhealthy":
-      return "destructive";
-    case "pending":
-      return "warning";
-    default:
-      return "foreground";
-  }
+function stripProtocol(url: string): string {
+  return url.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
 }
 
-/** Compact Workspace Scripts control for the workspace header. */
+function localServiceUrl(entry: ScriptStatusEntryDto): string | null {
+  if (!isServiceEntry(entry) || !entry.port || entry.port <= 0) return null;
+  return `http://127.0.0.1:${entry.port}`;
+}
+
+function localServiceLabel(entry: ScriptStatusEntryDto): string | null {
+  if (!isServiceEntry(entry) || !entry.port || entry.port <= 0) return null;
+  return `localhost:${entry.port}`;
+}
+
+/** Compact Workspace Scripts control for the workspace header (aligned 1:1 with Paseo). */
 export function WorkspaceScriptsButton(props: WorkspaceScriptsButtonProps): JSX.Element {
   const menuOpen = signal(false);
+  const tunnelPickerScript = signal<string | null>(null);
   let activeClient: ScriptsHostClient | null = null;
   let ownedDispose: (() => void) | null = null;
   let stopSubscription: (() => void) | null = null;
@@ -177,102 +192,475 @@ export function WorkspaceScriptsButton(props: WorkspaceScriptsButtonProps): JSX.
     void request;
   };
 
+  const openTunnel = (scriptName: string, provider: TunnelProviderOption) => {
+    const client = ensureClient();
+    if (!client) return;
+    tunnelPickerScript.set(null);
+    void openServiceTunnel(client, props.workspaceId, scriptName, provider, props.hostId);
+  };
+
+  const closeTunnel = (scriptName: string) => {
+    const client = ensureClient();
+    if (!client) return;
+    void closeServiceTunnel(client, props.workspaceId, scriptName, props.hostId);
+  };
+
+  const copyText = (text: string) => {
+    try {
+      void Clipboard.writeText(text);
+    } catch {
+      // Ignore clipboard unavailability in headless environments.
+    }
+  };
+
+  const openServiceLink = (url: string) => {
+    menuOpen.set(false);
+    if (props.onOpenUrlInBrowserTab) {
+      props.onOpenUrlInBrowserTab(url);
+      return;
+    }
+    void openUrl(url).catch(() => {});
+  };
+
+  const baseId = () => props.testID ?? "workspace-scripts";
+
   return (
-    <View class="flex-1">
+    <View class="shrink-0">
       {() => {
         const entries = scriptsForWorkspace(props.workspaceId, props.hostId);
         if (!scriptsLoading(props.workspaceId, props.hostId) && entries.length === 0) return null;
         return (
-          <Menu
-            testID={`${props.testID ?? "workspace-scripts"}-menu`}
+          <Popover
+            testID={`${baseId()}-menu`}
             open={menuOpen()}
-            onOpenChange={({ open }) => menuOpen.set(open)}
+            placement="bottom"
+            align="end"
+            offset={4}
+            onOpenChange={({ open }) => {
+              menuOpen.set(open);
+              if (!open) tunnelPickerScript.set(null);
+            }}
             trigger={
               <Button
                 testID={props.testID ?? "workspace-scripts-button"}
-                variant="ghost"
+                variant="outline"
                 size="sm"
                 hasPopup
                 expanded={menuOpen()}
-                accessibilityLabel={t("scripts.topBar.button")}
-                class="h-7 gap-1.5 px-2"
+                accessibilityLabel={t("workspace.scripts.accessibility.trigger")}
+                class="h-7 shrink-0 gap-1.5 rounded-md border-border-accent px-2"
               >
                 <View class="flex-row items-center gap-1.5">
-                  {() => {
-                    const health = workspaceServiceHealthSummary(props.workspaceId, props.hostId);
-                    return (
-                      <Icon
-                        name={scriptsLoading(props.workspaceId, props.hostId) ? "loader" : healthIcon(health)}
-                        size="sm"
-                        tone={scriptsLoading(props.workspaceId, props.hostId) ? "muted-foreground" : healthTone(health)}
-                        accessibilityLabel={healthLabel(health)}
-                      />
-                    );
-                  }}
-                  <Text class="text-xs font-medium text-foreground">
-                    {t("scripts.topBar.button")}
-                  </Text>
+                  <View class="w-3.5 shrink-0 items-center justify-center">
+                    <Icon
+                      name={scriptsLoading(props.workspaceId, props.hostId) ? "loader" : "play"}
+                      size="xs"
+                      tone={
+                        scriptsLoading(props.workspaceId, props.hostId)
+                          ? "muted-foreground"
+                          : "foreground"
+                      }
+                    />
+                  </View>
+                  {props.hideLabels ? null : (
+                    <Text class="text-xs font-medium text-foreground">
+                      {t("workspace.scripts.title")}
+                    </Text>
+                  )}
+                  <Icon name="chevron-down" size="xs" tone="muted-foreground" />
                 </View>
               </Button>
             }
           >
-            <MenuItem
-              testID={`${props.testID ?? "workspace-scripts"}-open-panel`}
-              icon="panel-right"
-              onSelect={props.onOpenPanel}
-            >
-              {t("scripts.topBar.openPanel")}
-            </MenuItem>
-            <MenuSeparator />
-            {() => {
-              const projected = projectWorkspaceScriptsMenu(
-                scriptsForWorkspace(props.workspaceId, props.hostId),
-              );
-              if (projected.length === 0) {
+            <View testID={`${baseId()}-popover-content`} class="w-64 gap-1 py-0.5">
+              {() => {
+                const rawEntries = scriptsForWorkspace(props.workspaceId, props.hostId);
+                const projected = projectWorkspaceScriptsMenu(rawEntries);
+                if (projected.length === 0) {
+                  return (
+                    <View testID={`${baseId()}-empty`} class="px-2.5 py-2">
+                      <Text class="text-xs text-muted-foreground">
+                        {t("scripts.topBar.empty")}
+                      </Text>
+                    </View>
+                  );
+                }
+
                 return (
-                  <MenuItem disabled testID={`${props.testID ?? "workspace-scripts"}-empty`}>
-                    {t("scripts.topBar.empty")}
-                  </MenuItem>
+                  <View class="gap-1">
+                    {projected.map((entry, idx) => {
+                      const raw = rawEntries[idx];
+                      const pending = () =>
+                        scriptPendingAction(props.workspaceId, entry.name, props.hostId);
+                      const localUrl = localServiceUrl(raw);
+                      const localHost = localServiceLabel(raw);
+                      const tunnel = raw.tunnel ?? null;
+                      const tunnelPending = () =>
+                        tunnelPendingAction(props.workspaceId, entry.name, props.hostId);
+                      const showTunnelRow =
+                        entry.service && entry.active && raw.port !== null && raw.port !== undefined && raw.port > 0;
+                      const pickerOpen = () => tunnelPickerScript() === entry.name;
+
+                      return (
+                        <View
+                          testID={`${baseId()}-item-${entry.name}`}
+                          accessibilityLabel={t("workspace.scripts.accessibility.script", {
+                            scriptName: entry.name,
+                          })}
+                          class="gap-0.5 rounded-md px-1.5 py-1 hover:bg-surface-hover"
+                        >
+                          {/* Primary single-level script row */}
+                          <View class="flex-row items-center gap-1.5">
+                            <View class="w-4 shrink-0 items-center justify-center">
+                              <Icon
+                                name={entryIconName(raw)}
+                                size="sm"
+                                tone={entryIconTone(raw)}
+                              />
+                            </View>
+                            <Text
+                              class={`min-w-0 flex-1 truncate text-xs font-medium ${
+                                entry.active ? "text-foreground" : "text-muted-foreground"
+                              }`}
+                            >
+                              {entry.name}
+                            </Text>
+                            {!entry.active &&
+                            raw.exitCode !== null &&
+                            raw.exitCode !== undefined ? (
+                              <Badge
+                                variant={raw.exitCode === 0 ? "secondary" : "destructive"}
+                                size="sm"
+                              >
+                                <Text class="font-mono text-[11px] tabular-nums">
+                                  {String(raw.exitCode)}
+                                </Text>
+                              </Badge>
+                            ) : null}
+
+                            {/* Inline icon actions */}
+                            <View class="shrink-0 flex-row items-center gap-0.5">
+                              {localUrl ? (
+                                <View
+                                  tooltip={
+                                    <Tooltip placement="top">
+                                      {t("workspace.scripts.actions.openService")}
+                                    </Tooltip>
+                                  }
+                                >
+                                  <IconButton
+                                    testID={`${baseId()}-open-${entry.name}`}
+                                    icon="eye"
+                                    size="sm"
+                                    variant="ghost"
+                                    class="size-6 min-h-0"
+                                    accessibilityLabel={t(
+                                      "workspace.scripts.accessibility.openService",
+                                      { scriptName: entry.name },
+                                    )}
+                                    onPress={() => openServiceLink(localUrl)}
+                                  />
+                                </View>
+                              ) : null}
+
+                              {entry.active ? (
+                                <View
+                                  tooltip={
+                                    <Tooltip placement="top">
+                                      {t("workspace.scripts.actions.view")}
+                                    </Tooltip>
+                                  }
+                                >
+                                  <IconButton
+                                    testID={`${baseId()}-view-${entry.name}`}
+                                    icon="square-terminal"
+                                    size="sm"
+                                    variant="ghost"
+                                    class="size-6 min-h-0"
+                                    accessibilityLabel={t(
+                                      "workspace.scripts.accessibility.viewTerminal",
+                                      { scriptName: entry.name },
+                                    )}
+                                    onPress={() => {
+                                      menuOpen.set(false);
+                                      if (props.onViewTerminal) {
+                                        props.onViewTerminal(entry.name);
+                                      } else {
+                                        props.onOpenPanel();
+                                      }
+                                    }}
+                                  />
+                                </View>
+                              ) : null}
+
+                              {entry.active ? (
+                                <View
+                                  tooltip={
+                                    <Tooltip placement="top">
+                                      {t("workspace.scripts.actions.restart")}
+                                    </Tooltip>
+                                  }
+                                >
+                                  <IconButton
+                                    testID={`${baseId()}-restart-${entry.name}`}
+                                    icon="rotate-cw"
+                                    size="sm"
+                                    variant="ghost"
+                                    class="size-6 min-h-0"
+                                    disabled={pending() !== null}
+                                    accessibilityLabel={t(
+                                      "workspace.scripts.accessibility.restartScript",
+                                      { scriptName: entry.name },
+                                    )}
+                                    onPress={() => runAction(entry, "restart")}
+                                  />
+                                </View>
+                              ) : null}
+
+                              {entry.active ? (
+                                <View
+                                  tooltip={
+                                    <Tooltip placement="top">
+                                      {t("workspace.scripts.actions.stop")}
+                                    </Tooltip>
+                                  }
+                                >
+                                  <IconButton
+                                    testID={`${baseId()}-stop-${entry.name}`}
+                                    icon="square"
+                                    size="sm"
+                                    variant="ghost"
+                                    class="size-6 min-h-0"
+                                    disabled={pending() !== null}
+                                    accessibilityLabel={t(
+                                      "workspace.scripts.accessibility.stopScript",
+                                      { scriptName: entry.name },
+                                    )}
+                                    onPress={() => runAction(entry, "stop")}
+                                  />
+                                </View>
+                              ) : (
+                                <View
+                                  tooltip={
+                                    <Tooltip placement="top">
+                                      {t("workspace.scripts.actions.run")}
+                                    </Tooltip>
+                                  }
+                                >
+                                  <IconButton
+                                    testID={`${baseId()}-start-${entry.name}`}
+                                    icon="play"
+                                    size="sm"
+                                    variant="ghost"
+                                    class="size-6 min-h-0"
+                                    disabled={pending() !== null}
+                                    accessibilityLabel={t(
+                                      "workspace.scripts.accessibility.runScript",
+                                      { scriptName: entry.name },
+                                    )}
+                                    onPress={() => runAction(entry, "start")}
+                                  />
+                                </View>
+                              )}
+                            </View>
+                          </View>
+
+                          {/* Localhost + Tunnel host sub-rows aligned under the script name */}
+                          {localUrl || showTunnelRow ? (
+                            <View class="gap-0.5 pl-5.5">
+                              {localUrl && localHost ? (
+                                <View class="flex-row items-center justify-between gap-1">
+                                  <Text class="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground tabular-nums">
+                                    {localHost}
+                                  </Text>
+                                  <View
+                                    tooltip={
+                                      <Tooltip placement="top">
+                                        {t("workspace.scripts.actions.copyUrl")}
+                                      </Tooltip>
+                                    }
+                                  >
+                                    <IconButton
+                                      testID={`${baseId()}-copy-${entry.name}`}
+                                      icon="copy"
+                                      size="sm"
+                                      variant="ghost"
+                                      class="size-6 min-h-0"
+                                      accessibilityLabel={t(
+                                        "workspace.scripts.accessibility.copyUrl",
+                                        { scriptName: entry.name },
+                                      )}
+                                      onPress={() => {
+                                        menuOpen.set(false);
+                                        copyText(localUrl);
+                                      }}
+                                    />
+                                  </View>
+                                </View>
+                              ) : null}
+
+                              {showTunnelRow ? (
+                                tunnel?.url ? (
+                                  <View
+                                    testID={`${baseId()}-tunnel-active-${entry.name}`}
+                                    class="flex-row items-center justify-between gap-1"
+                                  >
+                                    <Text class="min-w-0 flex-1 truncate font-mono text-xs text-primary">
+                                      {stripProtocol(tunnel.url)}
+                                    </Text>
+                                    <View class="shrink-0 flex-row items-center gap-0.5">
+                                      <IconButton
+                                        testID={`${baseId()}-tunnel-open-${entry.name}`}
+                                        icon="external-link"
+                                        size="sm"
+                                        variant="ghost"
+                                        class="size-6 min-h-0"
+                                        accessibilityLabel={t(
+                                          "workspace.scripts.accessibility.openTunnelUrl",
+                                          { scriptName: entry.name },
+                                        )}
+                                        onPress={() => {
+                                          menuOpen.set(false);
+                                          void openUrl(tunnel.url!).catch(() => {});
+                                        }}
+                                      />
+                                      <IconButton
+                                        testID={`${baseId()}-tunnel-copy-${entry.name}`}
+                                        icon="copy"
+                                        size="sm"
+                                        variant="ghost"
+                                        class="size-6 min-h-0"
+                                        accessibilityLabel={t(
+                                          "workspace.scripts.accessibility.copyTunnelUrl",
+                                          { scriptName: entry.name },
+                                        )}
+                                        onPress={() => {
+                                          menuOpen.set(false);
+                                          copyText(tunnel.url!);
+                                        }}
+                                      />
+                                      <IconButton
+                                        testID={`${baseId()}-tunnel-stop-${entry.name}`}
+                                        icon="square"
+                                        size="sm"
+                                        variant="ghost"
+                                        class="size-6 min-h-0"
+                                        disabled={tunnelPending() !== null}
+                                        accessibilityLabel={t(
+                                          "workspace.scripts.accessibility.stopTunnel",
+                                          { scriptName: entry.name },
+                                        )}
+                                        onPress={() => closeTunnel(entry.name)}
+                                      />
+                                    </View>
+                                  </View>
+                                ) : tunnel &&
+                                  (tunnel.state === "connecting" ||
+                                    tunnel.state === "reconnecting" ||
+                                    tunnel.state === "error") ? (
+                                  <View
+                                    testID={`${baseId()}-tunnel-active-${entry.name}`}
+                                    class="flex-row items-center justify-between gap-1"
+                                  >
+                                    <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+                                      <Text
+                                        class={`min-w-0 truncate text-xs ${
+                                          tunnel.state === "error"
+                                            ? "text-destructive"
+                                            : "text-muted-foreground"
+                                        }`}
+                                      >
+                                        {tunnel.state === "error"
+                                          ? (tunnel.error ?? t("workspace.scripts.tunnel.errorFallback"))
+                                          : tunnel.state === "reconnecting"
+                                            ? t("workspace.scripts.tunnel.reconnecting")
+                                            : t("workspace.scripts.tunnel.connecting")}
+                                      </Text>
+                                      {tunnel.state !== "error" ? (
+                                        <Spinner size="sm" accessibilityLabel={t("workspace.scripts.tunnel.connecting")} />
+                                      ) : null}
+                                    </View>
+                                    <IconButton
+                                      testID={`${baseId()}-tunnel-stop-${entry.name}`}
+                                      icon="square"
+                                      size="sm"
+                                      variant="ghost"
+                                      class="size-6 min-h-0"
+                                      disabled={tunnelPending() !== null}
+                                      accessibilityLabel={t(
+                                        "workspace.scripts.accessibility.stopTunnel",
+                                        { scriptName: entry.name },
+                                      )}
+                                      onPress={() => closeTunnel(entry.name)}
+                                    />
+                                  </View>
+                                ) : (
+                                  <View class="gap-1">
+                                    <Button
+                                      testID={`${baseId()}-tunnel-trigger-${entry.name}`}
+                                      variant="ghost"
+                                      size="sm"
+                                      class="h-6 w-full justify-between px-1"
+                                      accessibilityLabel={t(
+                                        "workspace.scripts.accessibility.tunnel",
+                                        { scriptName: entry.name },
+                                      )}
+                                      onPress={() =>
+                                        tunnelPickerScript.update((cur) =>
+                                          cur === entry.name ? null : entry.name,
+                                        )
+                                      }
+                                    >
+                                      <View class="w-full flex-row items-center justify-between gap-1">
+                                        <Text class="text-xs text-muted-foreground">
+                                          {t("workspace.scripts.tunnel.title")}
+                                        </Text>
+                                        <Icon
+                                          name={pickerOpen() ? "chevron-down" : "chevron-right"}
+                                          size="xs"
+                                          tone="muted-foreground"
+                                        />
+                                      </View>
+                                    </Button>
+                                    {pickerOpen() ? (
+                                      <View class="gap-0.5 rounded-md border border-border bg-surface-1 p-1">
+                                        <Button
+                                          testID={`${baseId()}-tunnel-cloudflared-${entry.name}`}
+                                          variant="ghost"
+                                          size="sm"
+                                          class="h-6 justify-start px-2"
+                                          onPress={() => openTunnel(entry.name, "cloudflared")}
+                                        >
+                                          <Text class="text-xs text-foreground">
+                                            {t("scripts.tunnel.providerCloudflared")}
+                                          </Text>
+                                        </Button>
+                                        <Button
+                                          testID={`${baseId()}-tunnel-tailscale-${entry.name}`}
+                                          variant="ghost"
+                                          size="sm"
+                                          class="h-6 justify-start px-2"
+                                          onPress={() => openTunnel(entry.name, "tailscale-funnel")}
+                                        >
+                                          <Text class="text-xs text-foreground">
+                                            {t("scripts.tunnel.providerTailscale")}
+                                          </Text>
+                                        </Button>
+                                      </View>
+                                    ) : null}
+                                  </View>
+                                )
+                              ) : null}
+                            </View>
+                          ) : null}
+                        </View>
+                      );
+                    })}
+                  </View>
                 );
-              }
-              return (
-                <>
-                  {projected.map((entry) => {
-                    const pending = () =>
-                      scriptPendingAction(props.workspaceId, entry.name, props.hostId);
-                    return (
-                      <>
-                        <MenuItem
-                          testID={`${props.testID ?? "workspace-scripts"}-start-${entry.name}`}
-                          icon="terminal"
-                          disabled={!entry.canStart || pending() !== null}
-                          onSelect={() => runAction(entry, "start")}
-                        >
-                          {t("scripts.topBar.start", { name: entry.name })}
-                        </MenuItem>
-                        <MenuItem
-                          testID={`${props.testID ?? "workspace-scripts"}-stop-${entry.name}`}
-                          icon="square"
-                          disabled={!entry.canStop || pending() !== null}
-                          onSelect={() => runAction(entry, "stop")}
-                        >
-                          {t("scripts.topBar.stop", { name: entry.name })}
-                        </MenuItem>
-                        <MenuItem
-                          testID={`${props.testID ?? "workspace-scripts"}-restart-${entry.name}`}
-                          icon="rotate-cw"
-                          disabled={!entry.canRestart || pending() !== null}
-                          onSelect={() => runAction(entry, "restart")}
-                        >
-                          {t("scripts.topBar.restart", { name: entry.name })}
-                        </MenuItem>
-                      </>
-                    );
-                  })}
-                </>
-              );
-            }}
-          </Menu>
+              }}
+            </View>
+          </Popover>
         );
       }}
     </View>

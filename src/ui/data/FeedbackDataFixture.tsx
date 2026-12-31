@@ -1,4 +1,4 @@
-import { mount, Overlay, Scroll, signal, Text, View } from "nsh";
+import { mount, Scroll, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { Button, IconButton } from "../controls";
 import { MotionPreferenceContext } from "../controls/styles";
@@ -304,33 +304,25 @@ function FeedbackDataFixture() {
       </Scroll>
 
       <If when={queue.toasts().length > 0}>
-        <Overlay
-          class={
-            currentDensity().family === "mobile"
-              ? "pointer-events-box-none absolute inset-x-0 bottom-3 items-center"
-              : "pointer-events-box-none absolute right-4 bottom-4 items-end"
-          }
+        <ToastStack
+          testID="fixture-toast-stack"
+          onExpandedChange={({ expanded }) => queue.setExpanded(expanded)}
+          onCancel={() => queue.dismissNewest()}
         >
-          <ToastStack
-            testID="fixture-toast-stack"
-            onExpandedChange={({ expanded }) => queue.setExpanded(expanded)}
-            onCancel={() => queue.dismissNewest()}
-          >
-            <Each of={queue.toasts()} key={(item) => item.id}>
-              {(item) => (
-                <Toast
-                  testID={`fixture-toast-${item().id}`}
-                  variant={item().variant}
-                  title={item().title}
-                  description={item().description}
-                  transitionStatus={item().status}
-                  dismissLabel={item().dismissLabel}
-                  onDismissRequest={() => queue.dismiss(item().id)}
-                />
-              )}
-            </Each>
-          </ToastStack>
-        </Overlay>
+          <Each of={queue.toasts()} key={(item) => item.id}>
+            {(item) => (
+              <Toast
+                testID={`fixture-toast-${item().id}`}
+                variant={item().variant}
+                title={item().title}
+                description={item().description}
+                transitionStatus={item().status}
+                dismissLabel={item().dismissLabel}
+                onDismissRequest={() => queue.dismiss(item().id)}
+              />
+            )}
+          </Each>
+        </ToastStack>
       </If>
     </MotionPreferenceContext.Provider>
   );

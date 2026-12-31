@@ -186,11 +186,25 @@ test("Visual capture: SpeechSettingsSection (Light/Normal and Dark/Reduced)", as
     storage: { [SPEECH_FIXTURE_MODE_KEY]: "default" },
   });
   await appLight.waitFor("id:speech-settings-section");
-  await appLight.waitFor("id:speech-model-row-parakeet-stt");
-  await appLight.waitFor("id:speech-model-row-sherpa-tts");
-  await appLight.waitFor("id:speech-model-row-silero-vad");
+  await appLight.waitFor("id:speech-dictation-enabled-switch");
+  await appLight.waitFor("id:speech-mute-audio-switch");
+  await appLight.waitFor("id:speech-site-dictation-stt");
+  await appLight.waitFor("id:speech-site-voice-stt");
+  await appLight.waitFor("id:speech-site-voice-tts");
   await captureIfGraphical(appLight, "speech-settings-light-normal.png");
+  expect(appLight.shows("id:speech-site-dictation-stt")).toBe(true);
+
+  await appLight.press("id:speech-site-dictation-stt");
+  await appLight.waitFor("id:speech-model-row-parakeet-stt");
+  await appLight.waitFor("id:speech-model-row-silero-vad");
   expect(appLight.shows("id:speech-model-row-silero-vad")).toBe(true);
+  await appLight.press("id:speech-provider-cancel-btn");
+  await appLight.waitUntil(() => !appLight.shows("id:speech-model-row-parakeet-stt"));
+
+  await appLight.press("id:speech-site-voice-tts");
+  await appLight.waitFor("id:speech-model-row-sherpa-tts");
+  await appLight.press("id:speech-provider-cancel-btn");
+  await appLight.waitUntil(() => !appLight.shows("id:speech-model-row-sherpa-tts"));
 
   const appDarkReduced = await open("./SpeechSettingsTestFixture.tsx", {
     platform: "windows",
@@ -202,9 +216,23 @@ test("Visual capture: SpeechSettingsSection (Light/Normal and Dark/Reduced)", as
     storage: { [SPEECH_FIXTURE_MODE_KEY]: "default" },
   });
   await appDarkReduced.waitFor("id:speech-settings-section");
-  await appDarkReduced.waitFor("id:speech-model-row-parakeet-stt");
-  await appDarkReduced.waitFor("id:speech-model-row-sherpa-tts");
-  await appDarkReduced.waitFor("id:speech-model-row-silero-vad");
+  await appDarkReduced.waitFor("id:speech-dictation-enabled-switch");
+  await appDarkReduced.waitFor("id:speech-mute-audio-switch");
+  await appDarkReduced.waitFor("id:speech-site-dictation-stt");
+  await appDarkReduced.waitFor("id:speech-site-voice-stt");
+  await appDarkReduced.waitFor("id:speech-site-voice-tts");
   await captureIfGraphical(appDarkReduced, "speech-settings-dark-reduced.png");
+  expect(appDarkReduced.shows("id:speech-site-dictation-stt")).toBe(true);
+
+  await appDarkReduced.press("id:speech-site-dictation-stt");
+  await appDarkReduced.waitFor("id:speech-model-row-parakeet-stt");
+  await appDarkReduced.waitFor("id:speech-model-row-silero-vad");
   expect(appDarkReduced.shows("id:speech-model-row-silero-vad")).toBe(true);
+  await appDarkReduced.press("id:speech-provider-cancel-btn");
+  await appDarkReduced.waitUntil(() => !appDarkReduced.shows("id:speech-model-row-parakeet-stt"));
+
+  await appDarkReduced.press("id:speech-site-voice-tts");
+  await appDarkReduced.waitFor("id:speech-model-row-sherpa-tts");
+  await appDarkReduced.press("id:speech-provider-cancel-btn");
+  await appDarkReduced.waitUntil(() => !appDarkReduced.shows("id:speech-model-row-sherpa-tts"));
 });

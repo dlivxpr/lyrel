@@ -111,6 +111,8 @@ export interface WorkflowStore {
   isCancelPending: (runId: string) => boolean;
   cancelErrorFor: (runId: string) => string | null;
   openGateCount: () => number;
+  canSaveDefinition: () => boolean;
+  saveDefinition: (filename: string, yaml: string, overwrite?: boolean) => Promise<void>;
   setActiveTab: (tab: WorkflowsTab) => void;
   setYamlDraft: (yaml: string, sourcePath?: string | null) => WorkflowYamlValidationDto;
   clearYamlDraft: () => void;
@@ -156,6 +158,7 @@ export function createWorkflowStore(): WorkflowStore {
   >({});
   const pendingCancelsSignal = signal<Record<string, boolean>>({});
   const cancelErrorsSignal = signal<Record<string, string | null>>({});
+  const canSaveDefinitionSignal = signal(false);
 
   let currentClient: WorkflowClient | null = null;
   let currentProjectRoot: string | null = null;
@@ -281,6 +284,9 @@ export function createWorkflowStore(): WorkflowStore {
     disposed = false;
     currentClient = client;
     currentProjectRoot = options?.projectRoot ?? null;
+    canSaveDefinitionSignal.set(
+      Boolean(currentProjectRoot && typeof client.saveWorkflowDefinition === "function"),
+    );
     try {
       stopRunListener = client.onWorkflowRunUpdate((ev) => {
         if (disposed) return;
@@ -422,6 +428,18 @@ export function createWorkflowStore(): WorkflowStore {
     });
   };
 
+  const saveDefinition = async (
+    filename: string,
+    yaml: string,
+    overwrite = true,
+  ): Promise<void> => {
+    const client = currentClient;
+    const root = currentProjectRoot;
+    if (!client?.saveWorkflowDefinition || !root || disposed) return;
+    await client.saveWorkflowDefinition(root, filename, yaml, overwrite);
+    await refresh();
+  };
+
   const dispose = () => {
     disposed = true;
     syncSeq += 1;
@@ -431,6 +449,8 @@ export function createWorkflowStore(): WorkflowStore {
       stopRunListener = null;
     }
     currentClient = null;
+    currentProjectRoot = null;
+    canSaveDefinitionSignal.set(false);
   };
 
   return {
@@ -474,6 +494,8 @@ export function createWorkflowStore(): WorkflowStore {
       }
       return count;
     },
+    canSaveDefinition: () => canSaveDefinitionSignal(),
+    saveDefinition,
     setActiveTab: (tab) => activeTabSignal.set(tab),
     setYamlDraft,
     clearYamlDraft,

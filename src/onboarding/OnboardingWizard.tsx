@@ -11,6 +11,7 @@ import {
   currentDensity,
   Dialog,
   Icon,
+  IconButton,
   Separator,
   Sheet,
   Spinner,
@@ -291,28 +292,61 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
         t("onboarding.steps.relay.navLabel"),
       ] as const
       : [
-        t("onboarding.steps.appearance.navLabel"),
-        t("onboarding.steps.providers.navLabel"),
-        t("onboarding.steps.projects.navLabel"),
-        t("onboarding.steps.orchestration.navLabel"),
-        t("onboarding.steps.mobile.navLabel"),
+        t("onboarding.setup.steps.appearance.label"),
+        t("onboarding.setup.steps.providers.label"),
+        t("onboarding.setup.steps.projects.label"),
+        t("onboarding.setup.steps.orchestration.label"),
+        t("onboarding.setup.steps.phone.label"),
       ] as const;
 
     return (
-      <View class={isMobile() ? "flex-row flex-wrap gap-1" : "w-[200px] flex-col gap-1.5"} role="tablist">
+      <View class={isMobile() ? "flex-row flex-wrap gap-1" : "flex-col gap-1"} role="tablist">
         {(isMobile() ? labels.slice(0, 4) : labels).map((label, idx) => {
           const targetStep = idx as 0 | 1 | 2 | 3 | 4;
+          const active = () => step() === targetStep;
+          const done = () => step() > targetStep;
           return (
-            <Button
+            <View
               testID={`${baseId()}-step-tab-${idx}`}
               role="tab"
-              size="sm"
-              variant={step() === targetStep ? "secondary" : "ghost"}
-              selected={step() === targetStep}
+              accessibilityState={{ selected: active() }}
+              accessibilityLabel={label}
+              class={`w-full flex-row items-center gap-2 rounded-full px-2 py-2 ${
+                active()
+                  ? "bg-surface-2"
+                  : "hover:bg-surface-2/70"
+              }`}
               onPress={() => goToStep(targetStep)}
             >
-              {label}
-            </Button>
+              <View
+                class={`size-5 shrink-0 items-center justify-center rounded-full border ${
+                  done() || active()
+                    ? "border-primary bg-primary"
+                    : "border-border bg-transparent"
+                }`}
+              >
+                {() =>
+                  done() ? (
+                    <Icon name="check" size="xs" tone="primary-foreground" />
+                  ) : (
+                    <Text
+                      class={`text-xs font-medium ${
+                        active() ? "text-primary-foreground" : "text-muted-foreground"
+                      }`}
+                    >
+                      {String(idx + 1)}
+                    </Text>
+                  )
+                }
+              </View>
+              <Text
+                class={`min-w-0 flex-1 truncate text-sm ${
+                  active() ? "font-medium text-foreground" : "font-normal text-muted-foreground"
+                }`}
+              >
+                {label}
+              </Text>
+            </View>
           );
         })}
       </View>
@@ -321,8 +355,10 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
 
   const renderAppearanceStep = (): JSX.Element => (
     <View testID={`${baseId()}-step-appearance`} class="gap-3">
-      <Text role="header" class="text-sm font-semibold text-foreground">{t("onboarding.steps.appearance.title")}</Text>
-      <Text class="text-xs text-muted-foreground">{t("onboarding.steps.appearance.desc")}</Text>
+      <View class="gap-1">
+        <Text role="header" class="text-xl font-medium text-foreground">{t("onboarding.setup.steps.appearance.title")}</Text>
+        <Text class="text-sm text-muted-foreground">{t("onboarding.setup.steps.appearance.description")}</Text>
+      </View>
       <View class="flex-row flex-wrap gap-2.5">
         {PASEO_THEME_OPTIONS.map((option) => {
           const isSelected = () => themePreset() === option.id;
@@ -426,11 +462,24 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
 
   const renderProjectsStep = (): JSX.Element => (
     <View testID={`${baseId()}-step-projects`} class="gap-3">
-      <Text role="header" class="text-sm font-semibold text-foreground">{t("onboarding.steps.projects.title")}</Text>
-      <Text class="text-xs text-muted-foreground">{t("onboarding.steps.projects.desc")}</Text>
+      <View class="gap-1">
+        <Text role="header" class="text-xl font-medium text-foreground">{t("onboarding.setup.steps.projects.title")}</Text>
+        <Text class="text-sm text-muted-foreground">{t("onboarding.setup.steps.projects.description")}</Text>
+      </View>
       {props.onAddProject ? (
-        <Button testID={`${baseId()}-projects-add-btn`} variant="primary" size="sm" onPress={props.onAddProject}>
-          {t("onboarding.steps.projects.addAction")}
+        <Button
+          testID={`${baseId()}-projects-add-btn`}
+          variant="outline"
+          size="sm"
+          class="self-start rounded-full"
+          onPress={props.onAddProject}
+        >
+          <View class="flex-row items-center gap-1.5">
+            <Icon name="plus" size="xs" tone="foreground" />
+            <Text class="text-xs font-medium text-foreground">
+              {t("onboarding.setup.steps.projects.addProject")}
+            </Text>
+          </View>
         </Button>
       ) : null}
       {projectsMirror().map((project) => (
@@ -449,12 +498,12 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
   const renderProvidersStep = (): JSX.Element => (
     <View testID={`${baseId()}-step-providers`} class="gap-3">
       <View class="flex-row flex-wrap items-start justify-between gap-2">
-        <View class="min-w-0 flex-1 gap-0.5">
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            {t("onboarding.steps.providers.title")}
+        <View class="min-w-0 flex-1 gap-1">
+          <Text role="header" class="text-xl font-medium text-foreground">
+            {t("onboarding.setup.steps.providers.title")}
           </Text>
-          <Text class="text-xs text-muted-foreground">
-            {t("onboarding.steps.providers.desc")}
+          <Text class="text-sm text-muted-foreground">
+            {t("onboarding.setup.steps.providers.description")}
           </Text>
         </View>
         <Button
@@ -839,32 +888,76 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
   };
 
   const renderBody = (): JSX.Element => (
-    <View testID={`${baseId()}-body`} class="min-h-0 flex-1">
-      <View class="gap-1 px-5 py-4">
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
-          <View class="flex-row items-center gap-2">
-            <Icon name="sparkles" size="md" tone="primary" />
-            <Text role="header" class="text-base font-semibold text-foreground">{t("onboarding.title")}</Text>
+    <View testID={`${baseId()}-body`} class="min-h-0 flex-1 flex-row">
+      {!isMobile() ? (
+        <View class="w-[200px] shrink-0 border-r border-border bg-surface-1 p-3">
+          <View class="mb-4 flex-row items-center gap-2 px-2 py-2">
+            <View class="size-5 items-center justify-center rounded-md bg-primary">
+              <Icon name="sparkles" size="xs" tone="primary-foreground" />
+            </View>
+            <Text role="header" class="truncate text-sm font-medium text-foreground">
+              {t("onboarding.setup.title")}
+            </Text>
           </View>
-          <Badge testID={`${baseId()}-step-badge`} variant="secondary" size="sm">
-            {() => t("onboarding.stepIndicator", { current: String(step() + 1), total: String(lastStep() + 1) })}
-          </Badge>
+          {() => renderStepNav()}
         </View>
-        <Text class="text-xs text-muted-foreground">{t("onboarding.subtitle")}</Text>
-      </View>
-      <Separator />
-      <View class="min-h-0 flex-1 flex-row">
-        {!isMobile() ? (
-          <View class="w-[200px] gap-3 border-r border-border bg-surface-1 p-3">
-            {() => renderStepNav()}
-          </View>
+      ) : null}
+
+      <View class="min-h-0 flex-1 flex-col bg-surface-0">
+        {isMobile() ? (
+          <>
+            <View class="gap-1 px-5 py-4">
+              <View class="flex-row flex-wrap items-center justify-between gap-2">
+                <View class="flex-row items-center gap-2">
+                  <Icon name="sparkles" size="md" tone="primary" />
+                  <Text role="header" class="text-base font-semibold text-foreground">
+                    {t("onboarding.setup.title")}
+                  </Text>
+                </View>
+                <Badge testID={`${baseId()}-step-badge`} variant="secondary" size="sm">
+                  {() =>
+                    t("onboarding.stepIndicator", {
+                      current: String(step() + 1),
+                      total: String(lastStep() + 1),
+                    })
+                  }
+                </Badge>
+              </View>
+              <Text class="text-xs text-muted-foreground">{t("onboarding.subtitle")}</Text>
+            </View>
+            <Separator />
+          </>
         ) : null}
-        <Scroll testID={`${baseId()}-content-scroll`} fadingEdgeLength={12} class="min-h-0 flex-1 px-5 py-4">
-          <View class="gap-4">
+
+        <Scroll
+          testID={`${baseId()}-content-scroll`}
+          fadingEdgeLength={12}
+          class="min-h-0 flex-1 px-6 pt-5"
+          contentClass="pb-6"
+        >
+          <View class="gap-5">
+            {!isMobile() ? (
+              <View class="flex-row justify-end -mb-3">
+                <IconButton
+                  testID={`${baseId()}-close-btn`}
+                  icon="x"
+                  size="sm"
+                  variant="ghost"
+                  accessibilityLabel={t("ui.dismiss")}
+                  onPress={handleSkip}
+                />
+              </View>
+            ) : null}
             {isMobile() ? <View>{() => renderStepNav()}</View> : null}
             {() => renderStepContent()}
           </View>
         </Scroll>
+
+        {!isMobile() ? (
+          <View class="shrink-0 border-t border-border bg-surface-0 px-6 py-3">
+            {renderFooter()}
+          </View>
+        ) : null}
       </View>
     </View>
   );
@@ -873,11 +966,12 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
     <View class="flex-row flex-wrap items-center justify-between gap-2">
       <Button
         testID={`${baseId()}-skip-btn`}
-        variant="ghost"
+        variant="outline"
         size="sm"
+        class="rounded-full"
         onPress={handleSkip}
       >
-        {props.reopened ? t("onboarding.closeAction") : t("onboarding.skipAction")}
+        {props.reopened ? t("onboarding.closeAction") : t("onboarding.setup.skip")}
       </Button>
 
       <View class="flex-row flex-wrap items-center gap-2">
@@ -885,8 +979,9 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
           step() > 0 ? (
             <Button
               testID={`${baseId()}-back-btn`}
-              variant="outline"
+              variant="secondary"
               size="sm"
+              class="rounded-full"
               onPress={() => goToStep((step() - 1) as 0 | 1 | 2 | 3 | 4)}
             >
               {t("onboarding.backAction")}
@@ -899,18 +994,20 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
               testID={`${baseId()}-next-btn`}
               variant="primary"
               size="sm"
+              class="rounded-full"
               onPress={() => goToStep((step() + 1) as 0 | 1 | 2 | 3 | 4)}
             >
-              {t("onboarding.nextAction")}
+              {t("onboarding.setup.continue")}
             </Button>
           ) : (
             <Button
               testID={`${baseId()}-finish-btn`}
               variant="primary"
               size="sm"
+              class="rounded-full"
               onPress={handleFinish}
             >
-              {t("onboarding.finishAction")}
+              {t("onboarding.setup.finish")}
             </Button>
           )
         }
@@ -945,12 +1042,15 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
           <Dialog
             testID={`${baseId()}-dialog`}
             open={props.open}
+            animation="none"
             reducedMotion={props.reducedMotion}
             closeOnEscape
             closeOnBackdropPress
             autoFocus
             accessibilityLabel={t("onboarding.title")}
             accessibilityDescription={t("onboarding.dismissHint")}
+            backdropClass="bg-overlay-backdrop"
+            class="m-auto flex flex-col overflow-hidden rounded-xl border border-border-accent bg-surface-0 shadow-lg"
             style={{ width: 880, height: 640, maxWidth: 880, maxHeight: 640 }}
             onOpenChange={({ open }) => {
               if (!open) {
@@ -958,12 +1058,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
               }
             }}
           >
-            <View class="h-full min-h-0 flex-col overflow-hidden">
-              {renderBody()}
-              <View class="border-t border-border bg-popover px-5 py-3">
-                {renderFooter()}
-              </View>
-            </View>
+            {renderBody()}
           </Dialog>
         )
       }

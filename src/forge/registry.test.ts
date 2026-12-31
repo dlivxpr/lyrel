@@ -10,6 +10,7 @@ import {
   hydrateForgeDefinitions,
   listForgeLogic,
   parseForgeCheckDetails,
+  parseForgeRpcError,
   parseForgeSearchResults,
   parseForgeStatus,
   parseForgeTimeline,
@@ -309,4 +310,18 @@ test("parseForgeSearchResults and parseForgeCheckDetails normalize all 3 adapter
   expect(details.title).toBe("Needs review");
   expect(details.summary).toBe("Approve deploy");
   expect(details.status).toBe("waiting_for_approval");
+});
+
+test("parseForgeRpcError humanizes daemon RPC JSON errors and detects forge_not_detected", () => {
+  const err = new Error(
+    'RPC_ERROR: {"code":"RPC_ERROR","message":"no supported forge remote found for repository","serverId":"srv_42","requestId":"req_84","daemonCode":"forge_not_detected","retryable":false}',
+  );
+  const parsed = parseForgeRpcError(err);
+  expect(parsed.isNoRemote).toBe(true);
+  expect(parsed.daemonCode).toBe("forge_not_detected");
+  expect(parsed.message).toBe("no supported forge remote found for repository");
+
+  const generic = parseForgeRpcError("Error: RPC_ERROR: {\"code\":\"RPC_ERROR\",\"message\":\"rate limit exceeded\"}");
+  expect(generic.isNoRemote).toBe(false);
+  expect(generic.message).toBe("rate limit exceeded");
 });

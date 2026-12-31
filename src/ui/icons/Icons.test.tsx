@@ -20,7 +20,45 @@ test("pure icon resolvers map extensions, lockfiles, folders, and provider alias
   expect(resolveBuiltinProviderIcon("openai")).toBe("codex");
   expect(resolveBuiltinProviderIcon("github-copilot-cli")).toBe("copilot");
   expect(resolveBuiltinProviderIcon("oh-my-pi")).toBe("omp");
+  expect(resolveBuiltinProviderIcon("mistral-vibe")).toBe("vibe");
+  expect(resolveBuiltinProviderIcon("muse-code")).toBe("muse");
+  expect(resolveBuiltinProviderIcon("fx")).toBe("fx");
+  expect(resolveBuiltinProviderIcon("trae")).toBe("trae");
+  expect(resolveBuiltinProviderIcon("hoplite")).toBe("hoplite");
+  expect(resolveBuiltinProviderIcon("cursor")).toBe("cursor");
+  expect(resolveBuiltinProviderIcon("kimi")).toBe("kimi");
+  expect(resolveBuiltinProviderIcon("goose")).toBe("goose");
+  expect(resolveBuiltinProviderIcon("hermes")).toBe("hermes");
+  expect(resolveBuiltinProviderIcon("kiro")).toBe("kiro");
+  expect(resolveBuiltinProviderIcon("gemini")).toBe("gemini");
   expect(resolveBuiltinProviderIcon("nonexistent")).toBe("generic");
+});
+
+test("LUCIDE_ICONS includes every Paseo Lucide icon family member", async () => {
+  const { LUCIDE_ICONS } = await import("./Icon");
+  const expectedPaseoIcons = [
+    "activity",
+    "circle-check",
+    "circle-x",
+    "discord",
+    "ellipsis",
+    "ellipsis-vertical",
+    "git-commit-horizontal",
+    "git-merge",
+    "git-pull-request",
+    "github",
+    "package",
+    "qr-code",
+    "refresh-ccw",
+    "rocket",
+    "send",
+    "sliders-horizontal",
+    "triangle-alert",
+    "workflow",
+  ] as const;
+  for (const name of expectedPaseoIcons) {
+    expect(LUCIDE_ICONS[name]).toBeDefined();
+  }
 });
 
 test("Desktop Windows gallery renders all three icon families and blocks malicious SVG sample", async () => {

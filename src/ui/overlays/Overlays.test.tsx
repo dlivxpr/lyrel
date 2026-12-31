@@ -258,3 +258,47 @@ test("UI Gallery showcases all 13 overlay controls in English and Simplified Chi
   await app.waitFor("导航、菜单、浮层与命令面板（13 个）");
   expect(app.texts()).toContain("命令面板（Command）");
 });
+
+test("AdaptiveModalSheet sizes Scroll non-zero without height prop and updates back/subtitle/headerActions/footer reactively", async () => {
+  const desktop = await open("./OverlaysFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    colorScheme: "light",
+  });
+
+  await desktop.press("id:adaptive-trigger");
+  await desktop.waitFor("Step 1 body content");
+  const bodyBox = desktop.layout("id:adaptive-demo-body");
+  const scrollBox = desktop.layout("id:adaptive-demo-scroll");
+  expect(bodyBox?.height).toBeGreaterThan(40);
+  expect(scrollBox?.height).toBeGreaterThan(40);
+  expect(desktop.shows("id:adaptive-back-btn")).toBe(false);
+  expect(desktop.shows("id:adaptive-footer-save")).toBe(false);
+
+  await desktop.press("id:adaptive-next-btn");
+  await desktop.waitFor("Step 2 body content");
+  expect(desktop.texts()).toContain("Step 2: Configure");
+  expect(desktop.texts()).toContain("Review details");
+  expect(desktop.shows("id:adaptive-step-badge")).toBe(true);
+  expect(desktop.shows("id:adaptive-back-btn")).toBe(true);
+  expect(desktop.shows("id:adaptive-footer-save")).toBe(true);
+
+  await desktop.press("id:adaptive-back-btn");
+  await desktop.waitFor("Step 1 body content");
+  expect(desktop.shows("id:adaptive-back-btn")).toBe(false);
+  expect(desktop.shows("id:adaptive-footer-save")).toBe(false);
+
+  const mobile = await open("./OverlaysFixture.tsx", {
+    platform: "ios",
+    width: 390,
+    height: 844,
+    colorScheme: "dark",
+  });
+  await mobile.press("id:adaptive-trigger");
+  await mobile.waitFor("Step 1 body content");
+  expect(mobile.layout("id:adaptive-demo-scroll")?.height).toBeGreaterThan(40);
+  await mobile.press("id:adaptive-next-btn");
+  await mobile.waitFor("Step 2 body content");
+  expect(mobile.shows("id:adaptive-back-btn")).toBe(true);
+});

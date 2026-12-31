@@ -35,6 +35,130 @@ function interactiveShellLaunch(): { command: string; args: string[] } {
   return { command: "/bin/sh", args: ["-i"] };
 }
 
+test("Desktop 1280x800 headless UI parity: AI CLI presets, Ctrl+J new tab strip, Shift+Enter find prev, and cursorBlink reducedMotion", async () => {
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    reducedMotion: true,
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "/tmp/mock",
+        mockMode: true,
+        reducedMotion: true,
+      }),
+    },
+  });
+
+  await app.waitFor("id:terminal-pane");
+  await app.waitFor("id:terminal-view");
+  await app.waitUntil(() => app.texts("id:fixture-commands-log")[0] === "commands:zsh", {
+    timeout: 5_000,
+  });
+
+  // Verify terminal-view mounts under reducedMotion=true without runtime errors.
+  expect(app.layout("id:terminal-view")).not.toBeNull();
+
+  // Open AI CLI quick-launch presets menu and launch Claude Code (`claude`), surfacing tabs strip.
+  await app.press("id:terminal-ai-presets-trigger");
+  await app.waitFor("id:terminal-ai-preset-claude");
+  await app.waitFor("id:terminal-ai-preset-codex");
+  await app.waitFor("id:terminal-ai-preset-opencode");
+  await app.waitFor("id:terminal-ai-preset-pi");
+  await app.press("id:terminal-ai-preset-claude");
+  await app.waitUntil(
+    () => app.texts("id:fixture-commands-log")[0] === "commands:zsh,claude",
+    { timeout: 5_000 },
+  );
+  await app.waitFor("id:terminal-tabs-strip");
+  await app.waitFor("id:terminal-tab-mock-term-1");
+  await app.waitFor("id:terminal-tab-mock-term-2");
+
+  // Ctrl+J spawns another terminal tab cleanly.
+  await app.keyboard.press("ctrl+j");
+  await app.waitUntil(
+    () => app.texts("id:fixture-commands-log")[0] === "commands:zsh,claude,zsh",
+    { timeout: 5_000 },
+  );
+  await app.waitFor("id:terminal-tab-mock-term-3");
+
+  // Find bar search + Shift+Enter wraps to previous match.
+  await app.press("id:terminal-find-toggle-btn");
+  await app.waitFor("id:terminal-find-bar");
+  await app.type("id:terminal-find-input", "alpha");
+  await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "1 / 2", {
+    timeout: 5_000,
+  });
+  await app.keyboard.press("shift+enter");
+  await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "2 / 2", {
+    timeout: 5_000,
+  });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:terminal-find-bar"), { timeout: 5_000 });
+});
+
+test("Desktop 1280x800 headless UI parity: showToolbar=false mounts clean terminal canvas without toolbar bloat", async () => {
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "/tmp/mock",
+        mockMode: true,
+        showToolbar: false,
+      }),
+    },
+  });
+
+  await app.waitFor("id:terminal-pane");
+  await app.waitFor("id:terminal-view");
+  expect(app.shows("id:terminal-toolbar")).toBe(false);
+});
+
+test("Mobile iOS (390x844) & Android (412x915) headless UI parity: TerminalAccessoryBar touch targets and clearInput() dispatch", async () => {
+  for (const vp of [
+    { platform: "ios" as const, width: 390, height: 844, expectInputAccessory: true },
+    { platform: "android" as const, width: 412, height: 915, expectInputAccessory: false },
+  ]) {
+    const app = await open("./TerminalPaneFixture.tsx", {
+      platform: vp.platform,
+      width: vp.width,
+      height: vp.height,
+      storage: {
+        [FIXTURE_KEY]: JSON.stringify({
+          hostId: "mock",
+          cwd: "/tmp/mock",
+          mockMode: true,
+        }),
+      },
+    });
+
+    await app.waitFor("id:terminal-pane");
+    await app.waitFor("id:terminal-view");
+    await app.waitUntil(() => app.enabled("id:terminal-acc-esc"), { timeout: 5_000 });
+    const acc = findNodeByType(app.layoutTree(), "inputAccessory");
+    if (vp.expectInputAccessory) {
+      expect(acc).not.toBeNull();
+    } else {
+      expect(acc).toBeNull();
+      await app.waitFor("id:terminal-accessory-bar");
+    }
+    const pasteBox = app.layout("id:terminal-acc-paste");
+    expect(pasteBox).not.toBeNull();
+    expect(pasteBox!.height).toBeGreaterThanOrEqual(44);
+    expect(pasteBox!.width).toBeGreaterThanOrEqual(44);
+
+    await app.press("id:terminal-acc-esc");
+    await app.press("id:terminal-acc-tab");
+    await app.press("id:terminal-acc-ctrl");
+    await app.press("id:terminal-acc-up");
+    await app.waitUntil(() => app.texts("id:fixture-clear-input-count")[0] === "clear:4");
+  }
+});
+
 test("Desktop 1280x800 E2E: real lyrel-terminal-worker echo, chunked replay, find bar, links, resize claim/update arbitration & !terminal keymap guard", async () => {
   const hostA = `t11_desk_a_${Date.now()}`;
   const hostB = `t11_desk_b_${Date.now()}`;

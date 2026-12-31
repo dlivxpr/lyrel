@@ -1,7 +1,9 @@
 import { expect, open, test, type App } from "nsh/test";
+import { setLocale } from "nsh/i18n";
 import {
   createEmptyScheduleDraft,
   createScheduleAction,
+  formatRelativeScheduleTimestamp,
   isValidCron5Field,
   isValidIanaTimezone,
   openScheduleLogs,
@@ -190,7 +192,7 @@ test("store guards duplicate create submissions and stale log responses", async 
   expect(selectedLogs().map((l) => l.runId)).toEqual(["run_002", "run_001"]);
 });
 
-test("Desktop (windows): lists, filters, clearly distinguishes Heartbeat, pauses/resumes, runs once, and confirms Delete via AlertDialog", async () => {
+test("Desktop (windows): lists, filters Active vs Ended, pauses/resumes, runs once, and confirms Delete via AlertDialog", async () => {
   const app = await open("./SchedulesTestFixture.tsx", {
     platform: "windows",
     width: 1280,
@@ -198,49 +200,71 @@ test("Desktop (windows): lists, filters, clearly distinguishes Heartbeat, pauses
     storage: { [SCHEDULES_FIXTURE_MODE_KEY]: "populated" },
   });
 
+  await app.waitFor("id:schedules-table");
   await app.waitFor("id:schedule-row-a1b2c3d4");
-  expect(app.shows("id:schedules-scope-badge")).toBe(true);
-  expect(textOf(app, "id:schedules-heartbeat-distinction-note")).toContain("Heartbeat");
+  expect(app.shows("id:schedules-scope-badge")).toBe(false);
   expect(app.shows("id:schedule-legacy-badge-e5f60718")).toBe(true);
 
-  // Filter: active -> paused -> completed -> all.
-  await app.press("id:schedules-filter-active");
-  await app.waitUntil(() => !app.shows("id:schedule-row-e5f60718"));
-  expect(app.shows("id:schedule-row-a1b2c3d4")).toBe(true);
+  // Filter: Active (active + paused) vs Ended (completed).
+  expect(app.shows("id:schedule-row-e5f60718")).toBe(true);
+  expect(app.shows("id:schedule-row-99aabbcc")).toBe(false);
 
-  await app.press("id:schedules-filter-paused");
-  await app.waitFor("id:schedule-row-e5f60718");
-  expect(app.shows("id:schedule-row-a1b2c3d4")).toBe(false);
-
-  await app.press("id:schedules-filter-all");
+  await app.press("role:button[Ended]");
   await app.waitFor("id:schedule-row-99aabbcc");
-
-  // Pause active schedule & verify status pill updates.
-  await app.press("id:schedule-toggle-pause-a1b2c3d4");
-  await app.waitUntil(() =>
-    textOf(app, "id:schedule-status-a1b2c3d4").includes("Paused"),
-  );
-  expect(textOf(app, "id:audit-pause-calls")).toContain("PAUSE=1");
-
-  // Run once.
-  await app.press("id:schedule-run-once-a1b2c3d4");
-  await app.waitUntil(() =>
-    textOf(app, "id:audit-run-once-calls").includes("RUN_ONCE=1"),
-  );
-  expect(textOf(app, "id:schedules-notice-banner")).toContain("Daily Lint Audit");
+  expect(app.shows("id:schedule-row-a1b2c3d4")).toBe(false);
 
   // Destructive AlertDialog confirmation: Cancel keeps row, Confirm deletes row.
   app.onDialog(() => "Cancel");
+  await app.press("id:schedule-actions-99aabbcc");
+  await app.waitFor("id:schedule-delete-99aabbcc");
   await app.press("id:schedule-delete-99aabbcc");
   expect(textOf(app, "id:audit-delete-calls")).toContain("DELETE=0");
   expect(app.shows("id:schedule-row-99aabbcc")).toBe(true);
 
-  app.onDialog(() => "Delete Schedule");
+  app.onDialog(() => "Delete");
+  await app.press("id:schedule-actions-99aabbcc");
+  await app.waitFor("id:schedule-delete-99aabbcc");
   await app.press("id:schedule-delete-99aabbcc");
   await app.waitUntil(() =>
     textOf(app, "id:audit-delete-calls").includes("DELETE=1"),
   );
   await app.waitUntil(() => !app.shows("id:schedule-row-99aabbcc"));
+
+  await app.press("role:button[Active]");
+  await app.waitFor("id:schedule-row-a1b2c3d4");
+
+  // Pause -> Resume -> Pause (3x consecutive toggle) keeps row layout height stable.
+  const rowBefore = app.layout("id:schedule-row-a1b2c3d4");
+  await app.press("id:schedule-actions-a1b2c3d4");
+  await app.waitFor("id:schedule-toggle-pause-a1b2c3d4");
+  await app.press("id:schedule-toggle-pause-a1b2c3d4");
+  await app.waitUntil(() =>
+    textOf(app, "id:schedule-status-a1b2c3d4").includes("Paused"),
+  );
+  expect(textOf(app, "id:audit-pause-calls")).toContain("PAUSE=1");
+  await app.press("id:schedule-actions-a1b2c3d4");
+  await app.waitFor("id:schedule-toggle-pause-a1b2c3d4");
+  await app.press("id:schedule-toggle-pause-a1b2c3d4");
+  await app.waitUntil(() =>
+    textOf(app, "id:schedule-status-a1b2c3d4").includes("Active"),
+  );
+  await app.press("id:schedule-actions-a1b2c3d4");
+  await app.waitFor("id:schedule-toggle-pause-a1b2c3d4");
+  await app.press("id:schedule-toggle-pause-a1b2c3d4");
+  await app.waitUntil(() =>
+    textOf(app, "id:schedule-status-a1b2c3d4").includes("Paused"),
+  );
+  const rowAfter = app.layout("id:schedule-row-a1b2c3d4");
+  expect(rowAfter?.height).toBe(rowBefore?.height);
+
+  // Run once via kebab menu.
+  await app.press("id:schedule-actions-a1b2c3d4");
+  await app.waitFor("id:schedule-run-once-a1b2c3d4");
+  await app.press("id:schedule-run-once-a1b2c3d4");
+  await app.waitUntil(() =>
+    textOf(app, "id:audit-run-once-calls").includes("RUN_ONCE=1"),
+  );
+  expect(textOf(app, "id:schedules-notice-banner")).toContain("Daily Lint Audit");
 });
 
 test("Desktop (windows): create form validates 5-field cron (no everyMs input) and legacy edit shows honest banner", async () => {
@@ -268,9 +292,10 @@ test("Desktop (windows): create form validates 5-field cron (no everyMs input) a
   await app.clear("id:schedule-form-cron-input");
   await app.type("id:schedule-form-cron-input", "30 8 * * 1-5");
   await app.clear("id:schedule-form-cwd-input");
-  await app.type("id:schedule-form-cwd-input", "C:/work/app");
+  await app.type("id:schedule-form-cwd-input", "/srv/work/app");
   await app.type("id:schedule-form-max-runs-input", "10");
   await app.press("id:schedule-form-archive-switch");
+  await app.waitFor("id:schedule-form-cadence-preview");
   await app.press("id:schedule-form-submit-btn");
 
   await app.waitUntil(() => !app.shows("id:schedule-form-dialog"));
@@ -278,11 +303,14 @@ test("Desktop (windows): create form validates 5-field cron (no everyMs input) a
   const createPayload = JSON.parse(textOf(app, "id:audit-last-create"));
   expect(createPayload.cadenceKind).toBe("cron");
   expect(createPayload.cronExpression).toBe("30 8 * * 1-5");
+  expect(createPayload.targetCwd).toBe("/srv/work/app");
   expect(createPayload.maxRuns).toBe(10);
   expect(createPayload.archiveOnFinish).toBe(true);
   expect(createPayload.everyMs).toBeUndefined();
 
   // Edit legacy every_ms schedule -> honest banner shown, saves as cron.
+  await app.press("id:schedule-actions-e5f60718");
+  await app.waitFor("id:schedule-edit-e5f60718");
   await app.press("id:schedule-edit-e5f60718");
   await app.waitFor("id:schedule-legacy-everyms-banner");
   await app.clear("id:schedule-form-cron-input");
@@ -302,6 +330,8 @@ test("Desktop (windows): run logs drawer displays entries, empty state, and Esca
     storage: { [SCHEDULES_FIXTURE_MODE_KEY]: "populated" },
   });
 
+  await app.waitFor("id:schedule-actions-a1b2c3d4");
+  await app.press("id:schedule-actions-a1b2c3d4");
   await app.waitFor("id:schedule-logs-a1b2c3d4");
   await app.press("id:schedule-logs-a1b2c3d4");
   await app.waitFor("id:schedule-logs-sheet");
@@ -314,6 +344,8 @@ test("Desktop (windows): run logs drawer displays entries, empty state, and Esca
   await app.waitUntil(() => !app.shows("id:schedule-logs-sheet"));
 
   // Empty logs state.
+  await app.press("id:schedule-actions-e5f60718");
+  await app.waitFor("id:schedule-logs-e5f60718");
   await app.press("id:schedule-logs-e5f60718");
   await app.waitFor("id:schedule-logs-empty");
   await app.press("id:schedule-logs-close-btn");
@@ -329,13 +361,15 @@ test("Mobile (ios): renders Schedules, empty state, and bottom Sheet run logs", 
   });
 
   await app.waitFor("id:schedule-row-a1b2c3d4");
+  await app.press("id:schedule-actions-a1b2c3d4");
+  await app.waitFor("id:schedule-logs-a1b2c3d4");
   await app.press("id:schedule-logs-a1b2c3d4");
   await app.waitFor("id:schedule-logs-sheet");
   await app.waitFor("id:schedule-log-row-run_001");
   await app.press("id:schedule-logs-close-btn");
   await app.waitUntil(() => !app.shows("id:schedule-logs-sheet"));
 
-  // Empty mode renders Empty state with CTA.
+  // Empty mode renders Empty state with CTA and docs link.
   const emptyApp = await open("./SchedulesTestFixture.tsx", {
     platform: "ios",
     width: 390,
@@ -344,6 +378,7 @@ test("Mobile (ios): renders Schedules, empty state, and bottom Sheet run logs", 
   });
   await emptyApp.waitFor("id:schedules-empty");
   expect(emptyApp.shows("id:schedules-empty-new-btn")).toBe(true);
+  expect(emptyApp.shows("id:schedules-empty-docs-btn")).toBe(true);
 });
 
 test("Mobile (android): handles redacted load error and bottom Sheet logs error -> retry recovery", async () => {
@@ -364,6 +399,8 @@ test("Mobile (android): handles redacted load error and bottom Sheet logs error 
     height: 915,
     storage: { [SCHEDULES_FIXTURE_MODE_KEY]: "logs-error-then-ok" },
   });
+  await logsApp.waitFor("id:schedule-actions-a1b2c3d4");
+  await logsApp.press("id:schedule-actions-a1b2c3d4");
   await logsApp.waitFor("id:schedule-logs-a1b2c3d4");
   await logsApp.press("id:schedule-logs-a1b2c3d4");
   await logsApp.waitFor("id:schedule-logs-error");
@@ -388,5 +425,27 @@ test("Desktop (windows): shell Sidebar navigation opens /schedules route via com
   await app.waitFor("id:sidebar-schedules-btn");
   await app.press("id:sidebar-schedules-btn");
   await app.waitFor("id:schedules-page");
-  expect(app.shows("id:schedules-heartbeat-distinction-note")).toBe(true);
+  expect(app.shows("id:schedules-no-host")).toBe(true);
+});
+
+test("formatRelativeScheduleTimestamp localizes EN and ZH-CN relative durations", () => {
+  const soonIso = new Date(Date.now() + 20_000).toISOString();
+  const inHoursIso = new Date(Date.now() + 5 * 3_600_000).toISOString();
+  const hoursAgoIso = new Date(Date.now() - 3 * 3_600_000).toISOString();
+  const daysAgoIso = new Date(Date.now() - 2 * 86_400_000).toISOString();
+
+  setLocale("zh-CN");
+  try {
+    expect(formatRelativeScheduleTimestamp(soonIso, "future")).toBe("即将运行");
+    expect(formatRelativeScheduleTimestamp(inHoursIso, "future")).toBe("5 小时后");
+    expect(formatRelativeScheduleTimestamp(hoursAgoIso, "past")).toBe("3 小时前");
+    expect(formatRelativeScheduleTimestamp(daysAgoIso, "past")).toBe("2 天前");
+  } finally {
+    setLocale("en");
+  }
+
+  expect(formatRelativeScheduleTimestamp(soonIso, "future")).toBe("soon");
+  expect(formatRelativeScheduleTimestamp(inHoursIso, "future")).toBe("in 5h");
+  expect(formatRelativeScheduleTimestamp(hoursAgoIso, "past")).toBe("3h ago");
+  expect(formatRelativeScheduleTimestamp(daysAgoIso, "past")).toBe("2d ago");
 });

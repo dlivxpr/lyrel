@@ -2,9 +2,18 @@ import { batch, signal } from "nsh";
 import type { BrowserProfileDto, BrowserProxyStatusDto } from "lyrel-native";
 import { redactSecretsInMessage } from "../runtime/errors";
 import {
+  deriveIdentityColorId,
+  IDENTITY_COLOR_IDS,
+  type IdentityColorId,
+} from "../ui";
+import {
   DEFAULT_BROWSER_VIEWPORT_ID,
+  DEFAULT_BROWSER_ZOOM,
   normalizeBrowserViewportId,
+  normalizeBrowserZoom,
+  type BrowserViewportMode,
   type BrowserViewportPresetId,
+  type BrowserZoomLevel,
 } from "./viewport";
 import type { BrowserClient } from "./api";
 
@@ -16,8 +25,14 @@ export interface BrowserTabState {
   route: string;
   profileId: string;
   viewportId: BrowserViewportPresetId;
+  viewportMode: BrowserViewportMode;
+  customWidth: number | null;
+  customHeight: number | null;
+  zoom: BrowserZoomLevel;
   url: string;
   urlDraft: string;
+  canGoBack: boolean | null;
+  canGoForward: boolean | null;
   ready: boolean;
   loading: boolean;
   error: string | null;
@@ -31,10 +46,12 @@ export interface BrowserTabState {
 
 const tabsSignal = signal<Record<string, BrowserTabState>>({});
 const profilesByRouteSignal = signal<Record<string, BrowserProfileDto[]>>({});
+const profileColorsSignal = signal<Record<string, IdentityColorId>>({});
+const profileLabelOverridesSignal = signal<Record<string, string>>({});
 const proxyByHostSignal = signal<Record<string, BrowserProxyStatusDto>>({});
 const clearEpochsByRouteProfileSignal = signal<Record<string, number>>({});
 
-function clearEpochKey(route: string, profileId: string): string {
+function routeProfileKey(route: string, profileId: string): string {
   return JSON.stringify([route, profileId]);
 }
 
@@ -44,6 +61,21 @@ function formatError(err: unknown): string {
 
 export function getBrowserTab(tabId: string): BrowserTabState | null {
   return tabsSignal()[tabId] ?? null;
+}
+
+export function getBrowserTabs(): BrowserTabState[] {
+  return Object.values(tabsSignal());
+}
+
+/** Returns the count of currently open browser tabs using `(route, profileId)`. */
+export function getBrowserOpenTabCount(route: string, profileId: string): number {
+  let count = 0;
+  for (const tab of Object.values(tabsSignal())) {
+    if (tab.route === route && tab.profileId === profileId) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 export function ensureBrowserTab(init: {
@@ -58,15 +90,24 @@ export function ensureBrowserTab(init: {
   const existing = tabsSignal()[init.tabId];
   if (existing) return existing;
   const initialUrl = init.url ?? "about:blank";
+  const normalizedViewport = normalizeBrowserViewportId(
+    init.viewportId ?? DEFAULT_BROWSER_VIEWPORT_ID,
+  );
   const created: BrowserTabState = {
     tabId: init.tabId,
     hostId: init.hostId,
     workspaceId: init.workspaceId,
     route: init.route,
     profileId: init.profileId?.trim() || "default",
-    viewportId: normalizeBrowserViewportId(init.viewportId ?? DEFAULT_BROWSER_VIEWPORT_ID),
+    viewportId: normalizedViewport,
+    viewportMode: normalizedViewport,
+    customWidth: null,
+    customHeight: null,
+    zoom: DEFAULT_BROWSER_ZOOM,
     url: initialUrl,
-    urlDraft: initialUrl,
+    urlDraft: initialUrl === "about:blank" ? "" : initialUrl,
+    canGoBack: null,
+    canGoForward: null,
     ready: false,
     loading: false,
     error: null,
@@ -102,12 +143,39 @@ export function setBrowserUrlDraft(tabId: string, urlDraft: string): void {
 }
 
 export function setBrowserTabProfile(tabId: string, profileId: string): void {
-  updateBrowserTab(tabId, { profileId: profileId.trim() || "default", error: null });
+  updateBrowserTab(tabId, {
+    profileId: profileId.trim() || "default",
+    canGoBack: null,
+    canGoForward: null,
+    error: null,
+  });
 }
 
 /** Selects one of the closed browser viewport presets for a tab. */
 export function setBrowserTabViewport(tabId: string, viewportId: string): void {
-  updateBrowserTab(tabId, { viewportId: normalizeBrowserViewportId(viewportId) });
+  const normalized = normalizeBrowserViewportId(viewportId);
+  updateBrowserTab(tabId, {
+    viewportId: normalized,
+    viewportMode: normalized,
+  });
+}
+
+/** Applies validated custom viewport dimensions for a tab. */
+export function setBrowserTabCustomViewport(
+  tabId: string,
+  width: number,
+  height: number,
+): void {
+  updateBrowserTab(tabId, {
+    viewportMode: "custom",
+    customWidth: width,
+    customHeight: height,
+  });
+}
+
+/** Sets the discrete viewport zoom level (`0.5`–`1.5`) for a tab. */
+export function setBrowserTabZoom(tabId: string, zoom: number): void {
+  updateBrowserTab(tabId, { zoom: normalizeBrowserZoom(zoom) });
 }
 
 export function setBrowserTabPopupBanner(tabId: string, popupBanner: string | null): void {
@@ -116,6 +184,81 @@ export function setBrowserTabPopupBanner(tabId: string, popupBanner: string | nu
 
 export function setBrowserTabBlockedBanner(tabId: string, blockedBanner: string | null): void {
   updateBrowserTab(tabId, { blockedBanner });
+}
+
+/** Resolves the identity color for a browser profile (`null` for protected `Default`). */
+export function getBrowserProfileColor(
+  route: string,
+  profileId: string,
+): IdentityColorId | null {
+  const id = profileId.trim() || "default";
+  if (id === "default") return null;
+  const explicit = profileColorsSignal()[routeProfileKey(route, id)];
+  return explicit ?? deriveIdentityColorId(id);
+}
+
+/** Stores a user-selected identity color override for a named browser profile. */
+export function setBrowserProfileColor(
+  route: string,
+  profileId: string,
+  color: IdentityColorId | null,
+): void {
+  const id = profileId.trim() || "default";
+  if (id === "default") return;
+  const key = routeProfileKey(route, id);
+  const current = profileColorsSignal();
+  if (!color) {
+    if (!(key in current)) return;
+    const next = { ...current };
+    delete next[key];
+    profileColorsSignal.set(next);
+    return;
+  }
+  profileColorsSignal.set({ ...current, [key]: color });
+}
+
+/** Picks the next unused identity color for a new profile in `route`, matching Paseo. */
+export function pickNextBrowserProfileColor(route: string): IdentityColorId {
+  const profiles = getBrowserProfiles(route).filter((p) => !p.isDefault);
+  const used = new Set(
+    profiles.map((p) => getBrowserProfileColor(route, p.id)).filter(Boolean),
+  );
+  for (const color of IDENTITY_COLOR_IDS) {
+    if (!used.has(color)) return color;
+  }
+  return IDENTITY_COLOR_IDS[profiles.length % IDENTITY_COLOR_IDS.length];
+}
+
+/** Resolves the effective display label (including client-side rename overrides). */
+export function getBrowserProfileDisplayLabel(
+  route: string,
+  profile: Pick<BrowserProfileDto, "id" | "label" | "isDefault">,
+  defaultLabel: string,
+): string {
+  if (profile.isDefault) return defaultLabel;
+  return (
+    profileLabelOverridesSignal()[routeProfileKey(route, profile.id)] ??
+    profile.label
+  );
+}
+
+/** Stores a client-side display label override for a named profile. */
+export function setBrowserProfileLabelOverride(
+  route: string,
+  profileId: string,
+  label: string | null,
+): void {
+  const key = routeProfileKey(route, profileId);
+  const current = profileLabelOverridesSignal();
+  const trimmed = label?.trim();
+  if (!trimmed) {
+    if (!(key in current)) return;
+    const next = { ...current };
+    delete next[key];
+    profileLabelOverridesSignal.set(next);
+    return;
+  }
+  profileLabelOverridesSignal.set({ ...current, [key]: trimmed });
 }
 
 export function getBrowserProfiles(route: string): BrowserProfileDto[] {
@@ -143,9 +286,13 @@ export function createBrowserProfile(
   route: string,
   profileId: string,
   label?: string | null,
+  color?: IdentityColorId | null,
 ): { ok: true; profile: BrowserProfileDto } | { ok: false; error: string } {
   try {
     const profile = client.browserCreateProfile(route, profileId, label);
+    if (color) {
+      setBrowserProfileColor(route, profile.id, color);
+    }
     refreshBrowserProfiles(client, route);
     return { ok: true, profile };
   } catch (err) {
@@ -168,7 +315,7 @@ export function clearBrowserProfileData(
 
 /** Increments the clear-request epoch so open desktop tabs flush live WebView session data. */
 export function requestBrowserProfileClear(route: string, profileId: string): void {
-  const key = clearEpochKey(route, profileId);
+  const key = routeProfileKey(route, profileId);
   const current = clearEpochsByRouteProfileSignal();
   clearEpochsByRouteProfileSignal.set({
     ...current,
@@ -178,7 +325,7 @@ export function requestBrowserProfileClear(route: string, profileId: string): vo
 
 /** Returns the current clear-request epoch for `(route, profileId)` (0 if never requested). */
 export function getBrowserProfileClearEpoch(route: string, profileId: string): number {
-  return clearEpochsByRouteProfileSignal()[clearEpochKey(route, profileId)] ?? 0;
+  return clearEpochsByRouteProfileSignal()[routeProfileKey(route, profileId)] ?? 0;
 }
 
 export function deleteBrowserProfile(
@@ -188,6 +335,22 @@ export function deleteBrowserProfile(
 ): { ok: true } | { ok: false; error: string } {
   try {
     client.browserDeleteProfile(route, profileId);
+    batch(() => {
+      setBrowserProfileColor(route, profileId, null);
+      setBrowserProfileLabelOverride(route, profileId, null);
+      // Reassign any open tabs referencing the deleted profile back to `default`.
+      const nextTabs = { ...tabsSignal() };
+      let changed = false;
+      for (const [tid, tab] of Object.entries(nextTabs)) {
+        if (tab.route === route && tab.profileId === profileId) {
+          nextTabs[tid] = { ...tab, profileId: "default" };
+          changed = true;
+        }
+      }
+      if (changed) {
+        tabsSignal.set(nextTabs);
+      }
+    });
     refreshBrowserProfiles(client, route);
     return { ok: true };
   } catch (err) {
@@ -264,6 +427,8 @@ export function resetBrowserStore(): void {
   batch(() => {
     tabsSignal.set({});
     profilesByRouteSignal.set({});
+    profileColorsSignal.set({});
+    profileLabelOverridesSignal.set({});
     proxyByHostSignal.set({});
     clearEpochsByRouteProfileSignal.set({});
   });

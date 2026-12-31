@@ -158,6 +158,58 @@ test("Checkbox, Switch, RadioGroup, and ToggleGroup manage state, parts, and key
   const thumbNode = trackNode?.children[0];
   expect(thumbNode?.frame.width).toBeGreaterThanOrEqual(14);
   expect(thumbNode?.frame.height).toBeGreaterThanOrEqual(14);
+
+  // Unknown switch (checked === null) reserves its space without rendering a toggleable switch.
+  const unknownSwitch = app.layout("id:sw-unknown");
+  expect(unknownSwitch?.width).toBe(34);
+  expect(unknownSwitch?.height).toBe(20);
+
+  // SegmentedControl sm height matches 28pt control height (24pt segments inside 2px track inset).
+  const segLayout = app.layout("id:segment-sm");
+  expect(segLayout?.height).toBe(28);
+  await app.press("id:segment-sm-b");
+  await app.waitFor("Thinking: medium | Segment: b");
+  expect(app.accessibility("id:segment-sm-b")?.pressed).toBe("true");
+
+  // SteppedSlider layering, stop dot alignment, concentric fill geometry, and disabled blocking.
+  await app.waitFor("id:stepped-thinking");
+  const sliderRoot = findLayoutNode(app.layoutTree(), "stepped-thinking-root");
+  const trackBand = sliderRoot?.children[0];
+  expect(trackBand?.children.length).toBe(2);
+  // Capsule background + stop dots must render before BaseSlider so the 24pt thumb sits on top.
+  const capsuleNode = trackBand?.children[0];
+  const baseSliderNode = trackBand?.children[1];
+  expect(capsuleNode?.frame.height).toBe(28);
+  expect(baseSliderNode?.testID).toBe("stepped-thinking");
+  const travelArea = capsuleNode?.children[0];
+  const fillAnchor = travelArea?.children[0];
+  const fillCapsule = fillAnchor?.children[0];
+  expect((fillCapsule?.frame.width ?? 0)).toBeGreaterThan((fillAnchor?.frame.width ?? 0) + 20);
+  const sliderBox = app.layout("id:stepped-thinking");
+  expect(sliderBox?.height).toBeGreaterThanOrEqual(28);
+  expect(app.enabled("id:stepped-disabled")).toBe(false);
+  expect(app.accessibility("role:adjustable[Thinking effort]")?.role).toBe("adjustable");
+  await app.drag("role:adjustable[Thinking effort]", { x: Math.round(sliderBox?.width ?? 600) });
+  await app.waitFor("Thinking: max | Segment: b");
+  await app.drag("role:adjustable[Thinking effort]", { x: -Math.round(sliderBox?.width ?? 600) });
+  await app.waitFor("Thinking: low | Segment: b");
+});
+
+test("SegmentedControl preserves active track/pills selection in dark mode", async () => {
+  const darkApp = await open("./ControlsFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    colorScheme: "dark",
+  });
+
+  await darkApp.waitFor("id:segment-sm");
+  expect(darkApp.accessibility("id:segment-sm-a")?.pressed).toBe("true");
+  expect(darkApp.accessibility("id:segment-sm-b")?.pressed).toBe("false");
+  await darkApp.press("id:segment-sm-b");
+  await darkApp.waitFor("Thinking: medium | Segment: b");
+  expect(darkApp.accessibility("id:segment-sm-b")?.pressed).toBe("true");
+  expect(darkApp.accessibility("id:segment-sm-a")?.pressed).toBe("false");
 });
 
 function findLayoutNode(
@@ -288,4 +340,32 @@ test("UI Gallery showcases all 12 controls with bilingual copy and interactive s
   await app.waitFor("操作、输入与选择控件（12 个）");
   expect(app.texts()).toContain("检查用量");
   expect(app.texts()).toContain("工作区名称不能为空");
+});
+
+test("SettingsSwitch, SettingsSelect, and SettingsInput preserve reactive getter props after mount", async () => {
+  const app = await open("./ControlsFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    colorScheme: "light",
+  });
+
+  await app.scroll("id:controls-scroll", 900);
+  await app.waitFor("SettingsSwitch: false | SettingsSelect: claude-sonnet | SettingsInput: alpha | Busy: false");
+  expect(app.accessibility("id:settings-sw-reactive")?.checked).toBe("false");
+  expect(app.enabled("id:settings-sw-reactive")).toBe(true);
+  expect(app.enabled("id:settings-sel-reactive")).toBe(true);
+  expect(app.enabled("id:settings-inp-reactive")).toBe(true);
+
+  await app.press("id:btn-mutate-settings-props");
+  await app.waitFor("SettingsSwitch: true | SettingsSelect: gpt-5 | SettingsInput: beta | Busy: false");
+  expect(app.accessibility("id:settings-sw-reactive")?.checked).toBe("true");
+  expect(app.texts()).toContain("GPT-5");
+  expect(app.texts()).toContain("Sync failed");
+
+  await app.press("id:btn-toggle-settings-busy");
+  await app.waitFor("SettingsSwitch: true | SettingsSelect: gpt-5 | SettingsInput: beta | Busy: true");
+  expect(app.enabled("id:settings-sw-reactive")).toBe(false);
+  expect(app.enabled("id:settings-sel-reactive")).toBe(false);
+  expect(app.enabled("id:settings-inp-reactive")).toBe(false);
 });

@@ -3,12 +3,14 @@ import {
   cleanup,
   Clipboard,
   effect,
+  platform,
   signal,
   Text,
   untracked,
   View,
   type JSX,
   type Point,
+  type ViewRef,
 } from "nsh";
 import { t } from "nsh/i18n";
 import { isAvailable as desktopAvailable, titleBar } from "nsh/desktop";
@@ -35,15 +37,29 @@ import {
   type DraftOptionSelection,
   type SubagentTrackItem,
 } from "../composer";
-import { DiffReviewPanel, type LoadedDiffEntryResult, type PackagedReviewBundle } from "../diff";
+import {
+  ChangesSidePane,
+  DiffReviewPanel,
+  type LoadedDiffEntryResult,
+  type PackagedReviewBundle,
+} from "../diff";
 import {
   BranchSwitcher,
   EditorPanel,
+  EMPTY_CHECKOUT_STATUS,
   openWithDefaultApplication,
+  parseCheckoutStatus,
   revealWithDefaultFileManager,
+  type CheckoutStatusSummary,
 } from "../editor";
 import { ExplorerSidebar } from "../explorer";
 import { ChangeRequestPanel, type ForgeViewDiffTarget } from "../forge";
+import {
+  buildGitActions,
+  GitActionsSplitButton,
+  type GitActionId,
+  type GitPolicySnapshot,
+} from "../git";
 import { findPluginPanel, PluginPanelHost } from "../plugins";
 import { formatDeepLink, isMultiWindowSupported, navigate, type AppRoute } from "../router";
 import {
@@ -51,11 +67,13 @@ import {
   getDiffCompareOverride,
   getGitDiff,
   setDiffCompareOverride,
+  setFocusMode,
   setGitDiff,
   setShellStatusBanner,
 } from "../store";
 import {
   Button,
+  ContextMenu,
   DockArea,
   Icon,
   IconButton,
@@ -71,6 +89,21 @@ import {
   type DockAreaRef,
 } from "../ui";
 import { AgentSessionPane, SubagentTimelinePane, type ForkResultEvent } from "./AgentSessionPane";
+import {
+  ARCHIVED_AGENTS_PREVIEW_LIMIT,
+  ArchivedAgentsLauncherList,
+  ArchivedAgentsSubmenu,
+  archivedAgentsForWorkspace,
+  formatCompactArchiveAge,
+  recordArchivedAgent,
+  refreshArchivedAgents,
+  showAllArchivedAgents,
+  type ArchivedAgentSummary,
+} from "./ArchivedAgents";
+import {
+  WorkspaceTabRenameModal,
+  type RenamingWorkspaceTab,
+} from "./WorkspaceTabRenameModal";
 import {
   findWorkspaceByIds,
   hostsMirror,
@@ -263,6 +296,121 @@ export function reconcileDockLayout(
 }
 
 /**
+ * Splits `targetGroupId` (or the first `{ type: "tabs" }` group) in `existing`
+ * along `side` (`"right"` -> `"horizontal"`, `"bottom"` -> `"vertical"`), creating
+ * two distinct tab groups with fresh unique node IDs inside the split tree.
+ */
+export function splitDockLayoutTree(
+  existing: DockAreaLayout | undefined,
+  fallbackTabs: readonly WorkspaceTabItem[],
+  targetGroupId: number | null,
+  newPanelId: string,
+  side: "right" | "bottom",
+): DockAreaLayout {
+  const fallbackIds = fallbackTabs.map((item) => item.id);
+  const base = existing?.center
+    ? existing
+    : reconcileDockLayout(undefined, fallbackIds, fallbackIds[0] ?? "");
+
+  const stripPanel = (node: DockNode): DockNode | null => {
+    if (node.type === "tabs") {
+      const panels = node.panels.filter((p) => p !== newPanelId);
+      if (panels.length === 0) return null;
+      return {
+        ...node,
+        panels,
+        activeIndex: Math.min(node.activeIndex ?? 0, Math.max(0, panels.length - 1)),
+      };
+    }
+    const children = node.children
+      .map((child) => stripPanel(child))
+      .filter((child): child is DockNode => child !== null);
+    if (children.length === 0) return null;
+    return { ...node, children };
+  };
+
+  const cleanedCenter = stripPanel(base.center) ?? base.center;
+
+  const maxNodeId = (node: DockNode): number => {
+    const own = typeof node.id === "number" ? node.id : 0;
+    if (node.type === "tabs") return own;
+    return node.children.reduce((acc, child) => Math.max(acc, maxNodeId(child)), own);
+  };
+  const maxId = Math.max(2, maxNodeId(cleanedCenter));
+  const splitId = maxId + 1;
+  const newGroupId = maxId + 2;
+
+  const newLeaf: DockNode = {
+    type: "tabs",
+    id: newGroupId,
+    panels: [newPanelId],
+    activeIndex: 0,
+  };
+  const desiredAxis = side === "bottom" ? "vertical" : "horizontal";
+
+  const hasGroup = (node: DockNode, id: number): boolean => {
+    if (node.type === "tabs") return node.id === id;
+    return node.children.some((child) => hasGroup(child, id));
+  };
+  const matchExactId =
+    targetGroupId !== null && hasGroup(cleanedCenter, targetGroupId);
+
+  let replaced = false;
+  const replaceTargetLeaf = (node: DockNode): DockNode => {
+    if (replaced) return node;
+    if (node.type === "tabs") {
+      if (!matchExactId || node.id === targetGroupId) {
+        replaced = true;
+        return {
+          type: "split",
+          id: splitId,
+          axis: desiredAxis,
+          children: [node, newLeaf],
+        };
+      }
+      return node;
+    }
+    return {
+      ...node,
+      children: node.children.map((child) => replaceTargetLeaf(child)),
+    };
+  };
+
+  const nextCenter = replaceTargetLeaf(cleanedCenter);
+  if (!replaced) {
+    return {
+      ...base,
+      center: {
+        type: "split",
+        id: splitId,
+        axis: desiredAxis,
+        children: [cleanedCenter, newLeaf],
+      },
+    };
+  }
+  return {
+    ...base,
+    center: nextCenter,
+  };
+}
+
+/**
+ * Returns `true` when `host` is a connected local/loopback desktop target eligible
+ * for native OS open/reveal actions (`localIpc` or loopback `directWs`).
+ */
+export function canHostUseNativePathActions(
+  host: { state?: string; transport?: string; url?: string } | null | undefined,
+  isDesktop = platform.desktop,
+): boolean {
+  if (!isDesktop || !host || host.state !== "connected") return false;
+  if (host.transport === "localIpc") return true;
+  if (host.transport === "directWs" && typeof host.url === "string") {
+    return !isRemoteHostUrl(host.url);
+  }
+  return false;
+}
+
+/**
  * Maps a workspace `DiffCompareOverride` to the daemon `diffSubscribe` input (SPC-09).
  */
 export function mapDiffOverrideToSubscribeInput(
@@ -333,6 +481,20 @@ function sidePaneTabLabel(tab: SidePaneTabKind): string {
     case "terminal": return t("workspaceHeader.tabTerminal");
     case "agent": return t("workspaceHeader.tabAgent");
     case "plugin": return t("workspaceHeader.sidePlugin");
+  }
+}
+
+function sidePaneTabIcon(tab: SidePaneTabKind): Parameters<typeof Icon>[0]["name"] {
+  switch (tab) {
+    case "files": return "files";
+    case "changes": return "file-diff";
+    case "branches": return "git-branch";
+    case "forge": return "git-pull-request";
+    case "scripts": return "flask-conical";
+    case "workflows": return "activity";
+    case "terminal": return "terminal";
+    case "agent": return "bot";
+    case "plugin": return "blocks";
   }
 }
 
@@ -451,7 +613,22 @@ const sideDockLayoutByWorkspace = signal<Record<string, DockAreaLayout>>({});
 const sidePaneTabByWorkspace = signal<Record<string, SidePaneTabKind>>({});
 const sidePaneOpenByWorkspace = signal<Record<string, boolean>>({});
 let activeSideDockWorkspaceKey: string | null = null;
-const commitDrawerOpenSignal = signal(false);
+let activeSideDockRef: DockAreaRef | null = null;
+
+function getActiveSideDockPanel(node: DockNode | null | undefined): SidePaneTabKind | null {
+  if (!node) return null;
+  if (node.type === "tabs") {
+    const panel = node.panels[node.activeIndex ?? 0];
+    return SIDE_PANE_TAB_IDS.includes(panel as SidePaneTabKind)
+      ? (panel as SidePaneTabKind)
+      : null;
+  }
+  for (const child of node.children) {
+    const found = getActiveSideDockPanel(child);
+    if (found) return found;
+  }
+  return null;
+}
 
 function setActiveWorkspaceSideDock(key: string): void {
   if (activeSideDockWorkspaceKey === key) return;
@@ -539,9 +716,13 @@ export function setWorkspaceSidePaneOpen(open: boolean): void {
 }
 
 export function openWorkspaceSidePaneTab(tab: SidePaneTabKind): void {
-  persistSideDockLayout(addSideDockPanelToLayout(sideDockLayoutSignal(), tab));
-  setSidePaneTab(tab);
-  setWorkspaceSidePaneOpen(true);
+  const nextLayout = activateSideDockLayout(addSideDockPanelToLayout(sideDockLayoutSignal(), tab), tab);
+  batch(() => {
+    persistSideDockLayout(nextLayout);
+    setSidePaneTab(tab);
+    setWorkspaceSidePaneOpen(true);
+  });
+  activeSideDockRef?.selectPanel(tab);
 }
 
 export function workspaceSidePaneOpen(): boolean {
@@ -566,13 +747,219 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   const activeCompareKey = signal<string | undefined>(undefined);
   const terminalProfiles = signal<TerminalProfileDto[]>([]);
   const composers = signal<ReadonlyMap<string, RichComposerHandle>>(new Map());
+  const renamingTab = signal<RenamingWorkspaceTab | null>(null);
+  const agentMetaById = signal<
+    Record<string, { title?: string; provider?: string; running?: boolean }>
+  >({});
 
   let disposed = false;
   const newTabMenuOpen = signal(false);
+  const newTabMenuPos = signal<{ left: number; top: number }>({ left: 16, top: 40 });
+  const newTabArchivedPage = signal(false);
+  let rootRef: ViewRef | null = null;
+  let newTabAnchorRef: ViewRef | null = null;
+  let menuSurfaceRef: ViewRef | null = null;
+  let popNewTabOverlay: (() => void) | null = null;
+  let newTabMenuTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const detachNewTabOverlay = () => {
+    popNewTabOverlay?.();
+    popNewTabOverlay = null;
+  };
+
+  const closeNewTabMenu = (restoreFocus = false) => {
+    if (newTabMenuTimer !== null) {
+      clearTimeout(newTabMenuTimer);
+      newTabMenuTimer = null;
+    }
+    detachNewTabOverlay();
+    newTabArchivedPage.set(false);
+    newTabMenuOpen.set(false);
+    if (restoreFocus) {
+      menuSurfaceRef?.blur();
+    }
+  };
+
+  const openNewTabMenu = () => {
+    if (disposed) return;
+    if (newTabMenuTimer !== null) {
+      clearTimeout(newTabMenuTimer);
+      newTabMenuTimer = null;
+    }
+    newTabArchivedPage.set(false);
+    newTabMenuOpen.set(true);
+    if (!popNewTabOverlay) {
+      popNewTabOverlay = commandBus.pushOverlay({
+        id: "workspace-new-tab-menu",
+        dismiss: () => closeNewTabMenu(true),
+      });
+    }
+    const hostId = props.workspace.hostId;
+    const workspaceId = props.workspace.workspaceId;
+    void refreshArchivedAgents(hostId, workspaceId);
+    void Promise.all([
+      rootRef?.measure() ?? Promise.resolve(null),
+      newTabAnchorRef?.measure() ?? Promise.resolve(null),
+    ])
+      .then(([root, trigger]) => {
+        if (disposed || !newTabMenuOpen() || !root || !trigger) return;
+        const rawLeft = trigger.pagePosition.x - root.pagePosition.x;
+        const maxLeft = Math.max(8, root.bounds.size.width - 224 - 8);
+        const left = Math.max(8, Math.min(rawLeft, maxLeft));
+        const maxTop = Math.max(36, root.bounds.size.height - 200);
+        const rawTop =
+          trigger.pagePosition.y - root.pagePosition.y + trigger.bounds.size.height + 4;
+        const top = Math.max(36, Math.min(rawTop, maxTop));
+        newTabMenuPos.set({ left, top });
+      })
+      .catch(() => {});
+    queueMicrotask(() => {
+      if (!disposed && newTabMenuOpen()) {
+        menuSurfaceRef?.focus();
+      }
+    });
+  };
   let hydratedKey = "";
   let dockRef: DockAreaRef | null = null;
+  let localSideDockRef: DockAreaRef | null = null;
   let nextTerminalSeq = 0;
   let nextDraftSeq = 0;
+  const gitStatus = signal<CheckoutStatusSummary>(EMPTY_CHECKOUT_STATUS);
+  const pendingGitActionId = signal<GitActionId | null>(null);
+  let gitRefreshSeq = 0;
+
+  const refreshHeaderGitStatus = async (forceRefresh = false): Promise<void> => {
+    const seq = ++gitRefreshSeq;
+    const hostId = props.workspace.hostId;
+    const cwd = props.workspace.cwd;
+    if (!cwd) {
+      gitStatus.set(EMPTY_CHECKOUT_STATUS);
+      return;
+    }
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(hostId);
+      const raw = forceRefresh ? await api.checkoutRefresh(cwd) : await api.checkoutStatus(cwd);
+      if (!disposed && seq === gitRefreshSeq) {
+        gitStatus.set(parseCheckoutStatus(raw));
+      }
+    } catch {
+      // Offline host or non-git workspace.
+    } finally {
+      api?.dispose();
+    }
+  };
+
+  const runHeaderGitAction = async (
+    actionId: GitActionId,
+    successMessage: string,
+    op: (api: HostApi) => Promise<unknown>,
+  ): Promise<void> => {
+    if (pendingGitActionId()) return;
+    pendingGitActionId.set(actionId);
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(props.workspace.hostId);
+      const res = await op(api);
+      const parsed = parseCheckoutStatus(res);
+      if (!disposed) {
+        if (parsed.isGit) gitStatus.set(parsed);
+        else await refreshHeaderGitStatus(true);
+        setShellStatusBanner(successMessage);
+      }
+    } catch (err) {
+      if (!disposed) {
+        setShellStatusBanner(String(err));
+      }
+    } finally {
+      if (!disposed) {
+        pendingGitActionId.set(null);
+      }
+      api?.dispose();
+    }
+  };
+
+  const headerGitActions = () => {
+    const st = gitStatus();
+    if (!st.isGit) return [];
+    const snapshot: GitPolicySnapshot = {
+      dirty: st.isDirty,
+      staged: st.staged.length > 0,
+      ahead: st.aheadOfOrigin ?? 0,
+      behind: st.behindOfOrigin ?? 0,
+      hasUpstream: Boolean(st.upstream),
+      managedWorktree: props.workspace.kind === "worktree",
+      pullRequest: "none",
+      autoMerge: "off",
+    };
+    return buildGitActions(snapshot, {
+      commit: () =>
+        runHeaderGitAction(
+          "commit",
+          t("workspace.git.actions.commit.success"),
+          (api) => api.checkoutCommit(props.workspace.cwd, null, true),
+        ),
+      pull: () =>
+        runHeaderGitAction(
+          "pull",
+          t("workspace.git.actions.pull.success"),
+          (api) => api.checkoutPull(props.workspace.cwd),
+        ),
+      push: () =>
+        runHeaderGitAction(
+          "push",
+          t("workspace.git.actions.push.success"),
+          (api) => api.checkoutPush(props.workspace.cwd),
+        ),
+      "pull-and-push": () =>
+        runHeaderGitAction(
+          "pull-and-push",
+          t("workspace.git.actions.sync.success"),
+          async (api) => {
+            await api.checkoutPull(props.workspace.cwd);
+            return api.checkoutPush(props.workspace.cwd);
+          },
+        ),
+      "merge-branch": () =>
+        openUtilityTab("branches", t("shell.dock.branchesTab")),
+      "merge-from-base": () =>
+        runHeaderGitAction(
+          "merge-from-base",
+          t("workspace.git.actions.mergeFromBase.success"),
+          (api) =>
+            api.checkoutMergeFromBase(
+              props.workspace.cwd,
+              st.defaultBranch ?? null,
+            ),
+        ),
+      pr: () => openUtilityTab("forge", t("shell.dock.forgeTab")),
+      "archive-workspace": props.onArchiveWorkspace
+        ? () => props.onArchiveWorkspace?.(props.workspace)
+        : undefined,
+    });
+  };
+
+  const findDockGroupIdForPanel = (node: DockNode | null | undefined, panelId: string): number | null => {
+    if (!node) return null;
+    if (node.type === "tabs") {
+      return node.panels.includes(panelId) ? (node.id ?? null) : null;
+    }
+    for (const child of node.children) {
+      const found = findDockGroupIdForPanel(child, panelId);
+      if (found !== null) return found;
+    }
+    return null;
+  };
+
+  const findFirstDockGroupId = (node: DockNode | null | undefined): number | null => {
+    if (!node) return null;
+    if (node.type === "tabs") return node.id ?? null;
+    for (const child of node.children) {
+      const found = findFirstDockGroupId(child);
+      if (found !== null) return found;
+    }
+    return null;
+  };
 
   const buildSingleGroupLayout = (tabs: WorkspaceTabItem[], activeId: string): DockAreaLayout => {
     const idx = Math.max(0, tabs.findIndex((item) => item.id === activeId));
@@ -617,7 +1004,6 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       toggleWorkspaceSidePane();
       return;
     }
-    const ws = props.workspace;
     if (current.kind !== "terminal") {
       openTerminalTab(undefined, undefined, "right");
       return;
@@ -629,13 +1015,25 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       title: t("terminal.title"),
     };
     const key = wsKey();
-    const next = [...(tabsByWorkspace()[key] ?? []), newTab];
+    const prevTabs = untracked(() => tabsByWorkspace()[key] ?? []);
+    const existingLayout = untracked(() => dockLayoutByWorkspace()[key]);
+    const targetGroupId =
+      findDockGroupIdForPanel(existingLayout?.center, current.id) ??
+      findFirstDockGroupId(existingLayout?.center) ??
+      2;
+    const next = [...prevTabs, newTab];
+    const nextLayout = splitDockLayoutTree(
+      existingLayout,
+      prevTabs,
+      targetGroupId,
+      id,
+      "right",
+    );
     batch(() => {
       tabsByWorkspace.update((prev) => ({ ...prev, [key]: next }));
       activeTabByWorkspace.update((prev) => ({ ...prev, [key]: id }));
+      dockLayoutByWorkspace.update((prev) => ({ ...prev, [key]: nextLayout }));
     });
-    dockRef.splitAt(2, id, "right");
-    void ws;
   };
 
   const splitTerminalSide = () => {
@@ -644,6 +1042,15 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
 
   cleanup(() => {
     disposed = true;
+    detachNewTabOverlay();
+    if (newTabMenuTimer !== null) {
+      clearTimeout(newTabMenuTimer);
+      newTabMenuTimer = null;
+    }
+    if (activeSideDockRef === localSideDockRef) {
+      activeSideDockRef = null;
+    }
+    localSideDockRef = null;
     props.onDockRefChange?.(null, null);
   });
 
@@ -679,13 +1086,19 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   };
 
   const pushOrFocusTab = (tab: WorkspaceTabItem) => {
+    const key = wsKey();
     const existing = currentTabs();
     const found = existing.find((tItem) => tItem.id === tab.id);
     if (found) {
-      activeTabByWorkspace.update((prev) => ({ ...prev, [wsKey()]: found.id }));
+      batch(() => {
+        activeTabByWorkspace.update((prev) => ({ ...prev, [key]: found.id }));
+        syncDockLayout(key, existing, found.id);
+      });
+      dockRef?.selectPanel(found.id);
       return;
     }
     setTabsForCurrent([...existing, tab], tab.id);
+    dockRef?.selectPanel(tab.id);
   };
 
   const closeTab = (tabId: string) => {
@@ -716,6 +1129,81 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     });
     closedTabsByWorkspace.update((prev) => ({ ...prev, [key]: history.closed }));
     setTabsForCurrent(history.tabs, history.activeId);
+  };
+
+  const closeTabsMatching = (predicate: (tab: WorkspaceTabItem, index: number) => boolean) => {
+    const key = wsKey();
+    const existing = tabsByWorkspace()[key] ?? [];
+    const removed: WorkspaceTabItem[] = [];
+    const kept: WorkspaceTabItem[] = [];
+    existing.forEach((tab, idx) => {
+      if (predicate(tab, idx)) removed.push(tab);
+      else kept.push(tab);
+    });
+    if (removed.length === 0) return;
+    const prevClosed = closedTabsByWorkspace()[key] ?? [];
+    const nextClosed = [...removed.reverse(), ...prevClosed].slice(0, 12);
+    closedTabsByWorkspace.update((prev) => ({ ...prev, [key]: nextClosed }));
+    const curActive = activeTabId();
+    const nextActive = kept.some((tItem) => tItem.id === curActive)
+      ? curActive
+      : kept[0]?.id ?? "";
+    setTabsForCurrent(kept, nextActive);
+  };
+
+  const openArchivedAgentTab = (agent: ArchivedAgentSummary) => {
+    pushOrFocusTab({
+      id: `agent:${agent.id}`,
+      kind: "agent",
+      title: agent.title || t("agentList.fallbackTitle"),
+      agentId: agent.id,
+      providerId: agent.provider,
+    });
+  };
+
+  const reloadAgentById = async (agentId: string) => {
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(props.workspace.hostId);
+      setShellStatusBanner(t("workspace.tabs.toasts.reloadingAgent"));
+      await api.rawRpc({ type: "refresh_agent_request", agentId }, false, 10_000);
+      setShellStatusBanner(t("workspace.tabs.toasts.reloadedAgent"));
+    } catch (err) {
+      setShellStatusBanner(
+        `${t("workspace.tabs.toasts.failedToReloadAgent")}: ${String(err)}`,
+      );
+    } finally {
+      api?.dispose();
+    }
+  };
+
+  const submitTabRename = async (nextTitle: string) => {
+    const target = renamingTab();
+    if (!target) return;
+    const key = wsKey();
+    const tab = (tabsByWorkspace()[key] ?? []).find((item) => item.id === target.id);
+    if (!tab) return;
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(props.workspace.hostId);
+      if (tab.kind === "agent") {
+        await api.rawRpc(
+          { type: "update_agent_request", agentId: tab.agentId, title: nextTitle },
+          false,
+          10_000,
+        );
+      } else if (tab.kind === "terminal" && tab.terminalId) {
+        await api.renameTerminal(tab.terminalId, nextTitle);
+      }
+      tabsByWorkspace.update((prev) => ({
+        ...prev,
+        [key]: (prev[key] ?? []).map((item) =>
+          item.id === target.id ? { ...item, title: nextTitle } : item,
+        ),
+      }));
+    } finally {
+      api?.dispose();
+    }
   };
 
   const resolveServerId = (): string =>
@@ -800,11 +1288,23 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     let api: HostApi | null = null;
     try {
       api = HostRuntime.getApi(props.workspace.hostId);
+      const tab = currentTabs().find(
+        (item): item is Extract<WorkspaceTabItem, { kind: "agent" }> =>
+          item.kind === "agent" && item.agentId === agentId,
+      );
       await api.rawRpc(
         { type: "archive_agent_request", agentId },
         false,
         10_000,
       );
+      recordArchivedAgent({
+        id: agentId,
+        hostId: props.workspace.hostId,
+        workspaceId: props.workspace.workspaceId,
+        title: tab?.title ?? null,
+        provider: tab?.providerId ?? "pi",
+        archivedAt: new Date().toISOString(),
+      });
       return true;
     } catch (err) {
       const msg = String(err).toLowerCase();
@@ -857,17 +1357,47 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       autoCreateArgs: opts?.autoCreateArgs,
     };
     const key = wsKey();
+    const anchorId = untracked(() => activeTabId());
+    const existingLayout = untracked(() => dockLayoutByWorkspace()[key]);
+    const targetGroupId =
+      (anchorId ? findDockGroupIdForPanel(existingLayout?.center, anchorId) : null) ??
+      findFirstDockGroupId(existingLayout?.center) ??
+      2;
     const next = [...existing, tab];
     batch(() => {
       tabsByWorkspace.update((prev) => ({ ...prev, [key]: next }));
       activeTabByWorkspace.update((prev) => ({ ...prev, [key]: id }));
-      if (!splitPlacement) {
+      if (splitPlacement) {
+        const nextLayout = splitDockLayoutTree(
+          existingLayout,
+          existing,
+          targetGroupId,
+          id,
+          splitPlacement,
+        );
+        dockLayoutByWorkspace.update((prev) => ({ ...prev, [key]: nextLayout }));
+      } else {
         syncDockLayout(key, next, id);
       }
     });
-    if (splitPlacement && dockRef) {
-      dockRef.splitAt(2, id, splitPlacement);
-    }
+  };
+
+  const updateTerminalTabTitle = (tabId: string, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    const key = wsKey();
+    tabsByWorkspace.update((prev) => {
+      const list = prev[key] ?? [];
+      let changed = false;
+      const updated = list.map((item) => {
+        if (item.id === tabId && item.kind === "terminal" && item.title !== trimmed) {
+          changed = true;
+          return { ...item, title: trimmed };
+        }
+        return item;
+      });
+      return changed ? { ...prev, [key]: updated } : prev;
+    });
   };
 
   const bindTerminalTabIdentity = (tabId: string, terminalId: string, title?: string) => {
@@ -987,20 +1517,20 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     });
   };
 
-  const canUseWorkspaceNativePathActions = (): boolean => {
-    const host = HostRuntime.listHosts().find(
-      (entry) => entry.hostId === props.workspace.hostId,
-    );
-    return host?.transport === "localIpc" && host.state === "connected";
+  const isConnectedLocalHost = (): boolean => {
+    const liveHost = hostsMirror().find((entry) => entry.hostId === props.workspace.hostId);
+    const host =
+      liveHost ??
+      HostRuntime.listHosts().find((entry) => entry.hostId === props.workspace.hostId);
+    return canHostUseNativePathActions(host, platform.desktop);
   };
+
+  const canUseWorkspaceNativePathActions = (): boolean => isConnectedLocalHost();
 
   const runWorkspaceNativePathAction = async (
     action: "open" | "reveal",
   ): Promise<void> => {
-    const host = HostRuntime.listHosts().find(
-      (entry) => entry.hostId === props.workspace.hostId,
-    );
-    if (!host || host.transport !== "localIpc" || host.state !== "connected") {
+    if (!isConnectedLocalHost()) {
       setShellStatusBanner(t("workspaceHeader.externalTargetsUnavailable"));
       return;
     }
@@ -1057,12 +1587,45 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   // Hydrate tabs & real terminal profiles for a workspace when switched into view,
   // avoiding synchronous read-then-write signal cycles inside `effect` (RT-08) and
   // discovering agents non-destructively even when a Terminal tab is open (UI-12).
+  const updateAgentMetaFromRecords = (records: ReadonlyArray<Record<string, unknown>>) => {
+    if (disposed || records.length === 0) return;
+    agentMetaById.update((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const a of records) {
+        const aid = typeof a.id === "string" ? a.id.trim() : "";
+        if (!aid) continue;
+        const title =
+          typeof a.title === "string" && a.title.trim().length > 0 ? a.title.trim() : undefined;
+        const provider = typeof a.provider === "string" ? a.provider : undefined;
+        const running = typeof a.status === "string" ? a.status === "running" : undefined;
+        const old = next[aid];
+        const merged = {
+          title: title ?? old?.title,
+          provider: provider ?? old?.provider,
+          running: running !== undefined ? running : old?.running,
+        };
+        if (
+          !old ||
+          old.title !== merged.title ||
+          old.provider !== merged.provider ||
+          old.running !== merged.running
+        ) {
+          next[aid] = merged;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  };
+
   const mergeDiscoveredAgents = (
     key: string,
     ws: DirectoryWorkspaceView,
     matching: Array<Record<string, unknown>>,
   ) => {
     if (disposed || matching.length === 0) return;
+    updateAgentMetaFromRecords(matching);
     const existing = untracked(() => tabsByWorkspace()[key] ?? []);
     const closedIds = new Set(
       untracked(() => (closedTabsByWorkspace()[key] ?? []).map((item) => item.id)),
@@ -1201,6 +1764,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       if (shouldFetch) {
         const hadTabs = untracked(() => (tabsByWorkspace()[key]?.length ?? 0) > 0);
         syncWorkspaceAgents(key, ws, !hadTabs);
+        void refreshHeaderGitStatus(false);
       }
     });
 
@@ -1211,6 +1775,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       if (disposed || !effectActive || ev.hostId !== ws.hostId) return;
       if (ev.kind === "connected" || ev.kind === "subscriptionsRestored") {
         syncWorkspaceAgents(key, ws, false);
+        void refreshHeaderGitStatus(false);
         return;
       }
       if (ev.kind === "notification" && ev.detail) {
@@ -1219,7 +1784,8 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             type?: string;
             payload?: { agent?: Record<string, unknown> };
           };
-          if (parsed?.type === "agent_update" && parsed.payload?.agent) {
+          if ((parsed?.type === "agent_update" || parsed?.type === "agent_status") && parsed.payload?.agent) {
+            updateAgentMetaFromRecords([parsed.payload.agent]);
             const matching = filterAgentsForWorkspace(
               [parsed.payload.agent],
               ws.workspaceId,
@@ -1247,7 +1813,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
 
   // Live Git diff subscription whenever side-pane Changes OR a main diff tab is visible (SPC-09).
   effect(() => {
-    const sideLayout = activateSideDockLayout(sideDockLayoutSignal(), sidePaneTabSignal());
+    const sideLayout = sideDockLayoutSignal();
     const sideVisible = sidePaneOpenSignal() && sideDockHasActivePanel(sideLayout.center, "changes");
     const mainDiffVisible = activeTab()?.kind === "diff";
     if (!sideVisible && !mainDiffVisible) return;
@@ -1415,6 +1981,14 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             onOpenSubagentDesktop={(item) =>
               openSubagentTab(tab.agentId ?? "", item)
             }
+            onOpenParentAgent={(parentId) =>
+              pushOrFocusTab({
+                id: `agent:${parentId}`,
+                kind: "agent",
+                title: t("subagents.parent.parentAgent"),
+                agentId: parentId,
+              })
+            }
             onWorkspaceLinkJump={(link) => {
               openEditorTab(link.path);
             }}
@@ -1432,6 +2006,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             composerHandle={(handle) => queueMicrotask(() => {
               if (!disposed) composers.update((previous) => new Map(previous).set(`${wsKey()}:${tab.id}`, handle));
             })}
+            onOpenArchivedAgent={openArchivedAgentTab}
             onAgentCreated={(created) => {
               replaceTabInPlace(tab.id, {
                 id: `agent:${created.agentId}`,
@@ -1445,15 +2020,36 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             }}
           />
         );
-      case "subagent":
+      case "subagent": {
+        const parentId = tab.parentAgentId ?? "";
+        const parentTab = currentTabs().find(
+          (item): item is Extract<WorkspaceTabItem, { kind: "agent" }> =>
+            item.kind === "agent" && item.agentId === parentId,
+        );
+        const parentMeta = agentMetaById()[parentId];
+        const resolvedParentTitle = parentTab?.title ?? parentMeta?.title ?? null;
+        const resolvedParentProvider = parentTab?.providerId ?? parentMeta?.provider ?? null;
         return (
           <SubagentTimelinePane
             hostId={ws.hostId}
-            parentAgentId={tab.parentAgentId ?? ""}
+            parentAgentId={parentId}
             subagentId={tab.subagentId ?? ""}
             title={tab.title}
+            parentTitle={resolvedParentTitle}
+            parentProvider={resolvedParentProvider}
+            parentRunning={Boolean(parentMeta?.running)}
+            onOpenParentAgent={(id) =>
+              pushOrFocusTab({
+                id: `agent:${id}`,
+                kind: "agent",
+                title: resolvedParentTitle || t("subagents.parent.parentAgent"),
+                agentId: id,
+                providerId: resolvedParentProvider ?? undefined,
+              })
+            }
           />
         );
+      }
       case "terminal":
         return (
           <TerminalPane
@@ -1466,8 +2062,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             autoCreate={!tab.terminalId}
             autoCreateCommand={tab.autoCreateCommand}
             autoCreateArgs={tab.autoCreateArgs ? [...tab.autoCreateArgs] : undefined}
+            showToolbar={false}
             onTerminalAttached={(term) =>
               bindTerminalTabIdentity(tab.id, term.terminalId, term.title)
+            }
+            onTitleChange={(title) => updateTerminalTabTitle(tab.id, title)}
+            onSplitTerminal={(direction) =>
+              openTerminalTab(undefined, undefined, direction === "down" ? "bottom" : "right")
             }
             onWorkspaceLinkJump={(link) => openEditorTab(link.path)}
           />
@@ -1495,6 +2096,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             cwd={ws.cwd}
             workspaceId={ws.workspaceId}
             openFilePath={tab.filePath ?? null}
+            hideTabBar
           />
         );
       case "diff":
@@ -1575,59 +2177,41 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           serverId={resolveServerId()}
           cwd={ws.cwd}
           workspaceId={ws.workspaceId}
+          hideModeTabs
           onOpenFile={(evt) => openEditorTab(evt.path)}
-          onOpenDiff={() => openWorkspaceSidePaneTab("changes")}
+          onOpenDiff={() => openUtilityTab("diff", t("shell.dock.diffTab"))}
+          onOpenCommitDiff={(evt) => {
+            setDiffCompareOverride(ws.workspaceId, {
+              mode: "range",
+              base: `${evt.sha}^`,
+              head: evt.sha,
+            });
+            openUtilityTab("diff", t("shell.dock.diffTab"));
+          }}
         />
       );
     }
     if (tab === "changes") {
       return (
-        <View class="min-h-0 flex-1">
-          <View class="min-h-0 flex-1">
-            <DiffReviewPanel
-              testID="side-pane-diff-panel"
-              workspaceId={ws.workspaceId}
-              agentOrDraftId={targetReviewAgentId()}
-              snapshot={getGitDiff(resolveServerId(), ws.cwd || ".", activeCompareKey())}
-              reviewTargets={reviewAgentTargets()}
-              onDirectSendReview={handleDirectSendReview}
-              onLoadEntryOnDemand={(entry) => handleLoadDiffEntryOnDemand(entry)}
-            />
-          </View>
-          <View class="shrink-0 border-t border-border/70 bg-background">
-            <Button
-              testID="side-pane-commit-toggle"
-              variant="ghost"
-              size="sm"
-              class="h-9 w-full justify-start gap-1.5 rounded-none px-3"
-              onPress={() => commitDrawerOpenSignal.update((v) => !v)}
-            >
-              <View class="flex-row items-center gap-1.5">
-                <Icon
-                  name={commitDrawerOpenSignal() ? "chevron-down" : "chevron-right"}
-                  size="sm"
-                  tone="muted-foreground"
-                />
-                <Text class="text-xs font-medium text-foreground">
-                  {t("workspaceHeader.commitAction")}
-                </Text>
-              </View>
-            </Button>
-            {() =>
-              commitDrawerOpenSignal() ? (
-                <View class="border-t border-border/60 p-2">
-                  <BranchSwitcher
-                    hostId={ws.hostId}
-                    serverId={resolveServerId()}
-                    cwd={ws.cwd}
-                    workspaceId={ws.workspaceId}
-                    onOpenFile={(relPath) => openEditorTab(relPath)}
-                  />
-                </View>
-              ) : null
-            }
-          </View>
-        </View>
+        <ChangesSidePane
+          testID="side-pane-changes-panel"
+          hostId={ws.hostId}
+          serverId={resolveServerId()}
+          cwd={ws.cwd}
+          workspaceId={ws.workspaceId}
+          onOpenFileDiff={() => openUtilityTab("diff", t("shell.dock.diffTab"))}
+          onOpenFullDiff={() => openUtilityTab("diff", t("shell.dock.diffTab"))}
+          onOpenCommitDiff={(commit) => {
+            setDiffCompareOverride(ws.workspaceId, {
+              mode: "range",
+              base: `${commit.sha}^`,
+              head: commit.sha,
+            });
+            openUtilityTab("diff", t("shell.dock.diffTab"));
+          }}
+          onRequestResolveConflicts={() => openUtilityTab("branches", t("shell.dock.branchesTab"))}
+          onGitChanged={() => void refreshHeaderGitStatus(true)}
+        />
       );
     }
     if (tab === "branches") {
@@ -1637,7 +2221,9 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           serverId={resolveServerId()}
           cwd={ws.cwd}
           workspaceId={ws.workspaceId}
+          managedWorktree={props.workspace.kind === "worktree"}
           onOpenFile={(relPath) => openEditorTab(relPath)}
+          onGitChanged={() => void refreshHeaderGitStatus(true)}
         />
       );
     }
@@ -1711,6 +2297,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   };
 
   return (
+    <View
+      testID="workspace-screen-root"
+      ref={(el) => {
+        rootRef = el;
+      }}
+      class="relative min-h-0 flex-1 bg-background"
+    >
     <ResizablePanelGroup
       testID="workspace-screen-split"
       axis="horizontal"
@@ -1719,12 +2312,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       {/* Main Workspace Column */}
       <ResizablePanel minSize={400} class="min-h-0 flex-1 bg-background">
         <View testID="workspace-main-column" class="min-h-0 flex-1 bg-background">
-          {/* Top 40px Workspace Header (aligned horizontally with Sidebar top bar) */}
+          {/* Top 36pt Workspace Header (hidden in Focus mode, aligned horizontally with Sidebar top bar) */}
+          {!props.focusMode ? (
           <WindowDragBar
             testID="workspace-header-bar"
             safeLeft={!props.sidebarOpen}
             safeRight={!sidePaneOpenSignal()}
-            class={props.focusMode ? "hidden" : "justify-between border-b border-border/60 px-3"}
+            class="justify-between border-b border-border/60 px-3"
           >
             {/* Left: Collapsed sidebar controls + Workspace Title + ··· Actions menu */}
             <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
@@ -1826,6 +2420,11 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                 >
                   {t("newWorkspace.importSession")}
                 </MenuItem>
+                <ArchivedAgentsSubmenu
+                  hostId={props.workspace.hostId}
+                  workspaceId={props.workspace.workspaceId}
+                  onSelectAgent={openArchivedAgentTab}
+                />
                 <MenuSeparator />
                 <MenuItem
                   onSelect={() => openUtilityTab("scripts", t("scripts.toggleButton"))}
@@ -1957,44 +2556,15 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
 
               <View
                 testID="workspace-git-commit-split-group"
-                class="h-7 flex-row items-center overflow-hidden rounded-md border border-border bg-surface-1"
+                class="flex-row items-center"
               >
-                <Button
-                  testID="workspace-header-commit-btn"
-                  variant="ghost"
-                  size="sm"
-                  class="h-7 gap-1.5 rounded-none px-2.5 text-xs font-medium text-foreground hover:bg-accent/60"
-                  onPress={() => openWorkspaceSidePaneTab("changes")}
-                >
-                  <View class="flex-row items-center gap-1.5">
-                    <Icon name="git-branch" size="sm" tone="muted-foreground" />
-                    <Text class="text-xs font-medium text-foreground">
-                      {t("editorPanel.branchSwitcher.commitButton")}
-                    </Text>
-                  </View>
-                </Button>
-                <View class="h-4 w-px bg-border" />
-                <Menu
-                  testID="workspace-header-git-menu-btn"
-                  trigger={
-                    <View
-                      accessibilityLabel="Git actions"
-                      class="h-7 w-6 items-center justify-center hover:bg-accent/60"
-                    >
-                      <Icon name="chevron-down" size="sm" tone="muted-foreground" />
-                    </View>
-                  }
-                >
-                  <MenuItem onSelect={() => openWorkspaceSidePaneTab("changes")}>
-                    {t("editorPanel.branchSwitcher.commitButton")}
-                  </MenuItem>
-                  <MenuItem onSelect={() => openUtilityTab("branches", t("shell.dock.branchesTab"))}>
-                    {t("shell.workspaceView.openBranches")}
-                  </MenuItem>
-                  <MenuItem onSelect={() => openUtilityTab("forge", t("shell.dock.forgeTab"))}>
-                    {t("shell.workspaceView.openForge")}
-                  </MenuItem>
-                </Menu>
+                <GitActionsSplitButton
+                  testID="workspace-header-git-actions"
+                  actions={headerGitActions()}
+                  pendingActionId={pendingGitActionId()}
+                  baseRef={gitStatus().defaultBranch}
+                  onError={(err) => setShellStatusBanner(String(err))}
+                />
               </View>
 
               <IconButton
@@ -2008,9 +2578,31 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               />
             </View>
           </WindowDragBar>
+          ) : null}
 
           {/* Main Workspace DockArea (split, reorder, zoom, keep-alive, drag-out pop-out — SPC-04) */}
           <View class="min-h-0 flex-1 bg-background">
+            {() =>
+              props.focusMode && currentTabs().length === 0 ? (
+                <View
+                  class="h-9 shrink-0 flex-row items-center border-b border-border bg-surface-0 px-2"
+                  style={
+                    desktopAvailable
+                      ? { paddingLeft: Math.max(8, titleBar().left) }
+                      : undefined
+                  }
+                >
+                  <IconButton
+                    testID="focus-mode-exit-btn"
+                    icon="x"
+                    size="sm"
+                    variant="ghost"
+                    accessibilityLabel={t("workspace.tabs.actions.exitFocusMode")}
+                    onPress={() => setFocusMode(false)}
+                  />
+                </View>
+              ) : null
+            }
             {() => {
               if (loadingAgents() && currentTabs().length === 0) {
                 return (
@@ -2025,7 +2617,10 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               return (
                 <DockArea
                   testID="workspace-dock-area"
-                  class="min-h-0 flex-1"
+                  compact={platform.desktop ? false : undefined}
+                  class="min-h-0 flex-1 bg-background"
+                  tabBarClass="min-h-9 flex-row items-center gap-0.5 border-b border-border bg-surface-0 px-1.5"
+                  tabClass="min-w-0 flex-row items-center rounded-md border border-transparent p-0 focus-visible:ring-2 focus-visible:ring-ring"
                   layout={currentDockLayout()}
                   ref={(ref) => {
                     dockRef = ref;
@@ -2033,7 +2628,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                       splitActiveSide: splitActiveTabSide,
                       splitTerminalSide,
                       openTerminal: () => openTerminalTab(),
-                      showNewTabMenu: () => newTabMenuOpen.set(true),
+                      showNewTabMenu: () => {
+                        if (newTabMenuTimer !== null) clearTimeout(newTabMenuTimer);
+                        newTabMenuTimer = setTimeout(() => {
+                          newTabMenuTimer = null;
+                          if (!disposed) openNewTabMenu();
+                        }, 180);
+                      },
                       newAgent: () => createNewAgentTab(),
                       openBrowser: () => openBrowserTab(),
                       openEditor: openEditorTab,
@@ -2100,174 +2701,247 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                         : { defaultPosition: "center" },
                     );
                   }}
-                  renderTab={({ panel, active }) => {
-                    const tab = currentTabs().find((item) => item.id === panel);
-                    if (!tab) return <View />;
-                    return (
-                      <View
-                        testID={`workspace-tab-${tab.id}`}
-                        class={`h-7 max-w-48 flex-row items-center gap-1.5 rounded-md px-2 ${active
-                          ? "bg-surface-2 text-foreground"
-                          : "bg-transparent text-muted-foreground hover:bg-surface-2/50"
-                          }`}
-                      >
-                        <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-                          {renderTabIcon(tab)}
-                          <Text
-                            class={`min-w-0 flex-1 truncate text-xs ${active
-                              ? "font-medium text-foreground"
-                              : "text-muted-foreground"
-                              }`}
+                  renderTabBarPrefix={() => (
+                    <View class="flex-row items-center">
+                      {() =>
+                        props.focusMode ? (
+                          <View
+                            testID="workspace-focus-prefix"
+                            class="mr-1 flex-row items-center justify-center border-r border-border pr-1"
+                            style={
+                              desktopAvailable
+                                ? { paddingLeft: Math.max(8, titleBar().left) }
+                                : undefined
+                            }
                           >
-                            {tab.title}
-                          </Text>
-                        </View>
-                        <IconButton
-                          testID={`workspace-tab-close-${tab.id}`}
-                          icon="x"
-                          size="sm"
-                          variant="ghost"
-                          class="size-5 shrink-0"
-                          accessibilityLabel={`${t("shell.dock.closeTab")} ${tab.title}`}
-                          onPress={() => closeTab(tab.id)}
-                        />
-                      </View>
-                    );
-                  }}
-                  renderToolbar={() => (
-                    <View class="flex-row items-center gap-0.5 px-1">
-                      <Menu
-                        testID="workspace-new-tab-btn"
-                        open={newTabMenuOpen()}
-                        onOpenChange={({ open }) => newTabMenuOpen.set(open)}
+                            <IconButton
+                              testID="focus-mode-exit-btn"
+                              icon="x"
+                              size="sm"
+                              variant="ghost"
+                              accessibilityLabel={t("workspace.tabs.actions.exitFocusMode")}
+                              onPress={() => setFocusMode(false)}
+                            />
+                          </View>
+                        ) : null
+                      }
+                    </View>
+                  )}
+                  renderTab={({ panel, active }) => {
+                    const tabs = currentTabs();
+                    const tabIndex = tabs.findIndex((item) => item.id === panel);
+                    const tab = tabIndex >= 0 ? tabs[tabIndex] : undefined;
+                    if (!tab) return <View />;
+                    const tabCount = tabs.length;
+                    const canRename = tab.kind === "agent" || tab.kind === "terminal";
+                    return (
+                      <ContextMenu
+                        testID={`workspace-tab-context-menu-${tab.id}`}
                         trigger={
                           <View
-                            accessibilityLabel={t("workspaceHeader.newTab")}
-                            class="size-7 items-center justify-center rounded-md hover:bg-accent/60"
+                            testID={`workspace-tab-${tab.id}`}
+                            onAuxClick={(e) => {
+                              if (e.button === "middle") {
+                                closeTab(tab.id);
+                              }
+                            }}
+                            class={`h-7 min-w-14 shrink flex-row items-center gap-1 rounded-md px-2 ${
+                              tabCount >= 5 ? "max-w-[136px]" : "max-w-40"
+                            } ${
+                              active
+                                ? "bg-surface-2 text-foreground"
+                                : "bg-transparent text-muted-foreground hover:bg-surface-hover"
+                            }`}
                           >
-                            <Icon name="plus" size="sm" tone="muted-foreground" />
+                            <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+                              {renderTabIcon(tab)}
+                              <Text
+                                class={`min-w-0 flex-1 truncate text-xs ${
+                                  active
+                                    ? "font-medium text-foreground"
+                                    : "text-muted-foreground"
+                                }`}
+                              >
+                                {tab.title}
+                              </Text>
+                            </View>
+                            <IconButton
+                              testID={`workspace-tab-close-${tab.id}`}
+                              icon="x"
+                              size="sm"
+                              variant="ghost"
+                              class="size-[18px] shrink-0 rounded-sm"
+                              accessibilityLabel={`${t("shell.dock.closeTab")} ${tab.title}`}
+                              onPress={() => closeTab(tab.id)}
+                            />
                           </View>
                         }
                       >
-                        <MenuItem onSelect={() => void createNewAgentTab()}>
-                          {t("workspaceHeader.tabAgent")}
-                        </MenuItem>
-                        <MenuItem onSelect={() => openTerminalTab()}>
-                          {t("workspaceHeader.tabTerminal")}
-                        </MenuItem>
-                        <MenuItem onSelect={() => openBrowserTab()}>
-                          {t("workspaceHeader.tabBrowser")}
-                        </MenuItem>
-                        <MenuSeparator />
-                        <MenuItem
-                          disabled={currentClosedTabs().length === 0}
-                          onSelect={() => reopenClosedTab()}
-                        >
-                          {t("workspaceHeader.reopenClosedTab")}
-                        </MenuItem>
-                        {terminalProfiles().length > 0 ? (
+                        {tab.kind === "agent" ? (
                           <>
-                            <MenuSeparator />
-                            {terminalProfiles().map((prof) => (
-                              <MenuItem
-                                onSelect={() =>
-                                  openTerminalTab({
-                                    profileId: prof.id,
-                                    title: prof.label,
-                                  })
-                                }
-                              >
-                                {prof.label}
-                              </MenuItem>
-                            ))}
+                            <MenuItem
+                              testID={`tab-menu-copy-resume-${tab.id}`}
+                              icon="copy"
+                              onSelect={() => {
+                                const cmd = `paseo agent resume ${tab.agentId}`;
+                                void Clipboard.writeText(cmd).catch(() => {});
+                                setShellStatusBanner(
+                                  t("workspace.tabs.toasts.resumeCommandCopiedLabel"),
+                                );
+                              }}
+                            >
+                              {t("workspace.tabs.menu.copyResumeCommand")}
+                            </MenuItem>
+                            <MenuItem
+                              testID={`tab-menu-copy-agent-id-${tab.id}`}
+                              icon="copy"
+                              onSelect={() => {
+                                void Clipboard.writeText(tab.agentId).catch(() => {});
+                                setShellStatusBanner(
+                                  t("workspace.tabs.toasts.agentIdCopiedLabel"),
+                                );
+                              }}
+                            >
+                              {t("workspace.tabs.menu.copyAgentId")}
+                            </MenuItem>
+                            <MenuItem
+                              testID={`tab-menu-reload-agent-${tab.id}`}
+                              icon="rotate-cw"
+                              onSelect={() => void reloadAgentById(tab.agentId)}
+                            >
+                              {t("workspace.tabs.menu.reloadAgent")}
+                            </MenuItem>
                           </>
                         ) : null}
+                        {tab.kind === "terminal" && tab.terminalId ? (
+                          <MenuItem
+                            testID={`tab-menu-copy-terminal-id-${tab.id}`}
+                            icon="copy"
+                            onSelect={() => {
+                              if (!tab.terminalId) return;
+                              void Clipboard.writeText(tab.terminalId).catch(() => {});
+                              setShellStatusBanner(
+                                t("workspace.tabs.toasts.terminalIdCopiedLabel"),
+                              );
+                            }}
+                          >
+                            {t("workspace.tabs.menu.copyTerminalId")}
+                          </MenuItem>
+                        ) : null}
+                        {canRename ? (
+                          <MenuItem
+                            testID={`tab-menu-rename-${tab.id}`}
+                            icon="pencil"
+                            onSelect={() =>
+                              renamingTab.set({
+                                id: tab.id,
+                                kind: tab.kind as "agent" | "terminal",
+                                currentTitle: tab.title,
+                              })
+                            }
+                          >
+                            {t("workspace.tabs.menu.rename")}
+                          </MenuItem>
+                        ) : null}
+                        {tab.kind === "agent" || (tab.kind === "terminal" && tab.terminalId) || canRename ? (
+                          <MenuSeparator />
+                        ) : null}
+                        <MenuItem
+                          testID={`tab-menu-close-left-${tab.id}`}
+                          icon="arrow-left-to-line"
+                          disabled={tabIndex <= 0}
+                          onSelect={() => closeTabsMatching((_, idx) => idx < tabIndex)}
+                        >
+                          {t("workspace.tabs.menu.closeLeft")}
+                        </MenuItem>
+                        <MenuItem
+                          testID={`tab-menu-close-right-${tab.id}`}
+                          icon="arrow-right-to-line"
+                          disabled={tabIndex >= tabCount - 1}
+                          onSelect={() => closeTabsMatching((_, idx) => idx > tabIndex)}
+                        >
+                          {t("workspace.tabs.menu.closeRight")}
+                        </MenuItem>
+                        <MenuItem
+                          testID={`tab-menu-close-others-${tab.id}`}
+                          icon="copy-x"
+                          disabled={tabCount <= 1}
+                          onSelect={() => closeTabsMatching((item) => item.id !== tab.id)}
+                        >
+                          {t("workspace.tabs.menu.closeOthers")}
+                        </MenuItem>
                         <MenuSeparator />
                         <MenuItem
-                          onSelect={() =>
-                            openTerminalTab({
-                              title: "Claude Code",
-                              autoCreateCommand: "claude",
-                            })
-                          }
+                          testID={`tab-menu-close-${tab.id}`}
+                          icon="x"
+                          onSelect={() => closeTab(tab.id)}
                         >
-                          Claude Code
+                          {t("workspace.tabs.menu.close")}
                         </MenuItem>
-                        <MenuItem
-                          onSelect={() =>
-                            openTerminalTab({
-                              title: "Codex",
-                              autoCreateCommand: "codex",
-                            })
-                          }
-                        >
-                          Codex
-                        </MenuItem>
-                        <MenuItem
-                          onSelect={() =>
-                            openTerminalTab({
-                              title: "OpenCode",
-                              autoCreateCommand: "opencode",
-                            })
-                          }
-                        >
-                          OpenCode
-                        </MenuItem>
-                        <MenuItem onSelect={() => void createNewAgentTab("pi")}>
-                          Pi
-                        </MenuItem>
-                        <MenuSeparator />
-                        <MenuItem
-                          onSelect={() =>
-                            navigate({ kind: "settings", section: "terminals" })
-                          }
-                        >
-                          {t("workspaceHeader.editProfiles")}
-                        </MenuItem>
-                      </Menu>
+                      </ContextMenu>
+                    );
+                  }}
+                  renderToolbar={() => (
+                    <View
+                      class="min-w-0 flex-row items-center justify-between gap-1 px-1"
+                      style={{ flexGrow: 1, flexShrink: 0, flexBasis: "auto" }}
+                    >
+                      <View
+                        ref={(el) => {
+                          newTabAnchorRef = el;
+                        }}
+                        class="size-7 items-center justify-center"
+                      >
+                        <IconButton
+                          testID="workspace-new-tab-btn"
+                          icon="plus"
+                          size="sm"
+                          variant="ghost"
+                          hasPopup
+                          accessibilityLabel={t("workspaceHeader.newTab")}
+                          class="size-7 rounded-md"
+                          onPress={() => {
+                            if (newTabMenuOpen()) closeNewTabMenu(true);
+                            else openNewTabMenu();
+                          }}
+                        />
+                      </View>
                       <Menu
-                        testID="workspace-tab-more-btn"
+                        testID="workspace-tab-more-menu"
+                        align="end"
                         trigger={
                           <View
+                            testID="workspace-tab-more-btn"
+                            role="button"
+                            focusable
                             accessibilityLabel={t("workspaceHeader.moreActions")}
-                            class="size-7 items-center justify-center rounded-md hover:bg-accent/60"
+                            class="size-7 items-center justify-center rounded-md hover:bg-surface-hover"
                           >
                             <Icon name="more-horizontal" size="sm" tone="muted-foreground" />
                           </View>
                         }
                       >
-                        <MenuItem onSelect={() => splitActiveTabSide()}>
-                          {t("shell.menu.splitSidePane")}
+                        <MenuItem
+                          testID="workspace-tab-more-split-right"
+                          icon="columns-2"
+                          shortcut="⌘D"
+                          onSelect={() => splitActiveTabSide()}
+                        >
+                          {t("workspace.tabs.actions.splitRight")}
                         </MenuItem>
-                        <MenuItem onSelect={() => openTerminalTab(undefined, undefined, "bottom")}>
-                          {t("workspaceHeader.splitDown")}
+                        <MenuItem
+                          testID="workspace-tab-more-split-down"
+                          icon="rows-2"
+                          shortcut="⇧⌘D"
+                          onSelect={() => openTerminalTab(undefined, undefined, "bottom")}
+                        >
+                          {t("workspace.tabs.actions.splitDown")}
                         </MenuItem>
-                        <MenuItem onSelect={() => dockRef?.toggleZoom()}>
+                        <MenuItem
+                          icon="maximize"
+                          onSelect={() => dockRef?.toggleZoom()}
+                        >
                           {t("shell.menu.toggleZoom")}
-                        </MenuItem>
-                        <MenuSeparator />
-                        <MenuItem onSelect={() => openWorkspaceSidePaneTab("files")}>
-                          {t("explorer.title")}
-                        </MenuItem>
-                        <MenuItem onSelect={() => openWorkspaceSidePaneTab("changes")}>
-                          {t("workspaceHeader.sideChanges")}
-                        </MenuItem>
-                        <MenuItem onSelect={() => openEditorTab(null)}>
-                          {t("shell.workspaceView.openEditor")}
-                        </MenuItem>
-                        <MenuItem
-                          onSelect={() =>
-                            openUtilityTab("branches", t("shell.dock.branchesTab"))
-                          }
-                        >
-                          {t("shell.workspaceView.openBranches")}
-                        </MenuItem>
-                        <MenuItem
-                          onSelect={() =>
-                            openUtilityTab("forge", t("shell.dock.forgeTab"))
-                          }
-                        >
-                          {t("shell.workspaceView.openForge")}
                         </MenuItem>
                       </Menu>
                     </View>
@@ -2281,8 +2955,9 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                           serverId={resolveServerId()}
                           cwd={ws.cwd}
                           workspaceId={ws.workspaceId}
+                          hideModeTabs
                           onOpenFile={(evt) => openEditorTab(evt.path)}
-                          onOpenDiff={() => openWorkspaceSidePaneTab("changes")}
+                          onOpenDiff={() => openUtilityTab("diff", t("shell.dock.diffTab"))}
                         />
                       );
                     }
@@ -2316,6 +2991,11 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                           {t("workspaceHeader.tabTerminal")}
                         </Button>
                       </View>
+                      <ArchivedAgentsLauncherList
+                        hostId={props.workspace.hostId}
+                        workspaceId={props.workspace.workspaceId}
+                        onSelectAgent={openArchivedAgentTab}
+                      />
                     </View>
                   )}
                 />
@@ -2338,9 +3018,15 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       >
         <View testID="side-pane-header-bar" class="min-h-0 flex-1">
           <DockArea
+            ref={(r) => {
+              localSideDockRef = r;
+              activeSideDockRef = r;
+            }}
             testID="workspace-side-pane-dock"
-            class="min-h-0 flex-1"
-            layout={activateSideDockLayout(sideDockLayoutSignal(), sidePaneTabSignal())}
+            class="min-h-0 flex-1 bg-background"
+            tabBarClass="min-h-9 flex-row items-center gap-0.5 border-b border-border bg-surface-0 px-1.5"
+            tabClass="flex-row items-center rounded-md border border-transparent p-0 focus-visible:ring-2 focus-visible:ring-ring"
+            layout={sideDockLayoutSignal()}
             panels={SIDE_PANE_TAB_IDS.map((id) => ({
               id,
               closable: false,
@@ -2351,10 +3037,22 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               return (
                 <View
                   testID={`side-pane-tab-${panel}`}
-                  class={`flex-row items-center gap-1.5 rounded-t-md border border-b-0 border-transparent px-2 py-1 ${active ? "bg-background text-foreground" : "text-muted-foreground"
-                    }`}
+                  class={`h-7 flex-row items-center gap-1.5 rounded-md px-2 ${
+                    active ? "bg-surface-2" : "bg-transparent hover:bg-surface-hover"
+                  }`}
                 >
-                  <Text class="text-xs font-medium">{sidePaneTabLabel(panel as SidePaneTabKind)}</Text>
+                  <Icon
+                    name={sidePaneTabIcon(panel as SidePaneTabKind)}
+                    size="xs"
+                    tone={active ? "foreground" : "muted-foreground"}
+                  />
+                  <Text
+                    class={`text-xs ${
+                      active ? "font-medium text-foreground" : "text-muted-foreground"
+                    }`}
+                  >
+                    {sidePaneTabLabel(panel as SidePaneTabKind)}
+                  </Text>
                 </View>
               );
             }}
@@ -2383,7 +3081,11 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               </View>
             )}
             onLayoutChange={({ layout }) => {
-              persistSideDockLayout(layout, wsKey());
+              batch(() => {
+                persistSideDockLayout(layout, wsKey());
+                const activePanel = getActiveSideDockPanel(layout.center);
+                if (activePanel) setSidePaneTab(activePanel, wsKey());
+              });
             }}
             onPanelActiveChange={({ panel, active }) => {
               if (active) setSidePaneTab(panel as SidePaneTabKind, wsKey());
@@ -2392,6 +3094,54 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         </View>
       </ResizablePanel>
     </ResizablePanelGroup>
+
+    <WorkspaceTabRenameModal
+      renamingTab={renamingTab()}
+      onClose={() => renamingTab.set(null)}
+      onSubmit={submitTabRename}
+    />
+
+    {() =>
+      newTabMenuOpen() ? (
+        <>
+          <View
+            testID="workspace-new-tab-menu-backdrop"
+            class="absolute inset-0 z-40"
+            onPress={() => closeNewTabMenu(false)}
+          />
+          <WorkspaceNewTabMenu
+            pos={newTabMenuPos()}
+            archivedPage={newTabArchivedPage()}
+            onArchivedPageChange={(next) => newTabArchivedPage.set(next)}
+            menuRef={(el) => {
+              menuSurfaceRef = el;
+              if (el && !disposed && newTabMenuOpen()) {
+                queueMicrotask(() => {
+                  if (!disposed && newTabMenuOpen() && menuSurfaceRef === el) {
+                    el.focus();
+                  }
+                });
+              }
+            }}
+            onDismiss={(restoreFocus) => closeNewTabMenu(restoreFocus)}
+            hostId={props.workspace.hostId}
+            workspaceId={props.workspace.workspaceId}
+            hasClosedTab={currentClosedTabs().length > 0}
+            profiles={terminalProfiles()}
+            onNewAgent={(provider) => void createNewAgentTab(provider)}
+            onOpenTerminal={(opts) => openTerminalTab(opts)}
+            onOpenDiff={() => openUtilityTab("diff", t("shell.dock.diffTab"))}
+            onOpenBrowser={() => openBrowserTab()}
+            onReopenClosedTab={() => reopenClosedTab()}
+            onOpenArchivedAgent={openArchivedAgentTab}
+            onEditProfiles={() =>
+              navigate({ kind: "settings", section: "terminals" })
+            }
+          />
+        </>
+      ) : null
+    }
+    </View>
   );
 }
 
@@ -2402,6 +3152,7 @@ function DraftAgentPane(props: {
   initialModel?: string;
   initialThinking?: string;
   composerHandle?: (handle: RichComposerHandle) => void;
+  onOpenArchivedAgent?: (agent: ArchivedAgentSummary) => void;
   onAgentCreated: (created: {
     agentId: string;
     title: string;
@@ -2545,6 +3296,13 @@ function DraftAgentPane(props: {
             </Text>
           </View>
         </Button>
+        {props.onOpenArchivedAgent ? (
+          <ArchivedAgentsLauncherList
+            hostId={props.workspace.hostId}
+            workspaceId={props.workspace.workspaceId}
+            onSelectAgent={props.onOpenArchivedAgent}
+          />
+        ) : null}
       </View>
 
       <RichComposer
@@ -2602,4 +3360,258 @@ export function resolvePluginPanelTitle(pluginId: string, subId: string): string
   const found = findPluginPanel(pluginId, subId);
   if (found && typeof found.title === "string") return found.title;
   return subId || pluginId;
+}
+
+function WorkspaceNewTabMenu(props: {
+  pos: { left: number; top: number };
+  archivedPage: boolean;
+  onArchivedPageChange: (next: boolean) => void;
+  menuRef: (el: ViewRef | null) => void;
+  onDismiss: (restoreFocus?: boolean) => void;
+  hostId: string;
+  workspaceId: string;
+  hasClosedTab: boolean;
+  profiles: readonly TerminalProfileDto[];
+  onNewAgent: (provider?: string) => void;
+  onOpenTerminal: (opts?: {
+    profileId?: string;
+    title?: string;
+    autoCreateCommand?: string;
+  }) => void;
+  onOpenDiff: () => void;
+  onOpenBrowser: () => void;
+  onReopenClosedTab: () => void;
+  onOpenArchivedAgent: (agent: ArchivedAgentSummary) => void;
+  onEditProfiles: () => void;
+}): JSX.Element {
+  const choose = (action: () => void) => {
+    props.onDismiss(false);
+    action();
+  };
+
+  const renderRow = (opts: {
+    testID?: string;
+    icon?: Parameters<typeof Icon>[0]["name"];
+    provider?: string;
+    label: string;
+    shortcut?: string;
+    trailingChevron?: boolean;
+    disabled?: boolean;
+    onPress: () => void;
+  }) => (
+    <Button
+      testID={opts.testID}
+      variant="ghost"
+      size="sm"
+      disabled={opts.disabled}
+      onPress={opts.onPress}
+      class="h-7 w-full justify-between rounded-(--radius) px-2.5 hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+    >
+      <View class="min-w-0 flex-1 flex-row items-center justify-between gap-3">
+        <View class="min-w-0 flex-1 flex-row items-center gap-2">
+          {opts.provider ? (
+            <ProviderIcon provider={opts.provider} size="sm" />
+          ) : opts.icon ? (
+            <Icon name={opts.icon} size="sm" tone="muted-foreground" />
+          ) : null}
+          <Text class="min-w-0 flex-1 truncate text-sm text-popover-foreground">
+            {opts.label}
+          </Text>
+        </View>
+        {opts.trailingChevron ? (
+          <Icon name="chevron-right" size="sm" tone="muted-foreground" />
+        ) : opts.shortcut ? (
+          <Text class="shrink-0 text-xs text-muted-foreground tabular-nums">
+            {opts.shortcut}
+          </Text>
+        ) : null}
+      </View>
+    </Button>
+  );
+
+  return (
+    <View
+      testID="workspace-new-tab-menu-content"
+      ref={props.menuRef}
+      focusable
+      class="absolute z-50 min-w-52 gap-0.5 rounded-(--radius) border border-border-accent bg-surface-1 p-1 text-popover-foreground shadow-md"
+      style={{ left: props.pos.left, top: props.pos.top }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          props.onDismiss(true);
+        }
+      }}
+    >
+      {() => {
+        if (props.archivedPage) {
+          const list = archivedAgentsForWorkspace(props.hostId, props.workspaceId).slice(
+            0,
+            ARCHIVED_AGENTS_PREVIEW_LIMIT,
+          );
+          return (
+            <>
+              {renderRow({
+                testID: "workspace-new-tab-archived-back",
+                icon: "chevron-left",
+                label: t("common.back"),
+                onPress: () => props.onArchivedPageChange(false),
+              })}
+              <View class="my-1 h-px bg-border" />
+              {list.length === 0 ? (
+                <Text
+                  testID="archived-agents-menu-empty"
+                  class="px-2.5 py-1.5 text-sm text-muted-foreground"
+                >
+                  {t("archivedAgents.empty")}
+                </Text>
+              ) : (
+                <>
+                  {list.map((agent) => (
+                    <Button
+                      testID={`archived-agents-menu-agent-${agent.id}`}
+                      variant="ghost"
+                      size="sm"
+                      onPress={() => choose(() => props.onOpenArchivedAgent(agent))}
+                      class="h-7 w-full justify-between rounded-(--radius) px-2.5 hover:bg-accent hover:text-accent-foreground"
+                    >
+                      <View class="min-w-0 flex-1 flex-row items-center justify-between gap-2">
+                        <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                          <ProviderIcon provider={agent.provider} size="sm" />
+                          <Text class="min-w-0 flex-1 truncate text-sm text-popover-foreground">
+                            {agent.title || t("agentList.fallbackTitle")}
+                          </Text>
+                        </View>
+                        <Text class="shrink-0 text-xs text-muted-foreground tabular-nums">
+                          {formatCompactArchiveAge(agent.archivedAt)}
+                        </Text>
+                      </View>
+                    </Button>
+                  ))}
+                  <View class="my-1 h-px bg-border" />
+                  {renderRow({
+                    testID: "archived-agents-menu-show-all",
+                    label: t("archivedAgents.showAll"),
+                    onPress: () => choose(() => showAllArchivedAgents()),
+                  })}
+                </>
+              )}
+            </>
+          );
+        }
+
+        const profs = props.profiles;
+        return (
+          <>
+            {renderRow({
+              testID: "workspace-new-tab-menu-agent",
+              icon: "square-pen",
+              label: t("workspaceHeader.tabAgent"),
+              shortcut: "⇧⌘A",
+              onPress: () => choose(() => props.onNewAgent()),
+            })}
+            {renderRow({
+              testID: "workspace-new-tab-menu-terminal",
+              icon: "terminal",
+              label: t("workspaceHeader.tabTerminal"),
+              shortcut: "⌘J",
+              onPress: () => choose(() => props.onOpenTerminal()),
+            })}
+            {renderRow({
+              testID: "workspace-new-tab-menu-diff",
+              icon: "file-diff",
+              label: t("shell.dock.diffTab"),
+              shortcut: "⇧⌘G",
+              onPress: () => choose(() => props.onOpenDiff()),
+            })}
+            {renderRow({
+              testID: "workspace-new-tab-menu-browser",
+              icon: "globe",
+              label: t("workspaceHeader.tabBrowser"),
+              shortcut: "⇧⌘B",
+              onPress: () => choose(() => props.onOpenBrowser()),
+            })}
+            <View class="my-1 h-px bg-border" />
+            {renderRow({
+              testID: "workspace-new-tab-menu-reopen-closed",
+              icon: "rotate-ccw",
+              label: t("workspaceHeader.reopenClosedTab"),
+              disabled: !props.hasClosedTab,
+              onPress: () => choose(() => props.onReopenClosedTab()),
+            })}
+            {renderRow({
+              testID: "workspace-header-archived-agents",
+              icon: "archive-restore",
+              label: t("archivedAgents.title"),
+              trailingChevron: true,
+              onPress: () => props.onArchivedPageChange(true),
+            })}
+            {profs.length > 0 ? (
+              <>
+                <View class="my-1 h-px bg-border" />
+                {profs.map((prof) =>
+                  renderRow({
+                    icon: "terminal",
+                    label: prof.label,
+                    onPress: () =>
+                      choose(() =>
+                        props.onOpenTerminal({
+                          profileId: prof.id,
+                          title: prof.label,
+                        }),
+                      ),
+                  }),
+                )}
+              </>
+            ) : null}
+            <View class="my-1 h-px bg-border" />
+            {renderRow({
+              provider: "claude",
+              label: "Claude Code",
+              onPress: () =>
+                choose(() =>
+                  props.onOpenTerminal({
+                    title: "Claude Code",
+                    autoCreateCommand: "claude",
+                  }),
+                ),
+            })}
+            {renderRow({
+              provider: "codex",
+              label: "Codex",
+              onPress: () =>
+                choose(() =>
+                  props.onOpenTerminal({
+                    title: "Codex",
+                    autoCreateCommand: "codex",
+                  }),
+                ),
+            })}
+            {renderRow({
+              provider: "opencode",
+              label: "OpenCode",
+              onPress: () =>
+                choose(() =>
+                  props.onOpenTerminal({
+                    title: "OpenCode",
+                    autoCreateCommand: "opencode",
+                  }),
+                ),
+            })}
+            {renderRow({
+              provider: "pi",
+              label: "Pi",
+              onPress: () => choose(() => props.onNewAgent("pi")),
+            })}
+            <View class="my-1 h-px bg-border" />
+            {renderRow({
+              testID: "workspace-new-tab-menu-edit-profiles",
+              icon: "pencil",
+              label: t("workspaceHeader.editProfiles"),
+              onPress: () => choose(() => props.onEditProfiles()),
+            })}
+          </>
+        );
+      }}
+    </View>
+  );
 }

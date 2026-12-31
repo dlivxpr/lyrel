@@ -96,10 +96,14 @@ test("Desktop 1280x800 E2E: Forge PR/MR switching, CI check disclosure, DiffView
     await app.waitFor("id:forge-fixture-root");
     await app.waitFor("id:forge-summary-card");
 
-    // 3. GitHub PR `#42` terminology, fork forgeWeb, CI traits, and timeline.
+    // 3. GitHub PR `#42` terminology, fork forgeWeb, CI traits, ChecksRing overview, and timeline.
     expect(app.texts("id:forge-brand-badge")[0]).toBe("PR");
     expect(app.texts("id:forge-web-ref")[0]).toBe("upstream/core#42");
     expect(app.texts("id:forge-cr-ref-badge")[0]).toBe("PR #42");
+    await app.waitFor("id:forge-checks-ring");
+    await app.waitFor("id:forge-checks-headline");
+    expect(app.texts("id:forge-checks-headline")[0]).toBe("Some checks need your attention");
+    await app.waitFor("id:forge-checks-breakdown");
     await app.waitFor("id:forge-check-trait-101-manual");
     await app.waitFor("id:forge-check-trait-102-action_required");
     await app.waitFor("Looks great");
@@ -139,7 +143,13 @@ test("Desktop 1280x800 E2E: Forge PR/MR switching, CI check disclosure, DiffView
     await app.waitFor("id:forge-check-trait-555-warning");
     await app.waitFor("Ship MR!");
 
-    // 7. Switch to Empty state -> create PR via checkoutPrCreate form.
+    // 7. Switch to No Remote state -> forge_not_detected renders clean humanized notice, NEVER raw JSON.
+    await app.press("id:fixture-mode-no-remote");
+    await app.waitFor("id:forge-no-remote-banner");
+    expect(app.texts("id:forge-no-remote-banner")[0]).toBe("No supported Forge remote detected.");
+    expect(app.texts().some((txt) => txt.includes("RPC_ERROR") || txt.includes("serverId"))).toBe(false);
+
+    // 8. Switch to Empty state -> create PR via checkoutPrCreate form.
     await app.press("id:fixture-mode-empty");
     await app.waitFor("id:forge-create-panel");
     await app.type("id:forge-create-title-input", "New PR from Lyrel");

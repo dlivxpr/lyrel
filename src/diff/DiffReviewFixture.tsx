@@ -24,6 +24,7 @@ import {
 } from "../store";
 import { Badge, Button, Surface } from "../ui";
 import {
+  ChangesSidePane,
   DiffReviewPanel,
   type DiffFallbackReason,
   type LoadedDiffEntryResult,
@@ -40,7 +41,7 @@ export interface DiffReviewFixtureConfig {
   agentA: string;
   agentB: string;
   forceDesktop: boolean;
-  mode: "daemon" | "two_text" | "fallback";
+  mode: "daemon" | "two_text" | "fallback" | "changes_side_pane";
 }
 
 const TWO_TEXT_OLD = [
@@ -144,7 +145,7 @@ function makeFallbackSnapshot(): DiffSnapshotDto {
 export function DiffReviewFixture(): JSX.Element {
   const cfg = signal<DiffReviewFixtureConfig | null>(null);
   const activeWs = signal<"A" | "B">("A");
-  const mode = signal<"daemon" | "two_text" | "fallback">("daemon");
+  const mode = signal<"daemon" | "two_text" | "fallback" | "changes_side_pane">("daemon");
   const statusText = signal("booting");
   const diffEvents = signal(0);
   const compareKey = signal<string | undefined>(undefined);
@@ -357,6 +358,19 @@ export function DiffReviewFixture(): JSX.Element {
         {() => {
           const c = cfg();
           if (!c) return null;
+          if (c.mode === "changes_side_pane") {
+            return (
+              <View class="w-72 flex-1 border border-border bg-background">
+                <ChangesSidePane
+                  hostId={c.hostId}
+                  serverId={c.serverId}
+                  cwd={c.cwd}
+                  workspaceId={activeWsId()}
+                  reducedMotion
+                />
+              </View>
+            );
+          }
           return (
             <View class="gap-2">
               <DiffReviewPanel

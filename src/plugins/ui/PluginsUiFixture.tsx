@@ -10,6 +10,7 @@ import type {
   PluginUpdateProposalDto,
 } from "lyrel-native";
 import { Button, Surface } from "../../ui";
+import { PluginsGalleryScreen } from "./PluginsGalleryScreen";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
 import type { PluginsUiClient } from "./plugin_ui_client";
 import type { DeclarativePluginSchema } from "../html_frame";
@@ -154,6 +155,7 @@ export function PluginsUiFixture(): JSX.Element {
   const gitInstallSummary = signal("none");
   const schemaActionSummary = signal("none");
   const initialTab = signal<"manage" | "directory">("manage");
+  const showGallery = signal(false);
 
   let pluginsState: PluginSummaryDto[] = makeDefaultPlugins();
   let pluginsEnabledState = false;
@@ -414,6 +416,7 @@ export function PluginsUiFixture(): JSX.Element {
           <Button testID="fixture-logs-empty" size="sm" variant="outline" onPress={() => { logsEmpty = true; logsTruncated = false; }}>LogsEmpty</Button>
           <Button testID="fixture-locale-zh" size="sm" variant="outline" onPress={() => setLocale("zh-CN")}>ZH</Button>
           <Button testID="fixture-locale-en" size="sm" variant="outline" onPress={() => setLocale("en")}>EN</Button>
+          <Button testID="fixture-show-gallery" size="sm" variant="outline" onPress={() => showGallery.set(!showGallery())}>Gallery</Button>
         </Surface>
 
         <Text testID="fixture-telemetry" class="font-mono text-xs text-muted-foreground">
@@ -422,16 +425,25 @@ export function PluginsUiFixture(): JSX.Element {
           }
         </Text>
 
-        <PluginsSettingsSection
-          testID="plugins-settings"
-          client={client}
-          hostKey={hostKey()}
-          initialTab={initialTab()}
-          schemasByPluginId={{ "hello-plugin": HELLO_SCHEMA }}
-          onSchemaAction={(pluginId, actionId, values) => {
-            schemaActionSummary.set(`${pluginId}:${actionId}:${String(values.greeting ?? "")}`);
-          }}
-        />
+        {() =>
+          showGallery() ? (
+            <PluginsGalleryScreen
+              testID="plugins-gallery-screen"
+              client={client}
+            />
+          ) : (
+            <PluginsSettingsSection
+              testID="plugins-settings"
+              client={client}
+              hostKey={hostKey()}
+              initialTab={initialTab()}
+              schemasByPluginId={{ "hello-plugin": HELLO_SCHEMA }}
+              onSchemaAction={(pluginId, actionId, values) => {
+                schemaActionSummary.set(`${pluginId}:${actionId}:${String(values.greeting ?? "")}`);
+              }}
+            />
+          )
+        }
       </View>
     </Scroll>
   );

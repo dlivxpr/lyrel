@@ -1,6 +1,6 @@
 import { Text, View, type JSX } from "nsh";
 
-export type ShortcutTone = "default" | "onPrimary" | "onDestructive";
+export type ShortcutTone = "default" | "neutral" | "accent" | "onPrimary" | "destructive" | "onDestructive";
 
 export interface ShortcutProps {
   /** Formatted chord string such as `"Ctrl+K"`, `"⌘L"`, `"Shift+Tab"`. */
@@ -12,14 +12,20 @@ export interface ShortcutProps {
 }
 
 const TONE_BOX: Record<ShortcutTone, string> = {
-  default: "border border-border-accent bg-surface-2",
-  onPrimary: "border border-white/25 bg-white/15",
-  onDestructive: "border border-white/25 bg-white/15",
+  default: "bg-surface-3/50",
+  neutral: "bg-surface-3/50",
+  accent: "bg-white/20",
+  onPrimary: "bg-white/20",
+  destructive: "bg-white/20",
+  onDestructive: "bg-white/20",
 };
 
 const TONE_TEXT: Record<ShortcutTone, string> = {
   default: "text-muted-foreground",
+  neutral: "text-muted-foreground",
+  accent: "text-brand-accent-foreground",
   onPrimary: "text-brand-accent-foreground",
+  destructive: "text-brand-accent-foreground",
   onDestructive: "text-brand-accent-foreground",
 };
 
@@ -29,11 +35,11 @@ export function Shortcut(props: ShortcutProps): JSX.Element {
   return (
     <View
       testID={props.testID}
-      class={`self-center rounded px-1.5 py-0.5 ${TONE_BOX[tone()]} ${props.class ?? ""}`}
+      class={`self-center rounded-md px-1 py-0.5 ${TONE_BOX[tone()]} ${props.class ?? ""}`}
       style={{ minHeight: 18 }}
     >
       <Text
-        class={`truncate font-mono text-[11px] font-medium ${TONE_TEXT[tone()]}`}
+        class={`truncate font-mono text-xs font-normal ${TONE_TEXT[tone()]}`}
       >
         {props.chord}
       </Text>

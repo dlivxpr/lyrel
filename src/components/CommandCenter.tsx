@@ -1,4 +1,4 @@
-import { computed, effect, keymap, linkedSignal, List, platform, signal, Text, View, windowSize, type JSX } from "nsh";
+import { colorScheme, computed, effect, keymap, linkedSignal, List, locale, platform, signal, Text, View, windowSize, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { currentWindow } from "nsh/desktop";
 import { HostRuntime, type ArchivedWorkspaceSummaryDto, type FsEntryDto, type HostApi } from "lyrel-native";
@@ -8,7 +8,9 @@ import { parseForgeStatus } from "../forge/registry";
 import { listPluginCommands } from "../plugins";
 import { commandCenterOpen, getChangeRequestState, setCommandCenterOpen, setShellStatusBanner, setThemePreset, themePreset } from "../store";
 import { orderRecentWorkspaces, workspaceKey, workspaceVisits } from "../store/workspace_mru_store";
-import { Button, Command, Dialog, Icon, IconButton, Input, PASEO_THEME_OPTIONS, ProviderIcon, SegmentedControl, type CommandItem, type IconName } from "../ui";
+import { Button, Command, deriveIdentityColorId, Dialog, Icon, IconButton, identityForeground, identityTint, Input, PASEO_THEME_OPTIONS, ProviderIcon, SegmentedControl, type CommandItem, type IconName } from "../ui";
+import { Shortcut } from "../ui/data";
+import { projectInitials } from "./ProjectEditSheet";
 import { COMMAND_CENTER_TABS, paletteRequest, type CommandCenterChild, type CommandCenterTab } from "./command_center_state";
 import { changeRequestQuery, fuzzyMatch } from "./command_center_search";
 import { hostsMirror, projectsMirror, refreshDirectoryMirror, workspacesMirror, type DirectoryWorkspaceView } from "./directory_state";
@@ -29,6 +31,8 @@ interface PaletteItem extends CommandItem {
   detail?: string;
   icon?: IconName;
   provider?: string;
+  projectTile?: { hostId: string; projectId: string; name: string } | null;
+  themeAccent?: { canvas: string; accent: string };
   shortcutLabel?: string;
   keepOpen?: boolean;
   archive?: ArchiveRow;
@@ -263,7 +267,10 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
       },
     }));
     if (pane === "themes") return PASEO_THEME_OPTIONS.map((theme) => ({
-      id: theme.id, label: t(theme.labelKey as Parameters<typeof t>[0]), checked: theme.id === themePreset(), icon: "palette" as const,
+      id: theme.id,
+      label: t(theme.labelKey as Parameters<typeof t>[0]),
+      checked: theme.id === themePreset(),
+      themeAccent: { canvas: theme.preview.canvas, accent: theme.preview.accent },
       run: () => setThemePreset(theme.id),
     })).filter((row) => matches(row.label));
     if (pane === "models") return (props.modelChoices?.() ?? []).filter((model) => matches(model.label, model.provider)).map((model) => ({
@@ -294,7 +301,10 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
         result.push({
           id: `workspace:${id}`, label: name, group: all && empty ? t("shortcutsV23.recentWorkspaces") : t("shortcutsV23.workspaces"),
           detail: [agent?.name ?? foundRequest?.reference ?? project, ws.branch, ws.hostLabel].filter(Boolean).join(" · "),
-          icon: ws.pinned ? "pin" : ws.branch ? "git-branch" : "folder", provider: agent?.provider, run: () => props.onOpenWorkspace(ws),
+          projectTile: ws.projectId ? { hostId: ws.hostId, projectId: ws.projectId, name: project ?? name } : null,
+          icon: ws.pinned ? "pin" : ws.branch ? "git-branch" : "folder-dashed",
+          provider: agent?.provider,
+          run: () => props.onOpenWorkspace(ws),
         });
       }
     }
@@ -328,7 +338,19 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
         const label = def.label();
         if (!empty && !matches(label, def.group?.(), ...(def.keywords?.() ?? []))) continue;
         const scoped = /^(workspace|agent|tab|terminal|file|diff|browser|composer)\./.test(def.id);
-        (scoped ? workspaceActions : generalActions).push({ id: def.id, label, icon: "command", group: t(scoped ? "shortcutsV23.workspaceActions" : "shortcutsV23.actions"), shortcutLabel: formatShortcutLabel(commandBus.effectiveShortcut(def)), checked: def.checked?.() });
+        (scoped ? workspaceActions : generalActions).push({
+          id: def.id,
+          label,
+          icon:
+            def.id === "nav.plugins"
+              ? "blocks"
+              : def.id === COMMAND_IDS.navSchedules
+                ? "calendar-clock"
+                : "command",
+          group: t(scoped ? "shortcutsV23.workspaceActions" : "shortcutsV23.actions"),
+          shortcutLabel: formatShortcutLabel(commandBus.effectiveShortcut(def)),
+          checked: def.checked?.(),
+        });
       }
       result.push(...workspaceActions, ...generalActions);
     }
@@ -355,13 +377,36 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
   };
   const rowContent = (row: PaletteItem) => (
     <View class="min-w-0 flex-1 flex-row items-center gap-2">
-      {row.provider ? <ProviderIcon provider={row.provider} size="sm" /> : row.icon ? <Icon name={row.icon} size="sm" tone="muted-foreground" /> : null}
+      {row.provider ? (
+        <ProviderIcon provider={row.provider} size="sm" />
+      ) : row.themeAccent ? (
+        <View
+          class="size-4 shrink-0 items-center justify-center rounded border border-border"
+          style={{ backgroundColor: row.themeAccent.canvas }}
+        >
+          <View class="size-2 rounded-full" style={{ backgroundColor: row.themeAccent.accent }} />
+        </View>
+      ) : row.projectTile ? (
+        <View
+          class="size-4 shrink-0 items-center justify-center rounded"
+          style={{ backgroundColor: identityTint(deriveIdentityColorId(`${row.projectTile.hostId}:${row.projectTile.projectId}`), colorScheme()) }}
+        >
+          <Text
+            class="text-[10px] font-semibold"
+            style={{ color: identityForeground(deriveIdentityColorId(`${row.projectTile.hostId}:${row.projectTile.projectId}`), colorScheme()) }}
+          >
+            {projectInitials(row.projectTile.name).slice(0, 1)}
+          </Text>
+        </View>
+      ) : row.icon ? (
+        <Icon name={row.icon} size="sm" tone="muted-foreground" />
+      ) : null}
       <View class="min-w-0 flex-1 gap-0.5">
         <MatchText label={row.label} query={query()} />
         {row.detail ? <MatchText label={row.detail} query={query()} detail /> : null}
       </View>
       {row.checked ? <Icon name="check" size="sm" tone="primary" /> : null}
-      {row.shortcutLabel ? <Text class="rounded border border-border px-1.5 py-0.5 text-xs text-muted-foreground">{row.shortcutLabel}</Text> : null}
+      {row.shortcutLabel ? <Shortcut chord={row.shortcutLabel} /> : null}
     </View>
   );
   const restoreButton = (row: PaletteItem) => row.archive ? (
@@ -372,8 +417,10 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
     <Dialog
       testID="command-center-dialog"
       open={open()}
+      animation="none"
       closeOnEscape={false}
       accessibilityLabel={t("shell.commandCenter.title")}
+      class="flex flex-col overflow-hidden rounded-xl border border-border-accent bg-popover shadow-lg"
       style={platform.desktop ? {
         width: Math.min(640, Math.max(280, windowSize().width - 32)), maxWidth: 640,
         height: Math.min(560, Math.max(280, windowSize().height - 72)), marginTop: 48, marginBottom: "auto",
@@ -425,16 +472,38 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
             placeholder={placeholder()}
             searchAccessibilityLabel={t("shell.commandCenter.placeholder")}
             accessibilityLabel={t("shell.commandCenter.title")}
-            class="min-h-0 flex-1 rounded-none border-0"
+            class="min-h-0 flex-1 rounded-none border-0 bg-popover"
             searchBarClass="flex-wrap"
             searchSuffix={root() ? <View class="w-full pt-1">{tabs()}</View> : loading() ? <Icon name="loader" size="sm" tone="muted-foreground" /> : <View />}
             header={!root() ? header() : undefined}
             listClass="min-h-0 flex-1 max-h-full"
             empty={<Text class="px-3 py-6 text-center text-sm text-muted-foreground">{emptyLabel()}</Text>}
             footer={(
-              <View class="gap-1 border-t border-border px-3 py-2">
+              <View class="gap-1 border-t border-border bg-popover px-3 py-2">
                 {status() ? <Text class="text-xs text-muted-foreground">{status()}</Text> : null}
-                <Text class="text-xs text-muted-foreground">{loading() ? t("shell.commandCenter.loading") : t("shell.commandCenter.footer")}</Text>
+                <View class="flex-row flex-wrap items-center gap-3">
+                  {() => {
+                    if (loading()) {
+                      return <Text class="text-xs text-muted-foreground">{t("shell.commandCenter.loading")}</Text>;
+                    }
+                    const zh = locale().toLowerCase().startsWith("zh");
+                    return (
+                      <>
+                        <View class="flex-row items-center gap-1">
+                          <Shortcut chord="↑↓" />
+                          <Text class="text-xs text-muted-foreground">{zh ? "导航" : "Navigate"}</Text>
+                        </View>
+                        {root() ? (
+                          <View class="flex-row items-center gap-1">
+                            <Shortcut chord="Tab" />
+                            <Text class="text-xs text-muted-foreground">{zh ? "切换" : "Switch"}</Text>
+                          </View>
+                        ) : null}
+                        <Text class="text-xs text-muted-foreground">{t("shell.commandCenter.footer")}</Text>
+                      </>
+                    );
+                  }}
+                </View>
               </View>
             )}
             renderItem={(entry) => {

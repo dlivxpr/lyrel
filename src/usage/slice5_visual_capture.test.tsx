@@ -41,9 +41,9 @@ test("Visual capture: Usage Modal Dialog & nsh/base/plot charts (Light/Normal & 
     storage: { [USAGE_FIXTURE_MODE_KEY]: "modal_open" },
   });
   await appLight.waitFor("id:usage-modal-dialog");
-  await appLight.waitFor("id:usage-modal-distribution-chart");
   await appLight.waitFor("id:usage-gauge-rep_claude_work");
   await appLight.waitFor("id:usage-bar-chart-rep_claude_work");
+  expect(appLight.shows("id:usage-modal-distribution-chart")).toBe(false);
   await captureIfGraphical(appLight, "usage-modal-light-normal.png");
   expect(appLight.shows("id:usage-modal-dialog")).toBe(true);
 
@@ -57,9 +57,9 @@ test("Visual capture: Usage Modal Dialog & nsh/base/plot charts (Light/Normal & 
     storage: { [USAGE_FIXTURE_MODE_KEY]: "modal_open" },
   });
   await appDark.waitFor("id:usage-modal-dialog");
-  await appDark.waitFor("id:usage-modal-distribution-chart");
   await appDark.waitFor("id:usage-gauge-rep_claude_work");
   await appDark.waitFor("id:usage-bar-chart-rep_claude_work");
+  expect(appDark.shows("id:usage-modal-distribution-chart")).toBe(false);
   await captureIfGraphical(appDark, "usage-modal-dark-reduced.png");
   expect(appDark.shows("id:usage-modal-dialog")).toBe(true);
 });

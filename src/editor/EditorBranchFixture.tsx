@@ -22,6 +22,8 @@ export function EditorBranchFixture(): JSX.Element {
   const lastSaved = signal("none");
   const lastConflictAtt = signal("none");
   const simulatedUnavailable = signal(false);
+  const editorMountGen = signal(0);
+  const hideTabBar = signal(false);
 
   resetCodeWorkflowStore();
 
@@ -95,6 +97,22 @@ export function EditorBranchFixture(): JSX.Element {
               >
                 {simulatedUnavailable() ? "Sim:Web/Mobile" : "Sim:Desktop"}
               </Button>
+              <Button
+                testID="fixture-remount-editor-btn"
+                size="sm"
+                variant="outline"
+                onPress={() => editorMountGen.update((n) => n + 1)}
+              >
+                Remount Editor
+              </Button>
+              <Button
+                testID="fixture-toggle-hide-tabs-btn"
+                size="sm"
+                variant={hideTabBar() ? "secondary" : "ghost"}
+                onPress={() => hideTabBar.update((v) => !v)}
+              >
+                Hide Tabs
+              </Button>
               <Text testID="fixture-last-saved" class="font-mono text-xs text-muted-foreground">
                 {`saved:${lastSaved()}`}
               </Text>
@@ -109,19 +127,25 @@ export function EditorBranchFixture(): JSX.Element {
             {/* Main split layout: EditorPanel + BranchSwitcher */}
             <View class="flex-1 flex-row">
               <View class="flex-1 border-r border-border">
-                <EditorPanel
-                  hostId={c.hostId}
-                  serverId={c.serverId}
-                  cwd={c.cwd}
-                  workspaceId={c.workspaceId}
-                  initialFiles={c.initialFiles}
-                  openFilePath={requestedOpen()}
-                  onOpenPath={unavailableOp}
-                  onRevealPath={unavailableOp}
-                  onFileSaved={(res) => lastSaved.set(`${res.path}@${res.revision.slice(0, 8)}`)}
-                  onConflictInjected={(att) => lastConflictAtt.set(att.label)}
-                  reducedMotion
-                />
+                {() => {
+                  void editorMountGen();
+                  return (
+                    <EditorPanel
+                      hostId={c.hostId}
+                      serverId={c.serverId}
+                      cwd={c.cwd}
+                      workspaceId={c.workspaceId}
+                      initialFiles={editorMountGen() === 0 ? c.initialFiles : undefined}
+                      openFilePath={requestedOpen()}
+                      hideTabBar={hideTabBar()}
+                      onOpenPath={unavailableOp}
+                      onRevealPath={unavailableOp}
+                      onFileSaved={(res) => lastSaved.set(`${res.path}@${res.revision.slice(0, 8)}`)}
+                      onConflictInjected={(att) => lastConflictAtt.set(att.label)}
+                      reducedMotion
+                    />
+                  );
+                }}
               </View>
               <View class="w-80">
                 <BranchSwitcher

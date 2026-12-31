@@ -1,3 +1,4 @@
+import type { IconName } from "../ui";
 import type { BrowserPlatformMode } from "./api";
 
 /** Stable browser viewport preset identifiers used by the desktop toolbar. */
@@ -17,6 +18,9 @@ export type BrowserViewportPresetId =
   | "desktop-1080p"
   | "desktop-1440p";
 
+/** Active viewport mode: one of the 14 presets or user-entered custom dimensions. */
+export type BrowserViewportMode = BrowserViewportPresetId | "custom";
+
 /** A viewport's display metadata and CSS frame projection. */
 export interface BrowserViewportPreset {
   id: BrowserViewportPresetId;
@@ -25,6 +29,14 @@ export interface BrowserViewportPreset {
   height: number | null;
   frameClass: string;
 }
+
+/** Supported discrete browser viewport zoom levels. */
+export const BROWSER_ZOOM_LEVELS = [0.5, 0.75, 1, 1.25, 1.5] as const;
+export type BrowserZoomLevel = (typeof BROWSER_ZOOM_LEVELS)[number];
+
+export const DEFAULT_BROWSER_ZOOM: BrowserZoomLevel = 1;
+export const MIN_BROWSER_CUSTOM_DIMENSION = 240;
+export const MAX_BROWSER_CUSTOM_DIMENSION = 3840;
 
 /** The complete, ordered 14-preset browser viewport menu. */
 export const BROWSER_VIEWPORT_PRESETS: readonly BrowserViewportPreset[] = [
@@ -46,6 +58,30 @@ export const BROWSER_VIEWPORT_PRESETS: readonly BrowserViewportPreset[] = [
 
 export const DEFAULT_BROWSER_VIEWPORT_ID: BrowserViewportPresetId = "responsive";
 
+/** Returns the semantic Lucide icon name for a browser viewport preset or custom mode. */
+export function resolveBrowserViewportIcon(id: BrowserViewportMode): IconName {
+  if (id === "responsive") return "maximize";
+  if (
+    id === "iphone-se" ||
+    id === "iphone-14" ||
+    id === "iphone-14-pro-max" ||
+    id === "pixel-7" ||
+    id === "galaxy-s20"
+  ) {
+    return "smartphone";
+  }
+  if (
+    id === "ipad-mini" ||
+    id === "ipad-air" ||
+    id === "ipad-pro-11" ||
+    id === "ipad-pro-12-9" ||
+    id === "surface-pro"
+  ) {
+    return "tablet";
+  }
+  return "monitor";
+}
+
 /** Returns a preset by id, falling back to Responsive for persisted/foreign ids. */
 export function getBrowserViewportPreset(id: string | null | undefined): BrowserViewportPreset {
   return BROWSER_VIEWPORT_PRESETS.find((preset) => preset.id === id) ?? BROWSER_VIEWPORT_PRESETS[0];
@@ -56,7 +92,70 @@ export function normalizeBrowserViewportId(id: string | null | undefined): Brows
   return getBrowserViewportPreset(id).id;
 }
 
-/** Native browser feature gates. WebView2 is the only implemented desktop surface today. */
+/** Parses and validates a custom pixel dimension (`240..3840`). */
+export function parseBrowserCustomDimension(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (
+    !Number.isFinite(parsed) ||
+    parsed < MIN_BROWSER_CUSTOM_DIMENSION ||
+    parsed > MAX_BROWSER_CUSTOM_DIMENSION
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
+/** Clamps/snaps a zoom factor to the supported discrete zoom levels. */
+export function normalizeBrowserZoom(zoom: number | null | undefined): BrowserZoomLevel {
+  if (typeof zoom !== "number" || !Number.isFinite(zoom)) {
+    return DEFAULT_BROWSER_ZOOM;
+  }
+  let closest: BrowserZoomLevel = DEFAULT_BROWSER_ZOOM;
+  let minDiff = Number.POSITIVE_INFINITY;
+  for (const level of BROWSER_ZOOM_LEVELS) {
+    const diff = Math.abs(level - zoom);
+    if (diff < minDiff) {
+      minDiff = diff;
+      closest = level;
+    }
+  }
+  return closest;
+}
+
+/** Resolves effective viewport frame dimensions (`null` means responsive fill) scaled by zoom. */
+export function resolveViewportFrameDimensions(opts: {
+  viewportMode: BrowserViewportMode;
+  customWidth?: number | null;
+  customHeight?: number | null;
+  zoom?: number | null;
+}): { width: number | null; height: number | null; zoom: BrowserZoomLevel } {
+  const zoom = normalizeBrowserZoom(opts.zoom);
+  if (opts.viewportMode === "custom") {
+    const w = opts.customWidth ?? null;
+    const h = opts.customHeight ?? null;
+    if (w && h) {
+      return {
+        width: Math.round(w * zoom),
+        height: Math.round(h * zoom),
+        zoom,
+      };
+    }
+    return { width: null, height: null, zoom };
+  }
+  const preset = getBrowserViewportPreset(opts.viewportMode);
+  if (!preset.width || !preset.height) {
+    return { width: null, height: null, zoom };
+  }
+  return {
+    width: Math.round(preset.width * zoom),
+    height: Math.round(preset.height * zoom),
+    zoom,
+  };
+}
+
+/** Native browser feature gates across desktop surfaces (Windows WebView2, macOS WKWebView, Linux WebKit). */
 export function resolveBrowserFeatureCapabilities(os: string): {
   nativeSurface: boolean;
   viewportPresets: boolean;
@@ -64,11 +163,11 @@ export function resolveBrowserFeatureCapabilities(os: string): {
   elementAnnotation: false;
   devtools: false;
 } {
-  const nativeSurface = os === "windows";
+  const nativeSurface = os === "windows" || os === "macos" || os === "linux";
   return {
     nativeSurface,
     viewportPresets: nativeSurface,
-    screenshot: nativeSurface,
+    screenshot: os === "windows",
     elementAnnotation: false,
     devtools: false,
   };

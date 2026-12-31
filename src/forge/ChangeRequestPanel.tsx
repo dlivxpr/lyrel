@@ -44,6 +44,7 @@ import {
   getForgeSignInHint,
   hydrateForgeDefinitions,
   parseForgeCheckDetails,
+  parseForgeRpcError,
   parseForgeStatus,
   parseForgeTimeline,
   type ForgeChangeRequestView,
@@ -52,6 +53,7 @@ import {
   type ForgeStatusView,
   type ForgeTimelineItem,
 } from "./registry";
+import { ChecksRing, summarizeChecks } from "./ChecksRing";
 import {
   getChangeRequestStateBadgeVariant,
   getCiCheckVisual,
@@ -292,7 +294,7 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
       }
     } catch (err) {
       if (!disposed && seq === timelineSeq) {
-        timelineError.set(String(err));
+        timelineError.set(parseForgeRpcError(err).message);
       }
     } finally {
       if (!disposed && seq === timelineSeq) {
@@ -324,7 +326,10 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
       }
     } catch (err) {
       if (!disposed && seq === statusSeq) {
-        statusError.set(String(err));
+        const parsedErr = parseForgeRpcError(err);
+        statusError.set(
+          parsedErr.isNoRemote ? "__forge_no_remote__" : parsedErr.message,
+        );
       }
     } finally {
       if (!disposed && seq === statusSeq) {
@@ -368,7 +373,10 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
       }
     } catch (err) {
       if (!disposed && checkSeqMap.get(key) === seq) {
-        checkErrorByKey.update((prev) => ({ ...prev, [key]: String(err) }));
+        checkErrorByKey.update((prev) => ({
+          ...prev,
+          [key]: parseForgeRpcError(err).message,
+        }));
       }
     } finally {
       if (!disposed && checkSeqMap.get(key) === seq) {
@@ -390,7 +398,9 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
       void loadTimeline(cr.number);
     } catch (err) {
       if (!disposed) {
-        actionError.set(t("forgePanel.actions.actionError", { error: String(err) }));
+        actionError.set(
+          t("forgePanel.actions.actionError", { error: parseForgeRpcError(err).message }),
+        );
       }
     } finally {
       if (!disposed) actionBusy.set(false);
@@ -430,7 +440,9 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
       await refreshStatus();
     } catch (err) {
       if (!disposed) {
-        actionError.set(t("forgePanel.actions.actionError", { error: String(err) }));
+        actionError.set(
+          t("forgePanel.actions.actionError", { error: parseForgeRpcError(err).message }),
+        );
       }
     } finally {
       if (!disposed) actionBusy.set(false);
@@ -460,7 +472,9 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
       await refreshStatus();
     } catch (err) {
       if (!disposed) {
-        actionError.set(t("forgePanel.actions.actionError", { error: String(err) }));
+        actionError.set(
+          t("forgePanel.actions.actionError", { error: parseForgeRpcError(err).message }),
+        );
       }
     } finally {
       if (!disposed) actionBusy.set(false);
@@ -499,8 +513,14 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
       await refreshStatus();
     } catch (err) {
       if (!disposed) {
+        const parsedErr = parseForgeRpcError(err);
         createError.set(
-          t("forgePanel.create.error", { abbrev: activeAbbrev(), error: String(err) }),
+          parsedErr.isNoRemote
+            ? t("forgePanel.panel.noRemote")
+            : t("forgePanel.create.error", {
+                abbrev: activeAbbrev(),
+                error: parsedErr.message,
+              }),
         );
       }
     } finally {
@@ -711,18 +731,34 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
 
       {/* Banners */}
       {() => {
-        const err = statusError() ?? parsedStatus()?.error ?? null;
-        if (!err) return null;
+        const rawErr = statusError() ?? parsedStatus()?.error ?? null;
+        if (!rawErr) return null;
+        const isNoRemote =
+          rawErr === "__forge_no_remote__" || parseForgeRpcError(rawErr).isNoRemote;
+        if (isNoRemote) {
+          return (
+            <View
+              testID="forge-no-remote-banner"
+              class="flex-row items-center gap-2 rounded-sm border border-border bg-surface-1 px-3 py-2"
+            >
+              <Icon name="git-branch" size="sm" tone="muted-foreground" />
+              <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
+                {t("forgePanel.panel.noRemote")}
+              </Text>
+            </View>
+          );
+        }
         const st = parsedStatus();
         const hint = st && (!st.authenticated || st.probeBlocked)
           ? getForgeSignInHint(st.forge ?? activeBrand(), st.host)
           : null;
+        const readableErr = parseForgeRpcError(rawErr).message;
         return (
           <View testID="forge-error-banner" class="gap-1 rounded-sm border border-border bg-destructive/10 px-3 py-2">
             <Text class="text-xs text-destructive">
               {st?.probeBlocked
                 ? t("forgePanel.panel.probeBlocked", { host: st.host ?? "" })
-                : t("forgePanel.panel.loadError", { error: err })}
+                : t("forgePanel.panel.loadError", { error: readableErr })}
             </Text>
             {hint ? (
               <Text class="font-mono text-xs text-muted-foreground">
@@ -995,14 +1031,58 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
 
                 {/* CI Checks */}
                 <Surface testID="forge-checks-section" variant="card" class="gap-2 border border-border-accent bg-surface-1 p-3">
-                  <View class="flex-row items-center justify-between">
-                    <Text role="header" class="text-xs font-semibold text-foreground">
-                      {t("forgePanel.checks.heading")}
-                    </Text>
+                  <View class="flex-row items-center justify-between gap-2">
+                    <View class="flex-row items-center gap-2">
+                      <ChecksRing
+                        testID="forge-checks-ring"
+                        checks={cr.checks}
+                        size={20}
+                        reducedMotion={props.reducedMotion}
+                      />
+                      <View class="gap-0.5">
+                        <Text role="header" class="text-xs font-semibold text-foreground">
+                          {t("forgePanel.checks.heading")}
+                        </Text>
+                        <Text testID="forge-checks-headline" class="text-xs text-muted-foreground">
+                          {(() => {
+                            const summary = summarizeChecks(cr.checks);
+                            return t(`workspace.git.pr.checksOverview.headline.${summary.headline}`);
+                          })()}
+                        </Text>
+                      </View>
+                    </View>
                     <Badge variant="outline" size="sm">
                       {t("forgePanel.checks.count", { count: cr.checks.length })}
                     </Badge>
                   </View>
+                  {(() => {
+                    const summary = summarizeChecks(cr.checks);
+                    if (summary.parts.length === 0) return null;
+                    return (
+                      <View testID="forge-checks-breakdown" class="flex-row flex-wrap items-center gap-1.5">
+                        {summary.parts.map((part) => (
+                          <Badge
+                            variant={
+                              part.bucket === "failure"
+                                ? "destructive"
+                                : part.bucket === "success"
+                                  ? "success"
+                                  : part.bucket === "pending" ||
+                                      part.bucket === "warning" ||
+                                      part.bucket === "actionRequired"
+                                    ? "warning"
+                                    : "outline"
+                            }
+                            size="sm"
+                          >
+                            {t(`workspace.git.pr.checksOverview.count.${part.bucket}`, {
+                              count: part.count,
+                            })}
+                          </Badge>
+                        ))}
+                      </View>
+                    );
+                  })()}
                   {cr.checks.length === 0 ? (
                     <Text class="text-xs text-muted-foreground">
                       {t("forgePanel.checks.empty")}

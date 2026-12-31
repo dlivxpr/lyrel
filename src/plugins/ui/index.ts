@@ -12,6 +12,11 @@ export {
   type PluginsUiClient,
   type SanitizedPluginIconResult,
 } from "./plugin_ui_client";
+export {
+  PluginDetailView,
+  type PluginDetailTab,
+  type PluginDetailViewProps,
+} from "./PluginDetailView";
 export { PluginIconBadge, type PluginIconBadgeProps } from "./PluginIconBadge";
 export { PluginLogsDrawer, type PluginLogsDrawerProps } from "./PluginLogsDrawer";
 export {
@@ -19,6 +24,12 @@ export {
   type DirectoryPluginItem,
   type PluginsDirectoryViewProps,
 } from "./PluginsDirectoryView";
+export {
+  PluginsGalleryScreen,
+  type PluginsGalleryScreenProps,
+  type PluginsGallerySort,
+  type PluginsGalleryTab,
+} from "./PluginsGalleryScreen";
 export {
   PluginsSettingsSection,
   type PluginsSettingsSectionProps,

@@ -72,6 +72,16 @@ export interface DockAreaProps {
   testID?: string;
   /** Optional layout-only classes for the root dock area. */
   class?: string;
+  /** Optional classes overriding the dock group container. */
+  groupClass?: string;
+  /** Optional classes overriding each group's tab bar container. */
+  tabBarClass?: string;
+  /** Optional classes overriding each tab item container. */
+  tabClass?: string;
+  /** Optional classes overriding the active panel content slot. */
+  contentClass?: string;
+  /** Optional classes overriding dock sidebar/bottom containers. */
+  dockClass?: string;
   /** Optional inline style for the root dock area. */
   style?: StyleProp<ViewStyle>;
   /** Fired whenever layout changes (drag, split, resize, selection, dock open/close). */
@@ -87,6 +97,15 @@ export interface DockAreaProps {
   /** Fired on desktops when a tab is dragged outside the window (`screenPoint` is `null` on Linux). */
   onPanelDropOutside?: (event: { panel: string; screenPoint: Point | null }) => void;
 }
+
+export const DEFAULT_DOCK_AREA_CLASSES = {
+  groupClass: "min-h-0 min-w-0 flex-1 overflow-hidden bg-background",
+  tabBarClass: "min-h-9 flex-row items-center gap-1 border-b border-border bg-sidebar px-1.5",
+  tabClass:
+    "flex-row items-center gap-1.5 rounded-t-(--radius) border border-b-0 border-transparent px-2.5 py-1 text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground selected:border-border selected:bg-background selected:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+  contentClass: "min-h-0 min-w-0 flex-1 bg-background",
+  dockClass: "min-h-0 min-w-0 bg-sidebar border-border",
+} as const;
 
 /**
  * Styled 1:1 wrapper around `nsh/base` `DockArea`, serving as the sole
@@ -115,14 +134,14 @@ export function DockArea(props: DockAreaProps): JSX.Element {
       handleAccessibilityLabel={props.handleAccessibilityLabel}
       class={`flex-1 bg-background ${props.class ?? ""}`}
       style={props.style}
-      groupClass="min-h-0 min-w-0 flex-1 overflow-hidden bg-background"
-      tabBarClass="min-h-9 flex-row items-center gap-1 border-b border-border bg-sidebar px-1.5"
-      tabClass="flex-row items-center gap-1.5 rounded-t-(--radius) border border-b-0 border-transparent px-2.5 py-1 text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground selected:border-border selected:bg-background selected:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-      contentClass="min-h-0 min-w-0 flex-1 bg-background"
+      groupClass={props.groupClass ?? DEFAULT_DOCK_AREA_CLASSES.groupClass}
+      tabBarClass={props.tabBarClass ?? DEFAULT_DOCK_AREA_CLASSES.tabBarClass}
+      tabClass={props.tabClass ?? DEFAULT_DOCK_AREA_CLASSES.tabClass}
+      contentClass={props.contentClass ?? DEFAULT_DOCK_AREA_CLASSES.contentClass}
       dropIndicatorClass="rounded-(--radius) border-2 border-primary bg-primary/15"
       handleClass="bg-border group-hover:bg-ring group-active:bg-primary"
       handleThumbClass="rounded-full bg-muted-foreground/50 group-hover:bg-ring"
-      dockClass="min-h-0 min-w-0 bg-sidebar border-border"
+      dockClass={props.dockClass ?? DEFAULT_DOCK_AREA_CLASSES.dockClass}
       drawerClass="border border-border bg-sidebar shadow-lg"
       sheetClass="rounded-t-(--radius) border-t border-border bg-popover shadow-lg"
       backdropClass="bg-foreground/30"

@@ -1,5 +1,6 @@
 import { expect, test } from "nsh/test";
 import {
+  AI_CLI_TERMINAL_PRESETS,
   applyStickyCtrl,
   applyStickyModifiers,
   detectTerminalLinks,
@@ -103,4 +104,10 @@ test("resolves the three accessory width bands and sticky modifier order", () =>
   expect(applyStickyModifiers("c", { ctrl: false, shift: true, alt: false })).toBe("C");
   expect(applyStickyModifiers("x", { ctrl: false, shift: false, alt: true })).toBe("\x1bx");
   expect(applyStickyModifiers("c", { ctrl: true, shift: true, alt: true })).toBe("\x1b\x03");
+  expect(AI_CLI_TERMINAL_PRESETS.map((p) => `${p.label}:${p.command}`)).toEqual([
+    "Claude Code:claude",
+    "Codex:codex",
+    "OpenCode:opencode",
+    "Pi:pi",
+  ]);
 });

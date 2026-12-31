@@ -301,3 +301,38 @@ test("Desktop dictation exposes Insert and Insert & Send actions", async () => {
   await app.press("id:drv-emit-final");
   await app.waitUntil(() => app.texts("id:fixture-counts").join("").includes("send:1"));
 });
+
+test("Paseo compact mode renders inline full-width DictationOverlay bar and restores toolbar on cancel", async () => {
+  const app = await open("./DictationFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    storage: {
+      [FIXTURE_DICTATION_KEY]: JSON.stringify({
+        forceDesktop: true,
+        paseoCompact: true,
+        initialMode: "toggle",
+      }),
+    },
+  });
+
+  await app.waitFor("id:dictation-mic-btn");
+  await app.waitFor("id:composer-focus-hint");
+  await app.waitFor("No daemon providers loaded");
+  await app.press("id:dictation-mic-btn");
+  await app.press("id:drv-resolve-start");
+  await app.waitFor("id:dictation-status-panel");
+  // In full-card DictationOverlay mode, placeholder/focus-hint and AgentControls are cleanly covered
+  expect(app.shows("No daemon providers loaded")).toBe(false);
+  expect(app.shows("id:composer-focus-hint")).toBe(false);
+  await app.waitFor("id:audio-level-meter-bars");
+  await app.waitFor("id:dictation-cancel-btn");
+  await app.waitFor("id:dictation-insert-btn");
+  await app.waitFor("id:dictation-insert-send-btn");
+
+  await app.press("id:dictation-cancel-btn");
+  await app.waitUntil(() => !app.shows("id:dictation-status-panel"));
+  await app.waitFor("id:composer-focus-hint");
+  await app.waitFor("No daemon providers loaded");
+});

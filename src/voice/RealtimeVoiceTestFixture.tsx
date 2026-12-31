@@ -26,6 +26,7 @@ import {
 import { Button, Surface } from "../ui";
 import {
   DesktopRealtimeVoiceHost,
+  RealtimeVoiceOverlay,
   voiceSessionStore,
   type VoiceHostAdapter,
   type VoiceTimelineSyncEntry,
@@ -425,6 +426,17 @@ function FixtureApp(): JSX.Element {
       ) : (
         <MobileSheetStack />
       )}
+
+      {() =>
+        voiceSessionStore.isActive() ? (
+          <View testID="fixture-inline-voice-overlay-wrap" class="w-full max-w-xl">
+            <RealtimeVoiceOverlay
+              store={voiceSessionStore}
+              testID="fixture-realtime-voice-overlay"
+            />
+          </View>
+        ) : null
+      }
     </View>
   );
 }

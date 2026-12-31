@@ -401,3 +401,16 @@ export function resetDirectoryMirror(): void {
   lastErrorSignal.set(null);
   selectedWorkspaceKeySignal.set(null);
 }
+
+/** Seeds mirror signals in isolated headless fixture tests. */
+export function seedDirectoryMirrorForTest(seed: {
+  readonly hosts?: readonly HostSummaryDto[];
+  readonly projects?: readonly DirectoryProjectView[];
+  readonly workspaces?: readonly DirectoryWorkspaceView[];
+}): void {
+  batch(() => {
+    if (seed.hosts !== undefined) hostsMirrorSignal.set([...seed.hosts]);
+    if (seed.projects !== undefined) projectsMirrorSignal.set([...seed.projects]);
+    if (seed.workspaces !== undefined) workspacesMirrorSignal.set([...seed.workspaces]);
+  });
+}

@@ -110,9 +110,54 @@ test("Desktop (windows 1280x800): URL bar, blocked scheme banner, Profile switch
   // New Tab button inherits active profile (`staging`).
   await app.press("id:browser-new-tab-btn");
   await app.waitUntil(() => textOf(app, "id:browser-new-tabs").includes("staging:"));
+
+  // DevTools and Element Annotation remain honestly gated (disabled) on Windows WebView2.
+  await app.waitFor("id:browser-devtools-btn");
+  await app.waitFor("id:browser-annotate-btn");
+  expect(app.enabled("id:browser-devtools-btn")).toBe(false);
+  expect(app.enabled("id:browser-annotate-btn")).toBe(false);
+
+  // Viewport popover: 14 presets + custom dimensions + zoom controls.
+  await app.press("id:browser-viewport-trigger");
+  await app.waitFor("id:browser-viewport-popover-content");
+  await app.waitFor("id:browser-viewport-option-responsive");
+  await app.waitFor("id:browser-viewport-option-iphone-14");
+  await app.waitFor("id:browser-viewport-option-desktop-1440p");
+
+  await app.press("id:browser-viewport-option-iphone-14");
+  await app.waitUntil(() => !app.shows("id:browser-viewport-popover-content"));
+  expect(textOf(app, "id:browser-viewport-trigger")).toContain("iPhone 14");
+
+  await app.press("id:browser-viewport-trigger");
+  await app.waitFor("id:browser-viewport-popover-content");
+  await app.clear("id:browser-viewport-custom-width");
+  await app.type("id:browser-viewport-custom-width", "640");
+  await app.clear("id:browser-viewport-custom-height");
+  await app.type("id:browser-viewport-custom-height", "480");
+  await app.press("id:browser-viewport-zoom-75");
+  await app.press("id:browser-viewport-custom-apply");
+  await app.waitUntil(() => !app.shows("id:browser-viewport-popover-content"));
+  expect(textOf(app, "id:browser-viewport-trigger")).toContain("640×480");
+  expect(textOf(app, "id:browser-viewport-trigger")).toContain("75%");
 });
 
-test("Desktop (windows 1280x800): Settings Browser Data clears Default and deletes named profile with AlertDialog confirm", async () => {
+test("Desktop (macos 1280x800): renders BrowserTabPane with WKWebView surface, URL bar, viewport presets, and profile switcher", async () => {
+  const app = await open("./BrowserTestFixture.tsx", {
+    platform: "macos",
+    width: 1280,
+    height: 800,
+    storage: { [BROWSER_FIXTURE_MODE_KEY]: "desktop_remote" },
+  });
+
+  await app.waitFor("id:browser-tab-pane");
+  await app.waitFor("id:browser-native-webview");
+  await app.waitFor("id:browser-url-input");
+  await app.waitFor("id:browser-viewport-trigger");
+  await app.waitFor("id:browser-profile-trigger");
+  expect(app.shows("id:browser-desktop-unavailable")).toBe(false);
+});
+
+test("Desktop (windows 1280x800): Settings Browser Data clears Default and edits/deletes named profiles via kebab menu", async () => {
   const app = await open("./BrowserTestFixture.tsx", {
     platform: "windows",
     width: 1280,
@@ -124,24 +169,57 @@ test("Desktop (windows 1280x800): Settings Browser Data clears Default and delet
   await app.waitFor("id:browser-data-row-default");
   await app.waitFor("id:browser-data-row-work");
 
-  // Default profile MUST be protected: clear allowed, delete hidden.
+  // Default profile MUST be protected: clear allowed, kebab actions hidden.
   expect(app.shows("id:browser-data-clear-default")).toBe(true);
-  expect(app.shows("id:browser-data-delete-default")).toBe(false);
-  expect(app.shows("id:browser-data-delete-work")).toBe(true);
+  expect(app.shows("id:browser-data-actions-default")).toBe(false);
+  expect(app.shows("id:browser-data-actions-work")).toBe(true);
 
+  // Clearing Default profile requires destructive AlertDialog confirmation.
+  app.onDialog(() => "Cancel");
+  await app.press("id:browser-data-clear-default");
+  expect(textOf(app, "id:browser-audit-log")).not.toContain("CLEAR:default");
+
+  app.onDialog(() => "Clear data");
   await app.press("id:browser-data-clear-default");
   await app.waitUntil(() => textOf(app, "id:browser-audit-log").includes("CLEAR:default"));
 
-  // Delete named profile: Cancel keeps it, Confirm removes it.
+  // Delete named profile via kebab menu: Cancel keeps it, Confirm removes it.
   app.onDialog(() => "Cancel");
+  await app.press("id:browser-data-actions-work");
+  await app.waitFor("id:browser-data-delete-work");
   await app.press("id:browser-data-delete-work");
   expect(app.shows("id:browser-data-row-work")).toBe(true);
   expect(textOf(app, "id:browser-audit-log")).not.toContain("DELETE:work");
 
-  app.onDialog(() => "Delete profile");
+  app.onDialog(() => "Remove");
+  await app.press("id:browser-data-actions-work");
+  await app.waitFor("id:browser-data-delete-work");
   await app.press("id:browser-data-delete-work");
   await app.waitUntil(() => !app.shows("id:browser-data-row-work"));
   expect(textOf(app, "id:browser-audit-log")).toContain("DELETE:work");
+
+  // Default profile row displays open tab count from the open BrowserTabPane.
+  expect(textOf(app, "id:browser-data-row-default")).toContain("1 open");
+
+  // Add a colored profile via AdaptiveModalSheet (SettingsAddRow) and edit it via kebab menu.
+  await app.press("id:browser-data-add-profile");
+  await app.waitFor("id:browser-profile-editor-modal");
+  await app.type("id:browser-profile-editor-name", "qa-profile");
+  await app.press("id:browser-profile-editor-color-emerald");
+  await app.press("id:browser-profile-editor-submit");
+  await app.waitUntil(() => !app.shows("id:browser-profile-editor-modal"));
+  await app.waitFor("id:browser-data-row-qa-profile");
+  expect(textOf(app, "id:browser-audit-log")).toContain("CREATE:qa-profile");
+
+  await app.press("id:browser-data-actions-qa-profile");
+  await app.waitFor("id:browser-data-edit-qa-profile");
+  await app.press("id:browser-data-edit-qa-profile");
+  await app.waitFor("id:browser-profile-editor-modal");
+  await app.clear("id:browser-profile-editor-name");
+  await app.type("id:browser-profile-editor-name", "QA Renamed");
+  await app.press("id:browser-profile-editor-submit");
+  await app.waitUntil(() => !app.shows("id:browser-profile-editor-modal"));
+  expect(textOf(app, "id:browser-data-row-qa-profile")).toContain("QA Renamed");
 });
 
 test("Mobile (ios 390x844 & android 412x915): honest fallback with openUrl and optional WebView preview, no fake profile/SOCKS5 controls", async () => {

@@ -5,7 +5,9 @@
 //! `{ "pid", "socketPath" }` JSON, and exits immediately.
 
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
+#[cfg(any(windows, test))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
@@ -238,7 +240,10 @@ fn thread_wait_ready(
         .spawn(move || {
             let res = (|| {
                 let stream = listener.accept()?;
-                stream.set_read_timeout(Some(read_timeout))?;
+                // Best-effort timeout: on macOS XNU, if the worker writes `ready ...` and
+                // immediately closes its socket before `accept()` returns, `setsockopt(SO_RCVTIMEO)`
+                // returns `EINVAL` (`os error 22`) even though the buffered line is readable.
+                let _ = stream.set_read_timeout(Some(read_timeout));
                 let mut reader = BufReader::new(stream);
                 let mut line = String::new();
                 let n = reader.read_line(&mut line)?;
@@ -604,4 +609,35 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::connect_ipc;
+
+    #[test]
+    fn thread_wait_ready_succeeds_when_peer_writes_and_closes_before_accept() {
+        let listener = IpcListener::bind_ephemeral("tw-ready-test").expect("bind ready listener");
+        let endpoint = listener.endpoint().to_owned();
+
+        // Connect, write ready line, and immediately drop the client socket BEFORE
+        // `thread_wait_ready` runs `accept()` + `set_read_timeout()`, reproducing the
+        // macOS XNU `SO_RCVTIMEO` `EINVAL` race.
+        {
+            let mut client = connect_ipc(&endpoint, Duration::from_secs(2)).expect("connect");
+            writeln!(client, "ready /tmp/test-worker.sock").expect("write ready");
+            client.flush().expect("flush ready");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread_wait_ready(listener, Duration::from_secs(5), tx);
+
+        let line = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ready recv")
+            .expect("ready line must succeed after peer close");
+        assert_eq!(line, "ready /tmp/test-worker.sock");
+    }
 }
