@@ -732,6 +732,28 @@ export function groupTimelineItems(
   return out;
 }
 
+function isNonTurnTimelineItem(item: TimelineItemDto): boolean {
+  if (item.itemType === "provider_switch" || item.itemType === "compaction") {
+    return true;
+  }
+  if (
+    !item.turnId &&
+    (item.itemType === "error" || item.itemType === "notification" || item.itemType === "plugin")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isConversationalTurnItem(item: TimelineItemDto): boolean {
+  return (
+    item.itemType === "user_message" ||
+    item.itemType === "assistant_message" ||
+    item.itemType === "tool_call" ||
+    item.itemType === "reasoning"
+  );
+}
+
 /**
  * Computes per-turn summaries (plain text for Copy, sequence span, duration, completion status).
  */
@@ -744,6 +766,7 @@ export function buildTurnSummaries(
   const order: string[] = [];
 
   for (const item of items) {
+    if (isNonTurnTimelineItem(item)) continue;
     const turnId = item.turnId ?? `seq_${item.seqStart}`;
     if (!groups.has(turnId)) {
       groups.set(turnId, []);
@@ -752,7 +775,9 @@ export function buildTurnSummaries(
     groups.get(turnId)!.push(item);
   }
 
-  return order.map((turnId, idx) => {
+  const turnOrder = order.filter((tid) => groups.get(tid)!.some(isConversationalTurnItem));
+
+  return turnOrder.map((turnId, idx) => {
     const rows = groups.get(turnId)!;
     let startSeq = rows[0].seqStart;
     let endSeq = rows[0].seqEnd;
@@ -781,7 +806,7 @@ export function buildTurnSummaries(
     }
 
     const isActive =
-      isRunning && (activeTurnId ? turnId === activeTurnId : idx === order.length - 1);
+      isRunning && (activeTurnId ? turnId === activeTurnId : idx === turnOrder.length - 1);
 
     return {
       turnId,
@@ -883,7 +908,7 @@ export function buildTimelineDisplayEntries(
       out.push(...groupTimelineItems(buffer, groupOpts));
     }
 
-    if (includeTurnFooters && turnId && summary) {
+    if (includeTurnFooters && turnId && summary && summary.completed) {
       out.push({
         kind: "turn_footer",
         id: `footer:${turnId}`,
@@ -894,6 +919,12 @@ export function buildTimelineDisplayEntries(
   };
 
   for (const item of items) {
+    if (isNonTurnTimelineItem(item)) {
+      flushBuffer(currentTurnId);
+      currentTurnId = null;
+      out.push({ kind: "item", id: item.id, item });
+      continue;
+    }
     const turnId = item.turnId ?? `seq_${item.seqStart}`;
     if (currentTurnId !== null && turnId !== currentTurnId) {
       flushBuffer(currentTurnId);

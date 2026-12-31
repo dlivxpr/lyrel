@@ -14,17 +14,12 @@ use crate::daemon_config::{DaemonConfigError, DaemonConfigStore};
 use crate::orchestration_skills::BuiltinSkill;
 
 /// Selection mode persisted under `skillsSelection` in `lyrel.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase")]
 pub enum AgentSkillSelection {
+    #[default]
     All,
     Custom { skills: Vec<String> },
-}
-
-impl Default for AgentSkillSelection {
-    fn default() -> Self {
-        Self::All
-    }
 }
 
 /// One pending skill directory operation reported in a snapshot.

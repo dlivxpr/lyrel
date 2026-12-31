@@ -691,8 +691,15 @@ fn tool_call_at_checkpoint(item: &Value) -> Value {
 
 // ── Shared Page Selection & Whole-Turns Logic ────────────────────────────────
 
+fn is_standalone_marker(row: &TimelineRow) -> bool {
+    matches!(
+        row.item.get("type").and_then(Value::as_str),
+        Some("provider_switch") | Some("compaction")
+    )
+}
+
 fn continues_turn(prev: &TimelineRow, next: &TimelineRow) -> bool {
-    if next.turn_trigger {
+    if next.turn_trigger || is_standalone_marker(next) || is_standalone_marker(prev) {
         return false;
     }
     match (prev.turn_id.as_deref(), next.turn_id.as_deref()) {
@@ -1814,5 +1821,180 @@ impl AgentTimelineBackend for SqliteTimelineBackend {
             }
             Ok(updated)
         })?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn run_provider_switch_and_replay_assertions(backend: &dyn AgentTimelineBackend) {
+        let scope = TimelineScope::root("ag_switch_replay");
+
+        // Turn 1 (omp)
+        let r1 = backend
+            .append(
+                &scope,
+                TimelineAppendInput {
+                    provider: "omp".to_owned(),
+                    item: json!({ "type": "user_message", "text": "hello omp" }),
+                    turn_id: Some("t1".to_owned()),
+                    turn_trigger: true,
+                    identity: None,
+                    client_message_id: Some("cm_1".to_owned()),
+                    timestamp: "2026-12-31T08:00:00Z".to_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(r1.seq_start, 1);
+
+        backend
+            .append(
+                &scope,
+                TimelineAppendInput {
+                    provider: "omp".to_owned(),
+                    item: json!({
+                        "type": "assistant_message",
+                        "messageId": "m1",
+                        "text": "hi from omp"
+                    }),
+                    turn_id: Some("t1".to_owned()),
+                    turn_trigger: false,
+                    identity: None,
+                    client_message_id: None,
+                    timestamp: "2026-12-31T08:00:01Z".to_owned(),
+                },
+            )
+            .unwrap();
+
+        // Provider switch marker (omp -> pi)
+        let sw = backend
+            .append(
+                &scope,
+                TimelineAppendInput {
+                    provider: "pi".to_owned(),
+                    item: json!({
+                        "type": "provider_switch",
+                        "fromProvider": "omp",
+                        "toProvider": "pi",
+                        "fromModel": "claude-sonnet-4",
+                        "toModel": "kimi-k2",
+                        "context": {
+                            "includedItems": 2,
+                            "charCount": 20,
+                            "budgetChars": 32000,
+                            "truncated": false,
+                            "omittedReasons": []
+                        }
+                    }),
+                    turn_id: None,
+                    turn_trigger: false,
+                    identity: None,
+                    client_message_id: None,
+                    timestamp: "2026-12-31T08:00:02Z".to_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(sw.seq_start, 3);
+        assert_eq!(sw.item["type"], "provider_switch");
+
+        // Turn 2 (pi)
+        backend
+            .append(
+                &scope,
+                TimelineAppendInput {
+                    provider: "pi".to_owned(),
+                    item: json!({ "type": "user_message", "text": "continue on pi" }),
+                    turn_id: Some("t2".to_owned()),
+                    turn_trigger: true,
+                    identity: None,
+                    client_message_id: Some("cm_2".to_owned()),
+                    timestamp: "2026-12-31T08:00:03Z".to_owned(),
+                },
+            )
+            .unwrap();
+        backend
+            .append(
+                &scope,
+                TimelineAppendInput {
+                    provider: "pi".to_owned(),
+                    item: json!({
+                        "type": "assistant_message",
+                        "messageId": "m2",
+                        "text": "continuing"
+                    }),
+                    turn_id: Some("t2".to_owned()),
+                    turn_trigger: false,
+                    identity: None,
+                    client_message_id: None,
+                    timestamp: "2026-12-31T08:00:04Z".to_owned(),
+                },
+            )
+            .unwrap();
+
+        // wholeTurns limit=1 returns only Turn 2 (user + assistant), NOT glued to provider_switch
+        let last_turn = backend
+            .fetch_page(
+                &scope,
+                &TimelineFetchOptions {
+                    direction: TimelineFetchDirection::Tail,
+                    cursor: None,
+                    limit: Some(1),
+                    whole_turns: true,
+                    supports_rewind_operations: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(last_turn.rows.len(), 2);
+        assert_eq!(last_turn.rows[0].seq_start, 4);
+        assert!(last_turn.has_older);
+
+        // wholeTurns limit=2 includes provider_switch as its own standalone boundary step
+        let last_two = backend
+            .fetch_page(
+                &scope,
+                &TimelineFetchOptions {
+                    direction: TimelineFetchDirection::Tail,
+                    cursor: None,
+                    limit: Some(2),
+                    whole_turns: true,
+                    supports_rewind_operations: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(last_two.rows.len(), 3);
+        assert_eq!(last_two.rows[0].item["type"], "provider_switch");
+        assert_eq!(last_two.rows[0].item["fromProvider"], "omp");
+        assert_eq!(last_two.rows[0].item["toProvider"], "pi");
+        assert_eq!(last_two.rows[0].item["context"]["includedItems"], 2);
+
+        // Rewind from seq 4 retires Turn 2 while keeping provider_switch & Turn 1 active
+        let retirement = backend.rewind(&scope, 4).unwrap();
+        assert_eq!(retirement.retire_from_seq, 4);
+        let after_rewind = backend
+            .fetch_page(&scope, &TimelineFetchOptions::default())
+            .unwrap();
+        assert_eq!(after_rewind.rows.len(), 3);
+        assert_eq!(after_rewind.rows[2].item["type"], "provider_switch");
+        assert_eq!(after_rewind.active_segment_start_seq, retirement.seq);
+
+        // Fork context preserves provider_switch and drops plugin cards
+        let all = backend.all_rows(&scope).unwrap();
+        let fork = select_fork_context_rows(&all, None, None).unwrap();
+        assert_eq!(fork.items.len(), 3);
+        assert_eq!(fork.items[2]["type"], "provider_switch");
+    }
+
+    #[test]
+    fn provider_switch_marker_persistence_and_rewind_parity() {
+        let mem = MemoryTimelineBackend::new();
+        run_provider_switch_and_replay_assertions(&mem);
+
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(DaemonDatabase::open(&dir.path().join("lyrel.db")).unwrap());
+        let sql = SqliteTimelineBackend::new(db);
+        run_provider_switch_and_replay_assertions(&sql);
     }
 }

@@ -1,4 +1,4 @@
-import { cleanup, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, computed, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { commandBus } from "../actions";
 import {
@@ -58,6 +58,7 @@ export function HeartbeatPill(props: HeartbeatPillProps): JSX.Element {
   const enabledDraft = signal(true);
   const errorMsg = signal<string | null>(null);
   const busy = signal(false);
+  const showPill = computed(() => !(props.hideWhenEmpty && props.heartbeats.length === 0));
   let popOverlay: (() => void) | null = null;
   let refreshSeq = 0;
 
@@ -171,7 +172,7 @@ export function HeartbeatPill(props: HeartbeatPillProps): JSX.Element {
   return (
     <View testID={props.testID ?? "composer-heartbeat-wrap"}>
       {() =>
-        props.hideWhenEmpty && props.heartbeats.length === 0 ? null : (
+        showPill() ? (
           <Button
             testID="heartbeat-pill-btn"
             variant="outline"
@@ -187,7 +188,7 @@ export function HeartbeatPill(props: HeartbeatPillProps): JSX.Element {
               </Text>
             </View>
           </Button>
-        )
+        ) : null
       }
 
       {/* Gate Dialog existence strictly on `dialogOpen()` so form/input reads never remount it. */}

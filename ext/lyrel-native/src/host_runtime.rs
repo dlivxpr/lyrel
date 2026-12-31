@@ -37,17 +37,20 @@ use crate::qr_codec::{ParsedPairingLinkDto, parse_pairing_link_dto};
 use crate::replica_cache::{CachedWorkspaceLabel, ReplicaCache};
 use crate::secure_store::shared_secure_store;
 use crate::slice2_dto::{
-    ArchiveInspectEntryDto, ArchiveWorkspaceResultDto, ArchivedWorkspaceSummaryDto,
-    AttachWorktreeWorkspaceInputDto, AvailableProviderDto, BranchSuggestionsDto,
-    CreateProviderInstanceInputDto, CreateWorktreeWorkspaceInputDto, DiscoveredWorktreeDto,
-    ProjectConfigReadResultDto, ProjectConfigRevisionDto, ProjectConfigWriteResultDto,
-    ProviderInstallationInfoDto, ProviderInstanceDto, ProviderUpdateCheckResultDto,
-    ProviderUpdateOutcomeDto, RecoveryInspectResultDto, UpdateProviderInstanceInputDto,
-    ValidateBranchDto, parse_archive_inspect, parse_archive_workspace_result,
-    parse_archived_workspaces, parse_available_providers, parse_branch_suggestions,
-    parse_discovered_worktrees, parse_installation_info, parse_project_config_read,
-    parse_project_config_write, parse_provider_instance_single, parse_provider_instances,
-    parse_recovery_inspect, parse_update_check_result, parse_update_outcome, parse_validate_branch,
+    ApplyAgentConfigInputDto, ArchiveInspectEntryDto, ArchiveWorkspaceResultDto,
+    ArchivedWorkspaceSummaryDto, AttachWorktreeWorkspaceInputDto, AvailableProviderDto,
+    BranchSuggestionsDto, CreateProviderInstanceInputDto, CreateWorktreeWorkspaceInputDto,
+    DiscoveredWorktreeDto, ProjectConfigReadResultDto, ProjectConfigRevisionDto,
+    ProjectConfigWriteResultDto, ProviderDiagnosticDto, ProviderInstallationInfoDto,
+    ProviderInstanceDto, ProviderPreferencesDto, ProviderUpdateCheckResultDto,
+    ProviderUpdateOutcomeDto, RecoveryInspectResultDto, SetProviderPreferencesInputDto,
+    SwitchAgentProviderInputDto, UpdateProviderInstanceInputDto, ValidateBranchDto,
+    parse_archive_inspect, parse_archive_workspace_result, parse_archived_workspaces,
+    parse_available_providers, parse_branch_suggestions, parse_discovered_worktrees,
+    parse_installation_info, parse_project_config_read, parse_project_config_write,
+    parse_provider_diagnostic, parse_provider_instance_single, parse_provider_instances,
+    parse_provider_preferences, parse_recovery_inspect, parse_update_check_result,
+    parse_update_outcome, parse_validate_branch,
 };
 use crate::slice3_dto::{
     CreateWorktreeFromForgeInputDto, DiffSubscribeInputDto, DiffSubscribeResultDto,
@@ -3399,6 +3402,313 @@ impl HostApi {
         )
         .await?;
         Ok(parse_update_outcome(&resp))
+    }
+
+    /// Switches an existing agent session to another provider (`agent.provider.switch.request`).
+    pub async fn switch_agent_provider(
+        this: Instance<Self>,
+        input: SwitchAgentProviderInputDto,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "agent.provider.switch.request",
+            "agentId": input.agent_id,
+            "provider": input.provider,
+        });
+        if let Some(m) = input.model {
+            msg["model"] = Value::String(m);
+        }
+        if let Some(mode) = input.mode_id {
+            msg["modeId"] = Value::String(mode);
+        }
+        if let Some(th) = input.thinking_option_id {
+            msg["thinkingOptionId"] = Value::String(th);
+        }
+        if let Some(raw_opts) = input.provider_options_json.as_deref().map(str::trim)
+            && !raw_opts.is_empty()
+        {
+            let parsed: Value = serde_json::from_str(raw_opts).map_err(|err| {
+                coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("invalid providerOptions JSON: {err}"),
+                    false,
+                )
+            })?;
+            if !parsed.is_object() {
+                return Err(coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    "providerOptions must be a JSON object",
+                    false,
+                ));
+            }
+            msg["providerOptions"] = parsed;
+        }
+        if let Some(behavior) = input.active_turn_behavior {
+            msg["activeTurnBehavior"] = Value::String(behavior);
+        }
+        if let Some(clear_perms) = input.clear_pending_permissions {
+            msg["clearPendingPermissions"] = Value::Bool(clear_perms);
+        }
+        send_host_rpc(&host_id, msg, false, 20_000).await
+    }
+
+    /// Sets an agent session's active model (`set_agent_model_request`).
+    pub async fn set_agent_model(
+        this: Instance<Self>,
+        agent_id: String,
+        model_id: Option<String>,
+        expected_provider: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "set_agent_model_request",
+            "agentId": agent_id,
+            "modelId": model_id,
+        });
+        if let Some(exp) = expected_provider {
+            msg["expectedProvider"] = Value::String(exp);
+        }
+        send_host_rpc(&host_id, msg, false, 15_000).await
+    }
+
+    /// Sets an agent session's active mode (`set_agent_mode_request`).
+    pub async fn set_agent_mode(
+        this: Instance<Self>,
+        agent_id: String,
+        mode_id: String,
+        expected_provider: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "set_agent_mode_request",
+            "agentId": agent_id,
+            "modeId": mode_id,
+        });
+        if let Some(exp) = expected_provider {
+            msg["expectedProvider"] = Value::String(exp);
+        }
+        send_host_rpc(&host_id, msg, false, 15_000).await
+    }
+
+    /// Sets an agent session's active thinking option (`set_agent_thinking_request`).
+    pub async fn set_agent_thinking(
+        this: Instance<Self>,
+        agent_id: String,
+        thinking_option_id: Option<String>,
+        expected_provider: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "set_agent_thinking_request",
+            "agentId": agent_id,
+            "thinkingOptionId": thinking_option_id,
+        });
+        if let Some(exp) = expected_provider {
+            msg["expectedProvider"] = Value::String(exp);
+        }
+        send_host_rpc(&host_id, msg, false, 15_000).await
+    }
+
+    /// Applies bundled model/mode/thinking/options to an agent session (`agent.config.apply.request`).
+    pub async fn apply_agent_config(
+        this: Instance<Self>,
+        input: ApplyAgentConfigInputDto,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut config = serde_json::Map::new();
+        if input.clear_model == Some(true) {
+            config.insert("modelId".to_owned(), Value::Null);
+        } else if let Some(m) = input.model_id {
+            config.insert("modelId".to_owned(), Value::String(m));
+        }
+        if let Some(mode) = input.mode_id {
+            config.insert("modeId".to_owned(), Value::String(mode));
+        }
+        if input.clear_thinking == Some(true) {
+            config.insert("thinkingOptionId".to_owned(), Value::Null);
+        } else if let Some(th) = input.thinking_option_id {
+            config.insert("thinkingOptionId".to_owned(), Value::String(th));
+        }
+        if let Some(raw_opts) = input.options_json.as_deref().map(str::trim)
+            && !raw_opts.is_empty()
+        {
+            let parsed: Value = serde_json::from_str(raw_opts).map_err(|err| {
+                coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("invalid config options JSON: {err}"),
+                    false,
+                )
+            })?;
+            if !parsed.is_object() {
+                return Err(coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    "config options must be a JSON object",
+                    false,
+                ));
+            }
+            config.insert("options".to_owned(), parsed);
+        }
+        let mut msg = json!({
+            "type": "agent.config.apply.request",
+            "agentId": input.agent_id,
+            "config": Value::Object(config),
+        });
+        if let Some(exp) = input.expected_provider {
+            msg["expectedProvider"] = Value::String(exp);
+        }
+        send_host_rpc(&host_id, msg, false, 15_000).await
+    }
+
+    /// Fetches troubleshooting diagnostics for a provider (`provider_diagnostic_request`).
+    pub async fn get_provider_diagnostic(
+        this: Instance<Self>,
+        provider: String,
+    ) -> Result<ProviderDiagnosticDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "provider_diagnostic_request",
+                "provider": provider,
+            }),
+            true,
+            30_000,
+        )
+        .await?;
+        Ok(parse_provider_diagnostic(&resp))
+    }
+
+    /// Reads persisted provider ordering and per-provider preferences (`lyrel.provider.preferences_get.request`).
+    pub async fn get_provider_preferences(
+        this: Instance<Self>,
+    ) -> Result<ProviderPreferencesDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "lyrel.provider.preferences_get.request" }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_provider_preferences(&resp))
+    }
+
+    /// Updates persisted provider preferences (`lyrel.provider.preferences_set.request`).
+    pub async fn set_provider_preferences(
+        this: Instance<Self>,
+        input: SetProviderPreferencesInputDto,
+    ) -> Result<ProviderPreferencesDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let msg = if let Some(provider) = input.provider.filter(|s| !s.trim().is_empty()) {
+            let mut entry = serde_json::Map::new();
+            if let Some(enabled) = input.enabled {
+                entry.insert("enabled".to_owned(), Value::Bool(enabled));
+            }
+            if let Some(raw_env) = input.custom_env_json.as_deref().map(str::trim)
+                && !raw_env.is_empty()
+            {
+                let parsed: Value = serde_json::from_str(raw_env).map_err(|err| {
+                    coded_error(
+                        CODE_INVALID_ARGUMENT,
+                        format!("invalid customEnv JSON: {err}"),
+                        false,
+                    )
+                })?;
+                if !parsed.is_object() {
+                    return Err(coded_error(
+                        CODE_INVALID_ARGUMENT,
+                        "customEnv must be a JSON object",
+                        false,
+                    ));
+                }
+                entry.insert("customEnv".to_owned(), parsed);
+            }
+            if let Some(args) = input.custom_args {
+                entry.insert("customArgs".to_owned(), json!(args));
+            }
+            if let Some(model) = input.default_model {
+                entry.insert("defaultModel".to_owned(), Value::String(model));
+            }
+            if let Some(mode) = input.default_mode {
+                entry.insert("defaultMode".to_owned(), Value::String(mode));
+            }
+            if let Some(thinking) = input.default_thinking {
+                entry.insert("defaultThinking".to_owned(), Value::String(thinking));
+            }
+            if let Some(raw_opts) = input.provider_options_json.as_deref().map(str::trim)
+                && !raw_opts.is_empty()
+            {
+                let parsed: Value = serde_json::from_str(raw_opts).map_err(|err| {
+                    coded_error(
+                        CODE_INVALID_ARGUMENT,
+                        format!("invalid providerOptions JSON: {err}"),
+                        false,
+                    )
+                })?;
+                if !parsed.is_object() {
+                    return Err(coded_error(
+                        CODE_INVALID_ARGUMENT,
+                        "providerOptions must be a JSON object",
+                        false,
+                    ));
+                }
+                entry.insert("providerOptions".to_owned(), parsed);
+            }
+            json!({
+                "type": "lyrel.provider.preferences_set.request",
+                "provider": provider,
+                "preferences": Value::Object(entry),
+            })
+        } else {
+            let mut prefs = serde_json::Map::new();
+            if let Some(order) = input.order {
+                prefs.insert("order".to_owned(), json!(order));
+            }
+            if let Some(raw_overrides) = input.overrides_json.as_deref().map(str::trim)
+                && !raw_overrides.is_empty()
+            {
+                let parsed: Value = serde_json::from_str(raw_overrides).map_err(|err| {
+                    coded_error(
+                        CODE_INVALID_ARGUMENT,
+                        format!("invalid overrides JSON: {err}"),
+                        false,
+                    )
+                })?;
+                if !parsed.is_object() {
+                    return Err(coded_error(
+                        CODE_INVALID_ARGUMENT,
+                        "overrides must be a JSON object",
+                        false,
+                    ));
+                }
+                prefs.insert("overrides".to_owned(), parsed);
+            }
+            json!({
+                "type": "lyrel.provider.preferences_set.request",
+                "preferences": Value::Object(prefs),
+            })
+        };
+        let resp = send_host_rpc(&host_id, msg, false, 10_000).await?;
+        Ok(parse_provider_preferences(&resp))
+    }
+
+    /// Persists explicit provider display ordering (`lyrel.provider.order_set.request`).
+    pub async fn set_provider_order(
+        this: Instance<Self>,
+        order: Vec<String>,
+    ) -> Result<ProviderPreferencesDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.provider.order_set.request",
+                "order": order,
+            }),
+            false,
+            10_000,
+        )
+        .await?;
+        Ok(parse_provider_preferences(&resp))
     }
 
     /// Sets or clears a workspace's custom title.

@@ -2982,4 +2982,39 @@ impl AuthorizationService {
     ) -> Result<(), AuthorizationError> {
         self.check_outbound(auth, OutboundOperation::from(msg))
     }
+
+    /// Returns the exact [`PermissionRequirement`] for a `lyrel.provider.*` extension RPC.
+    pub fn required_lyrel_provider_extension(&self, tag: &str) -> Option<PermissionRequirement> {
+        match tag {
+            "lyrel.provider.preferences_get.request" => {
+                Some(PermissionRequirement::Any(DAEMON_READ_OR_MANAGE))
+            }
+            "lyrel.provider.set_enabled.request"
+            | "lyrel.provider.preferences_set.request"
+            | "lyrel.provider.order_set.request" => {
+                Some(PermissionRequirement::One(DaemonPermission::DaemonManage))
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates authorization for a `lyrel.provider.*` extension RPC.
+    pub fn check_lyrel_provider_extension(
+        &self,
+        auth: &SessionAuthorization,
+        tag: &str,
+    ) -> Result<(), AuthorizationError> {
+        let requirement = self
+            .required_lyrel_provider_extension(tag)
+            .unwrap_or(PermissionRequirement::One(DaemonPermission::DaemonManage));
+        if auth.allows_requirement(requirement, &ResourceTarget::Global) {
+            Ok(())
+        } else {
+            Err(AuthorizationError {
+                code: "permission_denied",
+                operation: tag.to_owned(),
+                requirement,
+            })
+        }
+    }
 }

@@ -1,5 +1,6 @@
 import {
   cleanup,
+  computed,
   effect,
   keymap,
   platform,
@@ -70,6 +71,8 @@ import {
   parseProviderSnapshots,
   resolveAvailableModes,
   resolveAvailableThinkingOptions,
+  resolveModelLabel,
+  resolveProviderLabel,
   switchModel,
   switchProvider,
   type DraftOptionSelection,
@@ -214,13 +217,17 @@ export interface RichComposerProps {
   /** Active provider id hint (e.g. `"mock"`) when catalogs finish loading. */
   initialProvider?: string;
   /** Active model id hint (e.g. `"k3.2-flash"`) hydrated from the agent record. */
-  initialModel?: string;
+  initialModel?: string | null;
   /** Active mode id hint (e.g. `"full"`, `"write"`, `"ask"`) hydrated from the agent record. */
-  initialMode?: string;
+  initialMode?: string | null;
   /** Active thinking id hint (e.g. `"max"` / `"high"`) hydrated from the agent record. */
-  initialThinking?: string;
+  initialThinking?: string | null;
   /** Active provider-native options (e.g. `{ fast_mode: true }`) hydrated from the agent record. */
   initialOptions?: Record<string, unknown>;
+  /** Monotonic revision bumped when the parent resets or rolls back hydrated options. */
+  hydrationRevision?: number;
+  /** Optional external error string surfaced in the composer error banner. */
+  externalError?: string | null;
   /** Latest session input token count for compact context display. */
   contextInputTokens?: number | null;
   /** Latest session output token count for compact context display. */
@@ -418,6 +425,24 @@ function inferMimeTypeFromName(filename: string): string {
 
 export function RichComposer(props: RichComposerProps): JSX.Element {
   const isDesktop = () => props.forceDesktop ?? platform.desktop;
+  const hasHeartbeatCallbacks = computed(() =>
+    Boolean(props.onCreateHeartbeat && props.onUpdateHeartbeat && props.onDeleteHeartbeat),
+  );
+  const showDiffPill = computed(() =>
+    Boolean(
+      props.paseoCompact &&
+        props.diffStats &&
+        (props.diffStats.additions !== 0 || props.diffStats.deletions !== 0),
+    ),
+  );
+  const showTracksRow = computed(
+    () =>
+      (props.subagents?.length ?? 0) > 0 ||
+      (props.tasks?.length ?? 0) > 0 ||
+      (hasHeartbeatCallbacks() &&
+        (!props.paseoCompact || (props.heartbeats?.length ?? 0) > 0)) ||
+      showDiffPill(),
+  );
   const currentDensity = () =>
     props.composerDensity ??
     resolveComposerDensity(
@@ -438,6 +463,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   const composerCardAnchor = signal<ViewRef | null>(null);
   const composerCardWidth = signal(620);
   const refreshingCatalogs = signal(false);
+  const refreshingProvider = signal<string | null>(null);
   const errorMessage = signal<string | null>(null);
   const noticeMessage = signal<string | null>(null);
   const attachments = signal<ComposerAttachment[]>([]);
@@ -706,37 +732,36 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     errorMessage.set(draft.lastError);
 
     const cats = catalogs();
-    const nextOpts =
-      draft.options.provider
-        ? normalizeDraftOptions(cats, {
-          ...draft.options,
-          model: draft.options.model ?? props.initialModel ?? null,
-          mode: draft.options.mode ?? props.initialMode ?? null,
-          thinking: draft.options.thinking ?? props.initialThinking ?? null,
-          options:
-            Object.keys(draft.options.options).length > 0
-              ? draft.options.options
-              : props.initialOptions ?? {},
-        })
-        : cats.length > 0
-          ? normalizeDraftOptions(cats, {
-            provider: props.initialProvider || cats[0].provider,
-            model: props.initialModel ?? null,
-            mode: props.initialMode ?? null,
-            thinking: props.initialThinking ?? null,
-            options: props.initialOptions ?? {},
-          })
-          : {
+    const hasHydratedLiveAgent = Boolean(
+      props.agentId && props.initialProvider && !props.stagedProviderSwitch,
+    );
+    const rawOpts: DraftOptionSelection = hasHydratedLiveAgent
+      ? {
+          provider: props.initialProvider ?? "",
+          model: props.initialModel ?? null,
+          mode: props.initialMode ?? null,
+          thinking: props.initialThinking ?? null,
+          options: props.initialOptions ? { ...props.initialOptions } : {},
+        }
+      : draft.options.provider
+        ? {
             ...draft.options,
-            provider: props.initialProvider ?? draft.options.provider,
-            model: props.initialModel ?? draft.options.model,
-            mode: props.initialMode ?? draft.options.mode,
-            thinking: props.initialThinking ?? draft.options.thinking,
+            model: draft.options.model ?? props.initialModel ?? null,
+            mode: draft.options.mode ?? props.initialMode ?? null,
+            thinking: draft.options.thinking ?? props.initialThinking ?? null,
             options:
               Object.keys(draft.options.options).length > 0
                 ? draft.options.options
                 : props.initialOptions ?? {},
+          }
+        : {
+            provider: props.initialProvider || (cats[0]?.provider ?? ""),
+            model: props.initialModel ?? null,
+            mode: props.initialMode ?? null,
+            thinking: props.initialThinking ?? null,
+            options: props.initialOptions ? { ...props.initialOptions } : {},
           };
+    const nextOpts = cats.length > 0 && rawOpts.provider ? normalizeDraftOptions(cats, rawOpts) : rawOpts;
     options.set(nextOpts);
 
     const targetDoc = (draft.doc ?? docFromPlainText(draft.text)) as RichNodeJSON;
@@ -758,8 +783,10 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     catalogs.set(parsed);
     const current = options();
     if (parsed.length > 0) {
-      const providerId =
-        current.provider && findProviderCatalog(parsed, current.provider)
+      const staged = props.stagedProviderSwitch;
+      const providerId = staged?.provider
+        ? staged.provider
+        : current.provider && findProviderCatalog(parsed, current.provider)
           ? current.provider
           : props.initialProvider && findProviderCatalog(parsed, props.initialProvider)
             ? props.initialProvider
@@ -767,13 +794,15 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       const normalized = normalizeDraftOptions(parsed, {
         ...current,
         provider: providerId,
-        model: current.model ?? props.initialModel ?? null,
-        mode: current.mode ?? props.initialMode ?? null,
-        thinking: current.thinking ?? props.initialThinking ?? null,
+        model: current.model ?? (staged ? null : props.initialModel ?? null),
+        mode: current.mode ?? (staged ? null : props.initialMode ?? null),
+        thinking: current.thinking ?? (staged ? null : props.initialThinking ?? null),
         options:
           Object.keys(current.options).length > 0
             ? current.options
-            : props.initialOptions ?? {},
+            : staged
+              ? {}
+              : props.initialOptions ?? {},
       });
       options.set(normalized);
       draftStore.setOptions(currentDraftKey, normalized);
@@ -781,6 +810,44 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     const activeSlash = session.suggestion("slash");
     if (activeSlash?.active) {
       refreshSlashItems(activeSlash.query ?? "");
+    }
+  };
+
+  const refreshSingleProvider = async (providerId: string) => {
+    const api = props.getApi?.();
+    if (!api || disposed || !providerId) return;
+    if (refreshingProvider() === providerId) return;
+    refreshingProvider.set(providerId);
+    try {
+      const resp = await api.refreshProvidersSnapshot(props.cwd ?? null, [providerId]);
+      if (disposed) return;
+      const updatedEntries = parseProviderSnapshots(resp);
+      if (updatedEntries.length > 0) {
+        const currentCats = [...catalogs()];
+        for (const updated of updatedEntries) {
+          const idx = currentCats.findIndex((c) => c.provider === updated.provider);
+          if (idx >= 0) {
+            currentCats[idx] = updated;
+          } else {
+            currentCats.push(updated);
+          }
+        }
+        catalogs.set(currentCats);
+        const cur = options();
+        if (cur.provider === providerId) {
+          const normalized = normalizeDraftOptions(currentCats, cur);
+          options.set(normalized);
+          draftStore.setOptions(currentDraftKey, normalized);
+        }
+      }
+    } catch (err) {
+      if (!disposed) {
+        errorMessage.set(t("composerDeep.controlsRefreshError", { error: String(err) }));
+      }
+    } finally {
+      if (!disposed && refreshingProvider() === providerId) {
+        refreshingProvider.set(null);
+      }
     }
   };
 
@@ -1681,23 +1748,31 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     const incomingMode = props.initialMode;
     const incomingThinking = props.initialThinking;
     const incomingOptions = props.initialOptions;
-    if (!incomingProvider && !incomingModel && !incomingMode && !incomingThinking && !incomingOptions) return;
+    const _rev = props.hydrationRevision;
+    const isStaged = Boolean(props.stagedProviderSwitch);
+    if (isStaged) return;
+    if (
+      incomingProvider === undefined &&
+      incomingModel === undefined &&
+      incomingMode === undefined &&
+      incomingThinking === undefined &&
+      incomingOptions === undefined &&
+      _rev === undefined
+    ) {
+      return;
+    }
     queueMicrotask(() => {
-      if (disposed) return;
+      if (disposed || props.stagedProviderSwitch) return;
       const cats = catalogs();
       const cur = options();
-      const mergedOpts = incomingOptions
-        ? { ...incomingOptions, ...cur.options }
-        : cur.options;
       const nextRaw: DraftOptionSelection = {
-        ...cur,
         provider: incomingProvider || cur.provider,
-        model: incomingModel ?? cur.model,
-        mode: incomingMode ?? cur.mode,
-        thinking: incomingThinking ?? cur.thinking,
-        options: mergedOpts,
+        model: incomingModel !== undefined ? incomingModel : cur.model,
+        mode: incomingMode !== undefined ? incomingMode : cur.mode,
+        thinking: incomingThinking !== undefined ? incomingThinking : cur.thinking,
+        options: incomingOptions !== undefined ? { ...incomingOptions } : { ...cur.options },
       };
-      const next = cats.length > 0 ? normalizeDraftOptions(cats, nextRaw) : nextRaw;
+      const next = cats.length > 0 && nextRaw.provider ? normalizeDraftOptions(cats, nextRaw) : nextRaw;
       const optsChanged = JSON.stringify(next.options) !== JSON.stringify(cur.options);
       if (
         next.provider !== cur.provider ||
@@ -1715,6 +1790,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   effect(() => {
     const isConnected = props.connected;
     const isApiReady = props.apiReady ?? true;
+    const _cwd = props.cwd;
     queueMicrotask(() => {
       if (disposed) return;
       if (isConnected && isApiReady) {
@@ -1925,16 +2001,8 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         ) : props.backgroundWorkItems && props.backgroundWorkItems.length > 0 ? (
           <BackgroundWorkTrack supported items={props.backgroundWorkItems} />
         ) : null}
-        {() => {
-          const hasSubagents = (props.subagents?.length ?? 0) > 0;
-          const hasTasks = (props.tasks?.length ?? 0) > 0;
-          const hasHeartbeats =
-            Boolean(props.onCreateHeartbeat && props.onUpdateHeartbeat && props.onDeleteHeartbeat) &&
-            (!props.paseoCompact || (props.heartbeats?.length ?? 0) > 0);
-          const ds = props.diffStats;
-          const hasDiff = Boolean(props.paseoCompact && ds && (ds.additions !== 0 || ds.deletions !== 0));
-          if (!hasSubagents && !hasTasks && !hasHeartbeats && !hasDiff) return null;
-          return (
+        {() =>
+          showTracksRow() ? (
             <View
               testID="composer-tracks-pills-row"
               class="flex-row flex-wrap items-center gap-2"
@@ -1949,40 +2017,44 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                 items={props.tasks ?? []}
                 forceDesktop={props.forceDesktop}
               />
-              {props.onCreateHeartbeat && props.onUpdateHeartbeat && props.onDeleteHeartbeat ? (
-                <HeartbeatPill
-                  heartbeats={props.heartbeats ?? []}
-                  hideWhenEmpty={props.paseoCompact}
-                  disabled={!props.connected}
-                  onCreate={props.onCreateHeartbeat}
-                  onUpdate={props.onUpdateHeartbeat}
-                  onDelete={props.onDeleteHeartbeat}
-                  onTrigger={props.onTriggerHeartbeat}
-                  onRefresh={props.onRefreshHeartbeats}
-                />
-              ) : null}
-              {hasDiff && ds ? (
-                <Button
-                  testID="composer-diff-stat-pill"
-                  variant="outline"
-                  size="sm"
-                  class="h-8 rounded-full border-border-accent bg-surface-1 px-3 hover:bg-surface-2"
-                  accessibilityLabel={`Changes: +${ds.additions} -${ds.deletions}`}
-                  onPress={() => props.onOpenChanges?.()}
-                >
-                  <View class="flex-row items-center gap-1.5">
-                    <Text class="font-mono text-xs font-medium text-success tabular-nums">
-                      {`+${ds.additions}`}
-                    </Text>
-                    <Text class="font-mono text-xs font-medium text-status-danger tabular-nums">
-                      {`-${ds.deletions}`}
-                    </Text>
-                  </View>
-                </Button>
-              ) : null}
+              {() =>
+                hasHeartbeatCallbacks() ? (
+                  <HeartbeatPill
+                    heartbeats={props.heartbeats ?? []}
+                    hideWhenEmpty={props.paseoCompact}
+                    disabled={!props.connected}
+                    onCreate={props.onCreateHeartbeat!}
+                    onUpdate={props.onUpdateHeartbeat!}
+                    onDelete={props.onDeleteHeartbeat!}
+                    onTrigger={props.onTriggerHeartbeat}
+                    onRefresh={props.onRefreshHeartbeats}
+                  />
+                ) : null
+              }
+              {() =>
+                showDiffPill() ? (
+                  <Button
+                    testID="composer-diff-stat-pill"
+                    variant="outline"
+                    size="sm"
+                    class="h-8 rounded-full border-border-accent bg-surface-1 px-3 hover:bg-surface-2"
+                    accessibilityLabel={`Changes: +${props.diffStats?.additions ?? 0} -${props.diffStats?.deletions ?? 0}`}
+                    onPress={() => props.onOpenChanges?.()}
+                  >
+                    <View class="flex-row items-center gap-1.5">
+                      <Text class="font-mono text-xs font-medium text-success tabular-nums">
+                        {() => `+${props.diffStats?.additions ?? 0}`}
+                      </Text>
+                      <Text class="font-mono text-xs font-medium text-status-danger tabular-nums">
+                        {() => `-${props.diffStats?.deletions ?? 0}`}
+                      </Text>
+                    </View>
+                  </Button>
+                ) : null
+              }
             </View>
-          );
-        }}
+          ) : null
+        }
 
           {/* One-click refill banner for retracted unread steers after Stop / Escape */}
           {() => {
@@ -2078,7 +2150,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
 
           {/* Inline error / disconnected / retry-idempotency banner */}
           {() => {
-            const err = errorMessage();
+            const err = errorMessage() ?? props.externalError ?? null;
             const notice = noticeMessage();
             if (!err && props.connected && !notice) return null;
             return (
@@ -2194,11 +2266,16 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
             const sw = props.stagedProviderSwitch;
             if (!sw) return null;
             const cat = findProviderCatalog(catalogs(), sw.provider);
-            const providerLabel = cat?.displayName?.trim() || sw.providerLabel;
-            const modelMatch = sw.model ? cat?.models.find((m) => m.id === sw.model) : undefined;
-            const modelLabel = modelMatch?.label?.trim() || sw.modelLabel;
-            const targetLabel = modelLabel
-              ? `${providerLabel} (${modelLabel})`
+            const providerLabel =
+              cat?.label?.trim() ||
+              cat?.displayName?.trim() ||
+              (sw.providerLabel && sw.providerLabel !== sw.provider
+                ? sw.providerLabel
+                : resolveProviderLabel(catalogs(), sw.provider));
+            const resolvedModelLabel =
+              resolveModelLabel(catalogs(), sw.provider, sw.model) || sw.modelLabel;
+            const targetLabel = resolvedModelLabel
+              ? `${providerLabel} (${resolvedModelLabel})`
               : providerLabel;
             return (
               <Surface
@@ -2408,6 +2485,8 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                     density={currentDensity()}
                     disabled={!props.connected || sending() || props.readonly}
                     refreshing={refreshingCatalogs()}
+                    onRefreshProvider={(pid) => void refreshSingleProvider(pid)}
+                    refreshingProvider={refreshingProvider()}
                     onChangeSelection={handleOptionsChange}
                     onRefreshCatalogs={() => void fetchDaemonCatalogs(true)}
                     registerModelPickerToggle={bindModelPickerToggle}

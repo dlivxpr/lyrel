@@ -254,6 +254,29 @@ export async function refreshArchivedAgents(
           collected.push(...parseArchivedAgentsResponse(result.value, hostId, workspaceId));
         }
       }
+      if (listRes.status === "fulfilled") {
+        // Active (unarchived) agents returned by listAgents must be pruned from the local archived cache.
+        const rawVal = listRes.value;
+        const payload =
+          rawVal && typeof rawVal === "object" && "payload" in rawVal
+            ? (rawVal as { payload?: unknown }).payload
+            : rawVal;
+        const obj = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+        const activeRows = Array.isArray(obj?.entries)
+          ? obj.entries
+          : Array.isArray(obj?.agents)
+            ? obj.agents
+            : [];
+        for (const row of activeRows) {
+          if (!row || typeof row !== "object") continue;
+          const r = row as Record<string, unknown>;
+          const activeId = typeof r.id === "string" ? r.id.trim() : "";
+          const archived = typeof r.archivedAt === "string" && r.archivedAt.length > 0;
+          if (activeId && !archived) {
+            removeArchivedAgentRecord(hostId, workspaceId, activeId);
+          }
+        }
+      }
       if (collected.length > 0) {
         mergeArchivedAgentsForWorkspace(hostId, workspaceId, collected);
       }

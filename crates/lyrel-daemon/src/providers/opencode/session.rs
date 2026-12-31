@@ -3,7 +3,7 @@
 //! - Reconciles turn completion via HTTP/SSE event stream + persisted message log reconciliation
 //! - Maintains a cumulative cross-stop cancel settlement gate (`CancelSettlementGate`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -116,6 +116,27 @@ impl CancelSettlementGate {
     }
 }
 
+/// Builds an OpenCode v2 `ModelRef` JSON object `{ providerID, id, variant? }`.
+pub(crate) fn build_v2_model_ref(model: &str, variant: Option<&str>) -> Option<Value> {
+    let (provider_id, model_id) = model.split_once('/')?;
+    if provider_id.is_empty() || model_id.is_empty() {
+        return None;
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "providerID".to_owned(),
+        Value::String(provider_id.to_owned()),
+    );
+    obj.insert("id".to_owned(), Value::String(model_id.to_owned()));
+    if let Some(v) = variant
+        && !v.is_empty()
+        && v != "default"
+    {
+        obj.insert("variant".to_owned(), Value::String(v.to_owned()));
+    }
+    Some(Value::Object(obj))
+}
+
 struct SessionState {
     status: AgentStatus,
     active_turn_id: Option<String>,
@@ -131,10 +152,12 @@ struct SessionState {
 pub struct OpenCodeSession {
     agent_id: String,
     session_id: String,
+    cwd: String,
     service: ResolvedOpenCodeService,
     service_manager: Arc<OpenCodeServiceManager>,
     bridge: Option<Arc<OpenCodeLoopbackBridge>>,
     state: Mutex<SessionState>,
+    initial_replay_items: Mutex<Vec<Value>>,
     events_tx: broadcast::Sender<AgentStreamEvent>,
     cancel_gate: CancelSettlementGate,
     request_timeout: Duration,
@@ -146,6 +169,7 @@ impl OpenCodeSession {
     pub fn new(
         agent_id: String,
         session_id: String,
+        cwd: String,
         service: ResolvedOpenCodeService,
         service_manager: Arc<OpenCodeServiceManager>,
         bridge: Option<Arc<OpenCodeLoopbackBridge>>,
@@ -158,6 +182,7 @@ impl OpenCodeSession {
         Self {
             agent_id,
             session_id,
+            cwd,
             service,
             service_manager,
             bridge,
@@ -171,11 +196,19 @@ impl OpenCodeSession {
                 options,
                 released: false,
             }),
+            initial_replay_items: Mutex::new(Vec::new()),
             events_tx,
             cancel_gate: CancelSettlementGate::new(),
             request_timeout: Duration::from_secs(15),
             reconcile_timeout: Duration::from_secs(5),
         }
+    }
+
+    pub(crate) fn set_initial_replay_items(&mut self, items: Vec<Value>) {
+        *self
+            .initial_replay_items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = items;
     }
 
     /// Exposes the cumulative cross-stop cancel settlement gate for inspection/tests.
@@ -188,19 +221,50 @@ impl OpenCodeSession {
         &self.service
     }
 
-    fn sse_path(&self) -> &'static str {
-        match self.service.policy.runtime_kind {
-            OpenCodeRuntimeKind::V2 => "/global/event",
-            OpenCodeRuntimeKind::V1 => "/event",
+    fn auth_header(&self) -> Option<String> {
+        self.service_manager
+            .auth_header_for(self.service.source.url())
+    }
+
+    fn api_prefix(&self) -> String {
+        self.service_manager
+            .api_prefix_for(self.service.source.url())
+    }
+
+    fn sse_path(&self) -> String {
+        let prefix = self.api_prefix();
+        if prefix == "/api" {
+            "/api/event".to_owned()
+        } else {
+            match self.service.policy.runtime_kind {
+                OpenCodeRuntimeKind::V2 => "/global/event".to_owned(),
+                OpenCodeRuntimeKind::V1 => "/event".to_owned(),
+            }
         }
     }
 
+    fn auto_accept_enabled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .options
+            .get("auto_accept")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     async fn reconcile_message_log(&self, cancel: &CancellationToken) -> Option<ReconciledLog> {
+        let prefix = self.api_prefix();
+        let auth = self.auth_header();
+        let mut headers = Vec::new();
+        if let Some(ref a) = auth {
+            headers.push(("Authorization", a.as_str()));
+        }
         let url = join_url(
             self.service.source.url(),
-            &format!("/session/{}/message", self.session_id),
+            &format!("{prefix}/session/{}/message", self.session_id),
         );
-        let resp = get_http(&url, &[], self.reconcile_timeout, cancel)
+        let resp = get_http(&url, &headers, self.reconcile_timeout, cancel)
             .await
             .ok()?;
         if !resp.is_success() {
@@ -210,11 +274,53 @@ impl OpenCodeSession {
         Some(parse_reconciled_log(&payload))
     }
 
+    async fn send_permission_reply(
+        &self,
+        permission_id: &str,
+        reply: &str,
+        message: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<crate::providers::opencode::http_client::HttpResponse, AgentProviderError> {
+        let prefix = self.api_prefix();
+        let auth = self.auth_header();
+        let mut headers = Vec::new();
+        if let Some(ref a) = auth {
+            headers.push(("Authorization", a.as_str()));
+        }
+        let path = match self.service.policy.runtime_kind {
+            OpenCodeRuntimeKind::V2 => {
+                format!("{prefix}/permission/{permission_id}/reply")
+            }
+            OpenCodeRuntimeKind::V1 => {
+                format!("{prefix}/session/{}/permissions/{permission_id}", self.session_id)
+            }
+        };
+        let url = join_url(self.service.source.url(), &path);
+        post_json(
+            &url,
+            &json!({ "response": reply, "reply": reply, "message": message }),
+            &headers,
+            self.request_timeout,
+            cancel,
+        )
+        .await
+        .map_err(|err| AgentProviderError::Other {
+            code: "opencode_permission_reply_failed",
+            message: err.to_string(),
+        })
+    }
+
     async fn submit_prompt_async(
         &self,
         prompt: &AgentPromptInput,
         cancel: &CancellationToken,
     ) -> Result<(), AgentProviderError> {
+        let prefix = self.api_prefix();
+        let auth = self.auth_header();
+        let mut headers = Vec::new();
+        if let Some(ref a) = auth {
+            headers.push(("Authorization", a.as_str()));
+        }
         let (model, mode, thinking) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -224,17 +330,41 @@ impl OpenCodeSession {
             )
         };
         let mut body = json!({
+            "text": prompt.text,
             "parts": [{ "type": "text", "text": prompt.text }],
         });
         if let Some(obj) = body.as_object_mut() {
-            if let Some(m) = model {
-                obj.insert("model".to_owned(), Value::String(m));
+            if prefix == "/api" {
+                if !self.cwd.is_empty() {
+                    obj.insert(
+                        "location".to_owned(),
+                        json!({ "directory": self.cwd }),
+                    );
+                }
+                if let Some(m) = model {
+                    if let Some(mref) = build_v2_model_ref(&m, thinking.as_deref()) {
+                        obj.insert("model".to_owned(), mref);
+                    } else {
+                        obj.insert("model".to_owned(), Value::String(m));
+                    }
+                }
+            } else {
+                if let Some(m) = model {
+                    if let Some((pid, mid)) = m.split_once('/') {
+                        obj.insert(
+                            "model".to_owned(),
+                            json!({ "providerID": pid, "modelID": mid }),
+                        );
+                    } else {
+                        obj.insert("model".to_owned(), Value::String(m));
+                    }
+                }
+                if let Some(t) = thinking {
+                    obj.insert("variant".to_owned(), Value::String(t));
+                }
             }
             if let Some(md) = mode {
                 obj.insert("agent".to_owned(), Value::String(md));
-            }
-            if let Some(t) = thinking {
-                obj.insert("variant".to_owned(), Value::String(t));
             }
             if let Some(ref cid) = prompt.client_message_id {
                 obj.insert("messageID".to_owned(), Value::String(cid.clone()));
@@ -242,43 +372,53 @@ impl OpenCodeSession {
         }
 
         // Never call session.wait; always submit asynchronously and reconcile via SSE + message log.
-        let primary_path = match self.service.policy.runtime_kind {
-            OpenCodeRuntimeKind::V2 => format!("/session/{}/prompt_async", self.session_id),
-            OpenCodeRuntimeKind::V1 => format!("/session/{}/message", self.session_id),
+        let candidate_paths: Vec<String> = if prefix == "/api" {
+            vec![
+                format!("/api/session/{}/prompt", self.session_id),
+                format!("/api/session/{}/prompt_async", self.session_id),
+                format!("/api/session/{}/message", self.session_id),
+            ]
+        } else {
+            match self.service.policy.runtime_kind {
+                OpenCodeRuntimeKind::V2 => vec![
+                    format!("/session/{}/prompt_async", self.session_id),
+                    format!("/session/{}/message", self.session_id),
+                    format!("/api/session/{}/prompt", self.session_id),
+                ],
+                OpenCodeRuntimeKind::V1 => vec![format!("/session/{}/message", self.session_id)],
+            }
         };
-        let primary_url = join_url(self.service.source.url(), &primary_path);
-        let resp = post_json(&primary_url, &body, &[], self.request_timeout, cancel)
-            .await
-            .map_err(|err| AgentProviderError::Other {
-                code: "opencode_prompt_failed",
-                message: format!("Failed to submit prompt to OpenCode: {err}"),
-            })?;
-        if resp.is_success() {
-            return Ok(());
-        }
-        // If a v2 server only exposes /message, fall back without ever calling /wait.
-        if self.service.policy.runtime_kind == OpenCodeRuntimeKind::V2 && resp.status == 404 {
-            let fallback_url = join_url(
-                self.service.source.url(),
-                &format!("/session/{}/message", self.session_id),
-            );
-            let fb = post_json(&fallback_url, &body, &[], self.request_timeout, cancel)
+
+        let mut last_status = 404u16;
+        for path in candidate_paths {
+            let url = join_url(self.service.source.url(), &path);
+            let resp = post_json(&url, &body, &headers, self.request_timeout, cancel)
                 .await
                 .map_err(|err| AgentProviderError::Other {
                     code: "opencode_prompt_failed",
-                    message: format!("Failed to submit prompt to OpenCode fallback: {err}"),
+                    message: format!("Failed to submit prompt to OpenCode: {err}"),
                 })?;
-            if fb.is_success() {
+            if resp.is_success() {
+                if path.starts_with("/api/") && prefix != "/api" {
+                    self.service_manager.set_url_metadata(
+                        self.service.source.url(),
+                        None,
+                        Some("/api".to_owned()),
+                    );
+                }
                 return Ok(());
             }
-            return Err(AgentProviderError::Other {
-                code: "opencode_prompt_failed",
-                message: format!("OpenCode prompt endpoint returned HTTP {}", fb.status),
-            });
+            last_status = resp.status;
+            if resp.status != 404 {
+                return Err(AgentProviderError::Other {
+                    code: "opencode_prompt_failed",
+                    message: format!("OpenCode prompt endpoint returned HTTP {}", resp.status),
+                });
+            }
         }
         Err(AgentProviderError::Other {
             code: "opencode_prompt_failed",
-            message: format!("OpenCode prompt endpoint returned HTTP {}", resp.status),
+            message: format!("OpenCode prompt endpoint returned HTTP {last_status}"),
         })
     }
 }
@@ -294,6 +434,7 @@ struct ReconciledLog {
 fn parse_reconciled_log(payload: &Value) -> ReconciledLog {
     let messages = payload
         .as_array()
+        .or_else(|| payload.get("data").and_then(Value::as_array))
         .or_else(|| payload.get("messages").and_then(Value::as_array));
     let Some(list) = messages else {
         return ReconciledLog::default();
@@ -301,9 +442,26 @@ fn parse_reconciled_log(payload: &Value) -> ReconciledLog {
     let mut out = ReconciledLog::default();
     for msg in list {
         let info = msg.get("info").unwrap_or(msg);
+        let msg_type = info.get("type").and_then(Value::as_str).unwrap_or("");
+        if msg_type == "idle" {
+            out.is_terminal = true;
+            if let Some(err) = info.get("error").filter(|v| !v.is_null()) {
+                let err_msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| err.as_str())
+                    .unwrap_or("OpenCode turn error");
+                out.error = Some(err_msg.to_owned());
+            }
+            continue;
+        }
         let role = info.get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "assistant" {
-            if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
+        if role == "assistant" || msg_type == "assistant" {
+            if let Some(parts) = msg
+                .get("parts")
+                .or_else(|| msg.get("content"))
+                .and_then(Value::as_array)
+            {
                 let text: String = parts
                     .iter()
                     .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
@@ -320,12 +478,8 @@ fn parse_reconciled_log(payload: &Value) -> ReconciledLog {
             if let Some(err) = info.get("error")
                 && !err.is_null()
             {
-                let err_msg = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .or_else(|| err.as_str())
-                    .unwrap_or("OpenCode turn error");
-                out.error = Some(err_msg.to_owned());
+                let (_, err_msg) = extract_v2_error(err);
+                out.error = Some(err_msg);
                 out.is_terminal = true;
             }
             if info
@@ -360,14 +514,83 @@ fn parse_reconciled_log(payload: &Value) -> ReconciledLog {
     out
 }
 
+fn extract_v2_error(err: &Value) -> (Option<String>, String) {
+    if let Some(s) = err.as_str() {
+        let msg = if s.trim().is_empty() {
+            "OpenCode execution failed".to_owned()
+        } else {
+            s.to_owned()
+        };
+        return (None, msg);
+    }
+    let code = err
+        .get("status")
+        .and_then(Value::as_u64)
+        .map(|s| s.to_string())
+        .or_else(|| {
+            err.get("type")
+                .or_else(|| err.get("code"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+    let message = err
+        .get("message")
+        .or_else(|| err.get("detail"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            code.as_deref()
+                .map(|c| format!("OpenCode error ({c})"))
+                .unwrap_or_else(|| "OpenCode execution failed".to_owned())
+        });
+    (code, message)
+}
+
+fn extract_v2_tokens(tokens: &Value) -> Option<(u64, u64)> {
+    let input = tokens
+        .get("input")
+        .or_else(|| tokens.get("inputTokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(
+            tokens
+                .get("cache")
+                .and_then(|c| c.get("read"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+    let output = tokens
+        .get("output")
+        .or_else(|| tokens.get("outputTokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(tokens.get("reasoning").and_then(Value::as_u64).unwrap_or(0));
+    (input > 0 || output > 0).then_some((input, output))
+}
+
 fn unwrap_sse_event<'a>(
     payload: &'a Value,
     event_name: Option<&'a str>,
 ) -> (Option<&'a str>, &'a Value) {
     // OpenCode v2 /global/event wraps payloads as { directory, payload: { type, properties } }.
     if let Some(inner) = payload.get("payload").filter(|p| p.is_object()) {
-        let ty = inner.get("type").and_then(Value::as_str).or(event_name);
+        let ty = inner
+            .get("type")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("type").and_then(Value::as_str))
+            .or(event_name);
         return (ty, inner);
+    }
+    // OpenCode v2.7.0 /api/event wraps payloads as { id, created, type, location, data: { ... } }.
+    if let Some(data) = payload.get("data").filter(|d| d.is_object()) {
+        let ty = payload
+            .get("type")
+            .and_then(Value::as_str)
+            .or_else(|| data.get("type").and_then(Value::as_str))
+            .or(event_name);
+        return (ty, data);
     }
     let ty = payload.get("type").and_then(Value::as_str).or(event_name);
     (ty, payload)
@@ -378,8 +601,31 @@ fn event_matches_session(inner: &Value, session_id: &str) -> bool {
     let sid = props
         .get("sessionID")
         .or_else(|| props.get("sessionId"))
-        .or_else(|| props.get("info").and_then(|i| i.get("sessionID")))
-        .or_else(|| props.get("part").and_then(|p| p.get("sessionID")))
+        .or_else(|| {
+            props
+                .get("info")
+                .and_then(|i| i.get("sessionID").or_else(|| i.get("sessionId")))
+        })
+        .or_else(|| {
+            props
+                .get("part")
+                .and_then(|p| p.get("sessionID").or_else(|| p.get("sessionId")))
+        })
+        .or_else(|| {
+            props
+                .get("form")
+                .and_then(|f| f.get("sessionID").or_else(|| f.get("sessionId")))
+        })
+        .or_else(|| {
+            props
+                .get("message")
+                .and_then(|m| m.get("sessionID").or_else(|| m.get("sessionId")))
+        })
+        .or_else(|| {
+            props
+                .get("request")
+                .and_then(|r| r.get("sessionID").or_else(|| r.get("sessionId")))
+        })
         .and_then(Value::as_str);
     match sid {
         Some(s) => s == session_id,
@@ -439,13 +685,21 @@ impl AgentSession for OpenCodeSession {
             });
 
             // Open SSE stream BEFORE submitting prompt so fast completion events are never missed.
-            let sse_url = join_url(self.service.source.url(), self.sse_path());
+            let sse_rel = self.sse_path();
+            let sse_url = join_url(self.service.source.url(), &sse_rel);
+            let auth = self.auth_header();
+            let mut sse_headers = Vec::new();
+            if let Some(ref a) = auth {
+                sse_headers.push(("Authorization", a.as_str()));
+            }
             let mut sse =
-                match SseStream::connect(&sse_url, &[], self.request_timeout, &turn_cancel).await {
+                match SseStream::connect(&sse_url, &sse_headers, self.request_timeout, &turn_cancel)
+                    .await
+                {
                     Ok(s) => Some(s),
-                    Err(_) if self.sse_path() == "/global/event" => {
+                    Err(_) if sse_rel == "/global/event" => {
                         let fb = join_url(self.service.source.url(), "/event");
-                        SseStream::connect(&fb, &[], self.request_timeout, &turn_cancel)
+                        SseStream::connect(&fb, &sse_headers, self.request_timeout, &turn_cancel)
                             .await
                             .ok()
                     }
@@ -474,6 +728,8 @@ impl AgentSession for OpenCodeSession {
 
             let mut saw_terminal_sse = false;
             let mut sse_dropped = false;
+            let mut text_buffers: HashMap<String, String> = HashMap::new();
+            let mut reasoning_buffers: HashMap<String, String> = HashMap::new();
 
             if let Some(ref mut stream) = sse {
                 loop {
@@ -488,24 +744,363 @@ impl AgentSession for OpenCodeSession {
                             }
                             let props = inner.get("properties").unwrap_or(inner);
                             match ev_type.unwrap_or("") {
-                                "message.part.updated" => {
-                                    let part = props.get("part").unwrap_or(props);
-                                    if let Some(text) = part.get("text").and_then(Value::as_str) {
-                                        saw_assistant_text = true;
-                                        let _ =
-                                            self.events_tx.send(AgentStreamEvent::TimelineItem {
+                                "server.connected"
+                                | "session.execution.started"
+                                | "session.step.started" => {}
+                                "session.execution.completed"
+                                | "session.execution.succeeded" => {
+                                    saw_terminal_sse = true;
+                                    break;
+                                }
+                                "session.execution.failed" => {
+                                    saw_terminal_sse = true;
+                                    let (err_code, err_msg) = props
+                                        .get("error")
+                                        .filter(|e| !e.is_null())
+                                        .map(extract_v2_error)
+                                        .unwrap_or_else(|| {
+                                            (None, "OpenCode execution failed".to_owned())
+                                        });
+                                    let _ = self.events_tx.send(AgentStreamEvent::TimelineItem {
+                                        item: json!({
+                                            "type": "error",
+                                            "code": err_code,
+                                            "message": err_msg,
+                                        }),
+                                        turn_id: Some(turn_id.clone()),
+                                        turn_trigger: false,
+                                        client_message_id: None,
+                                        identity: Some(format!("oc-err-{turn_id}")),
+                                    });
+                                    turn_error = Some(err_msg);
+                                    break;
+                                }
+                                "session.execution.interrupted" => {
+                                    let reason = props.get("reason").and_then(Value::as_str);
+                                    if reason != Some("shutdown") {
+                                        saw_terminal_sse = true;
+                                        interrupted = true;
+                                        break;
+                                    }
+                                }
+                                "session.step.completed" | "session.step.ended" => {
+                                    if let Some(tokens) = props.get("tokens")
+                                        && let Some((input_tokens, output_tokens)) =
+                                            extract_v2_tokens(tokens)
+                                    {
+                                        let _ = self.events_tx.send(
+                                            AgentStreamEvent::UsageUpdated {
+                                                input_tokens,
+                                                output_tokens,
+                                            },
+                                        );
+                                    }
+                                }
+                                "session.step.failed" => {
+                                    if let Some(tokens) = props.get("tokens")
+                                        && let Some((input_tokens, output_tokens)) =
+                                            extract_v2_tokens(tokens)
+                                    {
+                                        let _ = self.events_tx.send(
+                                            AgentStreamEvent::UsageUpdated {
+                                                input_tokens,
+                                                output_tokens,
+                                            },
+                                        );
+                                    }
+                                    if let Some(err) =
+                                        props.get("error").filter(|e| !e.is_null())
+                                    {
+                                        let (err_code, err_msg) = extract_v2_error(err);
+                                        let _ = self.events_tx.send(
+                                            AgentStreamEvent::TimelineItem {
                                                 item: json!({
-                                                    "type": "assistant_message",
-                                                    "text": text,
+                                                    "type": "error",
+                                                    "code": err_code,
+                                                    "message": err_msg,
                                                 }),
                                                 turn_id: Some(turn_id.clone()),
                                                 turn_trigger: false,
                                                 client_message_id: None,
-                                                identity: part
-                                                    .get("id")
-                                                    .and_then(Value::as_str)
-                                                    .map(ToOwned::to_owned),
-                                            });
+                                                identity: Some(format!("oc-err-{turn_id}")),
+                                            },
+                                        );
+                                        turn_error = Some(err_msg);
+                                    }
+                                }
+                                "session.text.started" => {
+                                    let msg_id = props
+                                        .get("assistantMessageID")
+                                        .or_else(|| props.get("messageID"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("msg");
+                                    let ordinal = props
+                                        .get("ordinal")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    text_buffers.insert(format!("{msg_id}:{ordinal}"), String::new());
+                                }
+                                "session.reasoning.started" => {
+                                    let msg_id = props
+                                        .get("assistantMessageID")
+                                        .or_else(|| props.get("messageID"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("msg");
+                                    let ordinal = props
+                                        .get("ordinal")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    reasoning_buffers
+                                        .insert(format!("{msg_id}:{ordinal}"), String::new());
+                                }
+                                "session.text.delta" => {
+                                    if let Some(delta) = props.get("delta").and_then(Value::as_str)
+                                        && !delta.is_empty()
+                                    {
+                                        let msg_id = props
+                                            .get("assistantMessageID")
+                                            .or_else(|| props.get("messageID"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("msg");
+                                        let ordinal = props
+                                            .get("ordinal")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0);
+                                        let key = format!("{msg_id}:{ordinal}");
+                                        let buf = text_buffers.entry(key.clone()).or_default();
+                                        buf.push_str(delta);
+                                        saw_assistant_text = true;
+                                        let _ = self.events_tx.send(
+                                            AgentStreamEvent::TimelineItem {
+                                                item: json!({
+                                                    "type": "assistant_message",
+                                                    "messageId": msg_id,
+                                                    "text": buf.clone(),
+                                                }),
+                                                turn_id: Some(turn_id.clone()),
+                                                turn_trigger: false,
+                                                client_message_id: None,
+                                                identity: Some(format!("oc-text:{key}")),
+                                            },
+                                        );
+                                    }
+                                }
+                                "session.reasoning.delta" => {
+                                    if let Some(delta) = props.get("delta").and_then(Value::as_str)
+                                        && !delta.is_empty()
+                                    {
+                                        let msg_id = props
+                                            .get("assistantMessageID")
+                                            .or_else(|| props.get("messageID"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("msg");
+                                        let ordinal = props
+                                            .get("ordinal")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0);
+                                        let key = format!("{msg_id}:{ordinal}");
+                                        let buf = reasoning_buffers.entry(key.clone()).or_default();
+                                        buf.push_str(delta);
+                                        let _ = self.events_tx.send(
+                                            AgentStreamEvent::TimelineItem {
+                                                item: json!({
+                                                    "type": "reasoning",
+                                                    "text": buf.clone(),
+                                                }),
+                                                turn_id: Some(turn_id.clone()),
+                                                turn_trigger: false,
+                                                client_message_id: None,
+                                                identity: Some(format!("oc-reason:{key}")),
+                                            },
+                                        );
+                                    }
+                                }
+                                "message.part.delta" => {
+                                    if let Some(delta) = props.get("delta").and_then(Value::as_str)
+                                        && !delta.is_empty()
+                                    {
+                                        let msg_id = props
+                                            .get("assistantMessageID")
+                                            .or_else(|| props.get("messageID"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("msg");
+                                        let part_id = props
+                                            .get("partID")
+                                            .or_else(|| props.get("id"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("0");
+                                        let field = props
+                                            .get("field")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("text");
+                                        let key = format!("{msg_id}:{part_id}");
+                                        if field == "reasoning" {
+                                            let buf =
+                                                reasoning_buffers.entry(key.clone()).or_default();
+                                            buf.push_str(delta);
+                                            let _ = self.events_tx.send(
+                                                AgentStreamEvent::TimelineItem {
+                                                    item: json!({
+                                                        "type": "reasoning",
+                                                        "text": buf.clone(),
+                                                    }),
+                                                    turn_id: Some(turn_id.clone()),
+                                                    turn_trigger: false,
+                                                    client_message_id: None,
+                                                    identity: Some(format!("oc-reason:{key}")),
+                                                },
+                                            );
+                                        } else {
+                                            let buf = text_buffers.entry(key.clone()).or_default();
+                                            buf.push_str(delta);
+                                            saw_assistant_text = true;
+                                            let _ = self.events_tx.send(
+                                                AgentStreamEvent::TimelineItem {
+                                                    item: json!({
+                                                        "type": "assistant_message",
+                                                        "messageId": msg_id,
+                                                        "text": buf.clone(),
+                                                    }),
+                                                    turn_id: Some(turn_id.clone()),
+                                                    turn_trigger: false,
+                                                    client_message_id: None,
+                                                    identity: Some(format!("oc-text:{key}")),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                "message.updated" => {
+                                    let info = props.get("info").unwrap_or(props);
+                                    if let Some(tokens) = info.get("tokens")
+                                        && let Some((input_tokens, output_tokens)) =
+                                            extract_v2_tokens(tokens)
+                                    {
+                                        let _ = self.events_tx.send(
+                                            AgentStreamEvent::UsageUpdated {
+                                                input_tokens,
+                                                output_tokens,
+                                            },
+                                        );
+                                    }
+                                    if let Some(err) = info.get("error").filter(|e| !e.is_null()) {
+                                        let (err_code, err_msg) = extract_v2_error(err);
+                                        let _ = self.events_tx.send(
+                                            AgentStreamEvent::TimelineItem {
+                                                item: json!({
+                                                    "type": "error",
+                                                    "code": err_code,
+                                                    "message": err_msg,
+                                                }),
+                                                turn_id: Some(turn_id.clone()),
+                                                turn_trigger: false,
+                                                client_message_id: None,
+                                                identity: Some(format!("oc-err-{turn_id}")),
+                                            },
+                                        );
+                                        turn_error = Some(err_msg);
+                                    }
+                                }
+                                "message.part.updated"
+                                | "message.part.added"
+                                | "message.part.created" => {
+                                    let part = props.get("part").unwrap_or(props);
+                                    let part_type = part
+                                        .get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("text");
+                                    let identity = part
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map(ToOwned::to_owned);
+                                    match part_type {
+                                        "reasoning" => {
+                                            if let Some(text) =
+                                                part.get("text").and_then(Value::as_str)
+                                            {
+                                                let _ = self.events_tx.send(
+                                                    AgentStreamEvent::TimelineItem {
+                                                        item: json!({
+                                                            "type": "reasoning",
+                                                            "text": text,
+                                                        }),
+                                                        turn_id: Some(turn_id.clone()),
+                                                        turn_trigger: false,
+                                                        client_message_id: None,
+                                                        identity,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        "tool" => {
+                                            let call_id = part
+                                                .get("callID")
+                                                .or_else(|| part.get("id"))
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("tool")
+                                                .to_owned();
+                                            let tool_name = part
+                                                .get("tool")
+                                                .or_else(|| part.get("name"))
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("tool")
+                                                .to_owned();
+                                            let state_obj =
+                                                part.get("state").unwrap_or(&Value::Null);
+                                            let status = state_obj
+                                                .get("status")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("running");
+                                            let _ = self.events_tx.send(
+                                                AgentStreamEvent::TimelineItem {
+                                                    item: json!({
+                                                        "type": "tool_call",
+                                                        "callId": call_id,
+                                                        "name": tool_name,
+                                                        "status": status,
+                                                        "input": state_obj.get("input").cloned().unwrap_or(Value::Null),
+                                                        "output": state_obj.get("output").cloned().unwrap_or(Value::Null),
+                                                        "error": state_obj.get("error").cloned().unwrap_or(Value::Null),
+                                                    }),
+                                                    turn_id: Some(turn_id.clone()),
+                                                    turn_trigger: false,
+                                                    client_message_id: None,
+                                                    identity: Some(format!("oc-tool:{call_id}")),
+                                                },
+                                            );
+                                        }
+                                        "step-finish" => {
+                                            if let Some(tokens) = part.get("tokens")
+                                                && let Some((input_tokens, output_tokens)) =
+                                                    extract_v2_tokens(tokens)
+                                            {
+                                                let _ = self.events_tx.send(
+                                                    AgentStreamEvent::UsageUpdated {
+                                                        input_tokens,
+                                                        output_tokens,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        _ => {
+                                            if let Some(text) =
+                                                part.get("text").and_then(Value::as_str)
+                                            {
+                                                saw_assistant_text = true;
+                                                let _ = self.events_tx.send(
+                                                    AgentStreamEvent::TimelineItem {
+                                                        item: json!({
+                                                            "type": "assistant_message",
+                                                            "text": text,
+                                                        }),
+                                                        turn_id: Some(turn_id.clone()),
+                                                        turn_trigger: false,
+                                                        client_message_id: None,
+                                                        identity,
+                                                    },
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                                 "permission.updated" | "permission.asked" => {
@@ -514,9 +1109,31 @@ impl AgentSession for OpenCodeSession {
                                         .and_then(Value::as_str)
                                         .unwrap_or("perm-unknown")
                                         .to_owned();
+                                    if self.auto_accept_enabled() {
+                                        let auto_cancel = CancellationToken::new();
+                                        let _ = self
+                                            .send_permission_reply(
+                                                &perm_id,
+                                                "once",
+                                                None,
+                                                &auto_cancel,
+                                            )
+                                            .await;
+                                        let _ = self.events_tx.send(
+                                            AgentStreamEvent::PermissionResolved {
+                                                permission_id: perm_id,
+                                                option_id: Some("once".to_owned()),
+                                                cancelled: false,
+                                                auto_denied_for_steer: false,
+                                                message: None,
+                                            },
+                                        );
+                                        continue;
+                                    }
                                     let tool_name = props
                                         .get("tool")
                                         .or_else(|| props.get("permission"))
+                                        .or_else(|| props.get("action"))
                                         .and_then(Value::as_str)
                                         .unwrap_or("tool")
                                         .to_owned();
@@ -531,7 +1148,10 @@ impl AgentSession for OpenCodeSession {
                                                     .get("title")
                                                     .and_then(Value::as_str)
                                                     .map(ToOwned::to_owned),
-                                                description: None,
+                                                description: props
+                                                    .get("message")
+                                                    .and_then(Value::as_str)
+                                                    .map(ToOwned::to_owned),
                                                 input: props
                                                     .get("metadata")
                                                     .cloned()
@@ -565,6 +1185,32 @@ impl AgentSession for OpenCodeSession {
                                         saw_terminal_sse = true;
                                         break;
                                     }
+                                    if matches!(status, Some("error") | Some("failed")) {
+                                        saw_terminal_sse = true;
+                                        if let Some(err) =
+                                            props.get("error").filter(|e| !e.is_null())
+                                        {
+                                            let (err_code, err_msg) = extract_v2_error(err);
+                                            let _ = self.events_tx.send(
+                                                AgentStreamEvent::TimelineItem {
+                                                    item: json!({
+                                                        "type": "error",
+                                                        "code": err_code,
+                                                        "message": err_msg,
+                                                    }),
+                                                    turn_id: Some(turn_id.clone()),
+                                                    turn_trigger: false,
+                                                    client_message_id: None,
+                                                    identity: Some(format!("oc-err-{turn_id}")),
+                                                },
+                                            );
+                                            turn_error = Some(err_msg);
+                                        } else if turn_error.is_none() {
+                                            turn_error =
+                                                Some("OpenCode session failed".to_owned());
+                                        }
+                                        break;
+                                    }
                                 }
                                 "session.idle" => {
                                     saw_terminal_sse = true;
@@ -572,15 +1218,25 @@ impl AgentSession for OpenCodeSession {
                                 }
                                 "session.error" => {
                                     saw_terminal_sse = true;
-                                    turn_error = props
+                                    let (err_code, err_msg) = props
                                         .get("error")
-                                        .and_then(|e| {
-                                            e.get("message")
-                                                .and_then(Value::as_str)
-                                                .or_else(|| e.as_str())
-                                        })
-                                        .map(ToOwned::to_owned)
-                                        .or_else(|| Some("OpenCode session error".to_owned()));
+                                        .filter(|e| !e.is_null())
+                                        .map(extract_v2_error)
+                                        .unwrap_or_else(|| {
+                                            (None, "OpenCode session error".to_owned())
+                                        });
+                                    let _ = self.events_tx.send(AgentStreamEvent::TimelineItem {
+                                        item: json!({
+                                            "type": "error",
+                                            "code": err_code,
+                                            "message": err_msg,
+                                        }),
+                                        turn_id: Some(turn_id.clone()),
+                                        turn_trigger: false,
+                                        client_message_id: None,
+                                        identity: Some(format!("oc-err-{turn_id}")),
+                                    });
+                                    turn_error = Some(err_msg);
                                     break;
                                 }
                                 _ => {}
@@ -688,30 +1344,61 @@ impl AgentSession for OpenCodeSession {
     fn interrupt(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(async move {
             let epoch = self.cancel_gate.request_cancel();
-            let turn_cancel = self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_turn_cancel
-                .clone();
+            let turn_cancel = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.status = AgentStatus::Idle;
+                guard.active_turn_id = None;
+                guard.active_turn_cancel.take()
+            };
             if let Some(tok) = turn_cancel {
                 tok.cancel();
             }
 
             let cancel = CancellationToken::new();
-            let abort_url = join_url(
-                self.service.source.url(),
-                &format!("/session/{}/abort", self.session_id),
-            );
-            let abort_ok = matches!(
-                post_json(&abort_url, &json!({}), &[], self.request_timeout, &cancel).await,
-                Ok(resp) if resp.is_success()
-            );
+            let prefix = self.api_prefix();
+            let auth = self.auth_header();
+            let mut headers = Vec::new();
+            if let Some(ref a) = auth {
+                headers.push(("Authorization", a.as_str()));
+            }
+            let candidates = if prefix == "/api" {
+                vec![
+                    format!("/api/session/{}/interrupt", self.session_id),
+                    format!("/api/session/{}/abort", self.session_id),
+                ]
+            } else {
+                vec![
+                    format!("{prefix}/session/{}/abort", self.session_id),
+                    format!("{prefix}/session/{}/interrupt", self.session_id),
+                ]
+            };
+            let mut abort_ok = false;
+            for path in candidates {
+                let url = join_url(self.service.source.url(), &path);
+                if let Ok(resp) =
+                    post_json(&url, &json!({}), &headers, self.request_timeout, &cancel).await
+                {
+                    if resp.is_success() {
+                        abort_ok = true;
+                        break;
+                    }
+                    if resp.status != 404 {
+                        break;
+                    }
+                }
+            }
 
-            // Reconcile persisted message log before settling this cancel epoch.
-            let reconciled = self.reconcile_message_log(&cancel).await;
-            if abort_ok && reconciled.is_some_and(|log| log.is_terminal) {
-                self.cancel_gate.settle_up_to(epoch);
+            // Reconcile persisted message log with bounded retries before settling cancel epoch.
+            for attempt in 0..10 {
+                if let Some(log) = self.reconcile_message_log(&cancel).await
+                    && (log.is_terminal || attempt >= 2)
+                {
+                    if abort_ok && (log.is_terminal || prefix == "/api") {
+                        self.cancel_gate.settle_up_to(epoch);
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
             Vec::new()
         })
@@ -728,30 +1415,14 @@ impl AgentSession for OpenCodeSession {
             } else {
                 response.option_id.as_deref().unwrap_or("once")
             };
-            let path = match self.service.policy.runtime_kind {
-                OpenCodeRuntimeKind::V2 => {
-                    format!("/permission/{}/reply", response.permission_id)
-                }
-                OpenCodeRuntimeKind::V1 => {
-                    format!(
-                        "/session/{}/permissions/{}",
-                        self.session_id, response.permission_id
-                    )
-                }
-            };
-            let url = join_url(self.service.source.url(), &path);
-            let resp = post_json(
-                &url,
-                &json!({ "response": reply, "reply": reply, "message": response.message }),
-                &[],
-                self.request_timeout,
-                &cancel,
-            )
-            .await
-            .map_err(|err| AgentProviderError::Other {
-                code: "opencode_permission_reply_failed",
-                message: err.to_string(),
-            })?;
+            let resp = self
+                .send_permission_reply(
+                    &response.permission_id,
+                    reply,
+                    response.message.as_deref(),
+                    &cancel,
+                )
+                .await?;
             if !resp.is_success() {
                 return Err(AgentProviderError::Other {
                     code: "opencode_permission_reply_failed",
@@ -773,30 +1444,154 @@ impl AgentSession for OpenCodeSession {
         &self,
         options: BTreeMap<String, Value>,
     ) -> BoxFuture<'_, Result<(), AgentProviderError>> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.options.extend(options);
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if let Some(raw_auto) = options.get("auto_accept")
+                && !raw_auto.is_null()
+                && !raw_auto.is_boolean()
+            {
+                return Err(AgentProviderError::Other {
+                    code: "provider_options_invalid",
+                    message: "OpenCode option 'auto_accept' must be a boolean".to_owned(),
+                });
+            }
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = options.get("model").and_then(Value::as_str) {
+                guard.model = Some(m.to_owned());
+            }
+            if let Some(md) = options.get("mode").and_then(Value::as_str) {
+                guard.mode = Some(md.to_owned());
+            }
+            if let Some(t) = options
+                .get("thinking")
+                .or_else(|| options.get("variant"))
+                .and_then(Value::as_str)
+            {
+                guard.thinking = Some(t.to_owned());
+            }
+            guard.options.extend(options);
+            Ok(())
+        })
     }
 
     fn set_model(&self, model: String) -> BoxFuture<'_, Result<(), AgentProviderError>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).model = Some(model);
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            let thinking = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.model = Some(model.clone());
+                guard.thinking.clone()
+            };
+            if self.api_prefix() == "/api"
+                && let Some(mref) = build_v2_model_ref(&model, thinking.as_deref())
+            {
+                let url = join_url(
+                    self.service.source.url(),
+                    &format!("/api/session/{}/model", self.session_id),
+                );
+                let auth = self.auth_header();
+                let mut headers = Vec::new();
+                if let Some(ref a) = auth {
+                    headers.push(("Authorization", a.as_str()));
+                }
+                let cancel = CancellationToken::new();
+                if let Ok(resp) = post_json(
+                    &url,
+                    &json!({ "model": mref }),
+                    &headers,
+                    self.request_timeout,
+                    &cancel,
+                )
+                .await
+                    && !resp.is_success()
+                    && resp.status != 404
+                {
+                    return Err(AgentProviderError::Other {
+                        code: "opencode_set_model_failed",
+                        message: format!("OpenCode /model returned HTTP {}", resp.status),
+                    });
+                }
+            }
+            Ok(())
+        })
     }
 
     fn set_mode(&self, mode: String) -> BoxFuture<'_, Result<(), AgentProviderError>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).mode = Some(mode);
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).mode = Some(mode.clone());
+            if self.api_prefix() == "/api" {
+                let url = join_url(
+                    self.service.source.url(),
+                    &format!("/api/session/{}/agent", self.session_id),
+                );
+                let auth = self.auth_header();
+                let mut headers = Vec::new();
+                if let Some(ref a) = auth {
+                    headers.push(("Authorization", a.as_str()));
+                }
+                let cancel = CancellationToken::new();
+                if let Ok(resp) = post_json(
+                    &url,
+                    &json!({ "agent": mode }),
+                    &headers,
+                    self.request_timeout,
+                    &cancel,
+                )
+                .await
+                    && !resp.is_success()
+                    && resp.status != 404
+                {
+                    return Err(AgentProviderError::Other {
+                        code: "opencode_set_mode_failed",
+                        message: format!("OpenCode /agent returned HTTP {}", resp.status),
+                    });
+                }
+            }
+            Ok(())
+        })
     }
 
     fn set_thinking(
         &self,
         thinking: Option<String>,
     ) -> BoxFuture<'_, Result<(), AgentProviderError>> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .thinking = thinking;
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            let model = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.thinking = thinking.clone();
+                guard.model.clone()
+            };
+            if self.api_prefix() == "/api"
+                && let Some(ref m) = model
+                && let Some(mref) = build_v2_model_ref(m, thinking.as_deref())
+            {
+                let url = join_url(
+                    self.service.source.url(),
+                    &format!("/api/session/{}/model", self.session_id),
+                );
+                let auth = self.auth_header();
+                let mut headers = Vec::new();
+                if let Some(ref a) = auth {
+                    headers.push(("Authorization", a.as_str()));
+                }
+                let cancel = CancellationToken::new();
+                if let Ok(resp) = post_json(
+                    &url,
+                    &json!({ "model": mref }),
+                    &headers,
+                    self.request_timeout,
+                    &cancel,
+                )
+                .await
+                    && !resp.is_success()
+                    && resp.status != 404
+                {
+                    return Err(AgentProviderError::Other {
+                        code: "opencode_set_thinking_failed",
+                        message: format!("OpenCode /model returned HTTP {}", resp.status),
+                    });
+                }
+            }
+            Ok(())
+        })
     }
 
     fn rewind(
@@ -841,6 +1636,13 @@ impl AgentSession for OpenCodeSession {
         self.events_tx.subscribe()
     }
 
+    fn initial_replay_items(&self) -> Vec<Value> {
+        self.initial_replay_items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let should_release = {
@@ -866,4 +1668,98 @@ impl AgentSession for OpenCodeSession {
             }
         })
     }
+}
+
+pub(crate) fn parse_opencode_replay_items(payload: &Value) -> Vec<Value> {
+    let messages = payload
+        .as_array()
+        .or_else(|| payload.get("data").and_then(Value::as_array))
+        .or_else(|| payload.get("messages").and_then(Value::as_array));
+    let Some(list) = messages else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for msg in list {
+        let info = msg.get("info").unwrap_or(msg);
+        let role = info
+            .get("role")
+            .or_else(|| info.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if role == "user" {
+            let text = msg
+                .get("parts")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .or_else(|| msg.get("text").and_then(Value::as_str).map(ToOwned::to_owned))
+                .unwrap_or_default();
+            if !text.trim().is_empty() {
+                items.push(json!({
+                    "type": "user_message",
+                    "text": text,
+                }));
+            }
+        } else if role == "assistant" {
+            if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
+                for part in parts {
+                    match part.get("type").and_then(Value::as_str).unwrap_or("text") {
+                        "reasoning" => {
+                            if let Some(text) = part.get("text").and_then(Value::as_str)
+                                && !text.trim().is_empty()
+                            {
+                                items.push(json!({
+                                    "type": "reasoning",
+                                    "text": text,
+                                }));
+                            }
+                        }
+                        "tool" => {
+                            let call_id = part
+                                .get("callID")
+                                .or_else(|| part.get("id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool");
+                            let name = part
+                                .get("tool")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool");
+                            let state = part.get("state").unwrap_or(&Value::Null);
+                            items.push(json!({
+                                "type": "tool_call",
+                                "callId": call_id,
+                                "name": name,
+                                "status": state.get("status").and_then(Value::as_str).unwrap_or("completed"),
+                                "input": state.get("input").cloned().unwrap_or(Value::Null),
+                                "output": state.get("output").cloned().unwrap_or(Value::Null),
+                            }));
+                        }
+                        _ => {
+                            if let Some(text) = part.get("text").and_then(Value::as_str)
+                                && !text.trim().is_empty()
+                            {
+                                items.push(json!({
+                                    "type": "assistant_message",
+                                    "text": text,
+                                }));
+                            }
+                        }
+                    }
+                }
+            } else if let Some(text) = msg.get("text").and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
+                items.push(json!({
+                    "type": "assistant_message",
+                    "text": text,
+                }));
+            }
+        }
+    }
+    items
 }

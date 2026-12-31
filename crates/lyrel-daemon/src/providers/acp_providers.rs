@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use thiserror::Error;
 
 use crate::agent_types::LaunchWrap;
@@ -56,13 +57,15 @@ pub fn copilot_spec(command_override: Option<&str>) -> AcpProviderSpec {
         command_override.unwrap_or("copilot"),
         vec!["--acp".to_owned()],
     );
+    spec.description = "GitHub Copilot coding agent via ACP".to_owned();
+    spec.docs_url = Some("https://docs.github.com/en/copilot".to_owned());
     spec.select_initial_model_explicitly = true;
     spec.auto_allow_mode_id = Some("allow-all".to_owned());
     spec
 }
 
 /// Cursor (`cursor-agent acp`, `cursor/list_available_models` avoiding CLI preference/history
-/// pollution, `fast` option).
+/// pollution, `fast` option, `parameterizedModelPicker`).
 pub fn cursor_spec(command_override: Option<&str>) -> AcpProviderSpec {
     let mut spec = AcpProviderSpec::new(
         CURSOR_PROVIDER_ID,
@@ -70,8 +73,12 @@ pub fn cursor_spec(command_override: Option<&str>) -> AcpProviderSpec {
         command_override.unwrap_or("cursor-agent"),
         vec!["acp".to_owned()],
     );
+    spec.description = "Cursor coding agent via ACP".to_owned();
+    spec.docs_url = Some("https://cursor.com/docs".to_owned());
     spec.model_discovery_mode = AcpModelDiscoveryMode::CursorListAvailableModels;
     spec.supports_fast_option = true;
+    spec.client_capability_meta = Some(json!({ "parameterizedModelPicker": true }));
+    spec.initial_commands_wait = Some(Duration::from_millis(250));
     spec
 }
 
@@ -83,6 +90,8 @@ pub fn kimi_spec(command_override: Option<&str>) -> AcpProviderSpec {
         command_override.unwrap_or("kimi"),
         vec!["acp".to_owned()],
     );
+    spec.description = "Kimi CLI coding agent via ACP".to_owned();
+    spec.docs_url = Some("https://kimi.moonshot.cn/".to_owned());
     spec.model_discovery_mode = AcpModelDiscoveryMode::KimiProbeThoughtLevels;
     spec
 }
@@ -95,6 +104,8 @@ pub fn kiro_spec(command_override: Option<&str>) -> AcpProviderSpec {
         command_override.unwrap_or("kiro-cli"),
         vec!["acp".to_owned()],
     );
+    spec.description = "AWS Kiro CLI coding agent via ACP".to_owned();
+    spec.docs_url = Some("https://kiro.dev/".to_owned());
     spec.extra_commands_notification = Some("_kiro.dev/commands/available".to_owned());
     spec.initial_commands_wait = Some(DEFAULT_TRAE_INITIAL_COMMANDS_WAIT);
     spec
@@ -112,6 +123,9 @@ pub fn trae_spec(
         command_override.unwrap_or("trae-cli"),
         vec!["acp".to_owned()],
     );
+    spec.description = "Trae CLI coding agent via ACP".to_owned();
+    spec.docs_url = Some("https://www.trae.ai/".to_owned());
+    spec.default_capabilities.supports_session_persistence = false;
     spec.initial_commands_wait =
         Some(initial_commands_wait.unwrap_or(DEFAULT_TRAE_INITIAL_COMMANDS_WAIT));
     spec
@@ -121,22 +135,40 @@ pub fn trae_spec(
 
 /// Antigravity (built-in pure-Rust port of former Paseo plugin).
 pub fn antigravity_spec(command_override: Option<&str>) -> AcpProviderSpec {
-    AcpProviderSpec::new(
+    let mut spec = AcpProviderSpec::new(
         ANTIGRAVITY_PROVIDER_ID,
         "Antigravity",
         command_override.unwrap_or("agy"),
         vec!["acp".to_owned()],
-    )
+    );
+    spec.description = "Google Antigravity coding agent via ACP".to_owned();
+    spec.docs_url = Some("https://antigravity.google/".to_owned());
+    spec.default_mode_id = Some("full-access".to_owned());
+    spec.min_version = Some((1, 5, 1));
+    spec.per_model_thinking_options = true;
+    spec.initial_commands_wait = Some(Duration::from_millis(250));
+    spec.synthetic_full_access_native_mode = Some("default".to_owned());
+    spec.ssh_auth_hint = true;
+    spec.ignore_relayed_subagent_tool_calls = true;
+    spec.inject_antigravity_system_prompt_meta = true;
+    spec.defer_turn_on_running_tools = true;
+    spec.steer_pending_prompt = true;
+    spec.split_legacy_model_effort = true;
+    spec
 }
 
 /// Mistral Vibe (built-in pure-Rust port of former Paseo plugin).
 pub fn mistral_vibe_spec(command_override: Option<&str>) -> AcpProviderSpec {
-    AcpProviderSpec::new(
+    let mut spec = AcpProviderSpec::new(
         MISTRAL_VIBE_PROVIDER_ID,
         "Mistral Vibe",
         command_override.unwrap_or("vibe-acp"),
         Vec::new(),
-    )
+    );
+    spec.description = "Mistral Vibe coding agent via ACP".to_owned();
+    spec.docs_url = Some("https://docs.mistral.ai/".to_owned());
+    spec.initial_commands_wait = Some(Duration::from_millis(250));
+    spec
 }
 
 /// fx (opt-in built-in pure-Rust port of former Paseo plugin; `requiresConfiguration: true`).
@@ -147,6 +179,7 @@ pub fn fx_spec(command_override: Option<&str>, configured: bool) -> AcpProviderS
         command_override.unwrap_or("fx"),
         vec!["acp".to_owned()],
     );
+    spec.description = "fx coding agent via ACP".to_owned();
     spec.requires_configuration = true;
     spec.configured = configured;
     spec
@@ -160,6 +193,8 @@ pub fn goose_spec(command_override: Option<&str>, configured: bool) -> AcpProvid
         command_override.unwrap_or("goose"),
         vec!["acp".to_owned()],
     );
+    spec.description = "Block Goose coding agent via ACP".to_owned();
+    spec.docs_url = Some("https://block.github.io/goose/".to_owned());
     spec.requires_configuration = true;
     spec.configured = configured;
     spec
@@ -173,8 +208,10 @@ pub fn hermes_spec(command_override: Option<&str>, configured: bool) -> AcpProvi
         command_override.unwrap_or("hermes"),
         vec!["acp".to_owned()],
     );
+    spec.description = "Nous Research Hermes agent via ACP".to_owned();
     spec.requires_configuration = true;
     spec.configured = configured;
+    spec.synthetic_full_access_native_mode = Some("ask".to_owned());
     spec
 }
 
@@ -187,6 +224,7 @@ pub fn hoplite_spec(command_override: Option<&str>, configured: bool) -> AcpProv
         command_override.unwrap_or("hoplite"),
         vec!["acp".to_owned()],
     );
+    spec.description = "Hoplite workspace coding agent via ACP".to_owned();
     spec.requires_configuration = true;
     spec.configured = configured;
     spec.workspace_only_catalog = true;

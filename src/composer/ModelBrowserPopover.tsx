@@ -11,7 +11,9 @@ import {
   Separator,
 } from "../ui";
 import {
+  normalizeProviderDisplayLabel,
   resolveAvailableModels,
+  resolveProviderLabel,
   switchModel,
   switchProvider,
   type DraftOptionSelection,
@@ -51,6 +53,10 @@ export interface ModelBrowserPopoverProps {
   onNotice?: (message: string) => void;
   /** Optional registration hook returning a disposer so `Mod+/` can toggle this popover. */
   registerToggle?: (toggle: () => void) => () => void;
+  /** Optional callback to refresh a single provider catalog on demand (e.g. cold ACP providers). */
+  onRefreshProvider?: (providerId: string) => void;
+  /** Provider ID currently refreshing on demand. */
+  refreshingProvider?: string | null;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -76,10 +82,34 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
   const hoveredItemKey = signal<string | null>(null);
   const expandedOlderProviders = signal<Record<string, boolean>>({});
   const profiles = signal<AgentProfile[]>(agentProfileStore.list());
+  const requestedOnDemand = new Set<string>();
   let searchInputRef: InputRef | null = null;
 
   const isControlled = () => props.open !== undefined && props.open !== null;
   const isOpen = () => (isControlled() ? Boolean(props.open) : internalOpen());
+
+  const isProviderHealthy = (c: ProviderCatalogSnapshot): boolean =>
+    c.available ||
+    (c.enabled !== false &&
+      Boolean(c.installed) &&
+      c.catalogRefresh === "on_demand" &&
+      !c.error);
+
+  const triggerOnDemandRefreshIfCold = (c: ProviderCatalogSnapshot | undefined | null) => {
+    if (!c || !props.onRefreshProvider) return;
+    if (
+      c.catalogRefresh === "on_demand" &&
+      c.enabled !== false &&
+      c.installed !== false &&
+      c.models.length === 0 &&
+      !c.error &&
+      props.refreshingProvider !== c.provider &&
+      !requestedOnDemand.has(c.provider)
+    ) {
+      requestedOnDemand.add(c.provider);
+      queueMicrotask(() => props.onRefreshProvider?.(c.provider));
+    }
+  };
 
   const visibleCatalogs = () => {
     const includeMock =
@@ -95,7 +125,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
       : props.catalogs.filter((c) => c.provider !== "mock");
     const withModelsOrAvailable = filtered.filter(
       (c) =>
-        c.available ||
+        isProviderHealthy(c) ||
         Boolean(c.error) ||
         c.status === "error" ||
         c.models.length > 0 ||
@@ -107,28 +137,16 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
         : filtered.length > 0
           ? filtered
           : [...props.catalogs];
-    // Paseo sorting: available providers first, then error/unavailable providers separated by a divider.
-    const healthy = base.filter((c) => c.available);
-    const unavailable = base.filter((c) => !c.available);
+    // Paseo sorting: available/installed-on-demand providers first, then error/unavailable providers separated by a divider.
+    const healthy = base.filter((c) => isProviderHealthy(c));
+    const unavailable = base.filter((c) => !isProviderHealthy(c));
     return [...healthy, ...unavailable];
   };
 
-  const formatProviderLabel = (c: ProviderCatalogSnapshot): string => {
-    if (c.displayName && c.displayName.trim()) return c.displayName;
-    const map: Record<string, string> = {
-      pi: "Pi",
-      claude: "Claude Code",
-      codex: "Codex",
-      opencode: "OpenCode",
-      antigravity: "Antigravity",
-      omp: "OMP",
-      kimi: "Kimi",
-      cursor: "Cursor",
-      copilot: "Copilot",
-      mock: "Mock",
-    };
-    return map[c.provider.toLowerCase()] ?? c.provider;
-  };
+  const formatProviderLabel = (c: ProviderCatalogSnapshot): string =>
+    normalizeProviderDisplayLabel(c.displayName) ??
+    normalizeProviderDisplayLabel(c.label) ??
+    resolveProviderLabel(props.catalogs, c.provider);
 
   const resolvedRail = (): string => {
     const r = activeRail();
@@ -147,8 +165,10 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
     const match = models.find((m) => m.id === sel.model);
     if (match) return match.label;
     if (sel.model) return sel.model;
-    const cat = props.catalogs.find((c) => c.provider === sel.provider);
-    return cat?.displayName ?? sel.provider ?? t("modelSelector.selectModel");
+    return (
+      (sel.provider ? resolveProviderLabel(props.catalogs, sel.provider) : "") ||
+      t("modelSelector.selectModel")
+    );
   };
 
   const setOpenState = (nextOpen: boolean) => {
@@ -157,6 +177,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
     }
     props.onOpenChange?.({ open: nextOpen });
     if (nextOpen) {
+      requestedOnDemand.clear();
       query.set("");
       hoveredItemKey.set(null);
       focusPane.set("list");
@@ -166,6 +187,8 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
       } else {
         activeItemKey.set(null);
       }
+      const activeCat = props.catalogs.find((c) => c.provider === props.selection.provider);
+      triggerOnDemandRefreshIfCold(activeCat);
       void agentProfileStore.hydrateFromStorage().then(() => {
         profiles.set(agentProfileStore.list());
       });
@@ -186,6 +209,10 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
   cleanup(() => unregisterToggle?.());
 
   const selectModel = (providerId: string, modelId: string) => {
+    if (props.selection.provider === providerId && props.selection.model === modelId) {
+      setOpenState(false);
+      return;
+    }
     const cats = props.catalogs;
     let next = props.selection;
     if (next.provider !== providerId) {
@@ -590,8 +617,9 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
 
                   {cats.map((c, index) => {
                     const isRailActive = rail === c.provider;
+                    const healthy = isProviderHealthy(c);
                     const startsErrorGroup =
-                      !c.available && (index === 0 || cats[index - 1].available);
+                      !healthy && (index === 0 || isProviderHealthy(cats[index - 1]));
                     return (
                       <>
                         {startsErrorGroup ? <Separator class="my-1" /> : null}
@@ -609,6 +637,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                           onPress={() => {
                             activeRail.set(c.provider);
                             focusPane.set("list");
+                            triggerOnDemandRefreshIfCold(c);
                           }}
                         >
                           <View class="w-full flex-row items-center justify-between gap-1.5">
@@ -616,7 +645,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                               <ProviderIcon provider={c.provider} size="sm" />
                               <Text
                                 class={`truncate text-xs ${
-                                  !c.available
+                                  !healthy
                                     ? "text-muted-foreground"
                                     : isRailActive
                                       ? "font-medium text-foreground"
@@ -626,9 +655,9 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                                 {formatProviderLabel(c)}
                               </Text>
                             </View>
-                            {!c.available && c.error ? (
+                            {!healthy && c.error ? (
                               <Icon name="triangle-alert" size="xs" tone="warning" />
-                            ) : !c.available ? (
+                            ) : !healthy ? (
                               <View class="size-1.5 rounded-full bg-muted-foreground/40" />
                             ) : null}
                           </View>
@@ -738,11 +767,28 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                 <Scroll class="flex-1 p-1.5">
                   <View class="gap-0.5">
                     {cat.models.length === 0 ? (
-                      <Text class="px-2 py-4 text-xs text-muted-foreground">
-                        {cat.available
-                          ? t("composerDeep.controlsProviderNoModels")
-                          : cat.error ?? t("providerSelection.unavailable")}
-                      </Text>
+                      <View class="gap-2 px-2 py-4">
+                        <Text class="text-xs text-muted-foreground">
+                          {props.refreshingProvider === cat.provider || cat.status === "loading"
+                            ? t("ui.pending")
+                            : isProviderHealthy(cat)
+                              ? t("composerDeep.controlsProviderNoModels")
+                              : cat.error ?? cat.diagnostic ?? t("providerSelection.unavailable")}
+                        </Text>
+                        {props.onRefreshProvider &&
+                        cat.enabled !== false &&
+                        props.refreshingProvider !== cat.provider &&
+                        cat.status !== "loading" ? (
+                          <Button
+                            testID={`model-browser-refresh-${cat.provider}`}
+                            variant="outline"
+                            size="sm"
+                            onPress={() => props.onRefreshProvider?.(cat.provider)}
+                          >
+                            {t("composerDeep.controlsRefresh")}
+                          </Button>
+                        ) : null}
+                      </View>
                     ) : (
                       <>
                         {visibleModels.map((m) => {

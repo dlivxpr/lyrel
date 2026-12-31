@@ -663,9 +663,6 @@ fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<String, Worktre
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -674,7 +671,7 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 /// Attempts CoW cloning (`clonefile` on macOS, `FICLONE` on Linux) and falls back to regular copy.

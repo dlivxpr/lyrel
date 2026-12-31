@@ -218,6 +218,7 @@ fn mock_modes() -> Vec<AgentModeDefinition> {
         id: MOCK_MODE_ID.to_owned(),
         label: "Load test".to_owned(),
         description: Some("Deterministic mock session mode.".to_owned()),
+        ..Default::default()
     }]
 }
 

@@ -570,9 +570,6 @@ fn has_uncommitted_config_changes(repo_root: &Path, filename: &str) -> bool {
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -581,7 +578,7 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 fn read_pipe_bounded<R: Read>(mut pipe: Option<R>, limit: usize) -> Vec<u8> {

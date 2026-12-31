@@ -341,7 +341,9 @@ async fn worktree_isolation_decoupling_discovery_and_external_preservation() {
     assert_eq!(managed_ws["backing"], "worktree");
     assert_eq!(managed_ws["branch"], "feat/managed-wt");
     let managed_cwd = PathBuf::from(managed_ws["cwd"].as_str().unwrap());
-    assert!(managed_cwd.starts_with(home.path().join("worktrees")));
+    let expected_worktrees_root = fs::canonicalize(home.path().join("worktrees"))
+        .unwrap_or_else(|_| home.path().join("worktrees"));
+    assert!(managed_cwd.starts_with(&expected_worktrees_root));
     let marker = read_worktree_ownership_marker(&managed_cwd).expect("lyrel/worktree.json");
     assert_eq!(marker.managed_by, "lyrel");
 
@@ -558,6 +560,11 @@ fn worktree_include_copies_ignored_untracked_and_blocks_attacks() {
     #[cfg(unix)]
     {
         fs::write(repo.path().join(".gitignore"), ".env\n:(top)secret\n").unwrap();
+        git(repo.path(), &["add", ".gitignore"]);
+        git(
+            repo.path(),
+            &["commit", "-m", "ignore pathspec magic filename"],
+        );
         fs::write(repo.path().join(".worktreeinclude"), ":(top)secret\n").unwrap();
         fs::write(repo.path().join(":(top)secret"), "magic-name").unwrap();
         let wt4 = wt_parent.path().join("wt4");

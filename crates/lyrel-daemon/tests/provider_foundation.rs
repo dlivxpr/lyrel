@@ -339,6 +339,7 @@ impl ProviderClient for ConfigurableProvider {
                     id: "default".to_owned(),
                     label: "Default".to_owned(),
                     description: None,
+                    ..Default::default()
                 }],
                 slash_commands: Vec::new(),
                 controls: Vec::new(),

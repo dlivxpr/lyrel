@@ -1,4 +1,4 @@
-import { cleanup, Storage, Text, View, signal, type JSX } from "nsh";
+import { cleanup, effect, signal, Storage, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import {
   HostRuntime,
@@ -7,7 +7,7 @@ import {
   type AuthenticationSourceDto,
   type HostApi,
 } from "lyrel-native";
-import { Badge, Button, Field, Input, Spinner, Surface } from "../ui";
+import { Badge, Button, Field, Input, Spinner, StatusPill, Surface } from "../ui";
 import {
   findAuthenticationSource,
   isAuthenticationAttemptTerminal,
@@ -44,95 +44,139 @@ export function ProviderAuthenticationSection(
   const notice = signal<string | null>(null);
   let api: HostApi | null = null;
   let stopAttemptUpdates: (() => void) | null = null;
+  let stopSourcesUpdates: (() => void) | null = null;
   let disposed = false;
+  let loadSeq = 0;
 
-  const clearAttemptPersistence = async (sourceId: string) => {
-    if (props.hostId) await Storage.removeItem(attemptStorageKey(props.hostId, sourceId)).catch(() => undefined);
+  const teardownConnection = () => {
+    stopAttemptUpdates?.();
+    stopAttemptUpdates = null;
+    stopSourcesUpdates?.();
+    stopSourcesUpdates = null;
+    api?.dispose();
+    api = null;
   };
 
-  const setAttempt = (next: AuthenticationAttemptDto | null) => {
+  const clearAttemptPersistence = async (hostId: string, sourceId: string) => {
+    await Storage.removeItem(attemptStorageKey(hostId, sourceId)).catch(() => undefined);
+  };
+
+  const setAttempt = (hostId: string | null, next: AuthenticationAttemptDto | null) => {
     attempt.set(next);
     const sourceId = next?.sourceId || source()?.id;
-    if (!props.hostId || !sourceId || !next) return;
+    if (!hostId || !sourceId || !next) return;
     if (isAuthenticationAttemptTerminal(next.state)) {
-      void clearAttemptPersistence(sourceId);
+      void clearAttemptPersistence(hostId, sourceId);
       return;
     }
-    void Storage.setItem(attemptStorageKey(props.hostId, sourceId), next.id).catch(() => undefined);
+    void Storage.setItem(attemptStorageKey(hostId, sourceId), next.id).catch(() => undefined);
   };
 
-  const load = async () => {
-    if (!props.hostId) return;
-    loading.set(true);
+  const loadFor = async (hostId: string | null, providerId: string) => {
+    const seq = ++loadSeq;
+    teardownConnection();
+    source.set(null);
+    attempt.set(null);
+    selectedMethodId.set("");
+    input.set("");
     error.set(null);
     notice.set(null);
+
+    if (!hostId || !providerId) {
+      loading.set(false);
+      return;
+    }
+
+    loading.set(true);
     try {
-      api = HostRuntime.getApi(props.hostId);
-      if (typeof api.listAuthSources !== "function") {
+      const nextApi = HostRuntime.getApi(hostId);
+      api = nextApi;
+      if (typeof nextApi.listAuthSources !== "function") {
         notice.set(t("settingsProviders.authUnsupportedBody"));
         return;
       }
-      const result = await api.listAuthSources(true);
-      if (disposed) return;
+      const result = await nextApi.listAuthSources(true);
+      if (disposed || seq !== loadSeq) return;
       if (result.error) {
-        notice.set(isUnsupportedError(result.error.code) || isUnsupportedError(result.error.message)
-          ? t("settingsProviders.authUnsupportedBody")
-          : result.error.message);
+        notice.set(
+          isUnsupportedError(result.error.code) || isUnsupportedError(result.error.message)
+            ? t("settingsProviders.authUnsupportedBody")
+            : result.error.message,
+        );
         return;
       }
-      const matched = findAuthenticationSource(result.sources, props.providerId);
-      source.set((matched as AuthenticationSourceDto | null));
+      const matched = findAuthenticationSource(result.sources, providerId);
+      source.set(matched as AuthenticationSourceDto | null);
+
+      if (typeof nextApi.onAuthSourcesUpdate === "function") {
+        stopSourcesUpdates = nextApi.onAuthSourcesUpdate((event) => {
+          if (disposed || seq !== loadSeq || event.hostId !== hostId) return;
+          const updated = findAuthenticationSource(event.sources, providerId);
+          source.set(updated as AuthenticationSourceDto | null);
+        });
+      }
+
       if (!matched) return;
 
-      stopAttemptUpdates = api.onAuthAttemptUpdate((event) => {
-        if (event.hostId === props.hostId && event.attempt.sourceId === matched.id) {
-          setAttempt(event.attempt);
+      stopAttemptUpdates = nextApi.onAuthAttemptUpdate((event) => {
+        if (
+          !disposed &&
+          seq === loadSeq &&
+          event.hostId === hostId &&
+          event.attempt.sourceId === matched.id
+        ) {
+          setAttempt(hostId, event.attempt);
         }
       });
-      const persistedId = await Storage.getItem(attemptStorageKey(props.hostId, matched.id));
-      if (!persistedId || disposed) return;
-      const observed = await api.observeAuthAttempt(persistedId);
-      if (disposed) return;
+      const persistedId = await Storage.getItem(attemptStorageKey(hostId, matched.id));
+      if (!persistedId || disposed || seq !== loadSeq) return;
+      const observed = await nextApi.observeAuthAttempt(persistedId);
+      if (disposed || seq !== loadSeq) return;
       if (observed.error) {
-        await clearAttemptPersistence(matched.id);
+        await clearAttemptPersistence(hostId, matched.id);
         return;
       }
-      setAttempt(observed.attempt ?? null);
+      setAttempt(hostId, observed.attempt ?? null);
     } catch (err) {
-      if (!disposed) {
+      if (!disposed && seq === loadSeq) {
         if (isUnsupportedError(err)) notice.set(t("settingsProviders.authUnsupportedBody"));
         else error.set(String(err));
       }
     } finally {
-      if (!disposed) loading.set(false);
+      if (!disposed && seq === loadSeq) loading.set(false);
     }
   };
 
-  cleanup(() => {
-    disposed = true;
-    stopAttemptUpdates?.();
-    stopAttemptUpdates = null;
-    api?.dispose();
-    api = null;
+  effect(() => {
+    const hostId = props.hostId;
+    const providerId = props.providerId;
+    queueMicrotask(() => {
+      if (!disposed) void loadFor(hostId, providerId);
+    });
   });
 
-  queueMicrotask(() => void load());
+  cleanup(() => {
+    disposed = true;
+    loadSeq += 1;
+    teardownConnection();
+  });
 
   const start = async (method: AuthenticationMethodDto) => {
-    if (!api || !source() || submitting()) return;
+    const currentSource = source();
+    if (!api || !currentSource || submitting()) return;
     submitting.set(true);
     error.set(null);
     notice.set(null);
     try {
       const result = await api.startAuthAttempt({
-        sourceId: source()!.id,
+        sourceId: currentSource.id,
         methodId: method.id,
         isLocalClient: true,
       });
       if (result.error) {
         error.set(result.error.message);
       } else {
-        setAttempt(result.attempt ?? null);
+        setAttempt(props.hostId, result.attempt ?? null);
         selectedMethodId.set(method.id);
       }
     } catch (err) {
@@ -155,7 +199,7 @@ export function ProviderAuthenticationSection(
         value: input(),
       });
       if (result.error) error.set(result.error.message);
-      else if (result.attempt) setAttempt(result.attempt);
+      else if (result.attempt) setAttempt(props.hostId, result.attempt);
       input.set("");
     } catch (err) {
       error.set(String(err));
@@ -172,7 +216,32 @@ export function ProviderAuthenticationSection(
       const result = await api.cancelAuthAttempt(current.id);
       if (result.error) error.set(result.error.message);
       else {
-        setAttempt({ ...current, state: "cancelled", message: t("settingsProviders.authCancelled") });
+        setAttempt(props.hostId, {
+          ...current,
+          state: "cancelled",
+          message: t("settingsProviders.authCancelled"),
+        });
+      }
+    } catch (err) {
+      error.set(String(err));
+    } finally {
+      submitting.set(false);
+    }
+  };
+
+  const disconnect = async () => {
+    const currentSource = source();
+    if (!api || !currentSource || submitting()) return;
+    if (typeof api.disconnectAuthSource !== "function") return;
+    submitting.set(true);
+    error.set(null);
+    try {
+      const result = await api.disconnectAuthSource(currentSource.id);
+      if (result.error) {
+        error.set(result.error.message);
+      } else if (result.disconnected) {
+        source.set({ ...currentSource, status: "disconnected", accountLabel: null });
+        attempt.set(null);
       }
     } catch (err) {
       error.set(String(err));
@@ -182,90 +251,161 @@ export function ProviderAuthenticationSection(
   };
 
   return (
-    <Surface testID={`provider-auth-section-${props.providerId}`} variant="muted" class="gap-2 border border-border/60 p-3">
+    <Surface
+      testID={`provider-auth-section-${props.providerId}`}
+      variant="muted"
+      class="gap-2 border border-border/60 p-3"
+    >
       <View class="flex-row items-center justify-between gap-2">
         <Text role="header" class="text-xs font-semibold text-foreground">
           {t("settingsProviders.authHeading")}
         </Text>
-        {source() ? (
-          <Badge variant={source()!.status === "connected" ? "success" : "outline"} size="sm">
-            {source()!.status}
-          </Badge>
-        ) : null}
+        {() => {
+          const src = source();
+          if (!src) return null;
+          return (
+            <StatusPill
+              size="sm"
+              dot
+              tone={
+                src.status === "connected"
+                  ? "success"
+                  : src.status === "needs_attention"
+                    ? "warning"
+                    : "muted"
+              }
+            >
+              {src.status}
+            </StatusPill>
+          );
+        }}
       </View>
-      {loading() ? <Spinner accessibilityLabel={t("ui.loading")} /> : null}
-      {notice() ? <Text testID={`provider-auth-unsupported-${props.providerId}`} class="text-xs text-warning">{notice()}</Text> : null}
-      {error() ? <Text testID={`provider-auth-error-${props.providerId}`} class="text-xs text-destructive">{error()}</Text> : null}
-      {source() ? (
-        <View class="gap-2">
-          {source()!.description ? <Text class="text-xs text-muted-foreground">{source()!.description}</Text> : null}
-          {source()!.accountLabel ? <Text class="text-xs text-muted-foreground">{source()!.accountLabel}</Text> : null}
-          {source()!.methods.length > 0 && !attempt() ? (
-            <View class="flex-row flex-wrap gap-1.5">
-              {source()!.methods.map((method) => (
-                <Button
-                  testID={`provider-auth-start-${props.providerId}-${method.id}`}
-                  variant="outline"
-                  size="sm"
-                  disabled={submitting()}
-                  loading={submitting() && selectedMethodId() === method.id}
-                  onPress={() => void start(method)}
-                >
-                  {method.label || method.kind}
-                </Button>
-              ))}
-            </View>
-          ) : null}
-          {attempt() ? (
-            <View testID={`provider-auth-attempt-${attempt()!.id}`} class="gap-2 border-t border-border/60 pt-2">
+
+      {() => (loading() ? <Spinner accessibilityLabel={t("ui.loading")} /> : null)}
+
+      {() =>
+        notice() ? (
+          <Text testID={`provider-auth-unsupported-${props.providerId}`} class="text-xs text-warning">
+            {notice()}
+          </Text>
+        ) : null
+      }
+
+      {() =>
+        error() ? (
+          <Text testID={`provider-auth-error-${props.providerId}`} class="text-xs text-destructive">
+            {error()}
+          </Text>
+        ) : null
+      }
+
+      {() => {
+        const src = source();
+        if (!src) {
+          return !loading() && !notice() && !error() ? (
+            <Text class="text-xs text-muted-foreground">{t("settingsProviders.authUnavailable")}</Text>
+          ) : null;
+        }
+        const att = attempt();
+        return (
+          <View class="gap-2">
+            {src.description ? <Text class="text-xs text-muted-foreground">{src.description}</Text> : null}
+            {src.accountLabel ? <Text class="text-xs text-muted-foreground">{src.accountLabel}</Text> : null}
+            {src.methods.length > 0 && !att ? (
               <View class="flex-row flex-wrap items-center gap-1.5">
-                <Badge variant={normalizeAuthenticationAttemptState(attempt()!.state) === "failed" ? "destructive" : "outline"} size="sm">
-                  {normalizeAuthenticationAttemptState(attempt()!.state)}
-                </Badge>
-                {attempt()!.message ? <Text class="text-xs text-muted-foreground">{attempt()!.message}</Text> : null}
+                {src.methods.map((method) => (
+                  <Button
+                    testID={`provider-auth-start-${props.providerId}-${method.id}`}
+                    variant="outline"
+                    size="sm"
+                    disabled={submitting()}
+                    loading={submitting() && selectedMethodId() === method.id}
+                    onPress={() => void start(method)}
+                  >
+                    {method.label || method.kind}
+                  </Button>
+                ))}
+                {src.status === "connected" ? (
+                  <Button
+                    testID={`provider-auth-disconnect-${props.providerId}`}
+                    variant="ghost"
+                    size="sm"
+                    disabled={submitting()}
+                    onPress={() => void disconnect()}
+                  >
+                    {t("shell.settings.disconnectAction")}
+                  </Button>
+                ) : null}
               </View>
-              {attempt()!.error ? <Text class="text-xs text-destructive">{attempt()!.error}</Text> : null}
-              {attempt()!.prompt ? (
-                <View class="gap-2">
-                  <Text class="text-xs text-foreground">{attempt()!.prompt!.message || attempt()!.prompt!.label}</Text>
-                  {attempt()!.prompt!.url ? (
-                    <Text testID="provider-auth-prompt-url" class="font-mono text-xs text-muted-foreground">{attempt()!.prompt!.url}</Text>
-                  ) : null}
-                  {attempt()!.prompt!.userCode ? (
-                    <Text testID="provider-auth-user-code" class="font-mono text-sm font-semibold text-foreground">{attempt()!.prompt!.userCode}</Text>
-                  ) : null}
-                  {attempt()!.prompt!.kind !== "url" ? (
-                    <Field label={attempt()!.prompt!.label}>
-                      <Input
-                        testID="provider-auth-prompt-input"
-                        size="sm"
-                        value={input()}
-                        placeholder={attempt()!.prompt!.placeholder ?? undefined}
-                        masked={attempt()!.prompt!.kind === "secret"}
-                        onChange={({ value }) => input.set(value)}
-                        accessibilityLabel={attempt()!.prompt!.label}
-                      />
-                    </Field>
-                  ) : null}
-                  {attempt()!.prompt!.kind !== "url" ? (
-                    <Button testID="provider-auth-submit" variant="secondary" size="sm" disabled={submitting()} loading={submitting()} onPress={() => void submit()}>
-                      {t("settingsProviders.authSubmit")}
-                    </Button>
-                  ) : null}
+            ) : null}
+            {att ? (
+              <View testID={`provider-auth-attempt-${att.id}`} class="gap-2 border-t border-border/60 pt-2">
+                <View class="flex-row flex-wrap items-center gap-1.5">
+                  <Badge
+                    variant={normalizeAuthenticationAttemptState(att.state) === "failed" ? "destructive" : "outline"}
+                    size="sm"
+                  >
+                    {normalizeAuthenticationAttemptState(att.state)}
+                  </Badge>
+                  {att.message ? <Text class="text-xs text-muted-foreground">{att.message}</Text> : null}
                 </View>
-              ) : null}
-              {!isAuthenticationAttemptTerminal(attempt()!.state) ? (
-                <Button testID="provider-auth-cancel" variant="outline" size="sm" disabled={submitting()} onPress={() => void cancel()}>
-                  {t("settingsProviders.authCancel")}
-                </Button>
-              ) : null}
-            </View>
-          ) : null}
-        </View>
-      ) : null}
-      {!source() && !loading() && !notice() && !error() ? (
-        <Text class="text-xs text-muted-foreground">{t("settingsProviders.authUnavailable")}</Text>
-      ) : null}
+                {att.error ? <Text class="text-xs text-destructive">{att.error}</Text> : null}
+                {att.prompt ? (
+                  <View class="gap-2">
+                    <Text class="text-xs text-foreground">{att.prompt.message || att.prompt.label}</Text>
+                    {att.prompt.url ? (
+                      <Text testID="provider-auth-prompt-url" class="font-mono text-xs text-muted-foreground">
+                        {att.prompt.url}
+                      </Text>
+                    ) : null}
+                    {att.prompt.userCode ? (
+                      <Text testID="provider-auth-user-code" class="font-mono text-sm font-semibold text-foreground">
+                        {att.prompt.userCode}
+                      </Text>
+                    ) : null}
+                    {att.prompt.kind !== "url" ? (
+                      <Field label={att.prompt.label}>
+                        <Input
+                          testID="provider-auth-prompt-input"
+                          size="sm"
+                          value={input()}
+                          placeholder={att.prompt.placeholder ?? undefined}
+                          masked={att.prompt.kind === "secret"}
+                          onChange={({ value }) => input.set(value)}
+                          accessibilityLabel={att.prompt.label}
+                        />
+                      </Field>
+                    ) : null}
+                    {att.prompt.kind !== "url" ? (
+                      <Button
+                        testID="provider-auth-submit"
+                        variant="secondary"
+                        size="sm"
+                        disabled={submitting()}
+                        loading={submitting()}
+                        onPress={() => void submit()}
+                      >
+                        {t("settingsProviders.authSubmit")}
+                      </Button>
+                    ) : null}
+                  </View>
+                ) : null}
+                {!isAuthenticationAttemptTerminal(att.state) ? (
+                  <Button
+                    testID="provider-auth-cancel"
+                    variant="outline"
+                    size="sm"
+                    disabled={submitting()}
+                    onPress={() => void cancel()}
+                  >
+                    {t("settingsProviders.authCancel")}
+                  </Button>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+        );
+      }}
     </Surface>
   );
 }

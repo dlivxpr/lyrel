@@ -1,16 +1,19 @@
 //! OpenCode service selection priority, managed `opencode serve` lifecycle with
 //! `ManagedProcessLedger` integration, SSE readiness wait, and v2 `plugin.list` warmup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
 use tokio::process::{Child, Command as TokioCommand};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -155,6 +158,8 @@ pub struct OpenCodeServiceManager {
     config: OpenCodeServiceConfig,
     ledger: Arc<ManagedProcessLedger>,
     runtime: Arc<AsyncMutex<Option<ManagedRuntime>>>,
+    auth_headers: Arc<Mutex<HashMap<String, String>>>,
+    api_prefixes: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl OpenCodeServiceManager {
@@ -163,6 +168,50 @@ impl OpenCodeServiceManager {
             config,
             ledger,
             runtime: Arc::new(AsyncMutex::new(None)),
+            auth_headers: Arc::new(Mutex::new(HashMap::new())),
+            api_prefixes: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Returns the cached HTTP `Authorization` header value for `base_url`, if any.
+    pub fn auth_header_for(&self, base_url: &str) -> Option<String> {
+        let key = base_url.trim_end_matches('/');
+        self.auth_headers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    /// Returns the detected API route prefix for `base_url` (`""` or `"/api"`).
+    pub fn api_prefix_for(&self, base_url: &str) -> String {
+        let key = base_url.trim_end_matches('/');
+        self.api_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn set_url_metadata(
+        &self,
+        base_url: &str,
+        auth_header: Option<String>,
+        api_prefix: Option<String>,
+    ) {
+        let key = base_url.trim_end_matches('/').to_owned();
+        if let Some(auth) = auth_header {
+            self.auth_headers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), auth);
+        }
+        if let Some(prefix) = api_prefix {
+            self.api_prefixes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, prefix);
         }
     }
 
@@ -184,6 +233,21 @@ impl OpenCodeServiceManager {
         bridge_env: Option<(&str, &str)>,
         cancel: &CancellationToken,
     ) -> Result<ResolvedOpenCodeService, AgentProviderError> {
+        let empty_env = BTreeMap::new();
+        self.acquire_service_with_custom(bridge_env, &empty_env, &[], None, cancel)
+            .await
+    }
+
+    /// Resolves/acquires a service applying optional `custom_env`, `custom_args`, and `directory`
+    /// scope (used for `wait_for_plugin_warmup` `?directory=<cwd>` on OpenCode `>= 2.7`).
+    pub async fn acquire_service_with_custom(
+        &self,
+        bridge_env: Option<(&str, &str)>,
+        custom_env: &BTreeMap<String, String>,
+        custom_args: &[String],
+        directory: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<ResolvedOpenCodeService, AgentProviderError> {
         let mut guard = self.runtime.lock().await;
         if let Some(ref mut existing) = *guard {
             if let Some(task) = existing.idle_task.take() {
@@ -194,7 +258,15 @@ impl OpenCodeServiceManager {
             return Ok(existing.service.clone());
         }
 
-        let (service, child) = self.select_or_spawn_service(bridge_env, cancel).await?;
+        let (service, child) = self
+            .select_or_spawn_service_with_custom(
+                bridge_env,
+                custom_env,
+                custom_args,
+                directory,
+                cancel,
+            )
+            .await?;
         *guard = Some(ManagedRuntime {
             service: service.clone(),
             child,
@@ -263,7 +335,16 @@ impl OpenCodeServiceManager {
                 code: "opencode_invalid_url",
                 message: err.to_string(),
             })?;
-            let policy = probe_http_version(&url, Duration::from_secs(5), cancel).await?;
+            let auth = self.auth_header_for(&url);
+            let (policy, prefix) = probe_http_version_full(
+                &url,
+                auth.as_deref(),
+                None,
+                Duration::from_secs(5),
+                cancel,
+            )
+            .await?;
+            self.set_url_metadata(&url, None, Some(prefix));
             return Ok(Some(ResolvedOpenCodeService {
                 source: OpenCodeServiceSource::ExplicitUrl { url },
                 policy,
@@ -281,18 +362,30 @@ impl OpenCodeServiceManager {
     pub async fn shutdown(&self) {
         let taken = self.runtime.lock().await.take();
         if let Some(mut rt) = taken {
+            let url = rt.service.source.url().trim_end_matches('/').to_owned();
             if let Some(task) = rt.idle_task.take() {
                 task.abort();
             }
             if rt.service.source.is_managed() {
                 stop_managed_runtime(rt, &self.ledger).await;
+                self.auth_headers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&url);
+                self.api_prefixes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&url);
             }
         }
     }
 
-    async fn select_or_spawn_service(
+    async fn select_or_spawn_service_with_custom(
         &self,
         bridge_env: Option<(&str, &str)>,
+        custom_env: &BTreeMap<String, String>,
+        custom_args: &[String],
+        directory: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<(ResolvedOpenCodeService, Option<Child>), AgentProviderError> {
         // Priority 1: Explicit configured URL (never registered in ledger, never stopped).
@@ -301,10 +394,22 @@ impl OpenCodeServiceManager {
                 code: "opencode_invalid_url",
                 message: err.to_string(),
             })?;
-            let policy = probe_http_version(&url, self.config.start_timeout, cancel).await?;
+            let auth = self.auth_header_for(&url);
+            let (policy, prefix) = probe_http_version_full(
+                &url,
+                auth.as_deref(),
+                None,
+                self.config.start_timeout,
+                cancel,
+            )
+            .await?;
+            self.set_url_metadata(&url, None, Some(prefix.clone()));
             if policy.runtime_kind == OpenCodeRuntimeKind::V2 {
-                wait_for_plugin_warmup(
+                wait_for_plugin_warmup_with_opts(
                     &url,
+                    auth.as_deref(),
+                    &prefix,
+                    directory,
                     self.config.plugin_poll_interval,
                     self.config.plugin_per_call_timeout,
                     self.config.plugin_total_timeout,
@@ -323,8 +428,13 @@ impl OpenCodeServiceManager {
 
         // Priority 2: Healthy local registered external v2 service (never registered, never stopped).
         if let Some(ext) = self.find_healthy_external_v2(cancel).await {
-            wait_for_plugin_warmup(
+            let auth = self.auth_header_for(ext.source.url());
+            let prefix = self.api_prefix_for(ext.source.url());
+            wait_for_plugin_warmup_with_opts(
                 ext.source.url(),
+                auth.as_deref(),
+                &prefix,
+                directory,
                 self.config.plugin_poll_interval,
                 self.config.plugin_per_call_timeout,
                 self.config.plugin_total_timeout,
@@ -335,7 +445,8 @@ impl OpenCodeServiceManager {
         }
 
         // Priority 3: Spawn managed `opencode serve` with `shell: false` and register in ledger.
-        self.spawn_managed_serve(bridge_env, cancel).await
+        self.spawn_managed_serve(bridge_env, custom_env, custom_args, directory, cancel)
+            .await
     }
 
     async fn find_healthy_external_v2(
@@ -353,12 +464,22 @@ impl OpenCodeServiceManager {
             let Ok(url) = normalize_base_url(&entry.url) else {
                 continue;
             };
-            let Ok(policy) = probe_http_version(&url, Duration::from_secs(3), cancel).await else {
+            let auth = self.auth_header_for(&url);
+            let Ok((policy, prefix)) = probe_http_version_full(
+                &url,
+                auth.as_deref(),
+                None,
+                Duration::from_secs(3),
+                cancel,
+            )
+            .await
+            else {
                 continue;
             };
             if policy.runtime_kind != OpenCodeRuntimeKind::V2 {
                 continue;
             }
+            self.set_url_metadata(&url, None, Some(prefix));
             return Some(ResolvedOpenCodeService {
                 source: OpenCodeServiceSource::ExternalLocalV2 {
                     url,
@@ -373,6 +494,9 @@ impl OpenCodeServiceManager {
     async fn spawn_managed_serve(
         &self,
         bridge_env: Option<(&str, &str)>,
+        custom_env: &BTreeMap<String, String>,
+        custom_args: &[String],
+        directory: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<(ResolvedOpenCodeService, Option<Child>), AgentProviderError> {
         let binary = self.config.binary_path.clone().ok_or_else(|| {
@@ -390,13 +514,29 @@ impl OpenCodeServiceManager {
                 port.to_string(),
             ];
             args.extend(self.config.extra_serve_args.iter().cloned());
+            args.extend(custom_args.iter().cloned());
             args
         };
         let mut env = self.config.extra_env.clone();
-        if !env.contains_key("LYREL_OPENCODE_VERSION")
-            && let Some(ver) = probe_binary_version(&binary).await
+        env.extend(custom_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let binary_version_raw = if let Some(v) = env.get("LYREL_OPENCODE_VERSION") {
+            Some(v.clone())
+        } else {
+            let probed = probe_binary_version(&binary).await;
+            if let Some(ref ver) = probed {
+                env.insert("LYREL_OPENCODE_VERSION".to_owned(), ver.clone());
+            }
+            probed
+        };
+        let binary_version = binary_version_raw
+            .as_deref()
+            .and_then(|s| parse_opencode_version(s).ok());
+        if let Some(pw) = env
+            .get("OPENCODE_SERVER_PASSWORD")
+            .or_else(|| env.get("OPENCODE_PASSWORD"))
+            .filter(|p| !p.trim().is_empty())
         {
-            env.insert("LYREL_OPENCODE_VERSION".to_owned(), ver);
+            self.set_url_metadata(&url, Some(encode_basic_auth("opencode", pw)), None);
         }
         if let Some((bridge_url, bridge_token)) = bridge_env {
             env.insert(
@@ -419,38 +559,96 @@ impl OpenCodeServiceManager {
         cmd.args(&final_args)
             .envs(&final_env)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(false);
+            .kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|err| AgentProviderError::Other {
             code: "opencode_spawn_failed",
             message: format!("Failed to spawn managed '{final_program}': {err}"),
         })?;
         let pid = child.id().unwrap_or(0);
+        let stdout_task = child.stdout.take().map(|stdout| {
+            let auth_map = Arc::clone(&self.auth_headers);
+            let url_key = url.trim_end_matches('/').to_owned();
+            tokio::spawn(async move {
+                let mut reader = TokioBufReader::new(stdout).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if let Some(pw) = extract_opencode_server_password(&line) {
+                        auth_map
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(url_key.clone(), encode_basic_auth("opencode", &pw));
+                    }
+                }
+            })
+        });
 
         // Immediately record Lyrel-spawned helper in ManagedProcessLedger.
-        let record = self
+        let record = match self
             .ledger
             .register_helper("opencode", "serve", pid, &final_program, &final_args)
-            .map_err(|err| AgentProviderError::Other {
-                code: "opencode_ledger_failed",
-                message: format!("Failed to register managed OpenCode serve in ledger: {err}"),
-            })?;
+        {
+            Ok(rec) => rec,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if let Some(task) = stdout_task {
+                    task.abort();
+                }
+                return Err(AgentProviderError::Other {
+                    code: "opencode_ledger_failed",
+                    message: format!("Failed to register managed OpenCode serve in ledger: {err}"),
+                });
+            }
+        };
+
+        // RAII drop guard guarantees that even if an outer `tokio::time::timeout` drops this
+        // future mid-startup, the spawned process + ledger entry + stdout task are cleaned up!
+        let mut spawn_guard = ManagedSpawnDropGuard {
+            child: Some(child),
+            record_id: record.id.clone(),
+            url_key: url.trim_end_matches('/').to_owned(),
+            ledger: Arc::clone(&self.ledger),
+            auth_headers: Arc::clone(&self.auth_headers),
+            api_prefixes: Arc::clone(&self.api_prefixes),
+            stdout_task,
+        };
 
         let startup_res = async {
-            let policy =
-                wait_for_health_and_version(&url, self.config.start_timeout, cancel, &mut child)
-                    .await?;
-            let sse_path = if policy.runtime_kind == OpenCodeRuntimeKind::V2 {
+            let child_ref = spawn_guard.child.as_mut().expect("child present");
+            let (policy, api_prefix) = wait_for_health_and_version_full(
+                &url,
+                &self.auth_headers,
+                binary_version.as_ref(),
+                self.config.start_timeout,
+                cancel,
+                child_ref,
+            )
+            .await?;
+            self.set_url_metadata(&url, None, Some(api_prefix.clone()));
+            let auth = self.auth_header_for(&url);
+            let sse_path = if api_prefix == "/api" {
+                "/api/event"
+            } else if policy.runtime_kind == OpenCodeRuntimeKind::V2 {
                 "/global/event"
             } else {
                 "/event"
             };
-            wait_for_sse_ready(&url, sse_path, self.config.sse_ready_timeout, cancel).await?;
+            wait_for_sse_ready_with_auth(
+                &url,
+                auth.as_deref(),
+                sse_path,
+                self.config.sse_ready_timeout,
+                cancel,
+            )
+            .await?;
             if policy.runtime_kind == OpenCodeRuntimeKind::V2 {
-                wait_for_plugin_warmup(
+                wait_for_plugin_warmup_with_opts(
                     &url,
+                    auth.as_deref(),
+                    &api_prefix,
+                    directory,
                     self.config.plugin_poll_interval,
                     self.config.plugin_per_call_timeout,
                     self.config.plugin_total_timeout,
@@ -463,22 +661,64 @@ impl OpenCodeServiceManager {
         .await;
 
         match startup_res {
-            Ok(policy) => Ok((
-                ResolvedOpenCodeService {
-                    source: OpenCodeServiceSource::Managed {
-                        url,
-                        pid,
-                        ledger_record_id: record.id,
+            Ok(policy) => {
+                let child = spawn_guard.disarm();
+                Ok((
+                    ResolvedOpenCodeService {
+                        source: OpenCodeServiceSource::Managed {
+                            url,
+                            pid,
+                            ledger_record_id: record.id,
+                        },
+                        policy,
                     },
-                    policy,
-                },
-                Some(child),
-            )),
+                    child,
+                ))
+            }
             Err(err) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let _ = self.ledger.remove(&record.id);
+                if let Some(mut c) = spawn_guard.child.take() {
+                    let _ = c.kill().await;
+                    let _ = c.wait().await;
+                }
+                drop(spawn_guard);
                 Err(err)
+            }
+        }
+    }
+}
+
+struct ManagedSpawnDropGuard {
+    child: Option<Child>,
+    record_id: String,
+    url_key: String,
+    ledger: Arc<ManagedProcessLedger>,
+    auth_headers: Arc<Mutex<HashMap<String, String>>>,
+    api_prefixes: Arc<Mutex<HashMap<String, String>>>,
+    stdout_task: Option<JoinHandle<()>>,
+}
+
+impl ManagedSpawnDropGuard {
+    fn disarm(mut self) -> Option<Child> {
+        self.stdout_task.take();
+        self.child.take()
+    }
+}
+
+impl Drop for ManagedSpawnDropGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = self.ledger.remove(&self.record_id);
+            self.auth_headers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.url_key);
+            self.api_prefixes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.url_key);
+            if let Some(task) = self.stdout_task.take() {
+                task.abort();
             }
         }
     }
@@ -527,11 +767,29 @@ pub async fn probe_http_version(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<OpenCodeVersionPolicy, AgentProviderError> {
+    let (policy, _) = probe_http_version_full(base_url, None, None, timeout, cancel).await?;
+    Ok(policy)
+}
+
+async fn probe_http_version_full(
+    base_url: &str,
+    auth_header: Option<&str>,
+    binary_version: Option<&crate::providers::opencode::version::OpenCodeVersion>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(OpenCodeVersionPolicy, String), AgentProviderError> {
+    let mut headers = Vec::new();
+    if let Some(auth) = auth_header {
+        headers.push(("Authorization", auth));
+    }
     let mut last_err = String::new();
     for path in ["/global/health", "/version", "/config"] {
         let url = join_url(base_url, path);
-        match get_http(&url, &[], timeout, cancel).await {
+        match get_http(&url, &headers, timeout, cancel).await {
             Ok(resp) if resp.is_success() => {
+                if is_html_response(&resp) {
+                    continue;
+                }
                 let version_str = resp
                     .json()
                     .ok()
@@ -550,9 +808,10 @@ pub async fn probe_http_version(
                         let text = resp.text();
                         (!text.trim().is_empty()).then_some(text)
                     });
-                if let Some(raw) = version_str {
-                    let parsed = parse_opencode_version(&raw)?;
-                    return evaluate_opencode_version(&parsed);
+                if let Some(raw) = version_str
+                    && let Ok(parsed) = parse_opencode_version(&raw)
+                {
+                    return Ok((evaluate_opencode_version(&parsed)?, String::new()));
                 }
             }
             Ok(resp) => {
@@ -569,10 +828,73 @@ pub async fn probe_http_version(
             }
         }
     }
+
+    // OpenCode >= 2.7 serves JSON APIs exclusively under `/api/*` and SPA HTML at `/global/health`.
+    for path in ["/api/plugin", "/api/config"] {
+        let url = join_url(base_url, path);
+        match get_http(&url, &headers, timeout, cancel).await {
+            Ok(resp) if resp.is_success() && !is_html_response(&resp) => {
+                if let Ok(v) = resp.json()
+                    && let Some(raw) = v
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .or_else(|| v.pointer("/data/version").and_then(Value::as_str))
+                    && let Ok(parsed) = parse_opencode_version(raw)
+                {
+                    return Ok((evaluate_opencode_version(&parsed)?, "/api".to_owned()));
+                }
+                if let Some(bin_ver) = binary_version {
+                    return Ok((evaluate_opencode_version(bin_ver)?, "/api".to_owned()));
+                }
+                let fallback_ver = parse_opencode_version("2.7.0")?;
+                return Ok((evaluate_opencode_version(&fallback_ver)?, "/api".to_owned()));
+            }
+            Ok(resp) => {
+                last_err = format!("{path} returned HTTP {}", resp.status);
+            }
+            Err(err) => {
+                if matches!(
+                    err,
+                    crate::providers::opencode::http_client::HttpClientError::Cancelled
+                ) {
+                    return Err(AgentProviderError::Cancelled);
+                }
+                last_err = err.to_string();
+            }
+        }
+    }
+
     Err(AgentProviderError::Other {
         code: ERR_OPENCODE_PROBE_TRANSIENT,
         message: format!("Failed to probe OpenCode version at '{base_url}': {last_err}"),
     })
+}
+
+fn is_html_response(resp: &crate::providers::opencode::http_client::HttpResponse) -> bool {
+    if let Some(ct) = resp.header("content-type")
+        && ct.to_ascii_lowercase().contains("text/html")
+    {
+        return true;
+    }
+    let trimmed = String::from_utf8_lossy(&resp.body);
+    let t = trimmed.trim_start();
+    t.starts_with("<!doctype html") || t.starts_with("<html")
+}
+
+fn encode_basic_auth(user: &str, password: &str) -> String {
+    let encoded = BASE64_STANDARD.encode(format!("{user}:{password}"));
+    format!("Basic {encoded}")
+}
+
+fn extract_opencode_server_password(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("server password ") {
+        let pw = rest.trim();
+        if !pw.is_empty() {
+            return Some(pw.to_owned());
+        }
+    }
+    None
 }
 
 async fn probe_binary_version(binary: &Path) -> Option<String> {
@@ -597,13 +919,16 @@ async fn probe_binary_version(binary: &Path) -> Option<String> {
     })
 }
 
-async fn wait_for_health_and_version(
+async fn wait_for_health_and_version_full(
     base_url: &str,
+    auth_headers: &Arc<Mutex<HashMap<String, String>>>,
+    binary_version: Option<&crate::providers::opencode::version::OpenCodeVersion>,
     start_timeout: Duration,
     cancel: &CancellationToken,
     child: &mut Child,
-) -> Result<OpenCodeVersionPolicy, AgentProviderError> {
+) -> Result<(OpenCodeVersionPolicy, String), AgentProviderError> {
     let deadline = Instant::now() + start_timeout;
+    let url_key = base_url.trim_end_matches('/');
     let mut last_err = String::from("not yet ready");
     loop {
         if cancel.is_cancelled() {
@@ -626,8 +951,15 @@ async fn wait_for_health_and_version(
             });
         }
         let per_call = remaining.min(Duration::from_secs(2));
-        match probe_http_version(base_url, per_call, cancel).await {
-            Ok(policy) => return Ok(policy),
+        let auth = auth_headers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(url_key)
+            .cloned();
+        match probe_http_version_full(base_url, auth.as_deref(), binary_version, per_call, cancel)
+            .await
+        {
+            Ok(res) => return Ok(res),
             Err(err) if err.code() == ERR_OPENCODE_VERSION_UNSUPPORTED => {
                 return Err(err);
             }
@@ -646,7 +978,27 @@ async fn wait_for_health_and_version(
     }
 }
 
-/// Waits for an OpenCode SSE stream endpoint (`/global/event` or fallback `/event`) to accept
+#[cfg(test)]
+async fn wait_for_health_and_version(
+    base_url: &str,
+    start_timeout: Duration,
+    cancel: &CancellationToken,
+    child: &mut Child,
+) -> Result<OpenCodeVersionPolicy, AgentProviderError> {
+    let empty_auth = Arc::new(Mutex::new(HashMap::new()));
+    let (policy, _) = wait_for_health_and_version_full(
+        base_url,
+        &empty_auth,
+        None,
+        start_timeout,
+        cancel,
+        child,
+    )
+    .await?;
+    Ok(policy)
+}
+
+/// Waits for an OpenCode SSE stream endpoint (`/global/event`, `/api/event`, or `/event`) to accept
 /// a streaming `2xx` connection within `timeout`.
 pub async fn wait_for_sse_ready(
     base_url: &str,
@@ -654,12 +1006,27 @@ pub async fn wait_for_sse_ready(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<String, AgentProviderError> {
+    wait_for_sse_ready_with_auth(base_url, None, preferred_path, timeout, cancel).await
+}
+
+async fn wait_for_sse_ready_with_auth(
+    base_url: &str,
+    auth_header: Option<&str>,
+    preferred_path: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<String, AgentProviderError> {
     let deadline = Instant::now() + timeout;
-    let fallback_path = if preferred_path == "/global/event" {
-        "/event"
-    } else {
-        "/global/event"
-    };
+    let mut paths = vec![preferred_path];
+    for candidate in ["/api/event", "/global/event", "/event"] {
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
+    }
+    let mut headers = Vec::new();
+    if let Some(auth) = auth_header {
+        headers.push(("Authorization", auth));
+    }
     let mut last_err = String::from("SSE not ready");
     loop {
         if cancel.is_cancelled() {
@@ -676,9 +1043,9 @@ pub async fn wait_for_sse_ready(
             });
         }
         let per_call = remaining.min(Duration::from_secs(5));
-        for path in [preferred_path, fallback_path] {
+        for &path in &paths {
             let url = join_url(base_url, path);
-            match SseStream::connect(&url, &[], per_call, cancel).await {
+            match SseStream::connect(&url, &headers, per_call, cancel).await {
                 Ok(_stream) => return Ok(path.to_owned()),
                 Err(crate::providers::opencode::http_client::HttpClientError::Cancelled) => {
                     return Err(AgentProviderError::Cancelled);
@@ -707,8 +1074,49 @@ pub async fn wait_for_plugin_warmup(
     total_timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Value, AgentProviderError> {
+    wait_for_plugin_warmup_with_opts(
+        base_url,
+        None,
+        "",
+        None,
+        poll_interval,
+        per_call_timeout,
+        total_timeout,
+        cancel,
+    )
+    .await
+}
+
+pub(crate) fn encode_directory_query(directory: Option<&str>) -> String {
+    let Some(dir) = directory.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let encoded: String = url::form_urlencoded::byte_serialize(dir.as_bytes()).collect();
+    format!("?directory={encoded}")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_plugin_warmup_with_opts(
+    base_url: &str,
+    auth_header: Option<&str>,
+    api_prefix: &str,
+    directory: Option<&str>,
+    poll_interval: Duration,
+    per_call_timeout: Duration,
+    total_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Value, AgentProviderError> {
     let deadline = Instant::now() + total_timeout;
-    let url = join_url(base_url, "/plugin");
+    let query = if api_prefix == "/api" {
+        encode_directory_query(directory)
+    } else {
+        String::new()
+    };
+    let url = join_url(base_url, &format!("{api_prefix}/plugin{query}"));
+    let mut headers = Vec::new();
+    if let Some(auth) = auth_header {
+        headers.push(("Authorization", auth));
+    }
     let mut last_err = String::from("plugin warmup pending");
 
     loop {
@@ -726,7 +1134,7 @@ pub async fn wait_for_plugin_warmup(
             });
         }
         let call_timeout = remaining.min(per_call_timeout);
-        match get_http(&url, &[], call_timeout, cancel).await {
+        match get_http(&url, &headers, call_timeout, cancel).await {
             Ok(resp) if resp.is_success() => {
                 let body = resp.json().unwrap_or(Value::Null);
                 if is_plugin_list_ready(&body) {
@@ -756,26 +1164,38 @@ pub async fn wait_for_plugin_warmup(
     }
 }
 
-fn is_plugin_list_ready(body: &Value) -> bool {
-    if let Some(ready) = body.get("ready").and_then(Value::as_bool)
-        && !ready
-    {
-        return false;
-    }
-    let items = body
-        .as_array()
-        .or_else(|| body.get("plugins").and_then(Value::as_array));
-    if let Some(list) = items {
-        for item in list {
-            if let Some(status) = item.get("status").and_then(Value::as_str)
-                && matches!(
+fn has_warming_plugin_status(list: &[Value]) -> bool {
+    list.iter().any(|item| {
+        item.get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| {
+                matches!(
                     status.to_ascii_lowercase().as_str(),
                     "warming" | "loading" | "initializing" | "pending"
                 )
-            {
-                return false;
-            }
+            })
+    })
+}
+
+fn is_plugin_list_ready(body: &Value) -> bool {
+    if let Some(ready) = body.get("ready").and_then(Value::as_bool) {
+        if !ready {
+            return false;
         }
+        let items = body
+            .get("plugins")
+            .and_then(Value::as_array)
+            .or_else(|| body.get("data").and_then(Value::as_array));
+        return !items.is_some_and(|list| has_warming_plugin_status(list));
+    }
+    if let Some(list) = body.get("data").and_then(Value::as_array) {
+        return !list.is_empty() && !has_warming_plugin_status(list);
+    }
+    if let Some(list) = body.as_array() {
+        return !list.is_empty() && !has_warming_plugin_status(list);
+    }
+    if let Some(list) = body.get("plugins").and_then(Value::as_array) {
+        return !list.is_empty() && !has_warming_plugin_status(list);
     }
     true
 }

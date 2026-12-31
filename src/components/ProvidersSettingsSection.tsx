@@ -28,6 +28,7 @@ import {
 } from "../ui";
 import { hostsMirror } from "./directory_state";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
+import { resolveProviderStatus } from "./provider_auth_projection";
 
 const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   claude: "Claude",
@@ -43,7 +44,13 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   hermes: "Hermes",
   kiro: "Kiro",
   vibe: "Mistral Vibe",
+  "mistral-vibe": "Mistral Vibe",
   muse: "Muse Code",
+  "muse-code": "Muse Code",
+  trae: "Trae",
+  traecli: "Trae",
+  fx: "fx",
+  hoplite: "Hoplite",
 };
 
 const CANONICAL_PROVIDER_ORDER: readonly string[] = [
@@ -69,19 +76,32 @@ const CANONICAL_PROVIDER_ORDER: readonly string[] = [
 ];
 
 /**
- * Sorts providers into a stable canonical order matching Paseo while always
- * keeping the synthetic `mock` test fixture at the bottom (UI-09).
+ * Sorts providers into persisted order (when provided) or stable canonical order
+ * matching Paseo while always keeping the synthetic `mock` test fixture at the bottom (UI-09).
  */
 export function sortProvidersForDisplay(
   list: readonly AvailableProviderDto[],
+  persistedOrder?: readonly string[] | null,
 ): AvailableProviderDto[] {
+  const orderMap = new Map<string, number>();
+  if (persistedOrder && persistedOrder.length > 0) {
+    persistedOrder.forEach((id, idx) => {
+      const key = id.trim().toLowerCase();
+      if (key && !orderMap.has(key)) orderMap.set(key, idx);
+    });
+  }
   const rank = (id: string): number => {
     const lower = id.toLowerCase();
-    if (lower === "mock") return 10_000;
+    if (lower === "mock" || lower === "mock-slow") return 10_000;
     const idx = CANONICAL_PROVIDER_ORDER.indexOf(lower);
     return idx >= 0 ? idx : 1_000;
   };
   return [...list].sort((a, b) => {
+    const oa = orderMap.get(a.provider.toLowerCase());
+    const ob = orderMap.get(b.provider.toLowerCase());
+    if (oa !== undefined && ob !== undefined && oa !== ob) return oa - ob;
+    if (oa !== undefined && ob === undefined) return -1;
+    if (ob !== undefined && oa === undefined) return 1;
     const ra = rank(a.provider);
     const rb = rank(b.provider);
     if (ra !== rb) return ra - rb;
@@ -92,6 +112,7 @@ export function sortProvidersForDisplay(
 function formatProviderName(p: AvailableProviderDto): string {
   const mapped = PROVIDER_DISPLAY_NAMES[p.provider.toLowerCase()];
   if (mapped) return mapped;
+  if (p.label && p.label !== p.provider) return p.label;
   if (p.displayName && p.displayName !== p.provider) return p.displayName;
   return p.provider.charAt(0).toUpperCase() + p.provider.slice(1);
 }
@@ -175,12 +196,11 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
         .filter(
           (p) =>
             p.provider !== "mock" &&
-            p.available &&
-            p.enabled &&
+            p.provider !== "mock-slow" &&
+            (p.installed || p.available) &&
             p.hasInstallationHooks &&
             !installById()[p.provider],
-        )
-        .slice(0, 6);
+        );
       if (inspectTargets.length > 0) {
         void (async () => {
           let inspectApi: HostApi | null = null;
@@ -653,9 +673,13 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
         }
 
         const rawList = providers();
-        const hasReal = rawList.some((p) => p.provider !== "mock");
+        const hasReal = rawList.some(
+          (p) => p.provider !== "mock" && p.provider !== "mock-slow",
+        );
         const visibleList = hasReal
-          ? rawList.filter((p) => p.provider !== "mock" || p.available)
+          ? rawList.filter(
+              (p) => p.provider !== "mock-slow" && (p.provider !== "mock" || p.available),
+            )
           : rawList;
         // Sort providers into stable canonical order with `mock` fixture always last (UI-09).
         const sortedList = sortProvidersForDisplay(visibleList);
@@ -683,18 +707,32 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
                   const subtitleText = () => {
                     const s = snap();
                     const info = install();
-                    const modelCount = s?.models.length ?? 0;
-                    const version = info?.version ?? null;
-                    // Distinguish opt-in disabled providers from missing binaries (UI-11 / RT-07).
-                    if (p.requiresOptIn && !p.enabled) {
-                      return t("settingsProviders.disabledOptIn");
+                    const status = resolveProviderStatus({
+                      entry: p,
+                      snapshot: s,
+                      installInfo: info,
+                      updateCheck: check(),
+                      updateOutcome: outcome(),
+                      checking: isBusy("refresh") || isBusy("inspect"),
+                      updating: isBusy("update"),
+                    });
+                    const modelCount = status.modelCount;
+                    const version = status.version;
+                    if (status.kind === "disabled") {
+                      return p.requiresOptIn
+                        ? t("settingsProviders.disabledOptIn")
+                        : t("settings.providers.statuses.disabled");
                     }
-                    if (!p.available) {
+                    if (status.kind === "notInstalled") {
                       return t("settingsProviders.notInstalled");
                     }
-                    // Distinguish cold/unprobed, probe error, empty, and loaded catalogs (UI-10).
-                    if (s && s.error) {
-                      return t("settingsProviders.probeError", { error: s.error });
+                    if (status.kind === "requiresSetup") {
+                      return t("settings.providers.statuses.requiresSetup");
+                    }
+                    if (status.kind === "error") {
+                      return status.errorMessage
+                        ? t("settingsProviders.probeError", { error: status.errorMessage })
+                        : t("settings.providers.statuses.unavailable");
                     }
                     if (!s || (!s.available && modelCount === 0)) {
                       return version

@@ -83,13 +83,15 @@ pub use qr_codec::{ParsedPairingLinkDto, QrCodec};
 pub use qr_scanner::QrScanner;
 pub use secure_store::SecureStore;
 pub use slice2_dto::{
-    ArchiveInspectEntryDto, ArchiveWorkspaceResultDto, ArchivedWorkspaceSummaryDto,
-    AttachWorktreeWorkspaceInputDto, AvailableProviderDto, BranchSuggestionsDto,
-    CreateProviderInstanceInputDto, CreateWorktreeWorkspaceInputDto, DiscoveredWorktreeDto,
-    ProjectConfigReadResultDto, ProjectConfigRevisionDto, ProjectConfigWriteResultDto,
-    ProviderInstallationInfoDto, ProviderInstanceDto, ProviderUpdateCheckResultDto,
-    ProviderUpdateOutcomeDto, RecoveryInspectResultDto, UpdateProviderInstanceInputDto,
-    ValidateBranchDto, WorktreeBranchAction, WorktreeDirtyReportDto,
+    ApplyAgentConfigInputDto, ArchiveInspectEntryDto, ArchiveWorkspaceResultDto,
+    ArchivedWorkspaceSummaryDto, AttachWorktreeWorkspaceInputDto, AvailableProviderDto,
+    BranchSuggestionsDto, CreateProviderInstanceInputDto, CreateWorktreeWorkspaceInputDto,
+    DiscoveredWorktreeDto, ProjectConfigReadResultDto, ProjectConfigRevisionDto,
+    ProjectConfigWriteResultDto, ProviderDiagnosticDto, ProviderInstallationInfoDto,
+    ProviderInstanceDto, ProviderPreferencesDto, ProviderUpdateCheckResultDto,
+    ProviderUpdateOutcomeDto, RecoveryInspectResultDto, SetProviderPreferencesInputDto,
+    SwitchAgentProviderInputDto, UpdateProviderInstanceInputDto, ValidateBranchDto,
+    WorktreeBranchAction, WorktreeDirtyReportDto,
 };
 pub use slice3_dto::{
     CreateWorktreeFromForgeInputDto, DiffSubscribeInputDto, DiffSubscribeResultDto,

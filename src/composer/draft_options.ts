@@ -65,7 +65,14 @@ export interface ProviderCatalogSnapshot {
   readonly available: boolean;
   readonly status?: "ready" | "loading" | "error" | "unavailable";
   readonly error?: string | null;
+  readonly label?: string | null;
   readonly displayName?: string | null;
+  readonly defaultModeId?: string | null;
+  readonly enabled?: boolean;
+  readonly installed?: boolean;
+  readonly requiresOptIn?: boolean;
+  readonly requiresConfiguration?: boolean;
+  readonly diagnostic?: string | null;
   readonly extends?: string | null;
   readonly catalogRefresh?: string | null;
   readonly contentHash?: string | null;
@@ -142,7 +149,19 @@ export function parseProviderSnapshots(raw: unknown): ProviderCatalogSnapshot[] 
       ? entry.catalog
       : null) as Record<string, unknown> | null;
     const errorReason = typeof entry.error === "string" ? entry.error : null;
+    const rawLabel = typeof entry.label === "string" ? entry.label : null;
     const displayName = typeof entry.displayName === "string" ? entry.displayName : null;
+    const defaultModeId =
+      typeof entry.defaultModeId === "string" && entry.defaultModeId.trim()
+        ? entry.defaultModeId.trim()
+        : null;
+    const enabled = typeof entry.enabled === "boolean" ? entry.enabled : true;
+    const installed = typeof entry.installed === "boolean" ? entry.installed : undefined;
+    const requiresOptIn =
+      typeof entry.requiresOptIn === "boolean" ? entry.requiresOptIn : undefined;
+    const requiresConfiguration =
+      typeof entry.requiresConfiguration === "boolean" ? entry.requiresConfiguration : undefined;
+    const diagnostic = typeof entry.diagnostic === "string" ? entry.diagnostic : null;
     const extendsParent = typeof entry.extends === "string" ? entry.extends : null;
     const catalogRefresh =
       typeof entry.catalogRefresh === "string" ? entry.catalogRefresh : null;
@@ -174,7 +193,14 @@ export function parseProviderSnapshots(raw: unknown): ProviderCatalogSnapshot[] 
         available: false,
         status,
         error: errorReason,
+        label: rawLabel,
         displayName,
+        defaultModeId,
+        enabled,
+        installed,
+        requiresOptIn,
+        requiresConfiguration,
+        diagnostic,
         extends: extendsParent,
         catalogRefresh,
         contentHash,
@@ -277,7 +303,14 @@ export function parseProviderSnapshots(raw: unknown): ProviderCatalogSnapshot[] 
       available: entry.available !== false && cat.available !== false,
       status,
       error: errorReason,
+      label: rawLabel,
       displayName,
+      defaultModeId,
+      enabled,
+      installed,
+      requiresOptIn,
+      requiresConfiguration,
+      diagnostic,
       extends: extendsParent,
       catalogRefresh,
       contentHash,
@@ -349,6 +382,14 @@ function defaultModelFor(cat: ProviderCatalogSnapshot | undefined): ModelSnapsho
   return pool.find((m) => m.isDefault) ?? pool[0] ?? null;
 }
 
+export function defaultModeFor(cat: ProviderCatalogSnapshot | undefined): string | null {
+  if (!cat) return null;
+  if (cat.defaultModeId && cat.modes.some((m) => m.id === cat.defaultModeId)) {
+    return cat.defaultModeId;
+  }
+  return cat.modes[0]?.id ?? null;
+}
+
 function defaultThinkingFor(model: ModelSnapshot | null): string | null {
   if (!model || model.thinkingOptions.length === 0) return null;
   if (
@@ -379,6 +420,81 @@ function defaultOptionsFor(cat: ProviderCatalogSnapshot | undefined): Record<str
   return next;
 }
 
+const KNOWN_PROVIDER_LABELS: Record<string, string> = {
+  pi: "Pi",
+  claude: "Claude",
+  "claude-code": "Claude",
+  "claude code": "Claude",
+  codex: "Codex",
+  copilot: "Copilot",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
+  omp: "Oh My Pi",
+  "oh-my-pi": "Oh My Pi",
+  kimi: "Kimi",
+  cursor: "Cursor",
+  kiro: "Kiro",
+  trae: "Trae",
+  "mistral-vibe": "Mistral Vibe",
+  fx: "fx",
+  goose: "goose",
+  hermes: "Hermes",
+  hoplite: "Hoplite",
+  "muse-code": "Muse Code",
+  mock: "Mock Load Test",
+  "mock-slow": "Mock Slow Provider",
+};
+
+const CANONICAL_BUILTIN_PROVIDER_LABELS: Record<string, string> = {
+  pi: "Pi",
+  claude: "Claude",
+  "claude-code": "Claude",
+  "claude code": "Claude",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
+  omp: "Oh My Pi",
+  "oh-my-pi": "Oh My Pi",
+  kimi: "Kimi",
+};
+
+/**
+ * Normalizes raw daemon provider display labels (`"oh-my-pi"`, `"Claude Code"`, etc.)
+ * to Paseo's canonical display names while preserving user-defined custom instance names.
+ */
+export function normalizeProviderDisplayLabel(
+  raw: string | null | undefined,
+): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  return CANONICAL_BUILTIN_PROVIDER_LABELS[trimmed.toLowerCase()] ?? trimmed;
+}
+
+/** Resolves a human-readable display label for a provider ID. */
+export function resolveProviderLabel(
+  catalogs: readonly ProviderCatalogSnapshot[],
+  providerId: string,
+): string {
+  const cat = findProviderCatalog(catalogs, providerId);
+  const label =
+    normalizeProviderDisplayLabel(cat?.displayName) ??
+    normalizeProviderDisplayLabel(cat?.label);
+  if (label) return label;
+  const trimmedId = providerId.trim();
+  return KNOWN_PROVIDER_LABELS[trimmedId.toLowerCase()] ?? trimmedId;
+}
+
+/** Resolves a human-readable display label for a model ID within a provider. */
+export function resolveModelLabel(
+  catalogs: readonly ProviderCatalogSnapshot[],
+  providerId: string,
+  modelId: string | null | undefined,
+): string | null {
+  if (!modelId) return null;
+  const cat = findProviderCatalog(catalogs, providerId);
+  const match = cat?.models.find((m) => m.id === modelId);
+  return match?.label?.trim() || modelId;
+}
+
 /**
  * Switches provider and automatically resets incompatible model, mode,
  * thinking level, and provider-native options to the target provider's schema defaults.
@@ -390,7 +506,7 @@ export function switchProvider(
 ): DraftOptionSelection {
   const cat = findProviderCatalog(catalogs, nextProvider);
   const model = defaultModelFor(cat);
-  const mode = cat?.modes[0]?.id ?? null;
+  const mode = defaultModeFor(cat);
   const thinking = defaultThinkingFor(model);
   const options = defaultOptionsFor(cat);
   return {
@@ -434,18 +550,25 @@ export function normalizeDraftOptions(
   if (!cat) {
     return cloneDraftOptions(selection);
   }
-  const model = selection.model
-    ? cat.models.find((m) => m.id === selection.model) ?? defaultModelFor(cat)
-    : defaultModelFor(cat);
-  const mode =
-    selection.mode && cat.modes.some((m) => m.id === selection.mode)
-      ? selection.mode
-      : (cat.modes[0]?.id ?? null);
-  const thinking =
-    selection.thinking &&
-    model?.thinkingOptions.some((t) => t.id === selection.thinking)
-      ? selection.thinking
-      : defaultThinkingFor(model);
+  const hasModels = cat.models.length > 0;
+  const model = hasModels
+    ? (selection.model
+        ? cat.models.find((m) => m.id === selection.model) ?? defaultModelFor(cat)
+        : defaultModelFor(cat))
+    : null;
+  const resolvedModelId = hasModels ? (model?.id ?? null) : selection.model;
+  const hasModes = cat.modes.length > 0;
+  const mode = hasModes
+    ? (selection.mode && cat.modes.some((m) => m.id === selection.mode)
+        ? selection.mode
+        : defaultModeFor(cat))
+    : (selection.mode ?? cat.defaultModeId ?? null);
+  const thinking = hasModels
+    ? (selection.thinking &&
+        model?.thinkingOptions.some((t) => t.id === selection.thinking)
+        ? selection.thinking
+        : defaultThinkingFor(model))
+    : selection.thinking;
 
   const allowedKeys = new Set(cat.controls.map((c) => c.key));
   const options = defaultOptionsFor(cat);
@@ -456,7 +579,7 @@ export function normalizeDraftOptions(
   }
   return {
     provider: cat.provider,
-    model: model?.id ?? null,
+    model: resolvedModelId,
     mode,
     thinking,
     options: deepCloneRecord(options),

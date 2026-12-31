@@ -93,6 +93,7 @@ fn test_session_config(provider: &str, cwd: &str, policy: ToolPolicy) -> AgentSe
         credentials_dir: None,
         mcp_endpoint: None,
         open_patch: None,
+        ..Default::default()
     }
 }
 

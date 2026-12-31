@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,12 +39,14 @@ use crate::agent_types::{
     AgentCapabilityFlags, AgentModeDefinition, AgentModelDefinition, AgentPersistenceHandle,
     AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession, AgentSessionConfig,
     AgentStatus, AgentStreamEvent, AgentThinkingOption, BinaryFingerprint, BoxFuture,
-    CatalogRefreshPolicy, LaunchWrap, OutOfBandCommandResult, PermissionOption,
-    PermissionOptionKind, PermissionRequest, PermissionResponse, ProviderCatalog, ProviderClient,
-    QuestionOption, QuestionPromptStep, RewindResult, RewindScope, SteerOptions, SteerResult,
-    resolve_binary_on_path, stat_binary_fingerprint,
+    CatalogRefreshPolicy, ImportableProviderSession, LaunchWrap, OutOfBandCommandResult,
+    PermissionOption, PermissionOptionKind, PermissionRequest, PermissionResponse, ProviderCatalog,
+    ProviderClient, ProviderInstallationHooks, QuestionOption, QuestionPromptStep, RewindResult,
+    RewindScope, SteerOptions, SteerResult, resolve_binary_on_path, stat_binary_fingerprint,
 };
 use crate::managed_processes::ManagedProcessLedger;
+use crate::provider_installation::CliProviderInstallationHooks;
+use crate::providers::omp::merge_session_custom_env_and_args;
 
 /// Canonical provider identifier for Codex.
 pub const CODEX_PROVIDER_ID: &str = "codex";
@@ -181,8 +184,10 @@ impl CodexProvider {
         cwd: Option<&str>,
         session_wrap: Option<&LaunchWrap>,
         credentials_dir: Option<&str>,
+        custom_env: &BTreeMap<String, String>,
     ) -> Result<(Child, ChildStdin, ChildStdout, Option<String>), AgentProviderError> {
         let mut env = self.config.env.clone();
+        env.extend(custom_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         if let Some(dir) = credentials_dir.map(str::trim).filter(|s| !s.is_empty()) {
             env.insert("CODEX_HOME".to_owned(), dir.to_owned());
         }
@@ -269,13 +274,16 @@ impl CodexProvider {
             ));
         };
         let prog = binary_path.to_string_lossy().into_owned();
-        let args = self.build_app_server_args(&config);
+        let (custom_env, custom_args) = merge_session_custom_env_and_args(&config);
+        let mut args = self.build_app_server_args(&config);
+        args.extend(custom_args);
         let (child, stdin, stdout, ledger_id) = self.spawn_app_server(
             &prog,
             &args,
             Some(&config.cwd),
             config.launch_wrap.as_ref(),
             config.credentials_dir.as_deref(),
+            &custom_env,
         )?;
         CodexSession::start(
             config,
@@ -364,16 +372,19 @@ fn default_codex_modes() -> Vec<AgentModeDefinition> {
             id: "read-only".to_owned(),
             label: "Read only".to_owned(),
             description: Some("Inspect files without editing or running writes.".to_owned()),
+            ..Default::default()
         },
         AgentModeDefinition {
             id: "workspace-write".to_owned(),
             label: "Workspace write".to_owned(),
             description: Some("Edit files inside the workspace with approval rules.".to_owned()),
+            ..Default::default()
         },
         AgentModeDefinition {
             id: "full-access".to_owned(),
             label: "Full access".to_owned(),
             description: Some("Unrestricted execution without approval prompts.".to_owned()),
+            ..Default::default()
         },
     ]
 }
@@ -381,6 +392,104 @@ fn default_codex_modes() -> Vec<AgentModeDefinition> {
 impl ProviderClient for CodexProvider {
     fn provider_id(&self) -> &str {
         CODEX_PROVIDER_ID
+    }
+
+    fn label(&self) -> &str {
+        "Codex"
+    }
+
+    fn description(&self) -> &str {
+        "OpenAI Codex CLI app-server coding agent"
+    }
+
+    fn docs_url(&self) -> Option<&str> {
+        Some("https://github.com/openai/codex")
+    }
+
+    fn default_mode_id(&self) -> Option<&str> {
+        Some("auto-review")
+    }
+
+    fn list_importable_sessions(
+        &self,
+        cwd: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<ImportableProviderSession>, AgentProviderError>> {
+        let env_map = self.config.env.clone();
+        let cwd_filter = cwd.map(ToOwned::to_owned);
+        let query_filter = query.map(|q| q.trim().to_ascii_lowercase());
+        Box::pin(async move {
+            let roots = resolve_codex_sessions_roots(&env_map);
+            let mut files = Vec::new();
+            for root in roots {
+                if root.is_dir() {
+                    collect_codex_rollout_files(&root, &mut files);
+                }
+            }
+            let mut entries: Vec<(ImportableProviderSession, u128)> = Vec::new();
+            for file in files {
+                let Ok(sess) = import_codex_rollout_jsonl(&file) else {
+                    continue;
+                };
+                let sess_cwd = sess.cwd.unwrap_or_default();
+                if let Some(ref target_cwd) = cwd_filter
+                    && !sess_cwd.is_empty()
+                    && sess_cwd.trim_end_matches('/') != target_cwd.trim_end_matches('/')
+                {
+                    continue;
+                }
+                let user_msgs: Vec<&str> = sess
+                    .items
+                    .iter()
+                    .filter(|i| {
+                        i.kind == "message"
+                            && i.role.as_deref() == Some("user")
+                            && !i.text.trim().is_empty()
+                    })
+                    .map(|i| i.text.trim())
+                    .collect();
+                let first_prompt = user_msgs
+                    .first()
+                    .map(|s| s.chars().take(160).collect::<String>());
+                let last_prompt = user_msgs
+                    .last()
+                    .map(|s| s.chars().take(160).collect::<String>());
+                let title = first_prompt.clone();
+                if let Some(ref q) = query_filter
+                    && !q.is_empty()
+                {
+                    let hay = format!(
+                        "{} {} {}",
+                        sess.thread_id,
+                        title.as_deref().unwrap_or_default(),
+                        sess_cwd
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(q) {
+                        continue;
+                    }
+                }
+                let (last_activity_at, sort_ms) = codex_file_mtime_iso_and_ms(&file);
+                entries.push((
+                    ImportableProviderSession {
+                        provider_handle_id: sess.thread_id,
+                        cwd: sess_cwd,
+                        title,
+                        first_prompt_preview: first_prompt,
+                        last_prompt_preview: last_prompt,
+                        last_activity_at,
+                    },
+                    sort_ms,
+                ));
+            }
+            entries.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let mut out: Vec<_> = entries.into_iter().map(|(s, _)| s).collect();
+            if limit > 0 && out.len() > limit {
+                out.truncate(limit);
+            }
+            Ok(out)
+        })
     }
 
     fn capabilities(&self) -> AgentCapabilityFlags {
@@ -399,6 +508,17 @@ impl ProviderClient for CodexProvider {
 
     fn launch_wrap(&self) -> Option<LaunchWrap> {
         self.config.launch_wrap.clone()
+    }
+
+    fn installation(&self) -> Option<Arc<dyn ProviderInstallationHooks>> {
+        Some(Arc::new(CliProviderInstallationHooks {
+            provider: CODEX_PROVIDER_ID.to_owned(),
+            binary: self.config.binary.clone(),
+            inspect_args: vec!["--version".to_owned()],
+            check_updates_args: vec!["--version".to_owned()],
+            update_args: Vec::new(),
+            install_method: None,
+        }))
     }
 
     fn is_available(&self) -> BoxFuture<'_, bool> {
@@ -423,18 +543,12 @@ impl ProviderClient for CodexProvider {
                 agent_id: format!("catalog-{}", Uuid::new_v4().simple()),
                 provider: CODEX_PROVIDER_ID.to_owned(),
                 cwd: cwd_owned.unwrap_or_else(|| ".".to_owned()),
-                model: None,
-                mode: None,
-                thinking: None,
-                provider_options: BTreeMap::new(),
-                tool_policy: Default::default(),
                 background: true,
                 internal: true,
                 launch_wrap: self.config.launch_wrap.clone(),
-                credentials_dir: None,
-                mcp_endpoint: None,
-                open_patch: None,
+                ..Default::default()
             };
+            let empty_env = BTreeMap::new();
             let args = self.build_app_server_args(&temp_cfg);
             let (child, stdin, stdout, ledger_id) = self.spawn_app_server(
                 &prog,
@@ -442,6 +556,7 @@ impl ProviderClient for CodexProvider {
                 Some(&temp_cfg.cwd),
                 temp_cfg.launch_wrap.as_ref(),
                 temp_cfg.credentials_dir.as_deref(),
+                &empty_env,
             )?;
             let session = CodexSession::start_raw(
                 temp_cfg,
@@ -2021,4 +2136,86 @@ pub fn import_codex_rollout_jsonl(path: &Path) -> io::Result<ImportedCodexSessio
         output_tokens,
         items,
     })
+}
+
+fn resolve_codex_sessions_roots(env_map: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let codex_home = env_map
+        .get("CODEX_HOME")
+        .cloned()
+        .or_else(|| std::env::var("CODEX_HOME").ok());
+    if let Some(dir) = codex_home
+        && !dir.trim().is_empty()
+    {
+        roots.push(PathBuf::from(dir).join("sessions"));
+    }
+    if let Some(home) = env_map
+        .get("HOME")
+        .cloned()
+        .or_else(|| std::env::var("HOME").ok())
+        .map(PathBuf::from)
+    {
+        roots.push(home.join(".codex").join("sessions"));
+    }
+    roots
+}
+
+fn collect_codex_rollout_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_codex_rollout_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            out.push(path);
+        }
+    }
+}
+
+fn codex_file_mtime_iso_and_ms(path: &Path) -> (String, u128) {
+    if let Ok(meta) = std::fs::metadata(path)
+        && let Ok(modified) = meta.modified()
+    {
+        let ms = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dt: chrono::DateTime<Utc> = modified.into();
+        return (dt.to_rfc3339_opts(SecondsFormat::Millis, true), ms);
+    }
+    (String::new(), 0)
+}
+
+/// Locates and imports a Codex rollout JSONL transcript by `thread_id` (falling back across
+/// `codex_home_override`, `$CODEX_HOME`, and `~/.codex/sessions`).
+pub fn find_codex_rollout_by_thread_id(
+    thread_id: &str,
+    codex_home_override: Option<&Path>,
+) -> Option<ImportedCodexSession> {
+    let target = thread_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let mut roots = Vec::new();
+    if let Some(dir) = codex_home_override {
+        roots.push(dir.join("sessions"));
+        roots.push(dir.to_path_buf());
+    }
+    roots.extend(resolve_codex_sessions_roots(&BTreeMap::new()));
+    let mut files = Vec::new();
+    for root in roots {
+        if root.is_dir() {
+            collect_codex_rollout_files(&root, &mut files);
+        }
+    }
+    for file in files {
+        if let Ok(sess) = import_codex_rollout_jsonl(&file)
+            && sess.thread_id == target
+        {
+            return Some(sess);
+        }
+    }
+    None
 }

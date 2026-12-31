@@ -4,17 +4,49 @@
 //! modifying that legacy file. Unknown JSON keys are preserved across writes so sibling
 //! subsystems (such as `daemon.mcpServer`) can share the same file cleanly.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
+use crate::agent_types::normalize_provider_id;
 use crate::atomic_fs::{AtomicFsError, read_file_with_retry, write_json_atomic};
 use crate::paths::{daemon_config_path, legacy_daemon_config_path};
+
+/// Per-provider user preferences persisted in `$LYREL_HOME/lyrel.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderPreferenceEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_options: BTreeMap<String, Value>,
+}
+
+/// Persisted provider ordering and per-provider overrides.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderPreferences {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, ProviderPreferenceEntry>,
+}
 
 /// Errors produced when loading or persisting daemon configuration.
 #[derive(Debug, Error)]
@@ -87,30 +119,133 @@ impl DaemonConfigStore {
     }
 
     /// Returns the persisted opt-in enablement override for a built-in provider
-    /// (`providers.<provider_id>.enabled`), or `None` when unset.
+    /// (`providerPreferences.overrides.<id>.enabled` or legacy `providers.<id>.enabled`), or `None` when unset.
     pub fn provider_enabled(&self, provider_id: &str) -> Option<bool> {
+        let canonical = normalize_provider_id(provider_id);
         let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(enabled) = guard
+            .get("providerPreferences")
+            .and_then(|p| p.get("overrides"))
+            .and_then(|o| o.get(canonical).or_else(|| o.get(provider_id)))
+            .and_then(|entry| entry.get("enabled"))
+            .and_then(Value::as_bool)
+        {
+            return Some(enabled);
+        }
         guard
             .get("providers")
-            .and_then(|p| p.get(provider_id))
+            .and_then(|p| p.get(canonical).or_else(|| p.get(provider_id)))
             .and_then(|entry| entry.get("enabled"))
             .and_then(Value::as_bool)
     }
 
     /// Persists the opt-in enablement toggle for a built-in provider under
-    /// `providers.<provider_id>.enabled` in `$LYREL_HOME/lyrel.json`.
+    /// `providerPreferences.overrides.<id>.enabled` and `providers.<id>.enabled` in `$LYREL_HOME/lyrel.json`.
     pub fn set_provider_enabled(
         &self,
         provider_id: &str,
         enabled: bool,
     ) -> Result<Value, DaemonConfigError> {
+        let canonical = normalize_provider_id(provider_id).to_owned();
         self.apply_patch(&json!({
             "providers": {
-                provider_id: {
+                &canonical: {
                     "enabled": enabled
+                }
+            },
+            "providerPreferences": {
+                "overrides": {
+                    &canonical: {
+                        "enabled": enabled
+                    }
                 }
             }
         }))
+    }
+
+    /// Returns the full persisted [`ProviderPreferences`] snapshot (`order` + `overrides`).
+    pub fn provider_preferences(&self) -> ProviderPreferences {
+        let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        provider_preferences_from_value(&guard)
+    }
+
+    /// Replaces the persisted preferences for a single provider ID, syncing `providers.<id>.enabled`
+    /// when `enabled` is specified.
+    pub fn set_provider_preference(
+        &self,
+        provider_id: &str,
+        entry: ProviderPreferenceEntry,
+    ) -> Result<ProviderPreferences, DaemonConfigError> {
+        let canonical = normalize_provider_id(provider_id).to_owned();
+        let updated = {
+            let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = guard.clone();
+            if !next.is_object() {
+                next = Value::Object(Map::new());
+            }
+            let mut prefs = provider_preferences_from_value(&next);
+            if entry == ProviderPreferenceEntry::default() {
+                prefs.overrides.remove(&canonical);
+            } else {
+                prefs.overrides.insert(canonical.clone(), entry.clone());
+            }
+            write_provider_preferences_to_value(&mut next, &prefs);
+            if let Some(enabled) = entry.enabled {
+                deep_merge(
+                    &mut next,
+                    &json!({ "providers": { &canonical: { "enabled": enabled } } }),
+                );
+            }
+            write_json_atomic(&self.path, &next)?;
+            *guard = next.clone();
+            next
+        };
+        let _ = self.changes_tx.send(updated.clone());
+        Ok(provider_preferences_from_value(&updated))
+    }
+
+    /// Replaces the full [`ProviderPreferences`] object atomically.
+    pub fn set_provider_preferences(
+        &self,
+        mut prefs: ProviderPreferences,
+    ) -> Result<ProviderPreferences, DaemonConfigError> {
+        prefs.order = normalize_order(prefs.order);
+        let mut normalized_overrides = BTreeMap::new();
+        for (id, entry) in prefs.overrides {
+            let canonical = normalize_provider_id(&id).to_owned();
+            if !canonical.is_empty() {
+                normalized_overrides.insert(canonical, entry);
+            }
+        }
+        prefs.overrides = normalized_overrides;
+        let updated = {
+            let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = guard.clone();
+            if !next.is_object() {
+                next = Value::Object(Map::new());
+            }
+            write_provider_preferences_to_value(&mut next, &prefs);
+            for (id, entry) in &prefs.overrides {
+                if let Some(enabled) = entry.enabled {
+                    deep_merge(&mut next, &json!({ "providers": { id: { "enabled": enabled } } }));
+                }
+            }
+            write_json_atomic(&self.path, &next)?;
+            *guard = next.clone();
+            next
+        };
+        let _ = self.changes_tx.send(updated.clone());
+        Ok(provider_preferences_from_value(&updated))
+    }
+
+    /// Replaces the persisted provider display ordering (`providerPreferences.order`).
+    pub fn set_provider_order(
+        &self,
+        order: Vec<String>,
+    ) -> Result<ProviderPreferences, DaemonConfigError> {
+        let mut prefs = self.provider_preferences();
+        prefs.order = normalize_order(order);
+        self.set_provider_preferences(prefs)
     }
 
     /// Returns configured additional allowed hostnames (`hostnames` / `daemon.hostnames`).
@@ -256,4 +391,109 @@ fn plugins_enabled_in_value(value: &Value) -> bool {
         return enabled;
     }
     false
+}
+
+fn normalize_order(order: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(order.len());
+    for raw in order {
+        let id = normalize_provider_id(&raw).to_owned();
+        if !id.is_empty() && seen.insert(id.clone()) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn provider_preferences_from_value(value: &Value) -> ProviderPreferences {
+    let mut prefs = value
+        .get("providerPreferences")
+        .and_then(|v| serde_json::from_value::<ProviderPreferences>(v.clone()).ok())
+        .unwrap_or_default();
+    prefs.order = normalize_order(prefs.order);
+    let mut normalized = BTreeMap::new();
+    for (id, entry) in prefs.overrides {
+        let canonical = normalize_provider_id(&id).to_owned();
+        if !canonical.is_empty() {
+            normalized.insert(canonical, entry);
+        }
+    }
+    // Fold legacy `providers.<id>.enabled` when not already specified in `providerPreferences`.
+    if let Some(providers_obj) = value.get("providers").and_then(Value::as_object) {
+        for (id, raw_entry) in providers_obj {
+            if matches!(id.as_str(), "local" | "openai") {
+                continue;
+            }
+            if let Some(enabled) = raw_entry.get("enabled").and_then(Value::as_bool) {
+                let canonical = normalize_provider_id(id).to_owned();
+                let entry = normalized.entry(canonical).or_default();
+                if entry.enabled.is_none() {
+                    entry.enabled = Some(enabled);
+                }
+            }
+        }
+    }
+    prefs.overrides = normalized;
+    prefs
+}
+
+fn write_provider_preferences_to_value(root: &mut Value, prefs: &ProviderPreferences) {
+    if let Some(obj) = root.as_object_mut() {
+        let serialized = serde_json::to_value(prefs).unwrap_or_else(|_| json!({}));
+        obj.insert("providerPreferences".to_owned(), serialized);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn provider_preferences_roundtrip_normalizes_aliases_and_syncs_enabled() {
+        let tmp = TempDir::new().expect("temp dir");
+        let store = DaemonConfigStore::open(tmp.path());
+
+        store
+            .set_provider_order(vec![
+                "kimi".to_owned(),
+                "traecli".to_owned(),
+                "muse".to_owned(),
+                "kimi".to_owned(),
+            ])
+            .expect("set order");
+
+        let prefs = store
+            .set_provider_preference(
+                "muse",
+                ProviderPreferenceEntry {
+                    enabled: Some(false),
+                    custom_args: vec!["--fast".to_owned()],
+                    default_model: Some("muse-1".to_owned()),
+                    default_mode: Some("auto".to_owned()),
+                    default_thinking: Some("high".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("set preference");
+
+        assert_eq!(prefs.order, vec!["kimi", "trae", "muse-code"]);
+        let entry = prefs.overrides.get("muse-code").expect("canonical key");
+        assert_eq!(entry.enabled, Some(false));
+        assert_eq!(entry.custom_args, vec!["--fast".to_owned()]);
+        assert_eq!(entry.default_model.as_deref(), Some("muse-1"));
+        assert_eq!(store.provider_enabled("muse-code"), Some(false));
+        assert_eq!(store.provider_enabled("muse"), Some(false));
+        assert_eq!(store.provider_enabled("kimi"), None);
+
+        store
+            .set_provider_enabled("traecli", false)
+            .expect("disable via legacy helper");
+        assert_eq!(store.provider_enabled("trae"), Some(false));
+        let reloaded = DaemonConfigStore::open(tmp.path()).provider_preferences();
+        assert_eq!(
+            reloaded.overrides.get("trae").and_then(|e| e.enabled),
+            Some(false)
+        );
+    }
 }

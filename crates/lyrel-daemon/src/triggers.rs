@@ -429,9 +429,6 @@ fn reject_symlink_dir(project_root: &Path, dir_path: &Path) -> Result<(), Trigge
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -440,7 +437,7 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 fn user_paseo_home() -> Option<PathBuf> {

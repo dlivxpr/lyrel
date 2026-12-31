@@ -3,7 +3,8 @@
 //! `can_stop_runtime()`, Background agent visibility, Subagent `child_session` ownership,
 //! centralized `ToolPolicy`, Rewind, Fork, Queue/Steer/Interrupt, and live event broadcast.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,22 +21,23 @@ use uuid::Uuid;
 use crate::agent_queue::{AgentMessageQueueStore, EnqueueMessageInput, QueueError, QueuedMessage};
 use crate::agent_timeline::{
     AgentTimelineBackend, ChildScopeDescriptor, ForkCursorBoundary, SqliteTimelineBackend,
-    TimelineAppendInput, TimelineError, TimelineFetchOptions, TimelineFetchPage,
-    TimelineRetirement, TimelineRow, TimelineScope, select_fork_context_rows,
+    TimelineAppendInput, TimelineError, TimelineFetchDirection, TimelineFetchOptions,
+    TimelineFetchPage, TimelineRetirement, TimelineRow, TimelineScope, select_fork_context_rows,
 };
 use crate::agent_types::{
     AgentPersistenceHandle, AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession,
     AgentSessionConfig, AgentStatus, AgentStreamEvent, OutOfBandCommandResult, PermissionRequest,
     PermissionResponse, RewindResult, RewindScope, SteerOptions, SteerResult, TaskTrackItem,
-    ToolPolicy, ToolPolicyDecision, ToolPolicyError, convert_legacy_options,
+    ToolPolicy, ToolPolicyDecision, ToolPolicyError, convert_legacy_options, normalize_provider_id,
 };
+use crate::daemon_config::ProviderPreferenceEntry;
 use crate::database::{DaemonDatabase, DatabaseError};
 use crate::directory_sync::{BackgroundVisibility, DirectorySyncService, SyncCollectionService};
 use crate::heartbeat::HeartbeatStore;
 use crate::plugins::hooks::{
     PluginHookDispatcher, PluginHookError, ensure_provider_supports_launch_wrap,
 };
-use crate::provider_snapshots::ProviderSnapshotManager;
+use crate::provider_snapshots::{ProviderSnapshotManager, builtin_provider_manifest};
 use crate::tool_catalog::{ToolCatalogTokenRegistry, ToolFilter};
 use lyrel_plugin_sdk::hooks::PluginHookName;
 
@@ -116,6 +118,8 @@ pub struct AgentRecord {
     pub tasks: Vec<TaskTrackItem>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_handoff: Option<String>,
 }
 
 /// Request parameters for creating a new agent session.
@@ -161,6 +165,55 @@ pub struct ForkAgentInput {
     pub boundary_message_id: Option<String>,
     pub title: Option<String>,
     pub background: bool,
+}
+
+/// Request parameters for switching an existing agent session to another provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchAgentProviderInput {
+    pub to_provider: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub mode_id: Option<String>,
+    #[serde(default)]
+    pub thinking_option_id: Option<String>,
+    #[serde(default)]
+    pub provider_options: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    pub interrupt_running: bool,
+    #[serde(default)]
+    pub clear_pending_permissions: bool,
+}
+
+/// Outcome of a compound `agent.provider.switch.request` that includes a prompt (`text`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SwitchProviderAndSendOutcome {
+    Started {
+        agent: Box<AgentRecord>,
+        turn_id: String,
+    },
+    Queued {
+        agent: Box<AgentRecord>,
+        item: Box<QueuedMessage>,
+    },
+}
+
+/// Bundled configuration patch applied in order (`model -> mode -> thinking -> options`)
+/// via [`AgentManager::apply_agent_config`].
+#[derive(Debug, Clone, Default)]
+pub struct AgentConfigPatch {
+    /// `None` = leave unchanged; `Some(None)` = clear model preference; `Some(Some(id))` = set model.
+    pub model: Option<Option<String>>,
+    /// `Some(mode_id)` = set mode.
+    pub mode: Option<String>,
+    /// `None` = leave unchanged; `Some(None)` = clear thinking; `Some(Some(id))` = set thinking.
+    pub thinking: Option<Option<String>>,
+    /// Provider-native option patch (`Value::Null` removes keys).
+    pub options: Option<BTreeMap<String, Value>>,
+    /// Optional expected current provider guard (`stale_provider_session` on mismatch).
+    pub expected_provider: Option<String>,
 }
 
 /// Outcome of sending a message to an agent session.
@@ -422,6 +475,91 @@ impl AgentManager {
             .unwrap_or_else(|| provider_id.to_owned())
     }
 
+    fn resolved_provider_preferences(&self, provider_id: &str) -> ProviderPreferenceEntry {
+        let prefs = self.snapshots.preferences();
+        let parent_id = self
+            .snapshots
+            .get_provider(provider_id)
+            .and_then(|p| p.parent_provider_id().map(ToOwned::to_owned));
+
+        let mut merged = ProviderPreferenceEntry::default();
+        let lookup = |id: &str| -> Option<&ProviderPreferenceEntry> {
+            let canonical = normalize_provider_id(id);
+            prefs
+                .overrides
+                .get(canonical)
+                .or_else(|| prefs.overrides.get(id))
+        };
+
+        let merge_entry = |acc: &mut ProviderPreferenceEntry, entry: &ProviderPreferenceEntry| {
+            if entry.enabled.is_some() {
+                acc.enabled = entry.enabled;
+            }
+            if let Some(ref m) = entry.default_model
+                && !m.trim().is_empty()
+            {
+                acc.default_model = Some(m.trim().to_owned());
+            }
+            if let Some(ref m) = entry.default_mode
+                && !m.trim().is_empty()
+            {
+                acc.default_mode = Some(m.trim().to_owned());
+            }
+            if let Some(ref t) = entry.default_thinking
+                && !t.trim().is_empty()
+            {
+                acc.default_thinking = Some(t.trim().to_owned());
+            }
+            for (k, v) in &entry.provider_options {
+                if v.is_null() {
+                    acc.provider_options.remove(k);
+                } else {
+                    acc.provider_options.insert(k.clone(), v.clone());
+                }
+            }
+            for (k, v) in &entry.custom_env {
+                acc.custom_env.insert(k.clone(), v.clone());
+            }
+            acc.custom_args.extend(entry.custom_args.iter().cloned());
+        };
+
+        if let Some(ref pid) = parent_id
+            && let Some(parent_entry) = lookup(pid)
+        {
+            merge_entry(&mut merged, parent_entry);
+        }
+        if let Some(target_entry) = lookup(provider_id) {
+            merge_entry(&mut merged, target_entry);
+        }
+        merged
+    }
+
+    fn default_mode_for_provider_with_prefs(
+        &self,
+        provider_id: &str,
+        prefs_default_mode: Option<&str>,
+    ) -> Option<String> {
+        if let Some(pref_mode) = prefs_default_mode.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(pref_mode.to_owned());
+        }
+        let client = self.snapshots.get_provider(provider_id);
+        let parent_id = client
+            .as_ref()
+            .and_then(|p| p.parent_provider_id().map(ToOwned::to_owned));
+        let manifest = builtin_provider_manifest(provider_id)
+            .or_else(|| parent_id.as_deref().and_then(builtin_provider_manifest));
+        manifest
+            .and_then(|mf| mf.default_mode_id.map(ToOwned::to_owned))
+            .or_else(|| {
+                client.and_then(|p| {
+                    p.default_mode_id()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+            })
+    }
+
     pub fn config(&self) -> &AgentManagerConfig {
         &self.config
     }
@@ -511,8 +649,31 @@ impl AgentManager {
     pub async fn replace_run_in_foreground_lane(
         self: &Arc<Self>,
         agent_id: &str,
-        prompt: AgentPromptInput,
+        mut prompt: AgentPromptInput,
     ) -> Result<String, AgentManagerError> {
+        let mut consumed_handoff_record: Option<AgentRecord> = None;
+        if let Some(mut rec) = self.get_agent(agent_id)?
+            && let Some(handoff) = rec.pending_handoff.take()
+        {
+            let already_has_history = prompt
+                .attachments
+                .iter()
+                .any(|att| att.get("contextKind").and_then(Value::as_str) == Some("chat_history"));
+            if !already_has_history {
+                prompt.attachments.insert(
+                    0,
+                    json!({
+                        "type": "text",
+                        "mimeType": "text/plain",
+                        "contextKind": "chat_history",
+                        "title": "Chat history",
+                        "text": handoff,
+                    }),
+                );
+            }
+            consumed_handoff_record = Some(rec);
+        }
+
         let lanes = self.session_lanes(agent_id);
         let (session, run_id, run_cancel, turn_id_hint) = {
             // Hold foreground lane ONLY for swapping the active run slot.
@@ -533,6 +694,9 @@ impl AgentManager {
                     rt.last_activity = Instant::now();
                 }
             }
+            if let Some(rec) = consumed_handoff_record {
+                let _ = self.save_agent_record(&rec);
+            }
             let hint = format!("turn_pending_{run_id}");
             (session, run_id, run_cancel, hint)
             // `_fg_guard` DROPPED here before awaiting provider turn start/completion!
@@ -552,6 +716,10 @@ impl AgentManager {
                 }),
             );
         }
+        let provider_for_task = self
+            .get_agent(agent_id)?
+            .map(|r| r.provider)
+            .unwrap_or_else(|| "daemon".to_owned());
         let this = Arc::clone(self);
         let aid = agent_id.to_owned();
         let prompt_for_task = prompt.clone();
@@ -560,6 +728,7 @@ impl AgentManager {
                 let _ = this.update_status(&aid, AgentStatus::Idle);
                 return;
             }
+            let session_for_run = Arc::clone(&session);
             let res: Result<AgentRunResult, AgentProviderError> = tokio::select! {
                 biased;
                 _ = run_cancel.cancelled() => {
@@ -605,6 +774,14 @@ impl AgentManager {
                             }),
                         );
                     }
+                    if run.status == AgentStatus::Closed {
+                        this.handle_unexpected_runtime_exit(
+                            &aid,
+                            &provider_for_task,
+                            Some(&session_for_run),
+                        );
+                        return;
+                    }
                     let _ = this.update_status(&aid, run.status);
                     if !run.interrupted && run.status == AgentStatus::Idle {
                         let _ = this.drain_next_if_idle(&aid).await;
@@ -621,21 +798,21 @@ impl AgentManager {
                             }),
                         );
                     }
-                    let _ = this.timeline.append(
-                        &TimelineScope::root(&aid),
-                        TimelineAppendInput {
-                            provider: "daemon".to_owned(),
-                            item: json!({
-                                "type": "error",
-                                "message": err.to_string(),
-                            }),
-                            turn_id: None,
-                            turn_trigger: false,
-                            identity: None,
-                            client_message_id: None,
-                            timestamp: now_iso(),
-                        },
+                    let _ = this.append_timeline_item(
+                        &aid,
+                        &provider_for_task,
+                        json!({
+                            "type": "error",
+                            "code": err.code(),
+                            "message": err.to_string(),
+                        }),
+                        None,
+                        false,
+                        None,
                     );
+                    if session_for_run.status() == AgentStatus::Closed {
+                        this.detach_dead_runtime(&aid, &session_for_run);
+                    }
                     let _ = this.update_status(&aid, AgentStatus::Error);
                 }
             }
@@ -652,7 +829,37 @@ impl AgentManager {
         input: CreateAgentInput,
     ) -> Result<AgentRecord, AgentManagerError> {
         let legacy_provider = self.effective_legacy_options_provider(&input.provider);
-        let normalized_options = convert_legacy_options(&legacy_provider, &input.provider_options)?;
+        let prefs = self.resolved_provider_preferences(&input.provider);
+        let mut raw_options = prefs.provider_options;
+        raw_options.extend(input.provider_options);
+        raw_options.retain(|_, v| !v.is_null());
+        let normalized_options = convert_legacy_options(&legacy_provider, &raw_options)?;
+        let effective_model = input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(prefs.default_model);
+        let effective_mode = input
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.default_mode_for_provider_with_prefs(
+                    &input.provider,
+                    prefs.default_mode.as_deref(),
+                )
+            });
+        let effective_thinking = input
+            .thinking
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(prefs.default_thinking);
         let effective_policy = if let Some(ref parent_id) = input.parent_agent_id {
             let parent = self
                 .get_agent(parent_id)?
@@ -676,8 +883,8 @@ impl AgentManager {
                         "cwd": input.cwd,
                         "workspaceId": input.workspace_id,
                         "title": input.title,
-                        "model": input.model,
-                        "mode": input.mode,
+                        "model": effective_model,
+                        "mode": effective_mode,
                         "background": input.background,
                         "internal": input.internal,
                     }),
@@ -693,9 +900,9 @@ impl AgentManager {
             workspace_id: input.workspace_id,
             title: input.title,
             status: AgentStatus::Initializing,
-            model: input.model,
-            mode: input.mode,
-            thinking: input.thinking,
+            model: effective_model,
+            mode: effective_mode,
+            thinking: effective_thinking,
             provider_options: normalized_options,
             tool_policy: effective_policy,
             internal: input.internal,
@@ -711,6 +918,7 @@ impl AgentManager {
             attention_required: None,
             tasks: Vec::new(),
             labels: BTreeMap::new(),
+            pending_handoff: None,
         };
         self.save_agent_record(&record)?;
 
@@ -979,7 +1187,7 @@ impl AgentManager {
         &self,
         agent_id: &str,
     ) -> Result<InterruptOutcome, AgentManagerError> {
-        let _ = self
+        let record = self
             .get_agent(agent_id)?
             .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
 
@@ -991,23 +1199,41 @@ impl AgentManager {
             held: true,
         });
 
-        let (session_opt, run_cancel_opt) = self
-            .runtimes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(agent_id)
-            .map(|rt| (Arc::clone(&rt.session), rt.active_run_cancel.clone()))
-            .unzip();
+        let (session_opt, run_cancel_opt) = {
+            let mut guard = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rt) = guard.get_mut(agent_id) {
+                let cancel = rt.active_run_cancel.take();
+                if cancel.is_some() {
+                    // Advance active_run_id so the cancelled foreground task exits cleanly
+                    // without racing an immediate follow-up send_message.
+                    rt.active_run_id = rt.active_run_id.wrapping_add(1);
+                }
+                (Some(Arc::clone(&rt.session)), cancel)
+            } else {
+                (None, None)
+            }
+        };
 
-        if let Some(Some(cancel)) = run_cancel_opt {
+        if let Some(cancel) = run_cancel_opt {
             cancel.cancel();
         }
+
+        // Clear any unanswered permission prompts so the aborted turn does not leave
+        // stale approval cards or block subsequent switches.
+        self.clear_pending_permissions_for_agent(agent_id, "Interrupted by user");
 
         let retracted = if let Some(session) = session_opt {
             session.interrupt().await
         } else {
             Vec::new()
         };
+
+        if matches!(
+            record.status,
+            AgentStatus::Running | AgentStatus::Initializing
+        ) {
+            let _ = self.update_status(agent_id, AgentStatus::Idle);
+        }
 
         Ok(InterruptOutcome {
             agent_id: agent_id.to_owned(),
@@ -1048,7 +1274,28 @@ impl AgentManager {
         let permission_id = response.permission_id.clone();
         let option_id = response.option_id.clone();
         let cancelled = response.cancelled;
+        let message = response.message.clone();
         session.respond_permission(response).await?;
+        let removed_locally = {
+            let mut guard = self
+                .pending_permissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .get_mut(agent_id)
+                .and_then(|map| map.remove(&permission_id))
+                .is_some()
+        };
+        if removed_locally {
+            self.emit(AgentManagerEvent::PermissionResolved {
+                agent_id: agent_id.to_owned(),
+                permission_id: permission_id.clone(),
+                option_id: option_id.clone(),
+                cancelled,
+                auto_denied_for_steer: false,
+                message,
+            });
+        }
         if let Some(hooks) = self.plugin_hooks() {
             hooks.emit_fire_and_forget(
                 PluginHookName::AgentPermissionAfter,
@@ -1079,21 +1326,25 @@ impl AgentManager {
         agent_id: &str,
         model: String,
     ) -> Result<AgentRecord, AgentManagerError> {
-        self.enqueue_lifecycle_mutation(agent_id, || async {
-            let mut record = self
-                .get_agent(agent_id)?
-                .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
-            if let Some(session) = self.live_session(agent_id) {
-                session.set_model(model.clone()).await?;
-            }
-            record.model = Some(model);
-            record.updated_at = now_iso();
-            self.save_agent_record(&record)?;
-            self.emit(AgentManagerEvent::AgentUpdated {
-                agent: Box::new(record.clone()),
-            });
-            Ok(record)
-        })
+        self.set_model_checked(agent_id, Some(model), None).await
+    }
+
+    /// Serializes model updates with optional `expected_provider` stale-session guard.
+    pub async fn set_model_checked(
+        self: &Arc<Self>,
+        agent_id: &str,
+        model: Option<String>,
+        expected_provider: Option<&str>,
+    ) -> Result<AgentRecord, AgentManagerError> {
+        let normalized = model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+        self.apply_agent_config(
+            agent_id,
+            AgentConfigPatch {
+                model: Some(normalized),
+                expected_provider: expected_provider.map(ToOwned::to_owned),
+                ..Default::default()
+            },
+        )
         .await
     }
 
@@ -1103,21 +1354,24 @@ impl AgentManager {
         agent_id: &str,
         mode: String,
     ) -> Result<AgentRecord, AgentManagerError> {
-        self.enqueue_lifecycle_mutation(agent_id, || async {
-            let mut record = self
-                .get_agent(agent_id)?
-                .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
-            if let Some(session) = self.live_session(agent_id) {
-                session.set_mode(mode.clone()).await?;
-            }
-            record.mode = Some(mode);
-            record.updated_at = now_iso();
-            self.save_agent_record(&record)?;
-            self.emit(AgentManagerEvent::AgentUpdated {
-                agent: Box::new(record.clone()),
-            });
-            Ok(record)
-        })
+        self.set_mode_checked(agent_id, mode, None).await
+    }
+
+    /// Serializes mode updates with optional `expected_provider` stale-session guard.
+    pub async fn set_mode_checked(
+        self: &Arc<Self>,
+        agent_id: &str,
+        mode: String,
+        expected_provider: Option<&str>,
+    ) -> Result<AgentRecord, AgentManagerError> {
+        self.apply_agent_config(
+            agent_id,
+            AgentConfigPatch {
+                mode: Some(mode),
+                expected_provider: expected_provider.map(ToOwned::to_owned),
+                ..Default::default()
+            },
+        )
         .await
     }
 
@@ -1127,21 +1381,27 @@ impl AgentManager {
         agent_id: &str,
         thinking: Option<String>,
     ) -> Result<AgentRecord, AgentManagerError> {
-        self.enqueue_lifecycle_mutation(agent_id, || async {
-            let mut record = self
-                .get_agent(agent_id)?
-                .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
-            if let Some(session) = self.live_session(agent_id) {
-                session.set_thinking(thinking.clone()).await?;
-            }
-            record.thinking = thinking;
-            record.updated_at = now_iso();
-            self.save_agent_record(&record)?;
-            self.emit(AgentManagerEvent::AgentUpdated {
-                agent: Box::new(record.clone()),
-            });
-            Ok(record)
-        })
+        self.set_thinking_checked(agent_id, thinking, None).await
+    }
+
+    /// Serializes thinking-option updates with optional `expected_provider` stale-session guard.
+    pub async fn set_thinking_checked(
+        self: &Arc<Self>,
+        agent_id: &str,
+        thinking: Option<String>,
+        expected_provider: Option<&str>,
+    ) -> Result<AgentRecord, AgentManagerError> {
+        let normalized = thinking
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        self.apply_agent_config(
+            agent_id,
+            AgentConfigPatch {
+                thinking: Some(normalized),
+                expected_provider: expected_provider.map(ToOwned::to_owned),
+                ..Default::default()
+            },
+        )
         .await
     }
 
@@ -1152,22 +1412,353 @@ impl AgentManager {
         agent_id: &str,
         options: BTreeMap<String, Value>,
     ) -> Result<AgentRecord, AgentManagerError> {
+        self.apply_options_checked(agent_id, options, None).await
+    }
+
+    /// Normalizes and applies provider options with optional `expected_provider` stale-session guard.
+    pub async fn apply_options_checked(
+        self: &Arc<Self>,
+        agent_id: &str,
+        options: BTreeMap<String, Value>,
+        expected_provider: Option<&str>,
+    ) -> Result<AgentRecord, AgentManagerError> {
+        self.apply_agent_config(
+            agent_id,
+            AgentConfigPatch {
+                options: Some(options),
+                expected_provider: expected_provider.map(ToOwned::to_owned),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Applies bundled configuration (`model -> mode -> thinking -> options`) atomically/ordered
+    /// on the session's lifecycle lane, guarding `expected_provider` and supporting dormant sessions.
+    pub async fn apply_agent_config(
+        self: &Arc<Self>,
+        agent_id: &str,
+        patch: AgentConfigPatch,
+    ) -> Result<AgentRecord, AgentManagerError> {
+        if let Some(ref mode) = patch.mode
+            && mode.trim().is_empty()
+        {
+            return Err(AgentManagerError::Provider(AgentProviderError::Other {
+                code: "invalid_message",
+                message: "Mode ID cannot be empty".to_owned(),
+            }));
+        }
         self.enqueue_lifecycle_mutation(agent_id, || async {
             let mut record = self
                 .get_agent(agent_id)?
                 .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
-            let legacy_provider = self.effective_legacy_options_provider(&record.provider);
-            let normalized = convert_legacy_options(&legacy_provider, &options)?;
-            if let Some(session) = self.live_session(agent_id) {
-                session.apply_options(normalized.clone()).await?;
+            if record.archived_at.is_some() {
+                return Err(AgentManagerError::Provider(AgentProviderError::Other {
+                    code: "agent_archived",
+                    message: format!("Agent is archived: {agent_id}"),
+                }));
             }
-            record.provider_options.extend(normalized);
-            record.updated_at = now_iso();
-            self.save_agent_record(&record)?;
-            self.emit(AgentManagerEvent::AgentUpdated {
-                agent: Box::new(record.clone()),
-            });
+            if let Some(ref expected) = patch.expected_provider {
+                let expected_canonical = self
+                    .snapshots
+                    .get_provider(expected)
+                    .map(|p| p.provider_id().to_owned())
+                    .unwrap_or_else(|| crate::agent_types::normalize_provider_id(expected).to_owned());
+                if expected_canonical != record.provider && expected.trim() != record.provider {
+                    return Err(AgentManagerError::Provider(AgentProviderError::Other {
+                        code: "stale_provider_session",
+                        message: format!(
+                            "Cannot update settings for provider '{}' because agent '{agent_id}' is now using '{}'",
+                            expected.trim(),
+                            record.provider
+                        ),
+                    }));
+                }
+            }
+
+            let legacy_provider = self.effective_legacy_options_provider(&record.provider);
+            let normalized_options = match patch.options {
+                Some(ref raw_opts) => Some(convert_legacy_options(&legacy_provider, raw_opts)?),
+                None => None,
+            };
+
+            let live = self.live_session(agent_id);
+            let mut mutated = false;
+            let mut primary_error: Option<AgentManagerError> = None;
+
+            if let Some(model_patch) = patch.model {
+                if let Some(ref session) = live
+                    && let Some(ref m) = model_patch
+                    && let Err(err) = session.set_model(m.clone()).await
+                {
+                    primary_error = Some(err.into());
+                }
+                if primary_error.is_none() {
+                    record.model = model_patch;
+                    mutated = true;
+                }
+            }
+
+            if primary_error.is_none()
+                && let Some(mode_id) = patch.mode
+            {
+                let trimmed_mode = mode_id.trim().to_owned();
+                if let Some(ref session) = live
+                    && let Err(err) = session.set_mode(trimmed_mode.clone()).await
+                {
+                    primary_error = Some(err.into());
+                }
+                if primary_error.is_none() {
+                    record.mode = Some(trimmed_mode);
+                    mutated = true;
+                }
+            }
+
+            if primary_error.is_none()
+                && let Some(thinking_patch) = patch.thinking
+            {
+                if let Some(ref session) = live
+                    && let Err(err) = session.set_thinking(thinking_patch.clone()).await
+                {
+                    primary_error = Some(err.into());
+                }
+                if primary_error.is_none() {
+                    record.thinking = thinking_patch;
+                    mutated = true;
+                }
+            }
+
+            if primary_error.is_none()
+                && let Some(opts) = normalized_options
+                && !opts.is_empty()
+            {
+                if let Some(ref session) = live
+                    && let Err(err) = session.apply_options(opts.clone()).await
+                {
+                    primary_error = Some(err.into());
+                }
+                if primary_error.is_none() {
+                    for (k, v) in opts {
+                        if v.is_null() {
+                            record.provider_options.remove(&k);
+                        } else {
+                            record.provider_options.insert(k, v);
+                        }
+                    }
+                    mutated = true;
+                }
+            }
+
+            if mutated {
+                record.updated_at = now_iso();
+                self.save_agent_record(&record)?;
+                self.emit(AgentManagerEvent::AgentUpdated {
+                    agent: Box::new(record.clone()),
+                });
+            }
+
+            if let Some(err) = primary_error {
+                return Err(err);
+            }
             Ok(record)
+        })
+        .await
+    }
+
+    /// Switches an existing agent session to another provider on the lifecycle lane:
+    /// - Validates target provider availability/enablement, idle/interrupt & pending permissions.
+    /// - Builds a bounded `<chat-history-summary>` handoff from recent timeline items.
+    /// - Starts the new provider session before closing the old runtime (atomic rollback on failure).
+    /// - Appends a durable `provider_switch` timeline marker and schedules handoff attachment
+    ///   injection on the first prompt sent to the new provider session.
+    pub async fn switch_agent_provider(
+        self: &Arc<Self>,
+        agent_id: &str,
+        input: SwitchAgentProviderInput,
+    ) -> Result<AgentRecord, AgentManagerError> {
+        self.enqueue_lifecycle_mutation(agent_id, || async {
+            let record = self
+                .get_agent(agent_id)?
+                .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
+            if record.archived_at.is_some() {
+                return Err(AgentManagerError::Provider(AgentProviderError::Other {
+                    code: "agent_archived",
+                    message: format!("Agent is archived: {agent_id}"),
+                }));
+            }
+
+            let target_client = self
+                .snapshots
+                .get_provider(&input.to_provider)
+                .ok_or_else(|| AgentProviderError::Unavailable(input.to_provider.clone()))?;
+            let to_provider = target_client.provider_id().to_owned();
+            if to_provider == record.provider {
+                return Err(AgentManagerError::Provider(AgentProviderError::Other {
+                    code: "already_on_provider",
+                    message: format!("Agent '{agent_id}' is already using provider '{to_provider}'"),
+                }));
+            }
+            if !self.snapshots.effective_enabled(target_client.as_ref())
+                || !target_client.is_available().await
+            {
+                return Err(AgentManagerError::Provider(AgentProviderError::Unavailable(
+                    to_provider,
+                )));
+            }
+
+            let is_running = self.has_active_run(agent_id)
+                || self.runtime_status(agent_id) == Some(AgentStatus::Running);
+            if is_running && !input.interrupt_running {
+                return Err(AgentManagerError::Provider(AgentProviderError::Other {
+                    code: "agent_busy",
+                    message: format!("Cannot switch provider while agent '{agent_id}' is running"),
+                }));
+            }
+
+            let pending_perms = self.pending_permissions(agent_id);
+            if !pending_perms.is_empty() && !input.clear_pending_permissions {
+                return Err(AgentManagerError::Provider(AgentProviderError::Other {
+                    code: "pending_permissions",
+                    message: format!(
+                        "Cannot switch provider while agent '{agent_id}' has pending permission requests"
+                    ),
+                }));
+            }
+
+            if is_running && input.interrupt_running {
+                let _ = self.interrupt_agent(agent_id).await?;
+            }
+
+            let legacy_provider = self.effective_legacy_options_provider(&to_provider);
+            let prefs = self.resolved_provider_preferences(&to_provider);
+            let mut raw_opts = prefs.provider_options;
+            if let Some(ref opts) = input.provider_options {
+                raw_opts.extend(opts.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            let mut normalized_opts = convert_legacy_options(&legacy_provider, &raw_opts)?;
+            normalized_opts.retain(|_, v| !v.is_null());
+
+            let next_model = input
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or(prefs.default_model);
+            let next_mode = input
+                .mode_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    self.default_mode_for_provider_with_prefs(
+                        &to_provider,
+                        prefs.default_mode.as_deref(),
+                    )
+                });
+            let next_thinking = input
+                .thinking_option_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or(prefs.default_thinking);
+
+            let mut target_record = record.clone();
+            target_record.provider = to_provider.clone();
+            target_record.model = next_model.clone();
+            target_record.mode = next_mode;
+            target_record.thinking = next_thinking;
+            target_record.provider_options = normalized_opts;
+
+            let (handoff_text, handoff_summary) =
+                self.build_provider_switch_handoff(&record, &to_provider)?;
+            let from_provider = record.provider.clone();
+            let from_model = record.model.clone();
+            let from_session_id = self
+                .load_current_persistence_handle(agent_id)?
+                .map(|h| h.session_id);
+
+            // Create the new session BEFORE tearing down the old live runtime so a failure
+            // keeps the existing session, persistence handle, and MCP token intact.
+            let target_session = self
+                .start_provider_session_inner(&target_record, None, false, false)
+                .await?;
+
+            if input.clear_pending_permissions && !pending_perms.is_empty() {
+                let cleared = {
+                    let mut guard = self
+                        .pending_permissions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .remove(agent_id)
+                        .map(|m| m.into_keys().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                };
+                for pid in cleared {
+                    self.emit(AgentManagerEvent::PermissionResolved {
+                        agent_id: agent_id.to_owned(),
+                        permission_id: pid,
+                        option_id: None,
+                        cancelled: true,
+                        auto_denied_for_steer: false,
+                        message: Some("Cleared due to provider switch".to_owned()),
+                    });
+                }
+            }
+
+            self.stop_runtime(agent_id).await;
+            let target_paseo_tools = target_record
+                .provider_options
+                .get("paseoTools")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if target_client.supports_native_paseo_tools() || !target_paseo_tools {
+                self.mcp_tokens.revoke_agent(agent_id);
+            } else {
+                self.mcp_tokens.commit_staged_agent(agent_id);
+            }
+            let target_persistence = target_session.describe_persistence();
+            if let Some(ref persisted) = target_persistence {
+                let _ = self.save_persistence_handle(agent_id, persisted);
+            }
+            let to_session_id = target_persistence
+                .as_ref()
+                .map(|p| p.session_id.clone())
+                .or_else(|| Some(target_session.session_id().to_owned()));
+
+            let marker_item = json!({
+                "type": "provider_switch",
+                "fromProvider": from_provider,
+                "toProvider": to_provider,
+                "fromModel": from_model,
+                "toModel": next_model,
+                "fromSessionId": from_session_id,
+                "toSessionId": to_session_id,
+                "context": handoff_summary,
+            });
+            self.append_timeline_item(agent_id, &to_provider, marker_item, None, false, None)?;
+
+            let now = now_iso();
+            target_record.status = AgentStatus::Idle;
+            target_record.pending_handoff = handoff_text;
+            target_record.updated_at = now.clone();
+            target_record.last_activity_at = Some(now);
+            self.save_agent_record(&target_record)?;
+
+            self.install_runtime(agent_id, target_session);
+            self.emit(AgentManagerEvent::AgentUpdated {
+                agent: Box::new(target_record.clone()),
+            });
+            self.emit(AgentManagerEvent::AgentStatus {
+                agent_id: agent_id.to_owned(),
+                status: AgentStatus::Idle,
+            });
+            self.sync_agent_directory_entry(&target_record);
+
+            Ok(target_record)
         })
         .await
     }
@@ -1329,19 +1920,67 @@ impl AgentManager {
         .await
     }
 
-    /// Imports an existing provider session handle as a persisted Lyrel agent record.
+    /// Returns the set of `(canonical_provider, session_id_or_handle)` pairs already owned
+    /// by non-archived Lyrel agents so import listing can deduplicate and count them.
+    pub fn imported_provider_handles(
+        &self,
+    ) -> Result<HashSet<(String, String)>, AgentManagerError> {
+        Ok(self.db.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT a.provider, ps.session_id, a.id
+                 FROM agents a
+                 LEFT JOIN agent_provider_sessions ps
+                   ON ps.agent_id = a.id
+                 WHERE a.archived_at IS NULL",
+            )?;
+            let mut handles = HashSet::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let provider: String = row.get(0)?;
+                let canon_provider = normalize_provider_id(&provider).to_owned();
+                let agent_id: String = row.get(2)?;
+                handles.insert((canon_provider.clone(), agent_id));
+                if let Ok(Some(sid)) = row.get::<_, Option<String>>(1)
+                    && !sid.trim().is_empty()
+                {
+                    handles.insert((canon_provider, sid));
+                }
+            }
+            Ok(handles)
+        })?)
+    }
+
+    /// Imports an existing provider session handle as a persisted Lyrel agent record,
+    /// resuming the session and replaying native provider history into `self.timeline`.
     pub async fn import_agent(
         self: &Arc<Self>,
         input: ImportAgentInput,
     ) -> Result<AgentRecord, AgentManagerError> {
-        let provider_id = input.provider.trim().to_owned();
+        let raw_provider = input.provider.trim().to_owned();
         let session_id = input.session_id.trim().to_owned();
-        if provider_id.is_empty() || session_id.is_empty() {
+        if raw_provider.is_empty() || session_id.is_empty() {
             return Err(AgentManagerError::Provider(AgentProviderError::Other {
                 code: "invalid_message",
                 message: "provider and sessionId are required to import an agent".to_owned(),
             }));
         }
+        let provider_id = self
+            .snapshots
+            .get_provider(&raw_provider)
+            .map(|p| p.provider_id().to_owned())
+            .unwrap_or_else(|| normalize_provider_id(&raw_provider).to_owned());
+
+        let existing_handles = self.imported_provider_handles()?;
+        if existing_handles.contains(&(
+            normalize_provider_id(&provider_id).to_owned(),
+            session_id.clone(),
+        )) {
+            return Err(AgentManagerError::Provider(AgentProviderError::Other {
+                code: "already_imported",
+                message: format!("Provider session is already imported: {session_id}"),
+            }));
+        }
+
         let id = input
             .id
             .unwrap_or_else(|| format!("agent_{}", Uuid::new_v4().simple()));
@@ -1371,13 +2010,19 @@ impl AgentManager {
             attention_required: None,
             tasks: Vec::new(),
             labels: input.labels,
+            pending_handoff: None,
         };
         self.save_agent_record(&record)?;
+        let is_file_handle = session_id.ends_with(".jsonl") || Path::new(&session_id).is_file();
+        let mut handle_meta = BTreeMap::new();
+        if is_file_handle {
+            handle_meta.insert("sessionFile".to_owned(), Value::String(session_id.clone()));
+        }
         let handle = AgentPersistenceHandle {
-            provider: provider_id,
-            session_id,
-            is_session_id: true,
-            metadata: BTreeMap::new(),
+            provider: provider_id.clone(),
+            session_id: session_id.clone(),
+            is_session_id: !is_file_handle,
+            metadata: handle_meta,
         };
         self.save_persistence_handle(&id, &handle)?;
 
@@ -1388,14 +2033,38 @@ impl AgentManager {
                     Err(err) => {
                         let del_id = id.clone();
                         let _ = self.db.write(move |tx| {
+                            tx.execute(
+                                "DELETE FROM agent_provider_sessions WHERE agent_id = ?1",
+                                params![del_id],
+                            )?;
                             tx.execute("DELETE FROM agents WHERE id = ?1", params![del_id])?;
                             Ok(())
                         });
                         return Err(err);
                     }
                 };
+                let canonical_handle = session.describe_persistence();
+                if let Some(ref ch) = canonical_handle {
+                    let _ = self.save_persistence_handle(&record.id, ch);
+                }
+                let session_replay_items = session.initial_replay_items();
+                let replayed_meta = self.replay_native_history_on_import(
+                    &record,
+                    &session_id,
+                    canonical_handle.as_ref(),
+                    &session_replay_items,
+                );
                 self.install_runtime(&record.id, session);
                 let mut updated = record.clone();
+                if updated.model.is_none() {
+                    updated.model = replayed_meta.model;
+                }
+                if updated.thinking.is_none() {
+                    updated.thinking = replayed_meta.thinking;
+                }
+                if updated.title.is_none() {
+                    updated.title = replayed_meta.title;
+                }
                 updated.status = AgentStatus::Idle;
                 updated.updated_at = now_iso();
                 self.save_agent_record(&updated)?;
@@ -1691,8 +2360,182 @@ impl AgentManager {
         Ok(items)
     }
 
+    /// Enqueues a compound provider switch + prompt onto `agent_id`'s persistent message queue.
+    pub fn enqueue_provider_switch_prompt(
+        &self,
+        agent_id: &str,
+        switch_input: SwitchAgentProviderInput,
+        prompt: AgentPromptInput,
+    ) -> Result<QueuedMessage, AgentManagerError> {
+        let record = self
+            .get_agent(agent_id)?
+            .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
+        if record.archived_at.is_some() {
+            return Err(AgentManagerError::Provider(AgentProviderError::Other {
+                code: "agent_archived",
+                message: format!("Agent is archived: {agent_id}"),
+            }));
+        }
+        let switch_json = serde_json::to_string(&switch_input)
+            .map_err(|e| QueueError::Serialization(e.to_string()))?;
+        let queued = self.queues.enqueue(EnqueueMessageInput {
+            recipient_id: agent_id.to_owned(),
+            id: prompt.client_message_id.clone(),
+            text: prompt.text,
+            attachments: prompt.attachments,
+            source: prompt
+                .source_agent_id
+                .as_ref()
+                .map(|sid| json!({ "agentId": sid })),
+            urgency: None,
+            author: prompt.author,
+        })?;
+        let id_json = serde_json::to_string(&queued.id)
+            .map_err(|e| QueueError::Serialization(e.to_string()))?;
+        let rid = agent_id.to_owned();
+        self.db.write(move |tx| {
+            tx.execute(
+                "UPDATE agent_message_queue_items
+                 SET provider_switch_json = ?1
+                 WHERE recipient_id = ?2 AND id_json = ?3",
+                params![switch_json, rid, id_json],
+            )?;
+            Ok(())
+        })?;
+        if self.is_agent_held(agent_id) {
+            self.queues.set_held(agent_id, true)?;
+        }
+        self.push_queue_sync(agent_id, Some(&queued), None);
+        Ok(queued)
+    }
+
+    /// Executes or queues a compound `switch_agent_provider` + `send_message` request.
+    pub async fn switch_provider_and_send(
+        self: &Arc<Self>,
+        agent_id: &str,
+        switch_input: SwitchAgentProviderInput,
+        prompt: AgentPromptInput,
+        active_turn_behavior: Option<&str>,
+    ) -> Result<SwitchProviderAndSendOutcome, AgentManagerError> {
+        let record = self
+            .get_agent(agent_id)?
+            .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
+        if record.archived_at.is_some() {
+            return Err(AgentManagerError::Provider(AgentProviderError::Other {
+                code: "agent_archived",
+                message: format!("Agent is archived: {agent_id}"),
+            }));
+        }
+
+        let is_running = self.has_active_run(agent_id)
+            || self.runtime_status(agent_id) == Some(AgentStatus::Running);
+        let has_waiting_queue = !self.queues.list(agent_id)?.is_empty();
+        let should_queue = match active_turn_behavior {
+            Some("queue") => is_running || has_waiting_queue || self.is_agent_held(agent_id),
+            Some("interrupt") => false,
+            _ => has_waiting_queue,
+        };
+
+        if should_queue {
+            let queued = self.enqueue_provider_switch_prompt(agent_id, switch_input, prompt)?;
+            return Ok(SwitchProviderAndSendOutcome::Queued {
+                agent: Box::new(record),
+                item: Box::new(queued),
+            });
+        }
+
+        let updated_agent = match self
+            .switch_agent_provider(agent_id, switch_input.clone())
+            .await
+        {
+            Ok(agent) => agent,
+            Err(AgentManagerError::Provider(AgentProviderError::Other {
+                code: "already_on_provider",
+                ..
+            })) => {
+                let patch = AgentConfigPatch {
+                    model: switch_input
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Some(s.to_owned())),
+                    mode: switch_input
+                        .mode_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    thinking: switch_input
+                        .thinking_option_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Some(s.to_owned())),
+                    options: switch_input.provider_options.clone(),
+                    expected_provider: Some(switch_input.to_provider.clone()),
+                };
+                if patch.model.is_some()
+                    || patch.mode.is_some()
+                    || patch.thinking.is_some()
+                    || patch.options.is_some()
+                {
+                    self.apply_agent_config(agent_id, patch).await?
+                } else {
+                    record
+                }
+            }
+            Err(err) => return Err(err),
+        };
+
+        let mut updated = updated_agent.clone();
+        let now = now_iso();
+        if is_human_prompt(&prompt) {
+            updated.last_user_message_at = Some(now.clone());
+        }
+        updated.last_activity_at = Some(now.clone());
+        updated.updated_at = now;
+        self.save_agent_record(&updated)?;
+
+        let turn_id = self
+            .replace_run_in_foreground_lane(agent_id, prompt)
+            .await?;
+        Ok(SwitchProviderAndSendOutcome::Started {
+            agent: Box::new(updated),
+            turn_id,
+        })
+    }
+
+    fn peek_next_provider_switch(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<(String, SwitchAgentProviderInput)>, AgentManagerError> {
+        let rid = agent_id.to_owned();
+        let row_opt: Option<(String, Option<String>)> = self.db.read(move |conn| {
+            match conn.query_row(
+                "SELECT id_json, provider_switch_json
+                 FROM agent_message_queue_items
+                 WHERE recipient_id = ?1
+                 ORDER BY seq ASC
+                 LIMIT 1",
+                params![rid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ) {
+                Ok(row) => Ok(Some(row)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(err) => Err(err.into()),
+            }
+        })?;
+        let Some((id_json, Some(sw_json))) = row_opt else {
+            return Ok(None);
+        };
+        let item_id = serde_json::from_str::<String>(&id_json).unwrap_or(id_json);
+        let parsed = serde_json::from_str::<SwitchAgentProviderInput>(&sw_json).ok();
+        Ok(parsed.map(|sw| (item_id, sw)))
+    }
+
     /// If `agent_id` is NOT `held` and NOT currently running, atomically pops the next
-    /// queued item and starts it in the foreground lane.
+    /// queued item and starts it in the foreground lane (executing any attached `provider_switch`).
     pub fn drain_next_if_idle<'a>(
         self: &'a Arc<Self>,
         agent_id: &'a str,
@@ -1708,10 +2551,57 @@ impl AgentManager {
             if self.runtime_status(agent_id) == Some(AgentStatus::Running) {
                 return Ok(None);
             }
+            let pending_switch = self.peek_next_provider_switch(agent_id)?;
             let Some(next) = self.queues.pop_next_if_unheld(agent_id)? else {
                 return Ok(None);
             };
             self.push_queue_sync(agent_id, None, Some(&next.id));
+            if let Some((expected_id, sw)) = pending_switch
+                && expected_id == next.id
+            {
+                match self.switch_agent_provider(agent_id, sw.clone()).await {
+                    Ok(_) => {}
+                    Err(AgentManagerError::Provider(AgentProviderError::Other {
+                        code: "already_on_provider",
+                        ..
+                    })) => {
+                        let patch = AgentConfigPatch {
+                            model: sw
+                                .model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| Some(s.to_owned())),
+                            mode: sw
+                                .mode_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned),
+                            thinking: sw
+                                .thinking_option_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| Some(s.to_owned())),
+                            options: sw.provider_options.clone(),
+                            expected_provider: Some(sw.to_provider.clone()),
+                        };
+                        if patch.model.is_some()
+                            || patch.mode.is_some()
+                            || patch.thinking.is_some()
+                            || patch.options.is_some()
+                        {
+                            self.apply_agent_config(agent_id, patch).await?;
+                        }
+                    }
+                    Err(err) => {
+                        self.queues.set_held(agent_id, true)?;
+                        self.set_agent_held_state(agent_id, true);
+                        return Err(err);
+                    }
+                }
+            }
             let source_agent_id = next
                 .source
                 .as_ref()
@@ -1822,28 +2712,249 @@ impl AgentManager {
         Ok(session)
     }
 
+    fn has_active_run(&self, agent_id: &str) -> bool {
+        self.runtimes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_id)
+            .is_some_and(|rt| rt.active_run_cancel.is_some())
+    }
+
+    fn build_provider_switch_handoff(
+        &self,
+        record: &AgentRecord,
+        to_provider: &str,
+    ) -> Result<(Option<String>, Value), AgentManagerError> {
+        const HANDOFF_TAIL_LIMIT: usize = 80;
+        const MAX_HANDOFF_CONTEXT_CHARS: usize = 16_000;
+        const OMITTED_MARKER: &str = "[Earlier chat history omitted]\n";
+
+        let page = self.timeline.fetch_page(
+            &TimelineScope::root(&record.id),
+            &TimelineFetchOptions {
+                direction: TimelineFetchDirection::Tail,
+                cursor: None,
+                limit: Some(HANDOFF_TAIL_LIMIT),
+                whole_turns: false,
+                supports_rewind_operations: true,
+            },
+        )?;
+
+        let mut curated: Vec<String> = Vec::new();
+        let mut has_non_switch_row = false;
+        for row in &page.rows {
+            let item_type = row.item.get("type").and_then(Value::as_str).unwrap_or("");
+            match item_type {
+                "user_message" => {
+                    let text = row
+                        .item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !text.is_empty() {
+                        has_non_switch_row = true;
+                        curated.push(format!("[User] {text}"));
+                    }
+                }
+                "assistant_message" => {
+                    let text = row
+                        .item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !text.is_empty() {
+                        has_non_switch_row = true;
+                        curated.push(format!("[Assistant] {text}"));
+                    }
+                }
+                "tool_call" => {
+                    let title = row
+                        .item
+                        .get("title")
+                        .or_else(|| row.item.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("tool");
+                    let status = row
+                        .item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    has_non_switch_row = true;
+                    curated.push(format!("[Tool] {title} ({status})"));
+                }
+                "provider_switch" => {
+                    let fp = row
+                        .item
+                        .get("fromProvider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let tp = row
+                        .item
+                        .get("toProvider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !fp.is_empty() && !tp.is_empty() {
+                        curated.push(format!("[Switched provider: {fp} -> {tp}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if (!has_non_switch_row || curated.is_empty()) && !page.has_older {
+            return Ok((
+                None,
+                json!({
+                    "includedItems": 0,
+                    "truncated": false,
+                    "charCount": 0,
+                    "budgetChars": MAX_HANDOFF_CONTEXT_CHARS,
+                }),
+            ));
+        }
+
+        let mut header_lines = vec![format!(
+            "Chat history from this Lyrel conversation before switching from {} to {}.",
+            record.provider, to_provider
+        )];
+        if let Some(ref title) = record.title {
+            let trimmed = title.trim();
+            if !trimmed.is_empty() {
+                let capped: String = trimmed.chars().take(1_000).collect();
+                header_lines.push(format!("Conversation: {capped}"));
+            }
+        }
+        let cwd_trimmed = record.cwd.trim();
+        if !cwd_trimmed.is_empty() {
+            let capped: String = cwd_trimmed.chars().take(1_000).collect();
+            header_lines.push(format!("Directory: {capped}"));
+        }
+        let prefix_header = format!("<chat-history-summary>\n{}\n\n", header_lines.join("\n"));
+        let suffix_footer = "\n</chat-history-summary>";
+        let body_budget = MAX_HANDOFF_CONTEXT_CHARS
+            .saturating_sub(prefix_header.chars().count() + suffix_footer.chars().count());
+
+        let has_older = page.has_older;
+        let full_joined = curated.join("\n");
+        let full_prefix = if has_older { OMITTED_MARKER } else { "" };
+        let (body, included_items, char_budget_truncated) =
+            if full_prefix.chars().count() + full_joined.chars().count() <= body_budget {
+                (format!("{full_prefix}{full_joined}"), curated.len(), false)
+            } else {
+                let mut selected: Vec<String> = Vec::new();
+                let mut remaining = body_budget.saturating_sub(OMITTED_MARKER.chars().count());
+                for entry in curated.iter().rev() {
+                    let entry_chars = entry.chars().count();
+                    let sep_cost = usize::from(!selected.is_empty());
+                    if entry_chars + sep_cost > remaining {
+                        if selected.is_empty() && remaining > 0 {
+                            let truncated: String = entry.chars().take(remaining).collect();
+                            selected.push(truncated);
+                        }
+                        break;
+                    }
+                    selected.push(entry.clone());
+                    remaining = remaining.saturating_sub(entry_chars + sep_cost);
+                }
+                selected.reverse();
+                let count = selected.len();
+                (
+                    format!("{OMITTED_MARKER}{}", selected.join("\n")),
+                    count,
+                    true,
+                )
+            };
+
+        let wrapped = format!("{prefix_header}{body}{suffix_footer}");
+        let char_count = wrapped.chars().count();
+        let mut omitted_reasons: Vec<&str> = Vec::new();
+        if has_older {
+            omitted_reasons.push("tail_window_limit");
+        }
+        if char_budget_truncated {
+            omitted_reasons.push("char_budget");
+        }
+        let mut summary = json!({
+            "includedItems": included_items,
+            "truncated": !omitted_reasons.is_empty(),
+            "charCount": char_count,
+            "budgetChars": MAX_HANDOFF_CONTEXT_CHARS,
+        });
+        if !omitted_reasons.is_empty() {
+            summary["omittedReasons"] = json!(omitted_reasons);
+        }
+        Ok((Some(wrapped), summary))
+    }
+
     async fn start_provider_session(
         &self,
         record: &AgentRecord,
         handle: Option<AgentPersistenceHandle>,
     ) -> Result<Arc<dyn AgentSession>, AgentManagerError> {
+        self.start_provider_session_inner(record, handle, true, true)
+            .await
+    }
+
+    async fn start_provider_session_inner(
+        &self,
+        record: &AgentRecord,
+        handle: Option<AgentPersistenceHandle>,
+        commit_mcp_immediately: bool,
+        persist_handle: bool,
+    ) -> Result<Arc<dyn AgentSession>, AgentManagerError> {
         let provider = self
             .snapshots
             .get_provider(&record.provider)
             .ok_or_else(|| AgentProviderError::Unavailable(record.provider.clone()))?;
+        let prefs = self.resolved_provider_preferences(&record.provider);
+        let legacy_provider = self.effective_legacy_options_provider(&record.provider);
+        let mut raw_options = prefs.provider_options;
+        raw_options.extend(
+            record
+                .provider_options
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        raw_options.retain(|_, v| !v.is_null());
+        let effective_options =
+            convert_legacy_options(&legacy_provider, &raw_options).unwrap_or(raw_options);
+        let effective_model = record
+            .model
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(prefs.default_model);
+        let effective_mode = record
+            .mode
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.default_mode_for_provider_with_prefs(
+                    &record.provider,
+                    prefs.default_mode.as_deref(),
+                )
+            });
+        let effective_thinking = record
+            .thinking
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(prefs.default_thinking);
+
+        let paseo_tools = effective_options
+            .get("paseoTools")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        // Always stage any candidate MCP token BEFORE awaiting hooks / create_session so a
+        // failed switch (or failed create/resume) never clobbers or revokes an existing session's token.
         let mcp_endpoint = if provider.supports_native_paseo_tools() {
-            // Native-tool providers MUST skip HTTP MCP injection and per-agent token issuance.
-            self.mcp_tokens.revoke_agent(&record.id);
+            self.mcp_tokens.discard_staged_agent(&record.id);
             None
         } else {
             let endpoint_url = self.mcp_endpoint_url();
-            let paseo_tools = record
-                .provider_options
-                .get("paseoTools")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
             endpoint_url.and_then(|url| {
-                self.mcp_tokens.issue_for_agent(
+                self.mcp_tokens.issue_staged_for_agent(
                     &record.id,
                     false,
                     ToolFilter {
@@ -1857,8 +2968,8 @@ impl AgentManager {
             })
         };
         let base_wrap = provider.launch_wrap();
-        let (launch_wrap, open_patch) = if let Some(hooks) = self.plugin_hooks() {
-            let outcome = hooks
+        let hook_res = if let Some(hooks) = self.plugin_hooks() {
+            let outcome = match hooks
                 .run_blocking(
                     PluginHookName::AgentOpenBefore,
                     json!({
@@ -1866,18 +2977,28 @@ impl AgentManager {
                         "provider": record.provider,
                         "cwd": record.cwd,
                         "workspaceId": record.workspace_id,
-                        "model": record.model,
-                        "mode": record.mode,
+                        "model": effective_model,
+                        "mode": effective_mode,
                         "resuming": handle.is_some(),
                     }),
                     base_wrap,
                 )
-                .await?;
-            ensure_provider_supports_launch_wrap(
+                .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    self.mcp_tokens.discard_staged_agent(&record.id);
+                    return Err(err.into());
+                }
+            };
+            if let Err(err) = ensure_provider_supports_launch_wrap(
                 provider.provider_id(),
                 provider.capabilities().supports_launch_wrap,
                 &outcome.wrap,
-            )?;
+            ) {
+                self.mcp_tokens.discard_staged_agent(&record.id);
+                return Err(err.into());
+            }
             let has_patch = !outcome.open_patch.env.is_empty()
                 || !outcome.open_patch.tools.is_empty()
                 || !outcome.open_patch.mcp_servers.is_empty()
@@ -1886,27 +3007,44 @@ impl AgentManager {
         } else {
             (base_wrap, None)
         };
+        let (launch_wrap, open_patch) = hook_res;
         let config = AgentSessionConfig {
             agent_id: record.id.clone(),
             provider: record.provider.clone(),
             cwd: record.cwd.clone(),
-            model: record.model.clone(),
-            mode: record.mode.clone(),
-            thinking: record.thinking.clone(),
-            provider_options: record.provider_options.clone(),
+            model: effective_model,
+            mode: effective_mode,
+            thinking: effective_thinking,
+            provider_options: effective_options,
             tool_policy: record.tool_policy.clone(),
             background: record.background,
             internal: record.internal,
             launch_wrap,
             credentials_dir: provider.credentials_dir().map(ToOwned::to_owned),
+            custom_env: prefs.custom_env,
+            custom_args: prefs.custom_args,
             mcp_endpoint,
             open_patch,
         };
-        let session = match handle {
-            Some(h) => provider.resume_session(h, config).await?,
-            None => provider.create_session(config).await?,
+        let session_res = match handle {
+            Some(h) => provider.resume_session(h, config).await,
+            None => provider.create_session(config).await,
         };
-        if let Some(persisted) = session.describe_persistence() {
+        let session = match session_res {
+            Ok(s) => s,
+            Err(err) => {
+                self.mcp_tokens.discard_staged_agent(&record.id);
+                return Err(err.into());
+            }
+        };
+        if commit_mcp_immediately {
+            if provider.supports_native_paseo_tools() || !paseo_tools {
+                self.mcp_tokens.revoke_agent(&record.id);
+            } else {
+                self.mcp_tokens.commit_staged_agent(&record.id);
+            }
+        }
+        if persist_handle && let Some(persisted) = session.describe_persistence() {
             let _ = self.save_persistence_handle(&record.id, &persisted);
         }
         Ok(session)
@@ -1922,13 +3060,21 @@ impl AgentManager {
             .flatten()
             .map(|r| r.provider)
             .unwrap_or_else(|| "mock".to_owned());
+        let session_for_pump = Arc::clone(&session);
 
         let pump = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(ev) => this.handle_stream_event(&aid, &provider, ev),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        this.handle_unexpected_runtime_exit(
+                            &aid,
+                            &provider,
+                            Some(&session_for_pump),
+                        );
+                        break;
+                    }
                 }
             }
         });
@@ -1945,6 +3091,820 @@ impl AgentManager {
             },
         ) {
             old._pump_task.abort();
+        }
+    }
+
+    fn detach_dead_runtime(&self, agent_id: &str, expected: &Arc<dyn AgentSession>) {
+        let removed = {
+            let mut rts = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+            if rts
+                .get(agent_id)
+                .is_some_and(|rt| Arc::ptr_eq(&rt.session, expected))
+            {
+                rts.remove(agent_id)
+            } else {
+                None
+            }
+        };
+        if let Some(rt) = removed {
+            rt._pump_task.abort();
+            self.mcp_tokens.revoke_agent(agent_id);
+        }
+    }
+
+    fn clear_pending_permissions_for_agent(&self, agent_id: &str, reason: &str) {
+        let cleared: Vec<String> = {
+            let mut guard = self
+                .pending_permissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .remove(agent_id)
+                .map(|m| m.into_keys().collect())
+                .unwrap_or_default()
+        };
+        for pid in cleared {
+            self.emit(AgentManagerEvent::PermissionResolved {
+                agent_id: agent_id.to_owned(),
+                permission_id: pid,
+                option_id: None,
+                cancelled: true,
+                auto_denied_for_steer: false,
+                message: Some(reason.to_owned()),
+            });
+        }
+    }
+
+    fn handle_unexpected_runtime_exit(
+        &self,
+        agent_id: &str,
+        provider: &str,
+        expected_session: Option<&Arc<dyn AgentSession>>,
+    ) {
+        let removed = {
+            let mut rts = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+            let matches = rts
+                .get(agent_id)
+                .is_some_and(|rt| expected_session.is_none_or(|exp| Arc::ptr_eq(&rt.session, exp)));
+            if matches { rts.remove(agent_id) } else { None }
+        };
+        let Some(rt) = removed else {
+            return;
+        };
+        let had_active_run = rt.active_run_cancel.is_some();
+        if let Some(cancel) = rt.active_run_cancel {
+            cancel.cancel();
+        }
+        rt._pump_task.abort();
+        if let Some(persisted) = rt.session.describe_persistence() {
+            let _ = self.save_persistence_handle(agent_id, &persisted);
+        }
+        self.mcp_tokens.revoke_agent(agent_id);
+        self.clear_pending_permissions_for_agent(agent_id, "Provider process exited unexpectedly");
+
+        if let Ok(Some(record)) = self.get_agent(agent_id)
+            && record.archived_at.is_none()
+            && record.status != AgentStatus::Closed
+        {
+            let err_msg = format!(
+                "Provider '{provider}' process exited unexpectedly. Send a message to retry."
+            );
+            let _ = self.append_timeline_item(
+                agent_id,
+                provider,
+                json!({
+                    "type": "error",
+                    "code": "process_exited",
+                    "message": err_msg,
+                }),
+                None,
+                false,
+                None,
+            );
+            if had_active_run {
+                self.emit(AgentManagerEvent::AgentStream {
+                    agent_id: agent_id.to_owned(),
+                    payload: json!({
+                        "kind": "turn_completed",
+                        "turnId": Value::Null,
+                        "interrupted": false,
+                        "retractedSteerTexts": [],
+                        "error": err_msg,
+                    }),
+                });
+            }
+            let _ = self.update_status(agent_id, AgentStatus::Error);
+        }
+    }
+
+    fn replay_native_history_on_import(
+        &self,
+        record: &AgentRecord,
+        requested_handle: &str,
+        canonical: Option<&AgentPersistenceHandle>,
+        session_replay_items: &[Value],
+    ) -> ReplayedImportMetadata {
+        let scope = TimelineScope::root(&record.id);
+        if self
+            .timeline
+            .all_rows(&scope)
+            .is_ok_and(|rows| !rows.is_empty())
+        {
+            return ReplayedImportMetadata::default();
+        }
+
+        if !session_replay_items.is_empty() {
+            return self.replay_session_initial_items(
+                &record.id,
+                &record.provider,
+                session_replay_items,
+            );
+        }
+
+        let canonical_provider = normalize_provider_id(&record.provider);
+        let candidate_file = canonical
+            .and_then(|c| c.metadata.get("sessionFile").and_then(Value::as_str))
+            .map(PathBuf::from)
+            .or_else(|| {
+                let p = PathBuf::from(requested_handle);
+                p.is_file().then_some(p)
+            });
+
+        match canonical_provider {
+            "pi" => {
+                if let Some(path) = candidate_file
+                    && let Ok(sess) = crate::providers::pi::import_pi_session_jsonl(&path)
+                {
+                    return self.replay_pi_or_omp_entries(
+                        &record.id,
+                        &record.provider,
+                        &sess.entries,
+                        sess.model,
+                        sess.thinking,
+                        None,
+                    );
+                }
+            }
+            "omp" => {
+                if let Some(path) = candidate_file
+                    && let Some(dir) = path.parent()
+                    && let Ok(sessions) = crate::providers::omp::import_omp_session_dir(dir)
+                {
+                    let target_str = path.to_string_lossy();
+                    if let Some(sess) = sessions
+                        .into_iter()
+                        .find(|s| s.path == target_str || s.session_id == requested_handle)
+                    {
+                        return self.replay_pi_or_omp_entries(
+                            &record.id,
+                            &record.provider,
+                            &sess.entries,
+                            None,
+                            None,
+                            sess.timestamp,
+                        );
+                    }
+                }
+            }
+            "claude" => {
+                let direct = candidate_file.and_then(|p| {
+                    crate::providers::claude_code::import_claude_project_jsonl(&p).ok()
+                });
+                let found = direct.or_else(|| {
+                    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+                    let projects_dir = home.join(".claude").join("projects");
+                    crate::providers::claude_code::import_claude_projects_dir(&projects_dir)
+                        .ok()?
+                        .into_iter()
+                        .find(|s| s.session_id == requested_handle)
+                });
+                if let Some(sess) = found {
+                    let mut first_prompt: Option<String> = None;
+                    let mut turn_idx = 0usize;
+                    let mut current_turn_id: Option<String> = None;
+                    for (idx, msg) in sess.messages.iter().enumerate() {
+                        let text = msg.text.trim();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if msg.role == "user" {
+                            turn_idx += 1;
+                            current_turn_id = Some(format!("imported_turn_{turn_idx}"));
+                            if first_prompt.is_none() {
+                                first_prompt = Some(text.chars().take(80).collect());
+                            }
+                            let _ = self.timeline.append(
+                                &scope,
+                                TimelineAppendInput {
+                                    provider: record.provider.clone(),
+                                    item: json!({
+                                        "type": "user_message",
+                                        "messageId": format!("imp_u_{idx}"),
+                                        "text": text,
+                                    }),
+                                    turn_id: current_turn_id.clone(),
+                                    turn_trigger: true,
+                                    identity: None,
+                                    client_message_id: None,
+                                    timestamp: msg.timestamp.clone().unwrap_or_else(now_iso),
+                                },
+                            );
+                        } else {
+                            let _ = self.timeline.append(
+                                &scope,
+                                TimelineAppendInput {
+                                    provider: record.provider.clone(),
+                                    item: json!({
+                                        "type": "assistant_message",
+                                        "messageId": format!("imp_a_{idx}"),
+                                        "text": text,
+                                    }),
+                                    turn_id: current_turn_id.clone(),
+                                    turn_trigger: false,
+                                    identity: None,
+                                    client_message_id: None,
+                                    timestamp: msg.timestamp.clone().unwrap_or_else(now_iso),
+                                },
+                            );
+                        }
+                    }
+                    return ReplayedImportMetadata {
+                        model: None,
+                        thinking: None,
+                        title: sess.ai_title.or(first_prompt),
+                    };
+                }
+            }
+            "codex" => {
+                let cred_dir = self
+                    .snapshots
+                    .get_provider(&record.provider)
+                    .and_then(|p| p.credentials_dir().map(PathBuf::from));
+                let found = candidate_file
+                    .and_then(|path| {
+                        crate::providers::codex::import_codex_rollout_jsonl(&path).ok()
+                    })
+                    .or_else(|| {
+                        crate::providers::codex::find_codex_rollout_by_thread_id(
+                            requested_handle,
+                            cred_dir.as_deref(),
+                        )
+                    });
+                if let Some(sess) = found {
+                    let mut first_prompt: Option<String> = None;
+                    let mut turn_idx = 0usize;
+                    let mut current_turn_id: Option<String> = None;
+                    for (idx, item) in sess.items.iter().enumerate() {
+                        let text = item.text.trim();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if item.kind == "tool_call" {
+                            let call_id = format!("imp_tc_{idx}");
+                            let _ = self.timeline.append(
+                                &scope,
+                                TimelineAppendInput {
+                                    provider: record.provider.clone(),
+                                    item: json!({
+                                        "type": "tool_call",
+                                        "callId": call_id,
+                                        "name": text,
+                                        "status": "completed",
+                                    }),
+                                    turn_id: current_turn_id.clone(),
+                                    turn_trigger: false,
+                                    identity: Some(call_id),
+                                    client_message_id: None,
+                                    timestamp: now_iso(),
+                                },
+                            );
+                        } else if item.kind == "turn_aborted" {
+                            let _ = self.timeline.append(
+                                &scope,
+                                TimelineAppendInput {
+                                    provider: record.provider.clone(),
+                                    item: json!({
+                                        "type": "error",
+                                        "code": "turn_aborted",
+                                        "message": text,
+                                    }),
+                                    turn_id: current_turn_id.clone(),
+                                    turn_trigger: false,
+                                    identity: None,
+                                    client_message_id: None,
+                                    timestamp: now_iso(),
+                                },
+                            );
+                        } else if item.role.as_deref() == Some("user") {
+                            turn_idx += 1;
+                            current_turn_id = Some(format!("imported_turn_{turn_idx}"));
+                            if first_prompt.is_none() {
+                                first_prompt = Some(text.chars().take(80).collect());
+                            }
+                            let _ = self.timeline.append(
+                                &scope,
+                                TimelineAppendInput {
+                                    provider: record.provider.clone(),
+                                    item: json!({
+                                        "type": "user_message",
+                                        "messageId": format!("imp_u_{idx}"),
+                                        "text": text,
+                                    }),
+                                    turn_id: current_turn_id.clone(),
+                                    turn_trigger: true,
+                                    identity: None,
+                                    client_message_id: None,
+                                    timestamp: now_iso(),
+                                },
+                            );
+                        } else {
+                            let _ = self.timeline.append(
+                                &scope,
+                                TimelineAppendInput {
+                                    provider: record.provider.clone(),
+                                    item: json!({
+                                        "type": "assistant_message",
+                                        "messageId": format!("imp_a_{idx}"),
+                                        "text": text,
+                                    }),
+                                    turn_id: current_turn_id.clone(),
+                                    turn_trigger: false,
+                                    identity: None,
+                                    client_message_id: None,
+                                    timestamp: now_iso(),
+                                },
+                            );
+                        }
+                    }
+                    return ReplayedImportMetadata {
+                        model: None,
+                        thinking: None,
+                        title: first_prompt,
+                    };
+                }
+            }
+            _ => {}
+        }
+
+        ReplayedImportMetadata::default()
+    }
+
+    fn replay_session_initial_items(
+        &self,
+        agent_id: &str,
+        provider: &str,
+        raw_items: &[Value],
+    ) -> ReplayedImportMetadata {
+        let scope = TimelineScope::root(agent_id);
+        let mut coalesced: Vec<Value> = Vec::with_capacity(raw_items.len());
+        let mut last_was_delta_chunk = false;
+
+        for raw in raw_items {
+            let item_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
+            let has_delta = raw.get("delta").is_some();
+            if (item_type == "user_message" || item_type == "reasoning") && has_delta {
+                let new_text = raw.get("text").and_then(Value::as_str).unwrap_or("");
+                if last_was_delta_chunk
+                    && let Some(prev) = coalesced.last_mut()
+                    && prev.get("type").and_then(Value::as_str) == Some(item_type)
+                {
+                    let prev_text = prev.get("text").and_then(Value::as_str).unwrap_or("");
+                    if new_text.starts_with(prev_text)
+                        && let Some(obj) = prev.as_object_mut()
+                    {
+                        obj.insert("text".to_owned(), Value::String(new_text.to_owned()));
+                        continue;
+                    }
+                }
+                let mut clean = raw.clone();
+                if let Some(obj) = clean.as_object_mut() {
+                    obj.remove("delta");
+                }
+                coalesced.push(clean);
+                last_was_delta_chunk = true;
+                continue;
+            }
+
+            let mut clean = raw.clone();
+            if let Some(obj) = clean.as_object_mut() {
+                obj.remove("delta");
+            }
+            coalesced.push(clean);
+            last_was_delta_chunk = false;
+        }
+
+        let mut turn_idx = 0usize;
+        let mut current_turn_id: Option<String> = None;
+        let mut first_prompt: Option<String> = None;
+
+        for (idx, mut item) in coalesced.into_iter().enumerate() {
+            let item_type = item
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if item_type.is_empty() {
+                continue;
+            }
+            let ts = item
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(now_iso);
+
+            match item_type.as_str() {
+                "user_message" => {
+                    let text = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if text.is_empty() {
+                        continue;
+                    }
+                    turn_idx += 1;
+                    current_turn_id = Some(format!("imported_turn_{turn_idx}"));
+                    if first_prompt.is_none() {
+                        first_prompt = Some(text.chars().take(80).collect());
+                    }
+                    let msg_id = item
+                        .get("messageId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("imp_u_{idx}"));
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("messageId".to_owned(), Value::String(msg_id.clone()));
+                    }
+                    let _ = self.timeline.append(
+                        &scope,
+                        TimelineAppendInput {
+                            provider: provider.to_owned(),
+                            item,
+                            turn_id: current_turn_id.clone(),
+                            turn_trigger: true,
+                            identity: Some(msg_id),
+                            client_message_id: None,
+                            timestamp: ts,
+                        },
+                    );
+                }
+                "assistant_message" => {
+                    let text = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let msg_id = item
+                        .get("messageId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("imp_a_{idx}"));
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("messageId".to_owned(), Value::String(msg_id.clone()));
+                    }
+                    let _ = self.timeline.append(
+                        &scope,
+                        TimelineAppendInput {
+                            provider: provider.to_owned(),
+                            item,
+                            turn_id: current_turn_id.clone(),
+                            turn_trigger: false,
+                            identity: Some(msg_id),
+                            client_message_id: None,
+                            timestamp: ts,
+                        },
+                    );
+                }
+                "reasoning" => {
+                    let text = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let msg_id = item
+                        .get("messageId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("imp_r_{idx}"));
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("messageId".to_owned(), Value::String(msg_id.clone()));
+                    }
+                    let _ = self.timeline.append(
+                        &scope,
+                        TimelineAppendInput {
+                            provider: provider.to_owned(),
+                            item,
+                            turn_id: current_turn_id.clone(),
+                            turn_trigger: false,
+                            identity: Some(msg_id),
+                            client_message_id: None,
+                            timestamp: ts,
+                        },
+                    );
+                }
+                "tool_call" => {
+                    let call_id = item
+                        .get("callId")
+                        .or_else(|| item.get("call_id"))
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("imp_tc_{idx}"));
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("callId".to_owned(), Value::String(call_id.clone()));
+                    }
+                    let _ = self.timeline.append(
+                        &scope,
+                        TimelineAppendInput {
+                            provider: provider.to_owned(),
+                            item,
+                            turn_id: current_turn_id.clone(),
+                            turn_trigger: false,
+                            identity: Some(call_id),
+                            client_message_id: None,
+                            timestamp: ts,
+                        },
+                    );
+                }
+                "provider_switch" | "compaction" => {
+                    let _ = self.timeline.append(
+                        &scope,
+                        TimelineAppendInput {
+                            provider: provider.to_owned(),
+                            item,
+                            turn_id: None,
+                            turn_trigger: false,
+                            identity: None,
+                            client_message_id: None,
+                            timestamp: ts,
+                        },
+                    );
+                }
+                _ => {
+                    let _ = self.timeline.append(
+                        &scope,
+                        TimelineAppendInput {
+                            provider: provider.to_owned(),
+                            item,
+                            turn_id: current_turn_id.clone(),
+                            turn_trigger: false,
+                            identity: None,
+                            client_message_id: None,
+                            timestamp: ts,
+                        },
+                    );
+                }
+            }
+        }
+
+        ReplayedImportMetadata {
+            model: None,
+            thinking: None,
+            title: first_prompt,
+        }
+    }
+
+    fn replay_pi_or_omp_entries(
+        &self,
+        agent_id: &str,
+        provider: &str,
+        entries: &[Value],
+        model: Option<String>,
+        thinking: Option<String>,
+        default_ts: Option<String>,
+    ) -> ReplayedImportMetadata {
+        let scope = TimelineScope::root(agent_id);
+        let fallback_ts = default_ts.unwrap_or_else(now_iso);
+        let mut turn_idx = 0usize;
+        let mut current_turn_id: Option<String> = None;
+        let mut first_prompt: Option<String> = None;
+
+        for (idx, entry) in entries.iter().enumerate() {
+            let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
+            let ts = entry
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| fallback_ts.clone());
+
+            if entry_type == "provider_switch" {
+                let _ = self.timeline.append(
+                    &scope,
+                    TimelineAppendInput {
+                        provider: provider.to_owned(),
+                        item: entry.clone(),
+                        turn_id: None,
+                        turn_trigger: false,
+                        identity: None,
+                        client_message_id: None,
+                        timestamp: ts,
+                    },
+                );
+                continue;
+            }
+            if entry_type != "message" {
+                continue;
+            }
+            let msg = entry.get("message").unwrap_or(entry);
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            let content = msg.get("content");
+
+            match role {
+                "user" => {
+                    let text = extract_history_text_content(content);
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    turn_idx += 1;
+                    current_turn_id = Some(format!("imported_turn_{turn_idx}"));
+                    if first_prompt.is_none() {
+                        first_prompt = Some(text.trim().chars().take(80).collect());
+                    }
+                    let msg_id = entry
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("imp_u_{idx}"));
+                    let _ = self.timeline.append(
+                        &scope,
+                        TimelineAppendInput {
+                            provider: provider.to_owned(),
+                            item: json!({
+                                "type": "user_message",
+                                "messageId": msg_id,
+                                "text": text,
+                            }),
+                            turn_id: current_turn_id.clone(),
+                            turn_trigger: true,
+                            identity: None,
+                            client_message_id: None,
+                            timestamp: ts,
+                        },
+                    );
+                }
+                "assistant" => {
+                    if let Some(s) = content.and_then(Value::as_str) {
+                        if !s.trim().is_empty() {
+                            let _ = self.timeline.append(
+                                &scope,
+                                TimelineAppendInput {
+                                    provider: provider.to_owned(),
+                                    item: json!({
+                                        "type": "assistant_message",
+                                        "messageId": format!("imp_a_{idx}"),
+                                        "text": s,
+                                    }),
+                                    turn_id: current_turn_id.clone(),
+                                    turn_trigger: false,
+                                    identity: None,
+                                    client_message_id: None,
+                                    timestamp: ts,
+                                },
+                            );
+                        }
+                    } else if let Some(blocks) = content.and_then(Value::as_array) {
+                        for (bidx, block) in blocks.iter().enumerate() {
+                            let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                            match btype {
+                                "thinking" => {
+                                    let t_text = block
+                                        .get("thinking")
+                                        .or_else(|| block.get("text"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if !t_text.trim().is_empty() {
+                                        let _ = self.timeline.append(
+                                            &scope,
+                                            TimelineAppendInput {
+                                                provider: provider.to_owned(),
+                                                item: json!({
+                                                    "type": "reasoning",
+                                                    "messageId": format!("imp_r_{idx}_{bidx}"),
+                                                    "text": t_text,
+                                                }),
+                                                turn_id: current_turn_id.clone(),
+                                                turn_trigger: false,
+                                                identity: None,
+                                                client_message_id: None,
+                                                timestamp: ts.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                                "toolCall" | "tool_use" => {
+                                    let call_id = block
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map(ToOwned::to_owned)
+                                        .unwrap_or_else(|| format!("imp_tc_{idx}_{bidx}"));
+                                    let tool_name =
+                                        block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                    let args = block
+                                        .get("arguments")
+                                        .or_else(|| block.get("input"))
+                                        .cloned()
+                                        .unwrap_or_else(|| json!({}));
+                                    let _ = self.timeline.append(
+                                        &scope,
+                                        TimelineAppendInput {
+                                            provider: provider.to_owned(),
+                                            item: json!({
+                                                "type": "tool_call",
+                                                "callId": call_id,
+                                                "name": tool_name,
+                                                "status": "completed",
+                                                "input": args,
+                                            }),
+                                            turn_id: current_turn_id.clone(),
+                                            turn_trigger: false,
+                                            identity: Some(call_id),
+                                            client_message_id: None,
+                                            timestamp: ts.clone(),
+                                        },
+                                    );
+                                }
+                                "text" => {
+                                    let a_text =
+                                        block.get("text").and_then(Value::as_str).unwrap_or("");
+                                    if !a_text.trim().is_empty() {
+                                        let _ = self.timeline.append(
+                                            &scope,
+                                            TimelineAppendInput {
+                                                provider: provider.to_owned(),
+                                                item: json!({
+                                                    "type": "assistant_message",
+                                                    "messageId": format!("imp_a_{idx}_{bidx}"),
+                                                    "text": a_text,
+                                                }),
+                                                turn_id: current_turn_id.clone(),
+                                                turn_trigger: false,
+                                                identity: None,
+                                                client_message_id: None,
+                                                timestamp: ts.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                "toolResult" | "tool_result" => {
+                    let call_id = msg
+                        .get("toolCallId")
+                        .or_else(|| msg.get("tool_call_id"))
+                        .or_else(|| msg.get("id"))
+                        .and_then(Value::as_str);
+                    if let Some(cid) = call_id.filter(|s| !s.is_empty()) {
+                        let is_err = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                        let out_text = extract_history_text_content(content);
+                        let tool_name = msg
+                            .get("toolName")
+                            .or_else(|| msg.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        let _ = self.timeline.append(
+                            &scope,
+                            TimelineAppendInput {
+                                provider: provider.to_owned(),
+                                item: json!({
+                                    "type": "tool_call",
+                                    "callId": cid,
+                                    "name": tool_name,
+                                    "status": if is_err { "failed" } else { "completed" },
+                                    "detail": {
+                                        "type": "plain_text",
+                                        "output": out_text,
+                                    },
+                                }),
+                                turn_id: current_turn_id.clone(),
+                                turn_trigger: false,
+                                identity: Some(cid.to_owned()),
+                                client_message_id: None,
+                                timestamp: ts,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        ReplayedImportMetadata {
+            model,
+            thinking,
+            title: first_prompt,
         }
     }
 
@@ -1994,7 +3954,11 @@ impl AgentManager {
 
         match event {
             AgentStreamEvent::StatusChanged { status } => {
-                let _ = self.update_status(agent_id, status);
+                if status == AgentStatus::Closed {
+                    self.handle_unexpected_runtime_exit(agent_id, provider, None);
+                } else {
+                    let _ = self.update_status(agent_id, status);
+                }
             }
             AgentStreamEvent::TimelineItem {
                 item,
@@ -2246,6 +4210,50 @@ impl AgentManager {
                     }),
                 });
             }
+            AgentStreamEvent::ModelChanged {
+                model,
+                thinking,
+                mode,
+            } => {
+                if let Ok(Some(mut rec)) = self.get_agent(agent_id) {
+                    let mut changed = false;
+                    if let Some(ref m) = model
+                        && rec.model.as_deref() != Some(m.as_str())
+                    {
+                        rec.model = Some(m.clone());
+                        changed = true;
+                    }
+                    if let Some(ref th) = thinking
+                        && rec.thinking.as_deref() != Some(th.as_str())
+                    {
+                        rec.thinking = Some(th.clone());
+                        changed = true;
+                    }
+                    if let Some(ref md) = mode
+                        && rec.mode.as_deref() != Some(md.as_str())
+                    {
+                        rec.mode = Some(md.clone());
+                        changed = true;
+                    }
+                    if changed {
+                        rec.updated_at = now_iso();
+                        if self.save_agent_record(&rec).is_ok() {
+                            self.emit(AgentManagerEvent::AgentUpdated {
+                                agent: Box::new(rec),
+                            });
+                        }
+                    }
+                }
+                self.emit(AgentManagerEvent::AgentStream {
+                    agent_id: agent_id.to_owned(),
+                    payload: json!({
+                        "kind": "model_changed",
+                        "model": model,
+                        "thinking": thinking,
+                        "mode": mode,
+                    }),
+                });
+            }
         }
     }
 
@@ -2452,4 +4460,32 @@ fn is_human_prompt(prompt: &AgentPromptInput) -> bool {
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+#[derive(Default)]
+struct ReplayedImportMetadata {
+    model: Option<String>,
+    thinking: Option<String>,
+    title: Option<String>,
+}
+
+fn extract_history_text_content(content: Option<&Value>) -> String {
+    let Some(val) = content else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return s.to_owned();
+    }
+    if let Some(arr) = val.as_array() {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(t) = item.as_str() {
+                parts.push(t.to_owned());
+            } else if let Some(t) = item.get("text").and_then(Value::as_str) {
+                parts.push(t.to_owned());
+            }
+        }
+        return parts.join("\n");
+    }
+    String::new()
 }

@@ -18,13 +18,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -37,11 +38,13 @@ use crate::agent_types::{
     AgentCapabilityFlags, AgentModeDefinition, AgentModelDefinition, AgentPersistenceHandle,
     AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession, AgentSessionConfig,
     AgentSlashCommand, AgentStatus, AgentStreamEvent, BinaryFingerprint, BoxFuture,
-    CatalogRefreshPolicy, LaunchWrap, McpSessionEndpoint, PermissionOption, PermissionOptionKind,
-    PermissionRequest, PermissionResponse, ProviderCatalog, ProviderClient, QuestionOption,
-    QuestionPromptStep, RewindResult, RewindScope, SteerOptions, SteerResult,
-    resolve_binary_on_path, stat_binary_fingerprint,
+    CatalogRefreshPolicy, ImportableProviderSession, LaunchWrap, McpSessionEndpoint,
+    PermissionOption, PermissionOptionKind, PermissionRequest, PermissionResponse, ProviderCatalog,
+    ProviderClient, ProviderInstallationHooks, QuestionOption, QuestionPromptStep, RewindResult,
+    RewindScope, SteerOptions, SteerResult, resolve_binary_on_path, stat_binary_fingerprint,
 };
+use crate::provider_installation::CliProviderInstallationHooks;
+use crate::providers::omp::merge_session_custom_env_and_args;
 
 /// Canonical provider identifier for Claude Code.
 pub const CLAUDE_PROVIDER_ID: &str = "claude";
@@ -478,7 +481,9 @@ impl ClaudeCodeProvider {
         let version = self.probe_version(session_wrap).await;
         let mcp_mode = claude_mcp_injection_mode(version);
         let prog = binary_path.to_string_lossy().into_owned();
-        let args = build_claude_session_args(&config, resume_handle.as_ref(), mcp_mode);
+        let (custom_env, custom_args) = merge_session_custom_env_and_args(&config);
+        let mut args = build_claude_session_args(&config, resume_handle.as_ref(), mcp_mode);
+        args.extend(custom_args);
 
         let mut cmd = build_claude_command(
             &prog,
@@ -487,6 +492,11 @@ impl ClaudeCodeProvider {
             session_wrap,
             config.credentials_dir.as_deref(),
         );
+        for (k, v) in custom_env {
+            if k != CLAUDE_CODE_ENTRYPOINT_ENV {
+                cmd.env(k, v);
+            }
+        }
         cmd.current_dir(&config.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -670,6 +680,7 @@ fn parse_discovery_catalog(response: &Value) -> ProviderCatalog {
                     .get("description")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
+                ..Default::default()
             });
         }
     } else {
@@ -725,21 +736,25 @@ fn default_claude_modes() -> Vec<AgentModeDefinition> {
             id: "default".to_owned(),
             label: "Default".to_owned(),
             description: Some("Ask for approval before edits or shell commands.".to_owned()),
+            ..Default::default()
         },
         AgentModeDefinition {
             id: "acceptEdits".to_owned(),
             label: "Accept edits".to_owned(),
             description: Some("Auto-approve file edits; ask for commands.".to_owned()),
+            ..Default::default()
         },
         AgentModeDefinition {
             id: "plan".to_owned(),
             label: "Plan".to_owned(),
             description: Some("Plan changes without modifying files.".to_owned()),
+            ..Default::default()
         },
         AgentModeDefinition {
             id: "bypassPermissions".to_owned(),
             label: "Bypass permissions".to_owned(),
             description: Some("Run tools without interactive permission prompts.".to_owned()),
+            ..Default::default()
         },
     ]
 }
@@ -767,6 +782,109 @@ impl ProviderClient for ClaudeCodeProvider {
         CLAUDE_PROVIDER_ID
     }
 
+    fn label(&self) -> &str {
+        "Claude Code"
+    }
+
+    fn description(&self) -> &str {
+        "Anthropic Claude Code CLI agent"
+    }
+
+    fn docs_url(&self) -> Option<&str> {
+        Some("https://docs.anthropic.com/en/docs/claude-code")
+    }
+
+    fn default_mode_id(&self) -> Option<&str> {
+        Some("auto")
+    }
+
+    fn list_importable_sessions(
+        &self,
+        cwd: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<ImportableProviderSession>, AgentProviderError>> {
+        let projects_dir_cfg = self.config.projects_dir.clone();
+        let env_map = self.config.env.clone();
+        let cwd_filter = cwd.map(ToOwned::to_owned);
+        let query_filter = query.map(|q| q.trim().to_ascii_lowercase());
+        Box::pin(async move {
+            let root = projects_dir_cfg
+                .or_else(|| {
+                    env_map
+                        .get("CLAUDE_CONFIG_DIR")
+                        .map(|d| PathBuf::from(d).join("projects"))
+                })
+                .or_else(default_claude_projects_dir);
+            let Some(root) = root.filter(|p| p.is_dir()) else {
+                return Ok(Vec::new());
+            };
+            let imported = match import_claude_projects_dir(&root) {
+                Ok(list) => list,
+                Err(_) => return Ok(Vec::new()),
+            };
+            let mut entries: Vec<(ImportableProviderSession, u128)> = Vec::new();
+            for sess in imported {
+                if sess.is_subagent {
+                    continue;
+                }
+                let sess_cwd = extract_claude_session_cwd(&sess.source_path).unwrap_or_default();
+                if let Some(ref target_cwd) = cwd_filter
+                    && !sess_cwd.is_empty()
+                    && sess_cwd.trim_end_matches('/') != target_cwd.trim_end_matches('/')
+                {
+                    continue;
+                }
+                let user_msgs: Vec<&str> = sess
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "user" && !m.text.trim().is_empty())
+                    .map(|m| m.text.trim())
+                    .collect();
+                let first_prompt = user_msgs
+                    .first()
+                    .map(|s| s.chars().take(160).collect::<String>());
+                let last_prompt = user_msgs
+                    .last()
+                    .map(|s| s.chars().take(160).collect::<String>());
+                let title = sess.ai_title.clone().or_else(|| first_prompt.clone());
+                if let Some(ref q) = query_filter
+                    && !q.is_empty()
+                {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        sess.session_id,
+                        title.as_deref().unwrap_or_default(),
+                        first_prompt.as_deref().unwrap_or_default(),
+                        sess_cwd
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(q) {
+                        continue;
+                    }
+                }
+                let (last_activity_at, sort_ms) = file_mtime_iso_and_ms(&sess.source_path);
+                entries.push((
+                    ImportableProviderSession {
+                        provider_handle_id: sess.session_id,
+                        cwd: sess_cwd,
+                        title,
+                        first_prompt_preview: first_prompt,
+                        last_prompt_preview: last_prompt,
+                        last_activity_at,
+                    },
+                    sort_ms,
+                ));
+            }
+            entries.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let mut out: Vec<_> = entries.into_iter().map(|(s, _)| s).collect();
+            if limit > 0 && out.len() > limit {
+                out.truncate(limit);
+            }
+            Ok(out)
+        })
+    }
+
     fn capabilities(&self) -> AgentCapabilityFlags {
         claude_capabilities()
     }
@@ -783,6 +901,17 @@ impl ProviderClient for ClaudeCodeProvider {
 
     fn launch_wrap(&self) -> Option<LaunchWrap> {
         self.config.launch_wrap.clone()
+    }
+
+    fn installation(&self) -> Option<Arc<dyn ProviderInstallationHooks>> {
+        Some(Arc::new(CliProviderInstallationHooks {
+            provider: CLAUDE_PROVIDER_ID.to_owned(),
+            binary: self.config.binary.clone(),
+            inspect_args: vec!["--version".to_owned()],
+            check_updates_args: vec!["--version".to_owned()],
+            update_args: Vec::new(),
+            install_method: None,
+        }))
     }
 
     fn is_available(&self) -> BoxFuture<'_, bool> {
@@ -1966,6 +2095,8 @@ pub struct ImportedClaudeMessage {
     pub role: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<u64>,
@@ -2099,9 +2230,10 @@ fn process_import_line(
         *is_subagent = true;
     }
     match val.get("type").and_then(Value::as_str) {
-        Some("ai-title") | Some("ai_title") => {
+        Some("ai-title") | Some("ai_title") | Some("custom-title") | Some("custom_title") => {
             if let Some(title) = val
                 .get("aiTitle")
+                .or_else(|| val.get("customTitle"))
                 .or_else(|| val.get("title"))
                 .and_then(Value::as_str)
             {
@@ -2110,9 +2242,14 @@ fn process_import_line(
         }
         Some("user") => {
             let text = extract_message_text(val.pointer("/message/content"));
+            let timestamp = val
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
             messages.push(ImportedClaudeMessage {
                 role: "user".to_owned(),
                 text,
+                timestamp,
                 input_tokens: None,
                 output_tokens: None,
                 is_sidechain: sidechain,
@@ -2120,6 +2257,10 @@ fn process_import_line(
         }
         Some("assistant") => {
             let text = extract_message_text(val.pointer("/message/content"));
+            let timestamp = val
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
             let (inp, out) = val
                 .pointer("/message/usage")
                 .map(extract_usage_tokens)
@@ -2133,6 +2274,7 @@ fn process_import_line(
             messages.push(ImportedClaudeMessage {
                 role: "assistant".to_owned(),
                 text,
+                timestamp,
                 input_tokens: val.pointer("/message/usage").map(|_| inp),
                 output_tokens: val.pointer("/message/usage").map(|_| out),
                 is_sidechain: sidechain,
@@ -2187,4 +2329,37 @@ fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn extract_claude_session_cwd(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut reader = io::BufReader::new(file);
+    let mut line = String::new();
+    for _ in 0..16 {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(line.trim())
+            && let Some(cwd) = val.get("cwd").and_then(Value::as_str)
+            && !cwd.trim().is_empty()
+        {
+            return Some(cwd.to_owned());
+        }
+    }
+    None
+}
+
+fn file_mtime_iso_and_ms(path: &Path) -> (String, u128) {
+    if let Ok(meta) = fs::metadata(path)
+        && let Ok(modified) = meta.modified()
+    {
+        let ms = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dt: chrono::DateTime<Utc> = modified.into();
+        return (dt.to_rfc3339_opts(SecondsFormat::Millis, true), ms);
+    }
+    (String::new(), 0)
 }

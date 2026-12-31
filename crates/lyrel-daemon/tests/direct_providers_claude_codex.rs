@@ -353,6 +353,7 @@ fn base_session_config(provider: &str, cwd: &Path) -> AgentSessionConfig {
         credentials_dir: None,
         mcp_endpoint: None,
         open_patch: None,
+        ..Default::default()
     }
 }
 

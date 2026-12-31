@@ -24,7 +24,7 @@ use std::time::Duration;
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -33,13 +33,14 @@ use crate::agent_types::{
     AgentCapabilityFlags, AgentModeDefinition, AgentModelDefinition, AgentPersistenceHandle,
     AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession, AgentSessionConfig,
     AgentSlashCommand, AgentStatus, AgentStreamEvent, AgentThinkingOption, BinaryFingerprint,
-    BoxFuture, CatalogRefreshPolicy, LaunchWrap, OutOfBandCommandResult, PermissionOption,
-    PermissionOptionKind, PermissionRequest, PermissionResponse, ProviderCatalog, ProviderClient,
-    ProviderControlDefinition, RewindResult, RewindScope, SteerOptions, SteerResult,
-    resolve_binary_on_path, stat_binary_fingerprint,
+    BoxFuture, CatalogRefreshPolicy, ImportableProviderSession, LaunchWrap, OutOfBandCommandResult,
+    PermissionOption, PermissionOptionKind, PermissionRequest, PermissionResponse, ProviderCatalog,
+    ProviderClient, ProviderControlDefinition, ProviderInstallationHooks, RewindResult,
+    RewindScope, SteerOptions, SteerResult, resolve_binary_on_path, stat_binary_fingerprint,
 };
 use crate::atomic_fs::{ensure_private_dir, write_file_atomic};
 use crate::managed_processes::ManagedProcessLedger;
+use crate::provider_installation::CliProviderInstallationHooks;
 use crate::providers::jsonl_rpc::{
     DEFAULT_CONTROL_TIMEOUT, DEFAULT_FORCE_SHUTDOWN_TIMEOUT, DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
     GracefulSignalScope, JsonlRpcConfig, JsonlRpcError, JsonlRpcEvent, JsonlRpcProcess,
@@ -131,8 +132,9 @@ pub fn build_omp_native_tools(catalog: &LyrelToolCatalog, filter: &ToolFilter) -
         .map(|tool| {
             json!({
                 "name": tool.name,
+                "label": tool.name,
                 "description": tool.description,
-                "inputSchema": tool.input_schema,
+                "parameters": tool.input_schema,
                 "group": tool.group.as_str(),
                 "loadMode": OMP_HOST_TOOL_LOAD_MODE,
             })
@@ -443,10 +445,18 @@ impl OmpProvider {
             argv.push("--no-title".to_owned());
         }
         argv.extend(self.config.extra_args.iter().cloned());
+        argv.extend(args.custom_args.iter().cloned());
 
         let effective_wrap = args.launch_wrap.or_else(|| self.config.launch_wrap.clone());
         let signal_scope =
             effective_signal_scope(effective_wrap.as_ref(), self.config.wrapped_signal_scope);
+
+        let mut env = self.config.env.clone();
+        env.extend(
+            args.custom_env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
 
         let ledger_registration = self
             .config
@@ -465,7 +475,7 @@ impl OmpProvider {
             program: self.config.command.clone(),
             args: argv,
             cwd: args.cwd.map(PathBuf::from),
-            env: self.config.env.clone(),
+            env,
             remove_env: Vec::new(),
             launch_wrap: effective_wrap,
             control_timeout: self.config.control_timeout,
@@ -500,6 +510,7 @@ impl OmpProvider {
                 .map(ToOwned::to_owned)
         });
 
+        let (custom_env, custom_args) = extract_omp_custom_env_and_args(&config);
         let (resolved_mode, _) = resolve_omp_approval_mode(config.mode.as_deref());
         let (proc, signal_scope) = self
             .spawn_rpc(OmpSpawnArgs {
@@ -510,6 +521,8 @@ impl OmpProvider {
                 catalog_mode: false,
                 launch_wrap: config.launch_wrap.clone(),
                 agent_id: Some(&config.agent_id),
+                custom_env: &custom_env,
+                custom_args: &custom_args,
             })
             .await?;
 
@@ -530,14 +543,7 @@ impl OmpProvider {
             tool_policy: config.tool_policy.clone(),
         };
 
-        // Inject native host tools from LyrelToolCatalog with explicit `loadMode: "essential"`.
-        let _ = proc
-            .request(json!({
-                "type": "register_host_tools",
-                "tools": host_tools,
-            }))
-            .await
-            .map_err(map_rpc_error)?;
+        register_omp_host_tools(&proc, &host_tools).await?;
 
         let mut session_id = handle
             .as_ref()
@@ -620,6 +626,7 @@ impl OmpProvider {
 
         let session = OmpAgentSession::new(
             session_id,
+            config.agent_id,
             config.cwd,
             session_file,
             parent_session,
@@ -628,11 +635,16 @@ impl OmpProvider {
             current_thinking_level.or(config.thinking),
             fast_mode_enabled,
             fast_mode_supported,
+            config.internal,
             config.launch_wrap,
             signal_scope,
             proc,
+            self.config.clone(),
+            custom_env,
+            custom_args,
             Arc::clone(&self.config.tool_catalog),
             binding,
+            host_tools,
             sessions_dir,
         );
         Ok(Arc::new(session))
@@ -642,6 +654,84 @@ impl OmpProvider {
 impl ProviderClient for OmpProvider {
     fn provider_id(&self) -> &str {
         OMP_PROVIDER_ID
+    }
+
+    fn label(&self) -> &str {
+        "oh-my-pi"
+    }
+
+    fn description(&self) -> &str {
+        "Interactive coding agent harness with native tools and thinking controls"
+    }
+
+    fn docs_url(&self) -> Option<&str> {
+        Some("https://github.com/can1357/oh-my-pi")
+    }
+
+    fn default_mode_id(&self) -> Option<&str> {
+        Some("full")
+    }
+
+    fn list_importable_sessions(
+        &self,
+        cwd: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<ImportableProviderSession>, AgentProviderError>> {
+        let configured_dir = self.config.sessions_dir.clone();
+        let cwd_filter = cwd.map(ToOwned::to_owned);
+        let query_filter = query.map(|q| q.trim().to_ascii_lowercase());
+        Box::pin(async move {
+            let roots = resolve_omp_session_roots(configured_dir);
+            let mut imported = Vec::new();
+            for root in roots {
+                if !root.is_dir() {
+                    continue;
+                }
+                collect_omp_sessions_recursive(&root, &mut imported);
+            }
+            imported.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| a.path.cmp(&b.path)));
+            let mut out = Vec::new();
+            for sess in imported {
+                if let Some(ref target_cwd) = cwd_filter {
+                    let matches_cwd = sess
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|c| c == target_cwd || normalize_cwd_eq(c, target_cwd));
+                    if !matches_cwd {
+                        continue;
+                    }
+                }
+                let (title, first_prompt, last_prompt) = extract_omp_session_previews(&sess.entries);
+                if let Some(ref q) = query_filter
+                    && !q.is_empty()
+                {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        sess.session_id,
+                        title.as_deref().unwrap_or_default(),
+                        first_prompt.as_deref().unwrap_or_default(),
+                        sess.cwd.as_deref().unwrap_or_default()
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(q) {
+                        continue;
+                    }
+                }
+                out.push(ImportableProviderSession {
+                    provider_handle_id: sess.path.clone(),
+                    cwd: sess.cwd.unwrap_or_default(),
+                    title,
+                    first_prompt_preview: first_prompt,
+                    last_prompt_preview: last_prompt,
+                    last_activity_at: sess.timestamp.unwrap_or_default(),
+                });
+                if limit > 0 && out.len() >= limit {
+                    break;
+                }
+            }
+            Ok(out)
+        })
     }
 
     fn capabilities(&self) -> AgentCapabilityFlags {
@@ -669,8 +759,19 @@ impl ProviderClient for OmpProvider {
         self.config.launch_wrap.clone()
     }
 
+    fn installation(&self) -> Option<Arc<dyn ProviderInstallationHooks>> {
+        Some(Arc::new(CliProviderInstallationHooks {
+            provider: OMP_PROVIDER_ID.to_owned(),
+            binary: self.config.command.clone(),
+            inspect_args: vec!["--version".to_owned()],
+            check_updates_args: vec!["--version".to_owned()],
+            update_args: Vec::new(),
+            install_method: None,
+        }))
+    }
+
     fn requires_configuration(&self) -> bool {
-        true
+        false
     }
 
     fn requires_opt_in(&self) -> bool {
@@ -718,6 +819,8 @@ impl ProviderClient for OmpProvider {
             if cancel.is_cancelled() {
                 return Err(AgentProviderError::Cancelled);
             }
+            let empty_env = BTreeMap::new();
+            let empty_args = Vec::new();
             let (proc, _) = tokio::select! {
                 _ = cancel.cancelled() => return Err(AgentProviderError::Cancelled),
                 res = self.spawn_rpc(OmpSpawnArgs {
@@ -728,17 +831,56 @@ impl ProviderClient for OmpProvider {
                     catalog_mode: true,
                     launch_wrap: None,
                     agent_id: Some("catalog"),
+                    custom_env: &empty_env,
+                    custom_args: &empty_args,
                 }) => res?,
             };
-            let models_res = proc
-                .request(json!({ "type": "get_available_models" }))
-                .await;
-            let cmds_res = proc.request(json!({ "type": "get_commands" })).await;
-            let state_res = proc.request(json!({ "type": "get_state" })).await;
+            let models_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    proc.shutdown().await;
+                    return Err(AgentProviderError::Cancelled);
+                }
+                res = proc.request(json!({ "type": "get_available_models" })) => res,
+            };
+            let mut cmds_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    proc.shutdown().await;
+                    return Err(AgentProviderError::Cancelled);
+                }
+                res = proc.request(json!({ "type": "get_available_commands" })) => res,
+            };
+            let mut slash_commands = cmds_res
+                .as_ref()
+                .ok()
+                .map(parse_omp_commands)
+                .unwrap_or_default();
+            if cmds_res.is_err() || slash_commands.is_empty() {
+                cmds_res = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        proc.shutdown().await;
+                        return Err(AgentProviderError::Cancelled);
+                    }
+                    res = proc.request(json!({ "type": "get_commands" })) => res,
+                };
+                let legacy = cmds_res.map(|r| parse_omp_commands(&r)).unwrap_or_default();
+                if !legacy.is_empty() {
+                    slash_commands = legacy;
+                }
+            }
+            let state_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    proc.shutdown().await;
+                    return Err(AgentProviderError::Cancelled);
+                }
+                res = proc.request(json!({ "type": "get_state" })) => res,
+            };
             proc.shutdown().await;
 
-            let models = models_res.map(|r| parse_omp_models(&r)).unwrap_or_default();
-            let slash_commands = cmds_res.map(|r| parse_omp_commands(&r)).unwrap_or_default();
+            let mut models = models_res.map(|r| parse_omp_models(&r)).unwrap_or_default();
+            if let Ok(ref state) = state_res {
+                let data = state.get("data").unwrap_or(state);
+                mark_omp_default_model(&mut models, data);
+            }
             let controls = state_res
                 .ok()
                 .map(|r| parse_omp_controls(&r))
@@ -757,7 +899,7 @@ impl ProviderClient for OmpProvider {
     }
 
     fn diagnostic(&self) -> BoxFuture<'_, String> {
-        let enabled = self.config.enabled;
+        let enabled = self.is_enabled();
         let cmd = self.config.command.clone();
         Box::pin(async move {
             if !enabled {
@@ -799,6 +941,8 @@ struct OmpSpawnArgs<'a> {
     catalog_mode: bool,
     launch_wrap: Option<LaunchWrap>,
     agent_id: Option<&'a str>,
+    custom_env: &'a BTreeMap<String, String>,
+    custom_args: &'a [String],
 }
 
 struct ActiveOmpTool {
@@ -813,6 +957,7 @@ struct OmpSessionState {
     parent_session: Option<String>,
     status: AgentStatus,
     active_turn_id: Option<String>,
+    active_turn_gen: Option<u64>,
     model: Option<String>,
     mode: Option<String>,
     thinking: Option<String>,
@@ -830,15 +975,25 @@ struct OmpSessionState {
 /// Live OMP agent session backed by [`JsonlRpcProcess`].
 pub struct OmpAgentSession {
     initial_session_id: String,
+    agent_id: String,
     session_nonce: String,
     cwd: String,
+    internal: bool,
     launch_wrap: Option<LaunchWrap>,
     signal_scope: GracefulSignalScope,
-    proc: Arc<JsonlRpcProcess>,
+    provider_config: OmpConfig,
+    custom_env: BTreeMap<String, String>,
+    custom_args: Vec<String>,
+    tool_catalog: Arc<LyrelToolCatalog>,
+    binding: AgentMcpBinding,
+    host_tools: Vec<Value>,
+    proc: Mutex<Arc<JsonlRpcProcess>>,
     events: broadcast::Sender<AgentStreamEvent>,
     state: Arc<Mutex<OmpSessionState>>,
     sessions_dir: PathBuf,
     turn_seq: AtomicU64,
+    turn_gen: AtomicU64,
+    turn_abort_notify: Arc<Notify>,
     closed: AtomicBool,
     event_pump: Mutex<Option<JoinHandle<()>>>,
     turn_lock: AsyncMutex<()>,
@@ -848,6 +1003,7 @@ impl OmpAgentSession {
     #[allow(clippy::too_many_arguments)]
     fn new(
         session_id: String,
+        agent_id: String,
         cwd: String,
         session_file: Option<String>,
         parent_session: Option<String>,
@@ -856,11 +1012,16 @@ impl OmpAgentSession {
         thinking: Option<String>,
         fast_mode_enabled: Option<bool>,
         fast_mode_supported: bool,
+        internal: bool,
         launch_wrap: Option<LaunchWrap>,
         signal_scope: GracefulSignalScope,
         proc: Arc<JsonlRpcProcess>,
+        provider_config: OmpConfig,
+        custom_env: BTreeMap<String, String>,
+        custom_args: Vec<String>,
         tool_catalog: Arc<LyrelToolCatalog>,
         binding: AgentMcpBinding,
+        host_tools: Vec<Value>,
         sessions_dir: PathBuf,
     ) -> Self {
         let (events, _) = broadcast::channel(512);
@@ -870,6 +1031,7 @@ impl OmpAgentSession {
             parent_session,
             status: AgentStatus::Idle,
             active_turn_id: None,
+            active_turn_gen: None,
             model,
             mode,
             thinking,
@@ -884,58 +1046,44 @@ impl OmpAgentSession {
             active_tools: HashMap::new(),
         }));
 
-        let mut rx = proc.subscribe();
-        let pump_events = events.clone();
-        let pump_state = Arc::clone(&state);
-        let pump_proc = Arc::clone(&proc);
-
-        let event_pump = tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(JsonlRpcEvent::Message(msg)) => {
-                        handle_omp_event(
-                            &pump_state,
-                            &pump_events,
-                            &pump_proc,
-                            &tool_catalog,
-                            &binding,
-                            &msg,
-                        )
-                        .await;
-                    }
-                    Ok(JsonlRpcEvent::Exited { .. }) | Err(broadcast::error::RecvError::Closed) => {
-                        let mut guard = pump_state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.status = AgentStatus::Closed;
-                        guard.active_turn_id = None;
-                        guard.pending_permissions.clear();
-                        drop(guard);
-                        let _ = pump_events.send(AgentStreamEvent::StatusChanged {
-                            status: AgentStatus::Closed,
-                        });
-                        break;
-                    }
-                    Ok(JsonlRpcEvent::ParseError { .. } | JsonlRpcEvent::LineTooLong { .. })
-                    | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                }
-            }
-        });
+        let event_pump = spawn_omp_event_pump(
+            &proc,
+            Arc::clone(&state),
+            events.clone(),
+            Arc::clone(&tool_catalog),
+            binding.clone(),
+        );
 
         let session_nonce = Uuid::new_v4().simple().to_string()[..8].to_owned();
         Self {
             initial_session_id: session_id,
+            agent_id,
             session_nonce,
             cwd,
+            internal,
             launch_wrap,
             signal_scope,
-            proc,
+            provider_config,
+            custom_env,
+            custom_args,
+            tool_catalog,
+            binding,
+            host_tools,
+            proc: Mutex::new(proc),
             events,
             state,
             sessions_dir,
             turn_seq: AtomicU64::new(1),
+            turn_gen: AtomicU64::new(1),
+            turn_abort_notify: Arc::new(Notify::new()),
             closed: AtomicBool::new(false),
             event_pump: Mutex::new(Some(event_pump)),
             turn_lock: AsyncMutex::new(()),
         }
+    }
+
+    fn current_proc(&self) -> Arc<JsonlRpcProcess> {
+        Arc::clone(&self.proc.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Returns the effective graceful signal scope enforced for this session.
@@ -997,7 +1145,8 @@ impl AgentSession for OmpAgentSession {
     ) -> BoxFuture<'_, Result<AgentRunResult, AgentProviderError>> {
         Box::pin(async move {
             let _guard = self.turn_lock.lock().await;
-            if self.closed.load(Ordering::SeqCst) || !self.proc.is_alive() {
+            let proc = self.current_proc();
+            if self.closed.load(Ordering::SeqCst) || !proc.is_alive() {
                 return Err(AgentProviderError::Other {
                     code: "omp_session_closed",
                     message: "OMP session is closed".to_owned(),
@@ -1009,10 +1158,12 @@ impl AgentSession for OmpAgentSession {
                 self.session_nonce,
                 self.turn_seq.fetch_add(1, Ordering::Relaxed)
             );
+            let my_gen = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.status = AgentStatus::Running;
                 st.active_turn_id = Some(turn_id.clone());
+                st.active_turn_gen = Some(my_gen);
                 st.is_settled = false;
                 st.streaming_thinking.clear();
                 st.streaming_text.clear();
@@ -1036,7 +1187,7 @@ impl AgentSession for OmpAgentSession {
                 identity: Some(format!("omp-user:{turn_id}")),
             });
 
-            let mut rx = self.proc.subscribe();
+            let mut rx = proc.subscribe();
             let mut payload = json!({
                 "type": "prompt",
                 "message": prompt.text,
@@ -1048,8 +1199,7 @@ impl AgentSession for OmpAgentSession {
                 payload["clientMessageId"] = Value::String(cid);
             }
 
-            self.proc
-                .send_unbounded(payload)
+            proc.send_unbounded(payload)
                 .await
                 .map_err(map_rpc_error)?;
 
@@ -1057,43 +1207,66 @@ impl AgentSession for OmpAgentSession {
             let error;
             let mut explicitly_settled = true;
             loop {
-                match rx.recv().await {
-                    Ok(JsonlRpcEvent::Message(msg)) => {
-                        let mtype = msg.get("type").and_then(Value::as_str).unwrap_or_default();
-                        if mtype == "agent_end" || mtype == "turn_completed" {
-                            interrupted = msg
-                                .get("interrupted")
-                                .or_else(|| msg.get("aborted"))
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            error = msg
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned);
-                            if let Some(settled) = msg
-                                .get("isSettled")
-                                .or_else(|| msg.get("is_settled"))
-                                .and_then(Value::as_bool)
-                            {
-                                explicitly_settled = settled;
-                            }
+                if self.turn_gen.load(Ordering::SeqCst) != my_gen {
+                    interrupted = true;
+                    error = None;
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = self.turn_abort_notify.notified() => {
+                        if self.turn_gen.load(Ordering::SeqCst) != my_gen {
+                            interrupted = true;
+                            error = None;
                             break;
                         }
                     }
-                    Ok(JsonlRpcEvent::Exited { stderr_tail, .. }) => {
-                        error = Some(if !stderr_tail.trim().is_empty() {
-                            format!("OMP process exited: {stderr_tail}")
-                        } else {
-                            "OMP process exited during turn".to_owned()
-                        });
-                        break;
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(JsonlRpcEvent::Message(msg)) => {
+                                let mtype = msg.get("type").and_then(Value::as_str).unwrap_or_default();
+                                if mtype == "agent_end" || mtype == "turn_completed" {
+                                    if self.turn_gen.load(Ordering::SeqCst) != my_gen {
+                                        // Stale agent_end from an already-interrupted generation.
+                                        continue;
+                                    }
+                                    let (msg_interrupted, msg_error) = extract_omp_agent_end_outcome(&msg);
+                                    interrupted = msg
+                                        .get("interrupted")
+                                        .or_else(|| msg.get("aborted"))
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(msg_interrupted);
+                                    error = msg
+                                        .get("error")
+                                        .and_then(Value::as_str)
+                                        .map(ToOwned::to_owned)
+                                        .or(msg_error);
+                                    if let Some(settled) = msg
+                                        .get("isSettled")
+                                        .or_else(|| msg.get("is_settled"))
+                                        .and_then(Value::as_bool)
+                                    {
+                                        explicitly_settled = settled;
+                                    }
+                                    break;
+                                }
+                            }
+                            Ok(JsonlRpcEvent::Exited { stderr_tail, .. }) => {
+                                error = Some(if !stderr_tail.trim().is_empty() {
+                                    format!("OMP process exited: {stderr_tail}")
+                                } else {
+                                    "OMP process exited during turn".to_owned()
+                                });
+                                break;
+                            }
+                            Err(broadcast::error::RecvError::Closed) => {
+                                error = Some("OMP process exited during turn".to_owned());
+                                break;
+                            }
+                            Ok(JsonlRpcEvent::ParseError { .. } | JsonlRpcEvent::LineTooLong { .. })
+                            | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        }
                     }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        error = Some("OMP process exited during turn".to_owned());
-                        break;
-                    }
-                    Ok(JsonlRpcEvent::ParseError { .. } | JsonlRpcEvent::LineTooLong { .. })
-                    | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 }
             }
 
@@ -1104,9 +1277,12 @@ impl AgentSession for OmpAgentSession {
             };
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.status = next_status;
-                st.active_turn_id = None;
-                st.is_settled = explicitly_settled && st.pending_jobs.is_empty();
+                if st.active_turn_gen == Some(my_gen) {
+                    st.status = next_status;
+                    st.active_turn_id = None;
+                    st.active_turn_gen = None;
+                    st.is_settled = explicitly_settled && st.pending_jobs.is_empty();
+                }
             }
             let _ = self.events.send(AgentStreamEvent::StatusChanged {
                 status: next_status,
@@ -1140,7 +1316,7 @@ impl AgentSession for OmpAgentSession {
                 };
             };
             match self
-                .proc
+                .current_proc()
                 .request(json!({ "type": "steer", "message": prompt.text }))
                 .await
             {
@@ -1157,13 +1333,20 @@ impl AgentSession for OmpAgentSession {
 
     fn interrupt(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(async move {
-            let _ = self.proc.request(json!({ "type": "abort" })).await;
+            let proc = self.current_proc();
+            let _ = proc.request(json!({ "type": "abort" })).await;
+            self.turn_gen.fetch_add(1, Ordering::SeqCst);
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.status == AgentStatus::Running {
                     st.status = AgentStatus::Idle;
                 }
+                st.active_turn_id = None;
+                st.active_turn_gen = None;
+                st.is_settled = st.pending_jobs.is_empty();
+                st.pending_permissions.clear();
             }
+            self.turn_abort_notify.notify_waiters();
             Vec::new()
         })
     }
@@ -1198,7 +1381,7 @@ impl AgentSession for OmpAgentSession {
                     "optionId": response.option_id,
                 })
             };
-            self.proc
+            self.current_proc()
                 .send_notification(wire)
                 .await
                 .map_err(map_rpc_error)?;
@@ -1228,7 +1411,7 @@ impl AgentSession for OmpAgentSession {
                         code: "provider_options_invalid",
                         message: "OMP option 'fast_mode' must be a boolean".to_owned(),
                     })?;
-                self.proc
+                self.current_proc()
                     .request(json!({ "type": "set_fast_mode", "enabled": enabled }))
                     .await
                     .map_err(map_rpc_error)?;
@@ -1247,7 +1430,10 @@ impl AgentSession for OmpAgentSession {
             } else {
                 json!({ "type": "set_model", "modelId": model })
             };
-            self.proc.request(payload).await.map_err(map_rpc_error)?;
+            self.current_proc()
+                .request(payload)
+                .await
+                .map_err(map_rpc_error)?;
             self.state.lock().unwrap_or_else(|e| e.into_inner()).model = Some(model);
             Ok(())
         })
@@ -1255,10 +1441,10 @@ impl AgentSession for OmpAgentSession {
 
     fn set_mode(&self, mode: String) -> BoxFuture<'_, Result<(), AgentProviderError>> {
         Box::pin(async move {
-            let (canonical_mode, approval_mode) = match mode.as_str() {
-                "full" | "default" => ("full", "yolo"),
-                "write" => ("write", "write"),
-                "ask" | "plan" => ("ask", "always-ask"),
+            let (canonical_mode, _) = match mode.as_str() {
+                "full" | "default" | "write" | "ask" | "plan" => {
+                    resolve_omp_approval_mode(Some(mode.as_str()))
+                }
                 other => {
                     return Err(AgentProviderError::Other {
                         code: "invalid_mode",
@@ -1266,18 +1452,91 @@ impl AgentSession for OmpAgentSession {
                     });
                 }
             };
-            // Best-effort RPC for live approval mode change; update session state either way so
-            // subsequent launches and reads stay aligned with the selected Paseo OMP mode.
-            let _ = self
-                .proc
-                .request(json!({
-                    "type": "set_mode",
-                    "mode": canonical_mode,
-                    "approvalMode": approval_mode,
-                }))
-                .await;
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).mode =
-                Some(canonical_mode.to_owned());
+            let _turn_guard = self.turn_lock.lock().await;
+            let (already_active, running, session_file, current_model, current_thinking, fast_mode) = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    st.mode.as_deref() == Some(canonical_mode),
+                    st.status == AgentStatus::Running || st.active_turn_id.is_some(),
+                    if self.internal {
+                        None
+                    } else {
+                        st.session_file.clone()
+                    },
+                    st.model.clone(),
+                    st.thinking.clone(),
+                    st.fast_mode_enabled,
+                )
+            };
+            if already_active {
+                return Ok(());
+            }
+            if running {
+                return Err(AgentProviderError::Other {
+                    code: "omp_turn_active",
+                    message: "Change approval mode once the current turn ends".to_owned(),
+                });
+            }
+
+            let temp_provider = OmpProvider::new(self.provider_config.clone());
+            temp_provider.set_enabled(true);
+            let (new_proc, _) = temp_provider
+                .spawn_rpc(OmpSpawnArgs {
+                    cwd: Some(&self.cwd),
+                    session_file: session_file.as_deref(),
+                    model: current_model.as_deref(),
+                    mode: Some(canonical_mode),
+                    catalog_mode: false,
+                    launch_wrap: self.launch_wrap.clone(),
+                    agent_id: Some(&self.agent_id),
+                    custom_env: &self.custom_env,
+                    custom_args: &self.custom_args,
+                })
+                .await?;
+
+            if let Err(err) = register_omp_host_tools(&new_proc, &self.host_tools).await {
+                new_proc.shutdown().await;
+                return Err(err);
+            }
+            if let Some(ref level) = current_thinking {
+                let _ = new_proc
+                    .request(json!({ "type": "set_thinking_level", "level": level }))
+                    .await;
+            }
+            if let Some(enabled) = fast_mode {
+                let _ = new_proc
+                    .request(json!({ "type": "set_fast_mode", "enabled": enabled }))
+                    .await;
+            }
+
+            let new_pump = spawn_omp_event_pump(
+                &new_proc,
+                Arc::clone(&self.state),
+                self.events.clone(),
+                Arc::clone(&self.tool_catalog),
+                self.binding.clone(),
+            );
+            let old_proc = {
+                let mut guard = self.proc.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *guard, new_proc)
+            };
+            if let Some(old_pump) = self
+                .event_pump
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(new_pump)
+            {
+                old_pump.abort();
+            }
+            self.turn_gen.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.mode = Some(canonical_mode.to_owned());
+                st.active_tools.clear();
+                st.streaming_text.clear();
+                st.streaming_thinking.clear();
+            }
+            old_proc.shutdown().await;
             Ok(())
         })
     }
@@ -1288,7 +1547,7 @@ impl AgentSession for OmpAgentSession {
     ) -> BoxFuture<'_, Result<(), AgentProviderError>> {
         Box::pin(async move {
             if let Some(ref level) = thinking {
-                self.proc
+                self.current_proc()
                     .request(json!({ "type": "set_thinking_level", "level": level }))
                     .await
                     .map_err(map_rpc_error)?;
@@ -1335,7 +1594,7 @@ impl AgentSession for OmpAgentSession {
             )?;
             let new_path_str = new_path.to_string_lossy().into_owned();
 
-            self.proc
+            self.current_proc()
                 .request(json!({
                     "type": "switch_session",
                     "sessionId": new_session_id,
@@ -1397,7 +1656,9 @@ impl AgentSession for OmpAgentSession {
             if self.closed.swap(true, Ordering::SeqCst) {
                 return;
             }
-            self.proc.shutdown().await;
+            self.turn_gen.fetch_add(1, Ordering::SeqCst);
+            self.turn_abort_notify.notify_waiters();
+            self.current_proc().shutdown().await;
             if let Some(handle) = self
                 .event_pump
                 .lock()
@@ -1409,6 +1670,7 @@ impl AgentSession for OmpAgentSession {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.status = AgentStatus::Closed;
             st.active_turn_id = None;
+            st.active_turn_gen = None;
             st.pending_permissions.clear();
             drop(st);
             let _ = self.events.send(AgentStreamEvent::StatusChanged {
@@ -1558,6 +1820,57 @@ async fn handle_omp_event(
             st.is_settled = st.pending_jobs.is_empty();
         }
         "extension_ui_request" | "permission_request" => {
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or_default();
+            if mtype == "extension_ui_request" {
+                match method {
+                    "notify" => {
+                        if let Some(message) = msg
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            let turn_id = state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .active_turn_id
+                                .clone();
+                            let _ = events.send(AgentStreamEvent::TimelineItem {
+                                item: json!({
+                                    "type": "extension_ui_notice",
+                                    "method": "notify",
+                                    "title": msg.get("title"),
+                                    "message": message,
+                                    "notifyType": msg.get("notifyType"),
+                                }),
+                                turn_id,
+                                turn_trigger: false,
+                                client_message_id: None,
+                                identity: msg
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(|id| format!("omp-ui:{id}")),
+                            });
+                        }
+                        return;
+                    }
+                    "setStatus" | "cancel" => {
+                        return;
+                    }
+                    "setWidget" | "setTitle" | "setEditorText" | "set_editor_text" => {
+                        if let Some(req_id) = msg.get("id").and_then(Value::as_str) {
+                            let _ = proc
+                                .send_notification(json!({
+                                    "type": "extension_ui_response",
+                                    "id": req_id,
+                                    "cancelled": true,
+                                }))
+                                .await;
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             let Some(req_id) = msg.get("id").and_then(Value::as_str) else {
                 return;
             };
@@ -1781,6 +2094,37 @@ async fn handle_omp_event(
                 identity: Some(format!("omp-tool:{tool_call_id}")),
             });
         }
+        "message_end" | "usage" | "turn_completed" => {
+            if let Some((input_tokens, output_tokens)) = extract_omp_usage(msg) {
+                let _ = events.send(AgentStreamEvent::UsageUpdated {
+                    input_tokens,
+                    output_tokens,
+                });
+            }
+        }
+        "agent_end" => {
+            let (_, msg_error) = extract_omp_agent_end_outcome(msg);
+            let has_err = msg_error.is_some()
+                || msg.get("error").is_some_and(|v| !v.is_null());
+            let explicitly_settled = msg
+                .get("isSettled")
+                .or_else(|| msg.get("is_settled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active_turn_gen.is_none() {
+                st.active_turn_id = None;
+                st.status = if has_err {
+                    AgentStatus::Error
+                } else {
+                    AgentStatus::Idle
+                };
+                st.is_settled = explicitly_settled && st.pending_jobs.is_empty();
+            }
+            st.active_tools.clear();
+            st.streaming_text.clear();
+            st.streaming_thinking.clear();
+        }
         _ => {}
     }
 }
@@ -1794,6 +2138,7 @@ fn omp_modes() -> Vec<AgentModeDefinition> {
             description: Some(
                 "Launches OMP with yolo approval mode so tools run without prompts.".to_owned(),
             ),
+            ..Default::default()
         },
         AgentModeDefinition {
             id: "write".to_owned(),
@@ -1802,6 +2147,7 @@ fn omp_modes() -> Vec<AgentModeDefinition> {
                 "Launches OMP with write approval mode — reads are free, writes require approval."
                     .to_owned(),
             ),
+            ..Default::default()
         },
         AgentModeDefinition {
             id: "ask".to_owned(),
@@ -1809,6 +2155,7 @@ fn omp_modes() -> Vec<AgentModeDefinition> {
             description: Some(
                 "Launches OMP with always-ask approval mode for write and exec tools.".to_owned(),
             ),
+            ..Default::default()
         },
     ]
 }
@@ -1819,6 +2166,126 @@ fn resolve_omp_approval_mode(mode: Option<&str>) -> (&'static str, &'static str)
         Some("ask") | Some("plan") => ("ask", "always-ask"),
         _ => ("full", "yolo"),
     }
+}
+
+async fn register_omp_host_tools(
+    proc: &Arc<JsonlRpcProcess>,
+    host_tools: &[Value],
+) -> Result<(), AgentProviderError> {
+    if let Err(err) = proc
+        .request(json!({
+            "type": "register_host_tools",
+            "tools": host_tools,
+        }))
+        .await
+    {
+        let msg = err.to_string();
+        if msg.contains("Unknown command") || msg.contains("unknown") {
+            proc.request(json!({
+                "type": "set_host_tools",
+                "tools": host_tools,
+            }))
+            .await
+            .map_err(map_rpc_error)?;
+        } else {
+            return Err(map_rpc_error(err));
+        }
+    }
+    Ok(())
+}
+
+fn spawn_omp_event_pump(
+    proc: &Arc<JsonlRpcProcess>,
+    pump_state: Arc<Mutex<OmpSessionState>>,
+    pump_events: broadcast::Sender<AgentStreamEvent>,
+    tool_catalog: Arc<LyrelToolCatalog>,
+    binding: AgentMcpBinding,
+) -> JoinHandle<()> {
+    let mut rx = proc.subscribe();
+    let pump_proc = Arc::clone(proc);
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(JsonlRpcEvent::Message(msg)) => {
+                    handle_omp_event(
+                        &pump_state,
+                        &pump_events,
+                        &pump_proc,
+                        &tool_catalog,
+                        &binding,
+                        &msg,
+                    )
+                    .await;
+                }
+                Ok(JsonlRpcEvent::Exited { .. }) | Err(broadcast::error::RecvError::Closed) => {
+                    let mut guard = pump_state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.status = AgentStatus::Closed;
+                    guard.active_turn_id = None;
+                    guard.active_turn_gen = None;
+                    guard.pending_permissions.clear();
+                    drop(guard);
+                    let _ = pump_events.send(AgentStreamEvent::StatusChanged {
+                        status: AgentStatus::Closed,
+                    });
+                    break;
+                }
+                Ok(JsonlRpcEvent::ParseError { .. } | JsonlRpcEvent::LineTooLong { .. })
+                | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            }
+        }
+    })
+}
+
+pub(crate) fn extract_custom_env_and_args(
+    provider_options: &BTreeMap<String, Value>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut env = BTreeMap::new();
+    if let Some(obj) = provider_options
+        .get("customEnv")
+        .or_else(|| provider_options.get("custom_env"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                env.insert(k.clone(), s.to_owned());
+            } else if !v.is_null() {
+                env.insert(k.clone(), v.to_string());
+            }
+        }
+    }
+    let mut args = Vec::new();
+    if let Some(arr) = provider_options
+        .get("customArgs")
+        .or_else(|| provider_options.get("custom_args"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                args.push(s.to_owned());
+            }
+        }
+    }
+    (env, args)
+}
+
+pub(crate) fn merge_session_custom_env_and_args(
+    config: &AgentSessionConfig,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let (mut env, mut args) = extract_custom_env_and_args(&config.provider_options);
+    env.extend(
+        config
+            .custom_env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
+    args.extend(config.custom_args.iter().cloned());
+    (env, args)
+}
+
+fn extract_omp_custom_env_and_args(
+    config: &AgentSessionConfig,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    merge_session_custom_env_and_args(config)
 }
 
 const OMP_THINKING_OPTIONS: [(&str, &str, bool); 9] = [
@@ -2008,4 +2475,172 @@ fn map_rpc_error(err: JsonlRpcError) -> AgentProviderError {
         code: err.code(),
         message: err.to_string(),
     }
+}
+
+fn mark_omp_default_model(models: &mut [AgentModelDefinition], state_data: &Value) {
+    let Some(active_model) = state_data.get("model") else {
+        return;
+    };
+    let active_id = active_model
+        .get("id")
+        .or_else(|| active_model.get("modelId"))
+        .and_then(Value::as_str);
+    let active_provider = active_model.get("provider").and_then(Value::as_str);
+    let Some(active_id) = active_id else {
+        return;
+    };
+    let composed = active_provider.map(|p| format!("{p}/{active_id}"));
+    for m in models {
+        let model_id_meta = m.metadata.get("modelId").and_then(Value::as_str);
+        let matches = m.id == active_id
+            || composed.as_deref() == Some(m.id.as_str())
+            || model_id_meta == Some(active_id);
+        if matches {
+            m.is_default = Some(true);
+        }
+    }
+}
+
+fn extract_omp_agent_end_outcome(msg: &Value) -> (bool, Option<String>) {
+    let Some(messages) = msg.get("messages").and_then(Value::as_array) else {
+        return (false, None);
+    };
+    for m in messages.iter().rev() {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or_default();
+        if role != "assistant" {
+            continue;
+        }
+        let stop_reason = m
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if stop_reason == "aborted" {
+            return (true, None);
+        }
+        if stop_reason == "error" {
+            let err_msg = m
+                .get("errorMessage")
+                .or_else(|| m.get("error"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| Some("OMP agent error".to_owned()));
+            return (false, err_msg);
+        }
+        return (false, None);
+    }
+    (false, None)
+}
+
+fn extract_omp_usage(msg: &Value) -> Option<(u64, u64)> {
+    let usage = msg
+        .get("usage")
+        .or_else(|| msg.get("message").and_then(|m| m.get("usage")))
+        .unwrap_or(msg);
+    let input = usage
+        .get("input")
+        .or_else(|| usage.get("inputTokens"))
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64);
+    let output = usage
+        .get("output")
+        .or_else(|| usage.get("outputTokens"))
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64);
+    match (input, output) {
+        (Some(i), Some(o)) => Some((i, o)),
+        (Some(i), None) => Some((i, 0)),
+        (None, Some(o)) => Some((0, o)),
+        (None, None) => None,
+    }
+}
+
+fn resolve_omp_session_roots(configured: Option<PathBuf>) -> Vec<PathBuf> {
+    if let Some(dir) = configured {
+        return vec![dir];
+    }
+    let mut roots = Vec::new();
+    if let Ok(env_dir) = std::env::var("PI_CODING_AGENT_SESSION_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        roots.push(PathBuf::from(env_dir));
+    }
+    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME")
+        && !xdg_data.trim().is_empty()
+    {
+        roots.push(PathBuf::from(xdg_data).join("omp").join("sessions"));
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        roots.push(home.join(".omp").join("agent").join("sessions"));
+        roots.push(home.join(".local").join("share").join("omp").join("sessions"));
+    }
+    roots
+}
+
+fn collect_omp_sessions_recursive(dir: &Path, out: &mut Vec<OmpImportedSession>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_omp_sessions_recursive(&path, out);
+        } else if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            && let Ok(parsed) = parse_omp_session_file(&path)
+        {
+            out.push(parsed);
+        }
+    }
+}
+
+fn extract_omp_session_previews(entries: &[Value]) -> (Option<String>, Option<String>, Option<String>) {
+    let mut title = None;
+    let mut first_prompt = None;
+    let mut last_prompt = None;
+    for entry in entries {
+        if entry.get("type").and_then(Value::as_str) == Some("session_info")
+            && let Some(name) = entry.get("name").and_then(Value::as_str)
+            && !name.trim().is_empty()
+        {
+            title = Some(name.trim().to_owned());
+        }
+        let msg = entry.get("message").unwrap_or(entry);
+        if msg.get("role").and_then(Value::as_str) == Some("user")
+            && let Some(text) = extract_omp_entry_text(msg)
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if first_prompt.is_none() {
+                    first_prompt = Some(trimmed.chars().take(160).collect());
+                }
+                last_prompt = Some(trimmed.chars().take(160).collect());
+            }
+        }
+    }
+    if title.is_none() {
+        title = first_prompt.clone();
+    }
+    (title, first_prompt, last_prompt)
+}
+
+fn extract_omp_entry_text(msg: &Value) -> Option<String> {
+    if let Some(s) = msg.get("content").and_then(Value::as_str) {
+        return Some(s.to_owned());
+    }
+    if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+        let joined: Vec<&str> = arr
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect();
+        if !joined.is_empty() {
+            return Some(joined.join(" "));
+        }
+    }
+    msg.get("text").and_then(Value::as_str).map(ToOwned::to_owned)
+}
+
+fn normalize_cwd_eq(a: &str, b: &str) -> bool {
+    let na = a.trim_end_matches('/');
+    let nb = b.trim_end_matches('/');
+    na == nb
 }

@@ -1257,6 +1257,11 @@ async fn run_observer_worker(
     mut cmd_rx: mpsc::Receiver<WorkerCommand>,
 ) {
     let mut watcher_opt = Some(watcher);
+    let mut initial_snapshot: HashMap<String, InventoryEntry> = if ctx.degraded {
+        HashMap::new()
+    } else {
+        scan_state.inventory.clone()
+    };
     let mut audit_scheduler = SafetyAuditScheduler::new(
         ctx.config.safety_audit_debounce,
         ctx.config.safety_audit_min_interval,
@@ -1322,6 +1327,7 @@ async fn run_observer_worker(
                                 &ctx,
                                 &mut watcher_opt,
                                 &mut scan_state,
+                                &mut initial_snapshot,
                                 &mut audit_scheduler,
                                 msg,
                                 &new_ignore,
@@ -1350,6 +1356,7 @@ async fn run_observer_worker(
                     &ctx,
                     &mut watcher_opt,
                     &mut scan_state,
+                    &mut initial_snapshot,
                     &mut audit_scheduler,
                     msg,
                     &ignore_snapshot,
@@ -1427,6 +1434,7 @@ async fn handle_raw_message(
     ctx: &WorkerContext,
     watcher_opt: &mut Option<RecommendedWatcher>,
     scan_state: &mut DirectoryScanResult,
+    initial_snapshot: &mut HashMap<String, InventoryEntry>,
     audit_scheduler: &mut SafetyAuditScheduler,
     msg: RawWatcherMessage,
     ignore: &IgnoreRules,
@@ -1491,6 +1499,12 @@ async fn handle_raw_message(
 
                 let old_ignored = old_rel.as_deref().is_none_or(|r| ignore.matches(r, is_dir));
                 let new_ignored = new_rel.as_deref().is_none_or(|r| ignore.matches(r, is_dir));
+                if let Some(ref r) = old_rel {
+                    initial_snapshot.remove(r);
+                }
+                if let Some(ref r) = new_rel {
+                    initial_snapshot.remove(r);
+                }
 
                 #[cfg(target_os = "linux")]
                 if is_dir
@@ -1511,7 +1525,16 @@ async fn handle_raw_message(
                 if !(old_ignored && new_ignored) {
                     if let Some(rel) = new_rel.filter(|_| !new_ignored) {
                         had_non_ignored_activity = true;
-                        update_inventory_entry(ctx, scan_state, &rel, new_abs, kind, is_dir).await;
+                        let _ = update_inventory_entry(
+                            ctx,
+                            scan_state,
+                            initial_snapshot,
+                            &rel,
+                            new_abs,
+                            kind,
+                            is_dir,
+                        )
+                        .await;
                         emit_event(
                             ctx,
                             FileObserverEvent::Change {
@@ -1591,8 +1614,20 @@ async fn handle_raw_message(
                         }
                     }
 
+                    let stale_initial_event = update_inventory_entry(
+                        ctx,
+                        scan_state,
+                        initial_snapshot,
+                        &rel,
+                        raw_path,
+                        kind,
+                        is_dir,
+                    )
+                    .await;
+                    if stale_initial_event {
+                        continue;
+                    }
                     had_non_ignored_activity = true;
-                    update_inventory_entry(ctx, scan_state, &rel, raw_path, kind, is_dir).await;
                     emit_event(
                         ctx,
                         FileObserverEvent::Change {
@@ -1615,27 +1650,34 @@ async fn handle_raw_message(
     }
 }
 
+/// Updates the in-memory inventory for `rel`.
+/// Returns `true` if this was a `Create` or `Modify` event for an entry that still matches the
+/// pre-subscription `initial_snapshot` on `(is_dir, len, modified)` (e.g. buffered macOS
+/// FSEvents replay of files written just before `subscribe`).
 async fn update_inventory_entry(
     ctx: &WorkerContext,
     scan_state: &mut DirectoryScanResult,
+    initial_snapshot: &mut HashMap<String, InventoryEntry>,
     rel: &str,
     abs: &Path,
     kind: FileChangeKind,
     is_dir: bool,
-) {
+) -> bool {
     if ctx.degraded {
-        return;
+        return false;
     }
     if kind == FileChangeKind::Remove {
         scan_state.inventory.remove(rel);
+        initial_snapshot.remove(rel);
         if is_dir {
             let prefix = format!("{rel}/");
             scan_state.inventory.retain(|k, _| !k.starts_with(&prefix));
+            initial_snapshot.retain(|k, _| !k.starts_with(&prefix));
         }
-        return;
+        return false;
     }
     let Ok(stat_permit) = ctx.budget.acquire_stat().await else {
-        return;
+        return false;
     };
     let abs_owned = abs.to_path_buf();
     let meta = tokio::task::spawn_blocking(move || {
@@ -1645,19 +1687,30 @@ async fn update_inventory_entry(
     .await
     .ok()
     .flatten();
-    if let Some(m) = meta
-        && (scan_state.inventory.contains_key(rel)
-            || scan_state.inventory.len() < ctx.config.max_inventory_entries)
-    {
-        scan_state.inventory.insert(
-            rel.to_owned(),
-            InventoryEntry {
-                is_dir: m.is_dir(),
-                len: if m.is_dir() { 0 } else { m.len() },
-                modified: m.modified().ok(),
-            },
-        );
+    if let Some(m) = meta {
+        let new_entry = InventoryEntry {
+            is_dir: m.is_dir(),
+            len: if m.is_dir() { 0 } else { m.len() },
+            modified: m.modified().ok(),
+        };
+        if matches!(kind, FileChangeKind::Create | FileChangeKind::Modify) {
+            if let Some(prev) = initial_snapshot.get(rel)
+                && prev.is_dir == new_entry.is_dir
+                && prev.len == new_entry.len
+                && prev.modified.is_some()
+                && prev.modified == new_entry.modified
+            {
+                return true;
+            }
+            initial_snapshot.remove(rel);
+        }
+        if scan_state.inventory.contains_key(rel)
+            || scan_state.inventory.len() < ctx.config.max_inventory_entries
+        {
+            scan_state.inventory.insert(rel.to_owned(), new_entry);
+        }
     }
+    false
 }
 
 async fn emit_root_deleted_and_close(

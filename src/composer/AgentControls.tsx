@@ -1,4 +1,4 @@
-import { cleanup, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, computed, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { commandBus } from "../actions";
 import {
@@ -27,6 +27,8 @@ import {
   resolveAvailableModels,
   resolveAvailableProviderControls,
   resolveAvailableThinkingOptions,
+  resolveModelLabel,
+  resolveProviderLabel,
   switchModel,
   switchProvider,
   type DraftOptionSelection,
@@ -94,6 +96,10 @@ export interface AgentControlsProps {
   onAttachIssueOrPr?: () => void;
   /** True while a manual snapshot refresh is in flight. */
   refreshing?: boolean;
+  /** Optional callback to refresh a single provider catalog on demand (e.g. cold ACP providers). */
+  onRefreshProvider?: (providerId: string) => void;
+  /** Provider ID currently refreshing on demand. */
+  refreshingProvider?: string | null;
   /** Optional status callback (e.g. one-shot profile applied confirmation). */
   onNotice?: (message: string) => void;
   /** Optional registration hook allowing `Mod+/` to toggle the active `ModelBrowserPopover`. */
@@ -108,9 +114,15 @@ export interface AgentControlsProps {
  * one-shot unbound apply (`Dialog` + `Field` + `Input` — never `AlertDialog` input!).
  */
 export function AgentControls(props: AgentControlsProps): JSX.Element {
+  const modelPickerOpen = signal(false);
   const optionsOpen = signal(false);
   const profilesDialogOpen = signal(false);
   const profilesList = signal<AgentProfile[]>(agentProfileStore.list());
+  const hasCatalogs = computed(() => props.catalogs.length > 0);
+  const isCompactMode = computed(() => Boolean(props.paseoCompact));
+  const compactPres = computed(() =>
+    projectComposerControlPresentation(props.density ?? "full"),
+  );
 
   // Profile editor sub-state inside the Dialog (no AlertDialog input!).
   const editingProfileId = signal<string | null>(null);
@@ -229,99 +241,546 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
     );
   };
 
+  const renderPlusMenu = () => (
+    <Menu
+      testID="composer-plus-menu"
+      placement="top"
+      align="start"
+      trigger={
+        <View
+          testID="composer-plus-menu-btn"
+          role="button"
+          accessibilityLabel={t("settingsProviders.moreComposerActions")}
+          class="size-7 items-center justify-center rounded-full hover:bg-surface-2"
+        >
+          <Icon name="plus" size="sm" tone="muted-foreground" />
+        </View>
+      }
+    >
+      <MenuItem
+        testID="composer-plus-add-photo"
+        icon="image"
+        onSelect={() => (props.onAttachPhoto ?? props.onAttachFile)?.()}
+      >
+        {t("composer.attachments.addImage")}
+      </MenuItem>
+      <MenuItem
+        testID="composer-plus-add-issue-pr"
+        icon="git-pull-request"
+        onSelect={() =>
+          (props.onAttachIssueOrPr ??
+            (() => props.onNotice?.(t("composer.attachments.addIssueOrPr"))))()
+        }
+      >
+        {t("composer.attachments.addIssueOrPr")}
+      </MenuItem>
+      <MenuItem
+        testID="composer-plus-attach-file"
+        icon="paperclip"
+        onSelect={() => props.onAttachFile?.()}
+      >
+        {t("composer.attachments.addFile")}
+      </MenuItem>
+    </Menu>
+  );
+
   return (
     <View
       testID={props.testID ?? "composer-agent-controls"}
       class="flex-row flex-wrap items-center gap-1.5"
     >
       {() => {
-        const cats = props.catalogs;
-        const sel = props.selection;
-
-        if (cats.length === 0) {
+        if (!hasCatalogs()) {
           // NEVER degrade to static raw text (`pi · k3.2-flash · max   刷新目录`) while catalogs load!
           // Always render Paseo's interactive pill buttons immediately.
           return (
             <View class="flex-row flex-wrap items-center gap-1">
-              <Menu
-                testID="composer-plus-menu"
-                placement="top"
-                align="start"
-                trigger={
-                  <View
-                    testID="composer-plus-menu-btn"
-                    role="button"
-                    accessibilityLabel={t("settingsProviders.moreComposerActions")}
-                    class="size-7 items-center justify-center rounded-full hover:bg-surface-2"
-                  >
-                    <Icon name="plus" size="sm" tone="muted-foreground" />
-                  </View>
-                }
-              >
-                <MenuItem
-                  testID="composer-plus-add-photo"
-                  icon="image"
-                  onSelect={() => (props.onAttachPhoto ?? props.onAttachFile)?.()}
-                >
-                  {t("composer.attachments.addImage")}
-                </MenuItem>
-                <MenuItem
-                  testID="composer-plus-add-issue-pr"
-                  icon="git-pull-request"
-                  onSelect={() =>
-                    (props.onAttachIssueOrPr ??
-                      (() => props.onNotice?.(t("composer.attachments.addIssueOrPr"))))()
-                  }
-                >
-                  {t("composer.attachments.addIssueOrPr")}
-                </MenuItem>
-                <MenuItem
-                  testID="composer-plus-attach-file"
-                  icon="paperclip"
-                  onSelect={() => props.onAttachFile?.()}
-                >
-                  {t("composer.attachments.addFile")}
-                </MenuItem>
-              </Menu>
+              {renderPlusMenu()}
+              {() => {
+                const cats = props.catalogs;
+                const sel = props.selection;
+                return (
+                  <>
+                    <Button
+                      testID="controls-hydrated-fallback"
+                      variant="ghost"
+                      size="sm"
+                      disabled={props.disabled}
+                      onPress={() => props.onRefreshCatalogs?.()}
+                      class="h-7 gap-1.5 rounded-md px-2 hover:bg-surface-hover"
+                    >
+                      <View class="flex-row items-center gap-1.5">
+                        {sel.provider ? <ProviderIcon provider={sel.provider} size="sm" /> : null}
+                        <Text class="max-w-44 truncate text-xs font-medium text-foreground">
+                          {resolveModelLabel(cats, sel.provider, sel.model) ||
+                            (sel.provider ? resolveProviderLabel(cats, sel.provider) : "") ||
+                            t("composerDeep.controlsNoProviders")}
+                        </Text>
+                        <Icon name="chevron-down" size="xs" tone="muted-foreground" />
+                      </View>
+                    </Button>
 
-              <Button
-                testID="controls-hydrated-fallback"
-                variant="ghost"
-                size="sm"
-                disabled={props.disabled}
-                onPress={() => props.onRefreshCatalogs?.()}
-                class="h-7 gap-1.5 rounded-md px-2 hover:bg-surface-hover"
-              >
-                <View class="flex-row items-center gap-1.5">
-                  {sel.provider ? <ProviderIcon provider={sel.provider} size="sm" /> : null}
-                  <Text class="max-w-44 truncate text-xs font-medium text-foreground">
-                    {sel.model || sel.provider || t("composerDeep.controlsNoProviders")}
-                  </Text>
-                  <Icon name="chevron-down" size="xs" tone="muted-foreground" />
-                </View>
-              </Button>
-
-              {sel.thinking ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={props.disabled}
-                  onPress={() => props.onRefreshCatalogs?.()}
-                  class="h-7 gap-1 rounded-md px-2 hover:bg-surface-hover"
-                >
-                  <View class="flex-row items-center gap-1">
-                    <Icon name="brain" size="sm" tone="muted-foreground" />
-                    <Text class="text-xs font-medium text-muted-foreground">
-                      {formatThinkingOptionLabel(sel.thinking)}
-                    </Text>
-                    <Icon name="chevron-down" size="xs" tone="muted-foreground" />
-                  </View>
-                </Button>
-              ) : null}
+                    {sel.thinking ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={props.disabled}
+                        onPress={() => props.onRefreshCatalogs?.()}
+                        class="h-7 gap-1 rounded-md px-2 hover:bg-surface-hover"
+                      >
+                        <View class="flex-row items-center gap-1">
+                          <Icon name="brain" size="sm" tone="muted-foreground" />
+                          <Text class="text-xs font-medium text-muted-foreground">
+                            {formatThinkingOptionLabel(sel.thinking)}
+                          </Text>
+                          <Icon name="chevron-down" size="xs" tone="muted-foreground" />
+                        </View>
+                      </Button>
+                    ) : null}
+                  </>
+                );
+              }}
             </View>
           );
         }
 
+        if (isCompactMode()) {
+          return (
+            <View class="flex-row flex-wrap items-center gap-1">
+              {renderPlusMenu()}
+
+              {/* Fixed Paseo order: Model -> Thinking -> Mode -> Provider Feature Controls.
+                  Keep ModelBrowserPopover mounted outside catalog/selection reactive closures
+                  so cold on_demand catalog refreshes never unmount/close an open popover. */}
+              <ModelBrowserPopover
+                open={modelPickerOpen()}
+                onOpenChange={({ open }) => modelPickerOpen.set(open)}
+                catalogs={props.catalogs}
+                selection={props.selection}
+                disabled={props.disabled}
+                showCaret={compactPres().showCarets}
+                showLabel={compactPres().showModelLabel}
+                onChangeSelection={props.onChangeSelection}
+                onOpenProfilesDialog={openProfilesDialog}
+                onNotice={props.onNotice}
+                registerToggle={props.registerModelPickerToggle}
+                onRefreshProvider={props.onRefreshProvider}
+                refreshingProvider={props.refreshingProvider}
+              />
+
+              {() => {
+                const cats = props.catalogs;
+                const sel = props.selection;
+                const modes = resolveAvailableModes(cats, sel.provider);
+                const modeItems = modes.map((m) => ({
+                  value: m.id,
+                  title: m.label,
+                }));
+                const thinkingOpts = resolveAvailableThinkingOptions(
+                  cats,
+                  sel.provider,
+                  sel.model,
+                );
+                const thinkingItems = thinkingOpts.map((opt) => ({
+                  value: opt.id,
+                  title: formatThinkingOptionLabel(opt.label || opt.id),
+                }));
+                const nativeControls = resolveAvailableProviderControls(cats, sel.provider);
+                const activeMode = modes.find((m) => m.id === sel.mode);
+                const pres = compactPres();
+                const hasFoldableControls =
+                  thinkingItems.length > 0 || modeItems.length > 1 || nativeControls.length > 0;
+
+                const renderNativeControlsCompact = () => (
+                  <>
+                    {nativeControls.map((ctrl) => {
+                      if (ctrl.kind === "boolean") {
+                        const active = Boolean(sel.options[ctrl.key]);
+                        const iconName =
+                          ctrl.key.includes("fast") || ctrl.key.includes("speed")
+                            ? ("zap" as const)
+                            : ctrl.key.includes("plan")
+                              ? ("list-todo" as const)
+                              : ctrl.key.includes("accept")
+                                ? ("shield-check" as const)
+                                : ("settings" as const);
+                        return (
+                          <Button
+                            testID={`controls-toggle-${ctrl.key}`}
+                            variant="ghost"
+                            size="sm"
+                            disabled={props.disabled}
+                            accessibilityLabel={ctrl.label}
+                            class={`size-7 rounded-full px-0 ${
+                              active
+                                ? "bg-warning/15 hover:bg-warning/20"
+                                : "hover:bg-surface-2"
+                            }`}
+                            onPress={() =>
+                              props.onChangeSelection({
+                                ...sel,
+                                options: {
+                                  ...sel.options,
+                                  [ctrl.key]: !active,
+                                },
+                              })
+                            }
+                          >
+                            <Icon
+                              name={iconName}
+                              size="sm"
+                              tone={active ? "warning" : "muted-foreground"}
+                            />
+                          </Button>
+                        );
+                      }
+                      if (ctrl.options && ctrl.options.length > 0) {
+                        return (
+                          <Select
+                            testID={`controls-native-${ctrl.key}`}
+                            variant="ghost"
+                            size="sm"
+                            presentation="auto"
+                            placement="top"
+                            align="start"
+                            offset={6}
+                            cover={false}
+                            disabled={props.disabled}
+                            value={typeof sel.options[ctrl.key] === "string" ? String(sel.options[ctrl.key]) : null}
+                            placeholder={ctrl.label}
+                            accessibilityLabel={ctrl.label}
+                            items={ctrl.options.map((o) => ({ value: o.value, title: o.label }))}
+                            onChange={({ value }) =>
+                              props.onChangeSelection({
+                                ...sel,
+                                options: {
+                                  ...sel.options,
+                                  [ctrl.key]: value,
+                                },
+                              })
+                            }
+                          />
+                        );
+                      }
+                      return null;
+                    })}
+                  </>
+                );
+
+                return pres.foldControls ? (
+                  hasFoldableControls ? (
+                    <Popover
+                      testID="controls-folded-popover"
+                      placement="top"
+                      align="start"
+                      trigger={
+                        <View
+                          testID="controls-folded-trigger"
+                          accessibilityLabel={t("agentControls.sheet.title")}
+                          class="size-7 items-center justify-center rounded-full hover:bg-surface-2"
+                        >
+                          <Icon name="sliders-horizontal" size="sm" tone="muted-foreground" />
+                        </View>
+                      }
+                    >
+                      <View class="w-60 gap-2.5 p-1">
+                        <Text class="text-xs font-semibold text-foreground">
+                          {t("agentControls.sheet.title")}
+                        </Text>
+                        {thinkingItems.length > 0 ? (
+                          <View class="gap-1">
+                            <Text class="text-xs text-muted-foreground">
+                              {t("agentControls.thinking.title")}
+                            </Text>
+                            <Select
+                              testID="controls-thinking-select"
+                              size="sm"
+                              presentation="auto"
+                              disabled={props.disabled}
+                              value={sel.thinking}
+                              accessibilityLabel={t("composerDeep.controlsThinking")}
+                              items={thinkingItems}
+                              onChange={({ value }) => {
+                                if (value === sel.thinking) return;
+                                props.onChangeSelection({ ...sel, thinking: value });
+                              }}
+                            />
+                          </View>
+                        ) : null}
+                        {modeItems.length > 1 ? (
+                          <View class="gap-1">
+                            <Text class="text-xs text-muted-foreground">
+                              {t("agentControls.mode.title")}
+                            </Text>
+                            <Select
+                              testID="controls-mode-select"
+                              size="sm"
+                              presentation="auto"
+                              disabled={props.disabled}
+                              value={sel.mode}
+                              accessibilityLabel={t("composerDeep.controlsMode")}
+                              items={modeItems}
+                              onChange={({ value }) => {
+                                if (!value || value === sel.mode) return;
+                                props.onChangeSelection({ ...sel, mode: value });
+                              }}
+                            />
+                          </View>
+                        ) : null}
+                        {nativeControls.map((ctrl) =>
+                          ctrl.kind === "boolean" ? (
+                            <Switch
+                              testID={`controls-toggle-${ctrl.key}`}
+                              size="sm"
+                              checked={Boolean(sel.options[ctrl.key])}
+                              onChange={({ checked }) =>
+                                props.onChangeSelection({
+                                  ...sel,
+                                  options: { ...sel.options, [ctrl.key]: checked },
+                                })
+                              }
+                            >
+                              {ctrl.label}
+                            </Switch>
+                          ) : ctrl.options && ctrl.options.length > 0 ? (
+                            <Select
+                              testID={`controls-native-${ctrl.key}`}
+                              size="sm"
+                              presentation="auto"
+                              value={
+                                typeof sel.options[ctrl.key] === "string"
+                                  ? String(sel.options[ctrl.key])
+                                  : null
+                              }
+                              accessibilityLabel={ctrl.label}
+                              items={ctrl.options.map((o) => ({ value: o.value, title: o.label }))}
+                              onChange={({ value }) =>
+                                props.onChangeSelection({
+                                  ...sel,
+                                  options: { ...sel.options, [ctrl.key]: value },
+                                })
+                              }
+                            />
+                          ) : null,
+                        )}
+                      </View>
+                    </Popover>
+                  ) : null
+                ) : (
+                  <>
+                    {thinkingItems.length > 0 ? (
+                      pres.showThinkingLabel && pres.showCarets ? (
+                        <Select
+                          testID="controls-thinking-select"
+                          variant="ghost"
+                          size="sm"
+                          presentation="auto"
+                          placement="top"
+                          align="start"
+                          offset={6}
+                          cover={false}
+                          disabled={props.disabled}
+                          leadingIcon={
+                            <Icon name="brain" size="sm" tone="muted-foreground" />
+                          }
+                          value={sel.thinking}
+                          placeholder={t("composerDeep.controlsThinking")}
+                          accessibilityLabel={t("composerDeep.controlsThinking")}
+                          items={thinkingItems}
+                          onChange={({ value }) => {
+                            if (value === sel.thinking) return;
+                            props.onChangeSelection({
+                              ...sel,
+                              thinking: value,
+                            });
+                          }}
+                        />
+                      ) : (
+                        <Menu
+                          testID="controls-thinking-menu"
+                          placement="top"
+                          align="start"
+                          trigger={
+                            <View
+                              testID="controls-thinking-select"
+                              accessibilityLabel={t("agentControls.thinking.selectWithValue", {
+                                value: formatThinkingOptionLabel(sel.thinking ?? "") || t("agentControls.thinking.title"),
+                              })}
+                              class={
+                                pres.showThinkingLabel
+                                  ? "h-7 flex-row items-center gap-1 rounded-full px-2 hover:bg-surface-2"
+                                  : "size-7 items-center justify-center rounded-full hover:bg-surface-2"
+                              }
+                            >
+                              <Icon name="brain" size="sm" tone="muted-foreground" />
+                              {pres.showThinkingLabel ? (
+                                <Text class="text-xs font-normal text-muted-foreground">
+                                  {formatThinkingOptionLabel(sel.thinking ?? "")}
+                                </Text>
+                              ) : null}
+                            </View>
+                          }
+                        >
+                          {thinkingItems.map((opt) => (
+                            <MenuItem
+                              checked={sel.thinking === opt.value}
+                              onSelect={() =>
+                                props.onChangeSelection({ ...sel, thinking: opt.value })
+                              }
+                            >
+                              {opt.title}
+                            </MenuItem>
+                          ))}
+                        </Menu>
+                      )
+                    ) : null}
+
+                    {modeItems.length > 1 ? (
+                      pres.showModeLabel && pres.showCarets ? (
+                        <Select
+                          testID="controls-mode-select"
+                          variant="ghost"
+                          size="sm"
+                          presentation="auto"
+                          placement="top"
+                          align="start"
+                          offset={6}
+                          cover={false}
+                          disabled={props.disabled}
+                          leadingIcon={
+                            <Icon
+                              name={resolveModeIcon(activeMode?.id ?? sel.mode ?? "")}
+                              size="sm"
+                              tone={isUnattendedMode(activeMode?.id ?? sel.mode ?? "") ? "warning" : "muted-foreground"}
+                            />
+                          }
+                          value={sel.mode}
+                          placeholder={t("composerDeep.controlsMode")}
+                          accessibilityLabel={t("composerDeep.controlsMode")}
+                          items={modeItems}
+                          onChange={({ value }) => {
+                            if (!value || value === sel.mode) return;
+                            props.onChangeSelection({
+                              ...sel,
+                              mode: value,
+                            });
+                          }}
+                        />
+                      ) : (
+                        <Menu
+                          testID="controls-mode-menu"
+                          placement="top"
+                          align="start"
+                          trigger={
+                            <View
+                              testID="controls-mode-select"
+                              accessibilityLabel={t("agentControls.mode.selectWithValue", {
+                                value: activeMode?.label ?? sel.mode ?? t("agentControls.mode.title"),
+                              })}
+                              class={
+                                pres.showModeLabel
+                                  ? "h-7 flex-row items-center gap-1 rounded-full px-2 hover:bg-surface-2"
+                                  : "size-7 items-center justify-center rounded-full hover:bg-surface-2"
+                              }
+                            >
+                              <Icon
+                                name={resolveModeIcon(activeMode?.id ?? sel.mode ?? "")}
+                                size="sm"
+                                tone={isUnattendedMode(activeMode?.id ?? sel.mode ?? "") ? "warning" : "muted-foreground"}
+                              />
+                              {pres.showModeLabel ? (
+                                <Text class="text-xs font-normal text-muted-foreground">
+                                  {activeMode?.label ?? sel.mode ?? ""}
+                                </Text>
+                              ) : null}
+                            </View>
+                          }
+                        >
+                          {modeItems.map((opt) => (
+                            <MenuItem
+                              checked={sel.mode === opt.value}
+                              onSelect={() =>
+                                props.onChangeSelection({ ...sel, mode: opt.value })
+                              }
+                            >
+                              {opt.title}
+                            </MenuItem>
+                          ))}
+                        </Menu>
+                      )
+                    ) : null}
+
+                    {nativeControls.length > 0 ? (
+                      pres.aggregateFeatures ? (
+                        <Popover
+                          testID="controls-features-popover"
+                          placement="top"
+                          align="start"
+                          trigger={
+                            <View
+                              testID="controls-features-btn"
+                              accessibilityLabel={t("agentControls.features.open")}
+                              class="size-7 items-center justify-center rounded-full hover:bg-surface-2"
+                            >
+                              <Icon name="sliders-horizontal" size="sm" tone="muted-foreground" />
+                            </View>
+                          }
+                        >
+                          <View class="w-56 gap-2 p-1">
+                            <Text class="text-xs font-semibold text-foreground">
+                              {t("agentControls.features.title")}
+                            </Text>
+                            {nativeControls.map((ctrl) =>
+                              ctrl.kind === "boolean" ? (
+                                <Switch
+                                  testID={`controls-toggle-${ctrl.key}`}
+                                  size="sm"
+                                  checked={Boolean(sel.options[ctrl.key])}
+                                  onChange={({ checked }) =>
+                                    props.onChangeSelection({
+                                      ...sel,
+                                      options: { ...sel.options, [ctrl.key]: checked },
+                                    })
+                                  }
+                                >
+                                  {ctrl.label}
+                                </Switch>
+                              ) : ctrl.options && ctrl.options.length > 0 ? (
+                                <Select
+                                  testID={`controls-native-${ctrl.key}`}
+                                  size="sm"
+                                  presentation="auto"
+                                  value={
+                                    typeof sel.options[ctrl.key] === "string"
+                                      ? String(sel.options[ctrl.key])
+                                      : null
+                                  }
+                                  accessibilityLabel={ctrl.label}
+                                  items={ctrl.options.map((o) => ({ value: o.value, title: o.label }))}
+                                  onChange={({ value }) =>
+                                    props.onChangeSelection({
+                                      ...sel,
+                                      options: { ...sel.options, [ctrl.key]: value },
+                                    })
+                                  }
+                                />
+                              ) : null,
+                            )}
+                          </View>
+                        </Popover>
+                      ) : (
+                        renderNativeControlsCompact()
+                      )
+                    ) : null}
+                  </>
+                );
+              }}
+            </View>
+          );
+        }
+
+        const cats = props.catalogs;
+        const sel = props.selection;
         const providerItems = cats.map((c) => {
           const base = c.displayName ? `${c.displayName} (${c.provider})` : c.provider;
           return {
@@ -350,454 +809,6 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
           title: formatThinkingOptionLabel(opt.label || opt.id),
         }));
         const nativeControls = resolveAvailableProviderControls(cats, sel.provider);
-
-        if (props.paseoCompact) {
-          const availableProviders = cats.filter((c) => c.available && c.provider !== "mock");
-          const switchableProviders =
-            availableProviders.length > 0 ? availableProviders : cats;
-          const activeMode = modes.find((m) => m.id === sel.mode);
-          const pres = projectComposerControlPresentation(props.density ?? "full");
-          const hasFoldableControls =
-            thinkingItems.length > 0 || modeItems.length > 1 || nativeControls.length > 0;
-
-          const renderNativeControlsCompact = () => (
-            <>
-              {nativeControls.map((ctrl) => {
-                if (ctrl.kind === "boolean") {
-                  const active = Boolean(sel.options[ctrl.key]);
-                  const iconName =
-                    ctrl.key.includes("fast") || ctrl.key.includes("speed")
-                      ? ("zap" as const)
-                      : ctrl.key.includes("plan")
-                        ? ("list-todo" as const)
-                        : ctrl.key.includes("accept")
-                          ? ("shield-check" as const)
-                          : ("settings" as const);
-                  return (
-                    <Button
-                      testID={`controls-toggle-${ctrl.key}`}
-                      variant="ghost"
-                      size="sm"
-                      disabled={props.disabled}
-                      accessibilityLabel={ctrl.label}
-                      class={`size-7 rounded-full px-0 ${
-                        active
-                          ? "bg-warning/15 hover:bg-warning/20"
-                          : "hover:bg-surface-2"
-                      }`}
-                      onPress={() =>
-                        props.onChangeSelection({
-                          ...sel,
-                          options: {
-                            ...sel.options,
-                            [ctrl.key]: !active,
-                          },
-                        })
-                      }
-                    >
-                      <Icon
-                        name={iconName}
-                        size="sm"
-                        tone={active ? "warning" : "muted-foreground"}
-                      />
-                    </Button>
-                  );
-                }
-                if (ctrl.options && ctrl.options.length > 0) {
-                  return (
-                    <Select
-                      testID={`controls-native-${ctrl.key}`}
-                      variant="ghost"
-                      size="sm"
-                      presentation="auto"
-                      placement="top"
-                      align="start"
-                      offset={6}
-                      cover={false}
-                      disabled={props.disabled}
-                      value={typeof sel.options[ctrl.key] === "string" ? String(sel.options[ctrl.key]) : null}
-                      placeholder={ctrl.label}
-                      accessibilityLabel={ctrl.label}
-                      items={ctrl.options.map((o) => ({ value: o.value, title: o.label }))}
-                      onChange={({ value }) =>
-                        props.onChangeSelection({
-                          ...sel,
-                          options: {
-                            ...sel.options,
-                            [ctrl.key]: value,
-                          },
-                        })
-                      }
-                    />
-                  );
-                }
-                return null;
-              })}
-            </>
-          );
-
-          return (
-            <View class="flex-row flex-wrap items-center gap-1">
-              <Menu
-                testID="composer-plus-menu"
-                placement="top"
-                align="start"
-                trigger={
-                  <View
-                    testID="composer-plus-menu-btn"
-                    role="button"
-                    accessibilityLabel={t("settingsProviders.moreComposerActions")}
-                    class="size-7 items-center justify-center rounded-full hover:bg-surface-2"
-                  >
-                    <Icon name="plus" size="sm" tone="muted-foreground" />
-                  </View>
-                }
-              >
-                <MenuItem
-                  testID="composer-plus-add-photo"
-                  icon="image"
-                  onSelect={() => (props.onAttachPhoto ?? props.onAttachFile)?.()}
-                >
-                  {t("composer.attachments.addImage")}
-                </MenuItem>
-                <MenuItem
-                  testID="composer-plus-add-issue-pr"
-                  icon="git-pull-request"
-                  onSelect={() =>
-                    (props.onAttachIssueOrPr ??
-                      (() => props.onNotice?.(t("composer.attachments.addIssueOrPr"))))()
-                  }
-                >
-                  {t("composer.attachments.addIssueOrPr")}
-                </MenuItem>
-                <MenuItem
-                  testID="composer-plus-attach-file"
-                  icon="paperclip"
-                  onSelect={() => props.onAttachFile?.()}
-                >
-                  {t("composer.attachments.addFile")}
-                </MenuItem>
-              </Menu>
-
-              {/* Fixed Paseo order: Model -> Thinking -> Mode -> Provider Feature Controls */}
-              <ModelBrowserPopover
-                catalogs={cats}
-                selection={sel}
-                disabled={props.disabled}
-                showCaret={pres.showCarets}
-                showLabel={pres.showModelLabel}
-                onChangeSelection={props.onChangeSelection}
-                onOpenProfilesDialog={openProfilesDialog}
-                onNotice={props.onNotice}
-                registerToggle={props.registerModelPickerToggle}
-              />
-
-              {pres.foldControls ? (
-                hasFoldableControls ? (
-                  <Popover
-                    testID="controls-folded-popover"
-                    placement="top"
-                    align="start"
-                    trigger={
-                      <View
-                        testID="controls-folded-trigger"
-                        accessibilityLabel={t("agentControls.sheet.title")}
-                        class="size-7 items-center justify-center rounded-full hover:bg-surface-2"
-                      >
-                        <Icon name="sliders-horizontal" size="sm" tone="muted-foreground" />
-                      </View>
-                    }
-                  >
-                    <View class="w-60 gap-2.5 p-1">
-                      <Text class="text-xs font-semibold text-foreground">
-                        {t("agentControls.sheet.title")}
-                      </Text>
-                      {thinkingItems.length > 0 ? (
-                        <View class="gap-1">
-                          <Text class="text-xs text-muted-foreground">
-                            {t("agentControls.thinking.title")}
-                          </Text>
-                          <Select
-                            testID="controls-thinking-select"
-                            size="sm"
-                            presentation="auto"
-                            disabled={props.disabled}
-                            value={sel.thinking}
-                            accessibilityLabel={t("composerDeep.controlsThinking")}
-                            items={thinkingItems}
-                            onChange={({ value }) =>
-                              props.onChangeSelection({ ...sel, thinking: value })
-                            }
-                          />
-                        </View>
-                      ) : null}
-                      {modeItems.length > 1 ? (
-                        <View class="gap-1">
-                          <Text class="text-xs text-muted-foreground">
-                            {t("agentControls.mode.title")}
-                          </Text>
-                          <Select
-                            testID="controls-mode-select"
-                            size="sm"
-                            presentation="auto"
-                            disabled={props.disabled}
-                            value={sel.mode}
-                            accessibilityLabel={t("composerDeep.controlsMode")}
-                            items={modeItems}
-                            onChange={({ value }) =>
-                              props.onChangeSelection({ ...sel, mode: value })
-                            }
-                          />
-                        </View>
-                      ) : null}
-                      {nativeControls.map((ctrl) =>
-                        ctrl.kind === "boolean" ? (
-                          <Switch
-                            testID={`controls-toggle-${ctrl.key}`}
-                            size="sm"
-                            checked={Boolean(sel.options[ctrl.key])}
-                            onChange={({ checked }) =>
-                              props.onChangeSelection({
-                                ...sel,
-                                options: { ...sel.options, [ctrl.key]: checked },
-                              })
-                            }
-                          >
-                            {ctrl.label}
-                          </Switch>
-                        ) : ctrl.options && ctrl.options.length > 0 ? (
-                          <Select
-                            testID={`controls-native-${ctrl.key}`}
-                            size="sm"
-                            presentation="auto"
-                            value={
-                              typeof sel.options[ctrl.key] === "string"
-                                ? String(sel.options[ctrl.key])
-                                : null
-                            }
-                            accessibilityLabel={ctrl.label}
-                            items={ctrl.options.map((o) => ({ value: o.value, title: o.label }))}
-                            onChange={({ value }) =>
-                              props.onChangeSelection({
-                                ...sel,
-                                options: { ...sel.options, [ctrl.key]: value },
-                              })
-                            }
-                          />
-                        ) : null,
-                      )}
-                    </View>
-                  </Popover>
-                ) : null
-              ) : (
-                <>
-                  {thinkingItems.length > 0 ? (
-                    pres.showThinkingLabel && pres.showCarets ? (
-                      <Select
-                        testID="controls-thinking-select"
-                        variant="ghost"
-                        size="sm"
-                        presentation="auto"
-                        placement="top"
-                        align="start"
-                        offset={6}
-                        cover={false}
-                        disabled={props.disabled}
-                        leadingIcon={
-                          <Icon name="brain" size="sm" tone="muted-foreground" />
-                        }
-                        value={sel.thinking}
-                        placeholder={t("composerDeep.controlsThinking")}
-                        accessibilityLabel={t("composerDeep.controlsThinking")}
-                        items={thinkingItems}
-                        onChange={({ value }) => {
-                          props.onChangeSelection({
-                            ...sel,
-                            thinking: value,
-                          });
-                        }}
-                      />
-                    ) : (
-                      <Menu
-                        testID="controls-thinking-menu"
-                        placement="top"
-                        align="start"
-                        trigger={
-                          <View
-                            testID="controls-thinking-select"
-                            accessibilityLabel={t("agentControls.thinking.selectWithValue", {
-                              value: formatThinkingOptionLabel(sel.thinking ?? "") || t("agentControls.thinking.title"),
-                            })}
-                            class={
-                              pres.showThinkingLabel
-                                ? "h-7 flex-row items-center gap-1 rounded-full px-2 hover:bg-surface-2"
-                                : "size-7 items-center justify-center rounded-full hover:bg-surface-2"
-                            }
-                          >
-                            <Icon name="brain" size="sm" tone="muted-foreground" />
-                            {pres.showThinkingLabel ? (
-                              <Text class="text-xs font-normal text-muted-foreground">
-                                {formatThinkingOptionLabel(sel.thinking ?? "")}
-                              </Text>
-                            ) : null}
-                          </View>
-                        }
-                      >
-                        {thinkingItems.map((opt) => (
-                          <MenuItem
-                            checked={sel.thinking === opt.value}
-                            onSelect={() =>
-                              props.onChangeSelection({ ...sel, thinking: opt.value })
-                            }
-                          >
-                            {opt.title}
-                          </MenuItem>
-                        ))}
-                      </Menu>
-                    )
-                  ) : null}
-
-                  {modeItems.length > 1 ? (
-                    pres.showModeLabel && pres.showCarets ? (
-                      <Select
-                        testID="controls-mode-select"
-                        variant="ghost"
-                        size="sm"
-                        presentation="auto"
-                        placement="top"
-                        align="start"
-                        offset={6}
-                        cover={false}
-                        disabled={props.disabled}
-                        leadingIcon={
-                          <Icon
-                            name={resolveModeIcon(activeMode?.id ?? sel.mode ?? "")}
-                            size="sm"
-                            tone={isUnattendedMode(activeMode?.id ?? sel.mode ?? "") ? "warning" : "muted-foreground"}
-                          />
-                        }
-                        value={sel.mode}
-                        placeholder={t("composerDeep.controlsMode")}
-                        accessibilityLabel={t("composerDeep.controlsMode")}
-                        items={modeItems}
-                        onChange={({ value }) => {
-                          props.onChangeSelection({
-                            ...sel,
-                            mode: value,
-                          });
-                        }}
-                      />
-                    ) : (
-                      <Menu
-                        testID="controls-mode-menu"
-                        placement="top"
-                        align="start"
-                        trigger={
-                          <View
-                            testID="controls-mode-select"
-                            accessibilityLabel={t("agentControls.mode.selectWithValue", {
-                              value: activeMode?.label ?? sel.mode ?? t("agentControls.mode.title"),
-                            })}
-                            class={
-                              pres.showModeLabel
-                                ? "h-7 flex-row items-center gap-1 rounded-full px-2 hover:bg-surface-2"
-                                : "size-7 items-center justify-center rounded-full hover:bg-surface-2"
-                            }
-                          >
-                            <Icon
-                              name={resolveModeIcon(activeMode?.id ?? sel.mode ?? "")}
-                              size="sm"
-                              tone={isUnattendedMode(activeMode?.id ?? sel.mode ?? "") ? "warning" : "muted-foreground"}
-                            />
-                            {pres.showModeLabel ? (
-                              <Text class="text-xs font-normal text-muted-foreground">
-                                {activeMode?.label ?? sel.mode ?? ""}
-                              </Text>
-                            ) : null}
-                          </View>
-                        }
-                      >
-                        {modeItems.map((opt) => (
-                          <MenuItem
-                            checked={sel.mode === opt.value}
-                            onSelect={() =>
-                              props.onChangeSelection({ ...sel, mode: opt.value })
-                            }
-                          >
-                            {opt.title}
-                          </MenuItem>
-                        ))}
-                      </Menu>
-                    )
-                  ) : null}
-
-                  {nativeControls.length > 0 ? (
-                    pres.aggregateFeatures ? (
-                      <Popover
-                        testID="controls-features-popover"
-                        placement="top"
-                        align="start"
-                        trigger={
-                          <View
-                            testID="controls-features-btn"
-                            accessibilityLabel={t("agentControls.features.open")}
-                            class="size-7 items-center justify-center rounded-full hover:bg-surface-2"
-                          >
-                            <Icon name="sliders-horizontal" size="sm" tone="muted-foreground" />
-                          </View>
-                        }
-                      >
-                        <View class="w-56 gap-2 p-1">
-                          <Text class="text-xs font-semibold text-foreground">
-                            {t("agentControls.features.title")}
-                          </Text>
-                          {nativeControls.map((ctrl) =>
-                            ctrl.kind === "boolean" ? (
-                              <Switch
-                                testID={`controls-toggle-${ctrl.key}`}
-                                size="sm"
-                                checked={Boolean(sel.options[ctrl.key])}
-                                onChange={({ checked }) =>
-                                  props.onChangeSelection({
-                                    ...sel,
-                                    options: { ...sel.options, [ctrl.key]: checked },
-                                  })
-                                }
-                              >
-                                {ctrl.label}
-                              </Switch>
-                            ) : ctrl.options && ctrl.options.length > 0 ? (
-                              <Select
-                                testID={`controls-native-${ctrl.key}`}
-                                size="sm"
-                                presentation="auto"
-                                value={
-                                  typeof sel.options[ctrl.key] === "string"
-                                    ? String(sel.options[ctrl.key])
-                                    : null
-                                }
-                                accessibilityLabel={ctrl.label}
-                                items={ctrl.options.map((o) => ({ value: o.value, title: o.label }))}
-                                onChange={({ value }) =>
-                                  props.onChangeSelection({
-                                    ...sel,
-                                    options: { ...sel.options, [ctrl.key]: value },
-                                  })
-                                }
-                              />
-                            ) : null,
-                          )}
-                        </View>
-                      </Popover>
-                    ) : (
-                      renderNativeControlsCompact()
-                    )
-                  ) : null}
-                </>
-              )}
-            </View>
-          );
-        }
 
         return (
           <View class="flex-row flex-wrap items-center gap-1.5">

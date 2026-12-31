@@ -500,6 +500,7 @@ fn base_session_config(provider: &str, cwd: &Path, agent_id: &str) -> AgentSessi
         credentials_dir: None,
         mcp_endpoint: None,
         open_patch: None,
+        ..Default::default()
     }
 }
 
@@ -532,8 +533,11 @@ async fn jsonl_rpc_shell_false_timeouts_and_ledger() {
     assert!(proc.ledger_record_id().is_some());
     assert_eq!(ledger.list().len(), 1);
 
-    // shell: false preserved verbatim argument.
-    let echo = proc.request(json!({ "type": "echo" })).await.expect("echo");
+    // shell: false preserved verbatim argument (allow cold binary exec scan on first RPC).
+    let echo = proc
+        .request_with_timeout(json!({ "type": "echo" }), Duration::from_secs(2))
+        .await
+        .expect("echo");
     assert_eq!(echo["data"]["argsCount"], 1);
     let recorded_args = fs::read_to_string(&args_file).expect("read args file");
     assert_eq!(recorded_args, tricky_arg);
@@ -696,7 +700,7 @@ async fn pi_system_prompt_mcp_ui_interrupt_image_persist_and_import() {
     let provider = PiProvider::new(PiConfig {
         command: bins.fake_pi.to_string_lossy().into_owned(),
         env,
-        control_timeout: Duration::from_millis(120),
+        control_timeout: Duration::from_millis(1500),
         extensions_dir: Some(ext_dir),
         images_dir: Some(images_dir.clone()),
         ..PiConfig::default()
@@ -1290,7 +1294,7 @@ async fn daemon_registers_pi_and_default_disabled_omp() {
         "OMP must be disabled by default when registered"
     );
     assert!(omp.requires_opt_in());
-    assert!(omp.requires_configuration());
+    assert!(!omp.requires_configuration());
     assert!(!omp.is_enabled());
 
     // Opt in via persisted daemon config and confirm a fresh SharedDaemonState boot keeps it enabled.

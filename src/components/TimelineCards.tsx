@@ -16,7 +16,7 @@ import {
   TextView,
 } from "../ui";
 import { AgentSessionUsageCard } from "../usage";
-import { isMultiAllowPermission, type TurnSummary } from "./timeline_utils";
+import { isMultiAllowPermission, summarizeToolCall, type TurnSummary } from "./timeline_utils";
 
 export interface PermissionOptionDto {
   optionId: string;
@@ -56,9 +56,25 @@ export interface PermissionRequestDto {
   title?: string | null;
   description?: string | null;
   input?: unknown;
+  mcp?: { server?: string; tool?: string; [key: string]: unknown } | null;
+  detail?: Record<string, unknown> | null;
   options: PermissionOptionDto[];
   isQuestion: boolean;
   questions?: QuestionPromptStepDto[];
+}
+
+export function resolvePermissionRequestTitle(request: PermissionRequestDto): string {
+  if (!request.mcp) {
+    return request.title || request.toolName || t("timelineDeep.permissionTitle");
+  }
+  const model = summarizeToolCall({
+    name: request.toolName,
+    mcp: request.mcp,
+    status: "running",
+    error: null,
+    detail: request.detail ?? { type: "unknown", input: request.input ?? null, output: null },
+  });
+  return model.title || request.title || request.toolName || t("timelineDeep.permissionTitle");
 }
 
 function permissionKindLabel(kind: string): string {
@@ -113,7 +129,7 @@ export function PermissionApprovalCard(props: PermissionApprovalCardProps): JSX.
     >
       <View class="flex-row items-center justify-between gap-2">
         <Text role="header" class="text-sm font-medium text-foreground">
-          {props.request.title ?? props.request.toolName ?? t("timelineDeep.permissionTitle")}
+          {() => resolvePermissionRequestTitle(props.request)}
         </Text>
       </View>
 
@@ -141,8 +157,28 @@ export function PermissionApprovalCard(props: PermissionApprovalCardProps): JSX.
 
       {/* Strictly preserve exact server-sent option order with Paseo Check/X outline buttons */}
       <View testID="permission-options-list" class="flex-row flex-wrap items-center gap-2 pt-0.5">
-        {() =>
-          props.request.options.map((opt) => {
+        {() => {
+          const opts = props.request.options;
+          if (opts.length === 0) {
+            return (
+              <Button
+                testID={`permission-cancel-${props.request.permissionId}`}
+                variant="outline"
+                size="sm"
+                disabled={props.busy}
+                onPress={() => props.onCancel(props.request.permissionId)}
+                class="shrink-0 rounded-lg border-border-accent bg-surface-1 hover:bg-surface-2"
+              >
+                <View class="flex-row items-center gap-1.5">
+                  <Icon name="x" size="sm" tone="status-danger" />
+                  <Text class="text-xs font-medium text-muted-foreground">
+                    {t("timelineDeep.permissionCancel")}
+                  </Text>
+                </View>
+              </Button>
+            );
+          }
+          return opts.map((opt) => {
             const lower = opt.kind.toLowerCase();
             const isDeny = lower.startsWith("reject") || lower.startsWith("deny");
             return (
@@ -168,8 +204,8 @@ export function PermissionApprovalCard(props: PermissionApprovalCardProps): JSX.
                 </View>
               </Button>
             );
-          })
-        }
+          });
+        }}
       </View>
     </Surface>
   );
@@ -825,6 +861,7 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
       }}
 
       {() => {
+        if (!props.summary.completed) return null;
         const dur = durationLabel();
         const ended = endedAtLabel();
         if (!dur && !ended) return null;
@@ -857,6 +894,187 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
           </View>
         );
       }}
+    </View>
+  );
+}
+
+export interface ProviderSwitchContextSummaryDto {
+  includedItems: number;
+  charCount: number;
+  budgetChars: number;
+  truncated?: boolean;
+  omittedReasons?: readonly string[];
+}
+
+export interface ProviderSwitchCardProps {
+  id: string;
+  fromProvider: string;
+  toProvider: string;
+  fromLabel?: string;
+  toLabel?: string;
+  fromModel?: string | null;
+  toModel?: string | null;
+  context?: ProviderSwitchContextSummaryDto | null;
+  /** Externalized expansion state keyed by item ID (recycled-List safe). */
+  expanded?: boolean;
+  onToggleExpand?: (id: string) => void;
+}
+
+function formatSwitchEndpoint(providerLabel: string, modelLabel?: string | null): string {
+  return modelLabel ? `${providerLabel} (${modelLabel})` : providerLabel;
+}
+
+/**
+ * Paseo-aligned `ProviderSwitchMarker` divider card (`components/message.tsx`):
+ * renders horizontal divider lines, provider transition label, and optional
+ * expandable handoff context summary without persistent row signals.
+ */
+export function ProviderSwitchCard(props: ProviderSwitchCardProps): JSX.Element {
+  const fromDisplay = () => props.fromLabel || props.fromProvider;
+  const toDisplay = () => props.toLabel || props.toProvider;
+  const title = () =>
+    fromDisplay() && toDisplay()
+      ? t("message.providerSwitch.switched", {
+          from: fromDisplay(),
+          to: toDisplay(),
+        })
+      : t("timeline.providerSwitchTitle");
+
+  const contextLine = () => {
+    const ctx = props.context;
+    if (!ctx) return null;
+    return t("message.providerSwitch.contextSummary", {
+      count: ctx.includedItems,
+      chars: ctx.charCount.toLocaleString(),
+      budget: ctx.budgetChars.toLocaleString(),
+    });
+  };
+
+  const reasonsLine = () => {
+    const ctx = props.context;
+    if (!ctx?.truncated || !ctx.omittedReasons?.length) return null;
+    const reasons = ctx.omittedReasons
+      .map((reason) => {
+        if (reason === "tail_window_limit") {
+          return t("message.providerSwitch.reasonTailWindow");
+        }
+        if (reason === "char_budget") {
+          return t("message.providerSwitch.reasonCharBudget");
+        }
+        return reason;
+      })
+      .join(", ");
+    return t("message.providerSwitch.trimmed", { reasons });
+  };
+
+  return (
+    <View testID="provider-switch-marker" class="gap-2 py-2">
+      <View class="w-full flex-row items-center gap-2">
+        <View class="h-px min-w-3 flex-1 bg-border" />
+        <Button
+          testID="provider-switch-marker-toggle"
+          variant="ghost"
+          size="sm"
+          disabled={!props.context || !props.onToggleExpand}
+          accessibilityLabel={title()}
+          onPress={() => {
+            if (props.context) props.onToggleExpand?.(props.id);
+          }}
+          class="h-7 max-w-[85%] shrink rounded-lg px-2 py-0 hover:bg-surface-hover"
+        >
+          <View class="min-w-0 flex-row items-center gap-1.5">
+            <Icon name="arrow-right-left" size="xs" tone="muted-foreground" />
+            <Text class="min-w-0 shrink truncate text-[13px] text-muted-foreground">
+              {title}
+            </Text>
+            {() =>
+              props.context ? (
+                <Icon
+                  name={props.expanded ? "chevron-down" : "chevron-right"}
+                  size="xs"
+                  tone="muted-foreground"
+                />
+              ) : null
+            }
+          </View>
+        </Button>
+        <View class="h-px min-w-3 flex-1 bg-border" />
+      </View>
+
+      {() => {
+        if (!props.expanded || !props.context) return null;
+        return (
+          <Surface
+            testID="provider-switch-marker-details"
+            variant="card"
+            class="w-full max-w-[480px] gap-1 self-center rounded-md border border-border bg-surface-0 px-3 py-2"
+          >
+            <Text class="text-xs text-muted-foreground">
+              {() =>
+                `${formatSwitchEndpoint(fromDisplay(), props.fromModel)} → ${formatSwitchEndpoint(toDisplay(), props.toModel)}`
+              }
+            </Text>
+            {() => {
+              const line = contextLine();
+              return line ? <Text class="text-xs text-muted-foreground">{line}</Text> : null;
+            }}
+            {() => {
+              const reasons = reasonsLine();
+              return reasons ? <Text class="text-xs text-muted-foreground">{reasons}</Text> : null;
+            }}
+          </Surface>
+        );
+      }}
+    </View>
+  );
+}
+
+export interface TimelineErrorCardProps {
+  id: string;
+  message?: string | null;
+  code?: string | null;
+  retryLabel?: string;
+  onRetry?: () => void;
+}
+
+/**
+ * Reusable timeline error recovery card showing the error message, optional stable
+ * error code badge, and a retry action button.
+ */
+export function TimelineErrorCard(props: TimelineErrorCardProps): JSX.Element {
+  return (
+    <View
+      testID={`timeline-error-card-${props.id}`}
+      class="flex-row items-start gap-2.5 rounded-md bg-status-danger-tint px-3 py-2.5"
+    >
+      <Icon name="alert-circle" size="sm" tone="status-danger" />
+      <View class="min-w-0 flex-1 gap-1.5">
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Text class="min-w-0 flex-1 text-sm text-foreground">
+            {() => props.message || t("timeline.errorTitle")}
+          </Text>
+          {() =>
+            props.code ? (
+              <Badge variant="outline" size="sm">
+                {props.code}
+              </Badge>
+            ) : null
+          }
+        </View>
+        {() =>
+          props.onRetry ? (
+            <Button
+              testID={`timeline-error-retry-${props.id}`}
+              variant="outline"
+              size="sm"
+              onPress={() => props.onRetry?.()}
+              class="self-start"
+            >
+              {props.retryLabel ?? t("common.actions.retry")}
+            </Button>
+          ) : null
+        }
+      </View>
     </View>
   );
 }

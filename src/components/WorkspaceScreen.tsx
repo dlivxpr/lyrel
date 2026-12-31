@@ -2,6 +2,7 @@ import {
   batch,
   cleanup,
   Clipboard,
+  computed,
   effect,
   platform,
   signal,
@@ -186,6 +187,232 @@ export type WorkspaceTabItem =
     readonly kind: "diff" | "branches" | "forge" | "scripts" | "workflows";
     readonly title: string;
   };
+
+export function applyAgentProviderUpdateToTabs(
+  tabs: readonly WorkspaceTabItem[],
+  patch: {
+    readonly agentId: string;
+    readonly providerId?: string;
+    readonly modelId?: string | null;
+    readonly thinkingId?: string | null;
+    readonly title?: string;
+  },
+): { readonly tabs: WorkspaceTabItem[]; readonly changed: boolean } {
+  const tid = `agent:${patch.agentId.trim()}`;
+  let changed = false;
+  const next = tabs.map((item) => {
+    if (item.id !== tid || item.kind !== "agent") return item;
+    const nextProvider =
+      typeof patch.providerId === "string" && patch.providerId.trim().length > 0
+        ? patch.providerId.trim()
+        : item.providerId;
+    const nextModel =
+      typeof patch.modelId === "string"
+        ? patch.modelId
+        : patch.modelId === null
+          ? undefined
+          : item.modelId;
+    const nextThinking =
+      typeof patch.thinkingId === "string"
+        ? patch.thinkingId
+        : patch.thinkingId === null
+          ? undefined
+          : item.thinkingId;
+    const nextTitle =
+      typeof patch.title === "string" && patch.title.trim().length > 0
+        ? patch.title.trim()
+        : item.title;
+    if (
+      nextProvider === item.providerId &&
+      nextModel === item.modelId &&
+      nextThinking === item.thinkingId &&
+      nextTitle === item.title
+    ) {
+      return item;
+    }
+    changed = true;
+    return {
+      ...item,
+      providerId: nextProvider,
+      modelId: nextModel,
+      thinkingId: nextThinking,
+      title: nextTitle,
+    };
+  });
+  return { tabs: changed ? next : [...tabs], changed };
+}
+
+function stripPanelFromDockNode(node: DockNode, panelId: string): DockNode | null {
+  if (node.type === "tabs") {
+    const panels = node.panels.filter((p) => p !== panelId);
+    if (panels.length === 0) return null;
+    const prevActivePanel = node.panels[node.activeIndex ?? 0];
+    const nextIdx =
+      prevActivePanel && prevActivePanel !== panelId
+        ? Math.max(0, panels.indexOf(prevActivePanel))
+        : Math.min(node.activeIndex ?? 0, Math.max(0, panels.length - 1));
+    return {
+      ...node,
+      panels,
+      activeIndex: nextIdx,
+    };
+  }
+  const children = node.children
+    .map((child) => stripPanelFromDockNode(child, panelId))
+    .filter((child): child is DockNode => child !== null);
+  if (children.length === 0) return null;
+  return { ...node, children };
+}
+
+function replacePanelIdInDockNode(
+  node: DockNode,
+  fromId: string,
+  toId: string,
+  selectReplaced: boolean,
+): { readonly node: DockNode; readonly replaced: boolean } {
+  if (node.type === "tabs") {
+    const idx = node.panels.indexOf(fromId);
+    if (idx < 0) return { node, replaced: false };
+    const panels = node.panels.map((p) => (p === fromId ? toId : p));
+    return {
+      node: {
+        ...node,
+        panels,
+        activeIndex: selectReplaced ? idx : (node.activeIndex ?? idx),
+      },
+      replaced: true,
+    };
+  }
+  let replaced = false;
+  const children = node.children.map((child) => {
+    const res = replacePanelIdInDockNode(child, fromId, toId, selectReplaced);
+    if (res.replaced) replaced = true;
+    return res.node;
+  });
+  return { node: { ...node, children }, replaced };
+}
+
+/**
+ * Replaces `oldTabId` (e.g. a promoted `draft:<id>`) in place with `nextTab` (`agent:<id>`),
+ * deduplicating any concurrent `agent_update` insertion of `nextTab.id` and preserving
+ * focus on `nextTab.id` whenever `oldTabId` was active.
+ */
+export function replaceWorkspaceTabInPlaceState(
+  state: {
+    readonly tabs: readonly WorkspaceTabItem[];
+    readonly layout: DockAreaLayout | undefined;
+    readonly activeId: string;
+  },
+  oldTabId: string,
+  nextTab: WorkspaceTabItem,
+): {
+  readonly tabs: WorkspaceTabItem[];
+  readonly layout: DockAreaLayout;
+  readonly activeId: string;
+  readonly wasActive: boolean;
+} {
+  const wasActive = state.activeId === oldTabId || state.activeId.length === 0;
+  const nextActiveId = wasActive ? nextTab.id : state.activeId;
+  const hasOld = state.tabs.some((item) => item.id === oldTabId);
+  const nextTabs = hasOld
+    ? state.tabs
+        .filter((item) => item.id !== nextTab.id || item.id === oldTabId)
+        .map((item) => (item.id === oldTabId ? nextTab : item))
+    : state.tabs.some((item) => item.id === nextTab.id)
+      ? state.tabs.map((item) => (item.id === nextTab.id ? nextTab : item))
+      : [...state.tabs, nextTab];
+
+  const nextIds = nextTabs.map((item) => item.id);
+  const curCenter = state.layout?.center;
+  if (!curCenter) {
+    return {
+      tabs: nextTabs,
+      layout: reconcileDockLayout(state.layout, nextIds, nextActiveId),
+      activeId: nextActiveId,
+      wasActive,
+    };
+  }
+  const dedupedCenter =
+    hasOld && oldTabId !== nextTab.id
+      ? stripPanelFromDockNode(curCenter, nextTab.id) ?? curCenter
+      : curCenter;
+  const swapped = replacePanelIdInDockNode(
+    dedupedCenter,
+    oldTabId,
+    nextTab.id,
+    wasActive,
+  );
+  const nextLayout = swapped.replaced
+    ? { ...state.layout, center: swapped.node }
+    : reconcileDockLayout(state.layout, nextIds, nextActiveId);
+  return {
+    tabs: nextTabs,
+    layout: nextLayout,
+    activeId: nextActiveId,
+    wasActive,
+  };
+}
+
+export interface DockPromotionGuard {
+  readonly key: string;
+  readonly targetId: string;
+  readonly seq: number;
+}
+
+/**
+ * Keeps `guard.targetId` selected in `incomingLayout` while a tab addition or
+ * draft->agent promotion is settling in native `DockArea`.
+ */
+export function applyWorkspaceDockLayoutEvent(
+  guard: DockPromotionGuard | null,
+  key: string,
+  tabs: readonly WorkspaceTabItem[],
+  incomingLayout: DockAreaLayout,
+): DockAreaLayout {
+  if (guard && guard.key === key) {
+    return reconcileDockLayout(
+      incomingLayout,
+      tabs.map((item) => item.id),
+      guard.targetId,
+    );
+  }
+  return incomingLayout;
+}
+
+/**
+ * Evaluates a `DockArea` `onPanelActiveChange` notification while a tab addition
+ * or promotion guard is active. Rejects stale focus bounces back to Tab 0 and
+ * clears the guard once `DockArea` confirms `guard.targetId` is active.
+ */
+export function resolveWorkspacePanelActiveEvent(
+  guard: DockPromotionGuard | null,
+  key: string,
+  panel: string,
+): {
+  readonly accept: boolean;
+  readonly reselectTargetId: string | null;
+  readonly clearGuard: boolean;
+} {
+  if (guard && guard.key === key) {
+    if (panel !== guard.targetId) {
+      return {
+        accept: false,
+        reselectTargetId: guard.targetId,
+        clearGuard: false,
+      };
+    }
+    return {
+      accept: true,
+      reselectTargetId: null,
+      clearGuard: true,
+    };
+  }
+  return {
+    accept: true,
+    reselectTargetId: null,
+    clearGuard: false,
+  };
+}
 
 /**
  * Strictly filters daemon agents belonging to `workspaceId` (SPC-01).
@@ -820,10 +1047,53 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     });
   };
   let hydratedKey = "";
+  let lastAppliedExplicitRouteKey = "";
   let dockRef: DockAreaRef | null = null;
   let localSideDockRef: DockAreaRef | null = null;
   let nextTerminalSeq = 0;
   let nextDraftSeq = 0;
+  let promotingTabSeq = 0;
+  let promotingTabGuard: DockPromotionGuard | null = null;
+  let promotingGuardTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearPromotingTabGuard = () => {
+    promotingTabGuard = null;
+    if (promotingGuardTimer !== null) {
+      clearTimeout(promotingGuardTimer);
+      promotingGuardTimer = null;
+    }
+  };
+
+  const armPromotingTabGuard = (key: string, targetId: string): number => {
+    if (promotingGuardTimer !== null) {
+      clearTimeout(promotingGuardTimer);
+      promotingGuardTimer = null;
+    }
+    const seq = ++promotingTabSeq;
+    promotingTabGuard = { key, targetId, seq };
+    // Hold guard across async native DockArea layout reconciliation frames until
+    // `onPanelActiveChange(targetId, true)` confirms or the short window expires.
+    promotingGuardTimer = setTimeout(() => {
+      promotingGuardTimer = null;
+      if (promotingTabGuard?.seq === seq) {
+        promotingTabGuard = null;
+      }
+    }, 450);
+    return seq;
+  };
+
+  const selectPanelAcrossCommit = (key: string, targetId: string, guardSeq: number) => {
+    dockRef?.selectPanel(targetId);
+    queueMicrotask(() => {
+      if (disposed) return;
+      if (
+        untracked(() => activeTabByWorkspace()[key]) === targetId &&
+        (!promotingTabGuard || promotingTabGuard.seq === guardSeq)
+      ) {
+        dockRef?.selectPanel(targetId);
+      }
+    });
+  };
   const gitStatus = signal<CheckoutStatusSummary>(EMPTY_CHECKOUT_STATUS);
   const pendingGitActionId = signal<GitActionId | null>(null);
   let gitRefreshSeq = 0;
@@ -1042,6 +1312,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
 
   cleanup(() => {
     disposed = true;
+    clearPromotingTabGuard();
     detachNewTabOverlay();
     if (newTabMenuTimer !== null) {
       clearTimeout(newTabMenuTimer);
@@ -1089,19 +1360,22 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     const key = wsKey();
     const existing = currentTabs();
     const found = existing.find((tItem) => tItem.id === tab.id);
+    const targetId = found ? found.id : tab.id;
+    const guardSeq = armPromotingTabGuard(key, targetId);
     if (found) {
       batch(() => {
         activeTabByWorkspace.update((prev) => ({ ...prev, [key]: found.id }));
         syncDockLayout(key, existing, found.id);
       });
-      dockRef?.selectPanel(found.id);
+      selectPanelAcrossCommit(key, found.id, guardSeq);
       return;
     }
     setTabsForCurrent([...existing, tab], tab.id);
-    dockRef?.selectPanel(tab.id);
+    selectPanelAcrossCommit(key, tab.id, guardSeq);
   };
 
   const closeTab = (tabId: string) => {
+    clearPromotingTabGuard();
     const key = wsKey();
     const existing = tabsByWorkspace()[key] ?? [];
     const idx = existing.findIndex((tItem) => tItem.id === tabId);
@@ -1217,51 +1491,27 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     return isRemoteHostUrl(host.url);
   };
 
-  const replacePanelIdInDockTree = (node: DockNode, fromId: string, toId: string): DockNode => {
-    if (node.type === "tabs") {
-      const idx = node.panels.indexOf(fromId);
-      if (idx < 0) return node;
-      const panels = node.panels.map((p) => (p === fromId ? toId : p));
-      return { ...node, panels, activeIndex: idx };
-    }
-    return {
-      ...node,
-      children: node.children.map((c) => replacePanelIdInDockTree(c, fromId, toId)),
-    };
-  };
-
   const replaceTabInPlace = (oldTabId: string, nextTab: WorkspaceTabItem) => {
     const key = wsKey();
+    const prevTabs = untracked(() => tabsByWorkspace()[key] ?? []);
+    const prevLayout = untracked(() => dockLayoutByWorkspace()[key]);
+    const prevActive = untracked(
+      () => activeTabByWorkspace()[key] ?? prevTabs[0]?.id ?? "",
+    );
+    const res = replaceWorkspaceTabInPlaceState(
+      { tabs: prevTabs, layout: prevLayout, activeId: prevActive },
+      oldTabId,
+      nextTab,
+    );
+    const guardSeq = res.wasActive ? armPromotingTabGuard(key, nextTab.id) : 0;
     batch(() => {
-      tabsByWorkspace.update((prev) => {
-        const list = prev[key] ?? [];
-        const found = list.some((item) => item.id === oldTabId);
-        return {
-          ...prev,
-          [key]: found
-            ? list.map((item) => (item.id === oldTabId ? nextTab : item))
-            : [...list, nextTab],
-        };
-      });
-      activeTabByWorkspace.update((prev) => ({ ...prev, [key]: nextTab.id }));
-      dockLayoutByWorkspace.update((prev) => {
-        const cur = prev[key];
-        if (!cur?.center) {
-          return {
-            ...prev,
-            [key]: reconcileDockLayout(
-              cur,
-              (tabsByWorkspace()[key] ?? [nextTab]).map((i) => i.id),
-              nextTab.id,
-            ),
-          };
-        }
-        return {
-          ...prev,
-          [key]: { ...cur, center: replacePanelIdInDockTree(cur.center, oldTabId, nextTab.id) },
-        };
-      });
+      tabsByWorkspace.update((prev) => ({ ...prev, [key]: res.tabs }));
+      activeTabByWorkspace.update((prev) => ({ ...prev, [key]: res.activeId }));
+      dockLayoutByWorkspace.update((prev) => ({ ...prev, [key]: res.layout }));
     });
+    if (res.wasActive) {
+      selectPanelAcrossCommit(key, nextTab.id, guardSeq);
+    }
   };
 
   const openDraftAgentTab = (initial?: {
@@ -1339,8 +1589,10 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         (item) => item.kind === "terminal" && item.terminalId === opts.terminalId,
       );
       if (bound) {
-        activeTabByWorkspace.update((prev) => ({ ...prev, [wsKey()]: bound.id }));
-        dockRef?.selectPanel(bound.id);
+        const key = wsKey();
+        const guardSeq = armPromotingTabGuard(key, bound.id);
+        activeTabByWorkspace.update((prev) => ({ ...prev, [key]: bound.id }));
+        selectPanelAcrossCommit(key, bound.id, guardSeq);
         return;
       }
     }
@@ -1364,6 +1616,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       findFirstDockGroupId(existingLayout?.center) ??
       2;
     const next = [...existing, tab];
+    const guardSeq = armPromotingTabGuard(key, id);
     batch(() => {
       tabsByWorkspace.update((prev) => ({ ...prev, [key]: next }));
       activeTabByWorkspace.update((prev) => ({ ...prev, [key]: id }));
@@ -1380,6 +1633,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         syncDockLayout(key, next, id);
       }
     });
+    selectPanelAcrossCommit(key, id, guardSeq);
   };
 
   const updateTerminalTabTitle = (tabId: string, title: string) => {
@@ -1630,15 +1884,57 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     const closedIds = new Set(
       untracked(() => (closedTabsByWorkspace()[key] ?? []).map((item) => item.id)),
     );
-    const existingIds = new Set(existing.map((item) => item.id));
+    const existingById = new Map(existing.map((item) => [item.id, item] as const));
+    const updatesById = new Map<
+      string,
+      Partial<Extract<WorkspaceTabItem, { kind: "agent" }>>
+    >();
     const additions: WorkspaceTabItem[] = [];
     for (const a of matching) {
       const aid = String(a.id ?? "").trim();
       if (!aid) continue;
       const tid = `agent:${aid}`;
-      if (existingIds.has(tid) || closedIds.has(tid)) continue;
-      existingIds.add(tid);
-      additions.push({
+      const existingTab = existingById.get(tid);
+      if (existingTab) {
+        if (existingTab.kind === "agent") {
+          const nextProvider =
+            typeof a.provider === "string" && a.provider.trim().length > 0
+              ? a.provider.trim()
+              : existingTab.providerId;
+          const nextModel =
+            typeof a.model === "string"
+              ? a.model
+              : a.model === null
+                ? undefined
+                : existingTab.modelId;
+          const nextThinking =
+            typeof a.thinking === "string"
+              ? a.thinking
+              : a.thinking === null
+                ? undefined
+                : existingTab.thinkingId;
+          const nextTitle =
+            typeof a.title === "string" && a.title.trim().length > 0
+              ? a.title.trim()
+              : existingTab.title;
+          if (
+            nextProvider !== existingTab.providerId ||
+            nextModel !== existingTab.modelId ||
+            nextThinking !== existingTab.thinkingId ||
+            nextTitle !== existingTab.title
+          ) {
+            updatesById.set(tid, {
+              providerId: nextProvider,
+              modelId: nextModel,
+              thinkingId: nextThinking,
+              title: nextTitle,
+            });
+          }
+        }
+        continue;
+      }
+      if (closedIds.has(tid)) continue;
+      const created: WorkspaceTabItem = {
         id: tid,
         kind: "agent",
         title: String(a.title ?? ws.title ?? ws.displayName),
@@ -1646,10 +1942,23 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         modelId: typeof a.model === "string" ? a.model : undefined,
         thinkingId: typeof a.thinking === "string" ? a.thinking : undefined,
         agentId: aid,
-      });
+      };
+      existingById.set(tid, created);
+      additions.push(created);
     }
-    if (additions.length === 0) return;
-    const next = [...existing, ...additions];
+    if (updatesById.size === 0 && additions.length === 0) return;
+    const updatedExisting =
+      updatesById.size > 0
+        ? existing.map((item) => {
+            const patch = updatesById.get(item.id);
+            return patch && item.kind === "agent" ? { ...item, ...patch } : item;
+          })
+        : existing;
+    const next = [...updatedExisting, ...additions];
+    if (additions.length === 0) {
+      tabsByWorkspace.update((prev) => ({ ...prev, [key]: next }));
+      return;
+    }
     const currentActive = untracked(() => activeTabByWorkspace()[key]);
     const nextActive =
       currentActive && next.some((item) => item.id === currentActive)
@@ -1659,6 +1968,36 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       tabsByWorkspace.update((prev) => ({ ...prev, [key]: next }));
       activeTabByWorkspace.update((prev) => ({ ...prev, [key]: nextActive }));
       syncDockLayout(key, next, nextActive);
+    });
+  };
+
+  const applyProviderPatchToAgentTab = (
+    key: string,
+    agentId: string,
+    nextProvider: string,
+    nextModel?: string | null,
+    nextThinking?: string | null,
+  ) => {
+    const trimmedId = agentId.trim();
+    const trimmedProvider = nextProvider.trim();
+    if (!trimmedId || !trimmedProvider || disposed) return;
+    updateAgentMetaFromRecords([
+      {
+        id: trimmedId,
+        provider: trimmedProvider,
+      },
+    ]);
+    const tid = `agent:${trimmedId}`;
+    tabsByWorkspace.update((prev) => {
+      const list = prev[key];
+      if (!list || !list.some((item) => item.id === tid)) return prev;
+      const res = applyAgentProviderUpdateToTabs(list, {
+        agentId: trimmedId,
+        providerId: trimmedProvider,
+        modelId: nextModel,
+        thinkingId: nextThinking,
+      });
+      return res.changed ? { ...prev, [key]: res.tabs } : prev;
     });
   };
 
@@ -1715,12 +2054,21 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     }
   };
 
+  const wsIdentity = computed(() => `${props.workspace.hostId}:${props.workspace.workspaceId}`);
+
+  // Apply explicit initial route target ONLY when workspace identity or launch target changes
+  // so background `workspacesMirror()` metadata updates never yank focus back to Tab 1.
   effect(() => {
-    const ws = props.workspace;
-    const key = `${ws.hostId}:${ws.workspaceId}`;
+    const key = wsIdentity();
+    const ws = untracked(() => props.workspace);
     const explicitAgent = props.initialAgentId ?? null;
     const explicitKind = props.initialTabKind;
     const explicitTerminalId = props.initialTerminalId;
+    const explicitKey = `${key}|agent:${explicitAgent ?? ""}|term:${explicitTerminalId ?? ""}|kind:${explicitKind ?? ""}`;
+    if (explicitKey === lastAppliedExplicitRouteKey) {
+      return;
+    }
+    lastAppliedExplicitRouteKey = explicitKey;
 
     // Defer all tab signal mutations out of the reactive effect body (RT-08).
     queueMicrotask(() => {
@@ -1728,6 +2076,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       if (explicitAgent) {
         const existing = untracked(() => tabsByWorkspace()[key] ?? []);
         const tabId = `agent:${explicitAgent}`;
+        const guardSeq = armPromotingTabGuard(key, tabId);
         batch(() => {
           if (!existing.some((tItem) => tItem.id === tabId)) {
             const next: WorkspaceTabItem[] = [
@@ -1747,9 +2096,10 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             syncDockLayout(key, next, tabId);
           } else {
             activeTabByWorkspace.update((prev) => ({ ...prev, [key]: tabId }));
-            dockRef?.selectPanel(tabId);
+            syncDockLayout(key, existing, tabId);
           }
         });
+        selectPanelAcrossCommit(key, tabId, guardSeq);
       } else if (explicitTerminalId) {
         openTerminalTab({ terminalId: explicitTerminalId });
       } else if (explicitKind === "terminal") {
@@ -1758,7 +2108,16 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           openTerminalTab();
         }
       }
+    });
+  });
 
+  // Hydrate workspace agents & subscribe to live HostRuntime events keyed by stable `wsIdentity`.
+  effect(() => {
+    const key = wsIdentity();
+    const ws = untracked(() => props.workspace);
+
+    queueMicrotask(() => {
+      if (disposed) return;
       const shouldFetch = hydratedKey !== key;
       hydratedKey = key;
       if (shouldFetch) {
@@ -1782,15 +2141,68 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         try {
           const parsed = JSON.parse(ev.detail) as {
             type?: string;
-            payload?: { agent?: Record<string, unknown> };
+            payload?: {
+              agent?: Record<string, unknown>;
+              agentId?: string;
+              provider?: string;
+              toProvider?: string;
+              model?: string | null;
+              toModel?: string | null;
+              thinking?: string | null;
+              event?: {
+                type?: string;
+                kind?: string;
+                toProvider?: string;
+                toModel?: string | null;
+              };
+            };
           };
-          if ((parsed?.type === "agent_update" || parsed?.type === "agent_status") && parsed.payload?.agent) {
+          if (
+            (parsed?.type === "agent_update" ||
+              parsed?.type === "agent_status" ||
+              parsed?.type === "provider_switched") &&
+            parsed.payload?.agent
+          ) {
             updateAgentMetaFromRecords([parsed.payload.agent]);
             const matching = filterAgentsForWorkspace(
               [parsed.payload.agent],
               ws.workspaceId,
             );
             mergeDiscoveredAgents(key, ws, matching);
+          } else if (
+            parsed?.type === "provider_switched" &&
+            typeof parsed.payload?.agentId === "string"
+          ) {
+            const nextProvider =
+              typeof parsed.payload.toProvider === "string"
+                ? parsed.payload.toProvider
+                : typeof parsed.payload.provider === "string"
+                  ? parsed.payload.provider
+                  : "";
+            if (nextProvider) {
+              applyProviderPatchToAgentTab(
+                key,
+                parsed.payload.agentId,
+                nextProvider,
+                parsed.payload.toModel !== undefined
+                  ? parsed.payload.toModel
+                  : parsed.payload.model,
+                parsed.payload.thinking,
+              );
+            }
+          } else if (
+            parsed?.type === "agent_stream" &&
+            typeof parsed.payload?.agentId === "string" &&
+            (parsed.payload.event?.type === "provider_switch" ||
+              parsed.payload.event?.kind === "provider_switch") &&
+            typeof parsed.payload.event?.toProvider === "string"
+          ) {
+            applyProviderPatchToAgentTab(
+              key,
+              parsed.payload.agentId,
+              parsed.payload.event.toProvider,
+              parsed.payload.event.toModel,
+            );
           }
         } catch {
           // Non-JSON notification payload.
@@ -2642,6 +3054,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                       closeTab: () => closeTab(activeTabId()),
                       reopenTab: reopenClosedTab,
                       selectTab: (index, relative) => {
+                        clearPromotingTabGuard();
                         const tabs = currentTabs();
                         if (!tabs.length) return;
                         const current = tabs.findIndex((tab) => tab.id === activeTabId());
@@ -2657,16 +3070,39 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     });
                   }}
                   onLayoutChange={({ layout }) => {
+                    const key = wsKey();
+                    const tabs = untracked(() => tabsByWorkspace()[key] ?? []);
+                    const nextLayout = applyWorkspaceDockLayoutEvent(
+                      promotingTabGuard,
+                      key,
+                      tabs,
+                      layout,
+                    );
                     dockLayoutByWorkspace.update((prev) => ({
                       ...prev,
-                      [wsKey()]: layout,
+                      [key]: nextLayout,
                     }));
                   }}
                   onPanelActiveChange={({ panel, active }) => {
                     if (active) {
+                      const key = wsKey();
+                      const verdict = resolveWorkspacePanelActiveEvent(
+                        promotingTabGuard,
+                        key,
+                        panel,
+                      );
+                      if (!verdict.accept) {
+                        if (verdict.reselectTargetId) {
+                          dockRef?.selectPanel(verdict.reselectTargetId);
+                        }
+                        return;
+                      }
+                      if (verdict.clearGuard) {
+                        clearPromotingTabGuard();
+                      }
                       activeTabByWorkspace.update((prev) => ({
                         ...prev,
-                        [wsKey()]: panel,
+                        [key]: panel,
                       }));
                     }
                   }}
@@ -2732,6 +3168,8 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     const tabIndex = tabs.findIndex((item) => item.id === panel);
                     const tab = tabIndex >= 0 ? tabs[tabIndex] : undefined;
                     if (!tab) return <View />;
+                    const liveTab = () =>
+                      currentTabs().find((item) => item.id === panel) ?? tab;
                     const tabCount = tabs.length;
                     const canRename = tab.kind === "agent" || tab.kind === "terminal";
                     return (
@@ -2754,7 +3192,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                             }`}
                           >
                             <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-                              {renderTabIcon(tab)}
+                              {() => renderTabIcon(liveTab())}
                               <Text
                                 class={`min-w-0 flex-1 truncate text-xs ${
                                   active
@@ -2762,7 +3200,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                                     : "text-muted-foreground"
                                 }`}
                               >
-                                {tab.title}
+                                {() => liveTab().title}
                               </Text>
                             </View>
                             <IconButton
@@ -2771,7 +3209,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                               size="sm"
                               variant="ghost"
                               class="size-[18px] shrink-0 rounded-sm"
-                              accessibilityLabel={`${t("shell.dock.closeTab")} ${tab.title}`}
+                              accessibilityLabel={`${t("shell.dock.closeTab")} ${liveTab().title}`}
                               onPress={() => closeTab(tab.id)}
                             />
                           </View>
@@ -3175,11 +3613,15 @@ function DraftAgentPane(props: {
 
     try {
       activeApi = HostRuntime.getApi(hostId);
-      apiReady.set(true);
     } catch {
       activeApi = null;
-      apiReady.set(false);
     }
+    const readyNow = activeApi !== null;
+    queueMicrotask(() => {
+      if (!disposed) {
+        apiReady.set(readyNow);
+      }
+    });
 
     void HostRuntime.onEvent((evt) => {
       if (evt.hostId !== hostId || disposed) return;
@@ -3198,7 +3640,6 @@ function DraftAgentPane(props: {
       stopEvents?.();
       activeApi?.dispose();
       activeApi = null;
-      apiReady.set(false);
     });
   });
 

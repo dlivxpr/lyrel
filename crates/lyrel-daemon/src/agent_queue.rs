@@ -617,7 +617,7 @@ impl AgentMessageQueueStore {
 
             let mut cursor = next_seq;
             tx.execute(
-                "UPDATE agent_message_queue_items SET seq = ?1, held = 0
+                "UPDATE agent_message_queue_items SET seq = ?1
                  WHERE recipient_id = ?2 AND id_json = ?3",
                 params![cursor, rid, id_json],
             )?;
@@ -704,4 +704,103 @@ impl AgentMessageQueueStore {
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn held_is_preserved_across_promote_edit_reorder_enqueue_and_released_on_resume() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(DaemonDatabase::open(&dir.path().join("lyrel.db")).unwrap());
+        let store = AgentMessageQueueStore::new(db);
+
+        store
+            .enqueue(EnqueueMessageInput {
+                recipient_id: "ag_1".to_owned(),
+                id: Some("m1".to_owned()),
+                text: "first".to_owned(),
+                attachments: Vec::new(),
+                source: None,
+                urgency: None,
+                author: None,
+            })
+            .unwrap();
+        store
+            .enqueue(EnqueueMessageInput {
+                recipient_id: "ag_1".to_owned(),
+                id: Some("m2".to_owned()),
+                text: "second".to_owned(),
+                attachments: Vec::new(),
+                source: None,
+                urgency: None,
+                author: None,
+            })
+            .unwrap();
+        store
+            .enqueue(EnqueueMessageInput {
+                recipient_id: "ag_1".to_owned(),
+                id: Some("m3".to_owned()),
+                text: "third".to_owned(),
+                attachments: Vec::new(),
+                source: None,
+                urgency: None,
+                author: None,
+            })
+            .unwrap();
+
+        // Stop sets held = true without clearing items.
+        store.set_held("ag_1", true).unwrap();
+        assert!(store.list("ag_1").unwrap().iter().all(|m| m.held));
+        assert!(store.pop_next_if_unheld("ag_1").unwrap().is_none());
+
+        // Promote preserves held = true and moves m3 to front.
+        let promoted = store.promote("ag_1", "m3").unwrap();
+        assert_eq!(promoted.id, "m3");
+        assert!(promoted.held, "promote must preserve held state");
+        assert!(store.pop_next_if_unheld("ag_1").unwrap().is_none());
+
+        // Edit text preserves held = true and seq.
+        let edited = store
+            .edit_text("ag_1", "m3", "third edited".to_owned())
+            .unwrap();
+        assert_eq!(edited.text, "third edited");
+        assert!(edited.held, "edit_text must preserve held state");
+
+        // Reorder preserves held = true.
+        let reordered = store.reorder("ag_1", "m3", "down").unwrap();
+        assert_eq!(
+            reordered.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m1", "m3", "m2"]
+        );
+        assert!(reordered.iter().all(|m| m.held));
+
+        // New enqueue while held inherits held = true.
+        let m4 = store
+            .enqueue(EnqueueMessageInput {
+                recipient_id: "ag_1".to_owned(),
+                id: Some("m4".to_owned()),
+                text: "fourth".to_owned(),
+                attachments: Vec::new(),
+                source: None,
+                urgency: None,
+                author: None,
+            })
+            .unwrap();
+        assert!(m4.held);
+        assert!(store.pop_next_if_unheld("ag_1").unwrap().is_none());
+
+        // Resume clears held cleanly and releases in ascending seq order.
+        store.set_held("ag_1", false).unwrap();
+        let resumed = store.list("ag_1").unwrap();
+        assert!(resumed.iter().all(|m| !m.held));
+
+        let mut popped_ids = Vec::new();
+        while let Some(next) = store.pop_next_if_unheld("ag_1").unwrap() {
+            popped_ids.push(next.id);
+        }
+        assert_eq!(popped_ids, vec!["m1", "m3", "m2", "m4"]);
+    }
 }

@@ -18,10 +18,12 @@ use crate::agent_types::{
     AgentCapabilityFlags, AgentPersistenceHandle, AgentProviderError, AgentSession,
     AgentSessionConfig, BinaryFingerprint, BoxFuture, CatalogRefreshPolicy, LaunchWrap,
     ProviderCatalog, ProviderClient, ProviderInstallationHooks, convert_legacy_options,
+    normalize_provider_id,
 };
 use crate::atomic_fs::{ensure_private_dir, read_file_with_retry, write_json_atomic};
 use crate::database::{DaemonDatabase, DatabaseError};
 use crate::paths::{provider_instances_config_path, provider_instances_dir};
+use crate::providers::acp_providers::CustomAcpProviderConfig;
 
 /// Persisted configuration for one derived **Provider instance** (`extends`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,6 +84,8 @@ pub enum ProviderInstanceError {
     MultiInstanceUnsupported(String),
     #[error("Invalid credentials directory '{0}'")]
     InvalidCredentialsDir(String),
+    #[error("Invalid custom ACP provider config: {0}")]
+    InvalidCustomConfig(String),
     #[error("Corrupt provider instances config at '{path}': {reason}")]
     CorruptConfig { path: String, reason: String },
     #[error(transparent)]
@@ -102,6 +106,7 @@ impl ProviderInstanceError {
             Self::NestedExtends(_) => "nested_provider_instance_forbidden",
             Self::MultiInstanceUnsupported(_) => "provider_multi_instance_unsupported",
             Self::InvalidCredentialsDir(_) => "invalid_credentials_dir",
+            Self::InvalidCustomConfig(_) => "invalid_custom_provider_config",
             Self::CorruptConfig { .. } => "corrupt_provider_instances_config",
             Self::Database(_) => "provider_instance_database_error",
             Self::Atomic(_) | Self::Io(_) => "provider_instance_io_error",
@@ -173,16 +178,28 @@ impl ProviderInstanceStore {
         existing_parent: Option<&Arc<dyn ProviderClient>>,
     ) -> Result<ProviderInstanceRecord, ProviderInstanceError> {
         Self::validate_instance_id(&input.instance_id)?;
-        let parent = existing_parent
-            .ok_or_else(|| ProviderInstanceError::ParentNotFound(input.extends.clone()))?;
-        if parent.parent_provider_id().is_some() {
-            return Err(ProviderInstanceError::NestedExtends(input.extends));
-        }
-        if !parent.supports_multi_instance() {
-            return Err(ProviderInstanceError::MultiInstanceUnsupported(
-                input.extends,
-            ));
-        }
+        let normalized_extends = input.extends.trim();
+        let is_custom_acp = normalized_extends == "acp";
+        let resolved_extends = if is_custom_acp {
+            custom_acp_config_from_parts(
+                &input.instance_id,
+                &input.display_name,
+                &input.config,
+            )?;
+            "acp".to_owned()
+        } else {
+            let parent = existing_parent
+                .ok_or_else(|| ProviderInstanceError::ParentNotFound(input.extends.clone()))?;
+            if parent.parent_provider_id().is_some() {
+                return Err(ProviderInstanceError::NestedExtends(input.extends));
+            }
+            if !parent.supports_multi_instance() {
+                return Err(ProviderInstanceError::MultiInstanceUnsupported(
+                    input.extends,
+                ));
+            }
+            normalize_provider_id(normalized_extends).to_owned()
+        };
 
         let mut file = self.load_config_file()?;
         if file
@@ -217,7 +234,7 @@ impl ProviderInstanceStore {
         };
         let record = ProviderInstanceRecord {
             instance_id: input.instance_id.clone(),
-            extends: input.extends.clone(),
+            extends: resolved_extends,
             display_name,
             config: input.config,
             credentials_dir,
@@ -277,6 +294,9 @@ impl ProviderInstanceStore {
             }
         }
         if let Some(config) = patch.config {
+            if rec.extends == "acp" {
+                custom_acp_config_from_parts(&rec.instance_id, &rec.display_name, &config)?;
+            }
             rec.config = config;
         }
         if let Some(next_dir) = patch.credentials_dir {
@@ -461,6 +481,189 @@ fn validate_external_credentials_dir(dir: &str) -> Result<(), ProviderInstanceEr
     Ok(())
 }
 
+const RESERVED_CUSTOM_ACP_IDS: &[&str] = &[
+    "acp",
+    "claude",
+    "codex",
+    "copilot",
+    "opencode",
+    "pi",
+    "omp",
+    "cursor",
+    "kimi",
+    "kiro",
+    "trae",
+    "traecli",
+    "antigravity",
+    "mistral-vibe",
+    "fx",
+    "goose",
+    "hermes",
+    "hoplite",
+    "muse",
+    "muse-code",
+    "mock",
+    "mock-slow",
+];
+
+/// Validates a custom ACP (`extends: "acp"`) configuration map and extracts [`CustomAcpProviderConfig`].
+pub fn custom_acp_config_from_parts(
+    instance_id: &str,
+    display_name: &str,
+    config: &BTreeMap<String, Value>,
+) -> Result<CustomAcpProviderConfig, ProviderInstanceError> {
+    ProviderInstanceStore::validate_instance_id(instance_id)?;
+    let trimmed_id = instance_id.trim();
+    if RESERVED_CUSTOM_ACP_IDS.contains(&trimmed_id) {
+        return Err(ProviderInstanceError::InvalidCustomConfig(format!(
+            "Custom provider id '{trimmed_id}' is reserved"
+        )));
+    }
+
+    let (command, mut args) = match config.get("command") {
+        Some(Value::String(s)) => {
+            let cmd = s.trim();
+            if cmd.is_empty() || cmd.contains('\0') {
+                return Err(ProviderInstanceError::InvalidCustomConfig(
+                    "command must be a non-empty string without null bytes".to_owned(),
+                ));
+            }
+            (cmd.to_owned(), Vec::new())
+        }
+        Some(Value::Array(arr)) if !arr.is_empty() => {
+            let mut strs = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().map(str::trim).ok_or_else(|| {
+                    ProviderInstanceError::InvalidCustomConfig(
+                        "command array entries must be strings".to_owned(),
+                    )
+                })?;
+                if s.is_empty() || s.contains('\0') {
+                    return Err(ProviderInstanceError::InvalidCustomConfig(
+                        "command array entries must be non-empty strings without null bytes"
+                            .to_owned(),
+                    ));
+                }
+                strs.push(s.to_owned());
+            }
+            let cmd = strs.remove(0);
+            (cmd, strs)
+        }
+        _ => {
+            return Err(ProviderInstanceError::InvalidCustomConfig(
+                "config.command is required for extends='acp' and must be a non-empty string or string array".to_owned(),
+            ));
+        }
+    };
+
+    if let Some(raw_args) = config.get("args") {
+        let arr = raw_args.as_array().ok_or_else(|| {
+            ProviderInstanceError::InvalidCustomConfig(
+                "config.args must be an array of strings".to_owned(),
+            )
+        })?;
+        for item in arr {
+            let s = item.as_str().ok_or_else(|| {
+                ProviderInstanceError::InvalidCustomConfig(
+                    "config.args entries must be strings".to_owned(),
+                )
+            })?;
+            if s.contains('\0') {
+                return Err(ProviderInstanceError::InvalidCustomConfig(
+                    "config.args entries must not contain null bytes".to_owned(),
+                ));
+            }
+            args.push(s.to_owned());
+        }
+    }
+
+    let mut env = BTreeMap::new();
+    if let Some(raw_env) = config.get("env") {
+        let obj = raw_env.as_object().ok_or_else(|| {
+            ProviderInstanceError::InvalidCustomConfig(
+                "config.env must be a string-to-string object".to_owned(),
+            )
+        })?;
+        for (k, v) in obj {
+            if k.trim().is_empty() || k.contains('=') || k.contains('\0') {
+                return Err(ProviderInstanceError::InvalidCustomConfig(format!(
+                    "invalid environment variable name '{k}'"
+                )));
+            }
+            let val = v.as_str().ok_or_else(|| {
+                ProviderInstanceError::InvalidCustomConfig(format!(
+                    "config.env['{k}'] must be a string"
+                ))
+            })?;
+            if val.contains('\0') {
+                return Err(ProviderInstanceError::InvalidCustomConfig(format!(
+                    "config.env['{k}'] must not contain null bytes"
+                )));
+            }
+            env.insert(k.clone(), val.to_owned());
+        }
+    }
+
+    let credentials_dir_env = match config.get("credentialsDirEnv") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.contains('=') || trimmed.contains('\0') {
+                return Err(ProviderInstanceError::InvalidCustomConfig(
+                    "config.credentialsDirEnv must be a valid env var name".to_owned(),
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        Some(_) => {
+            return Err(ProviderInstanceError::InvalidCustomConfig(
+                "config.credentialsDirEnv must be a string".to_owned(),
+            ));
+        }
+    };
+
+    let workspace_only_catalog = match config.get("workspaceOnlyCatalog") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(ProviderInstanceError::InvalidCustomConfig(
+                "config.workspaceOnlyCatalog must be a boolean".to_owned(),
+            ));
+        }
+    };
+
+    let label = if display_name.trim().is_empty() {
+        None
+    } else {
+        Some(display_name.trim().to_owned())
+    };
+
+    Ok(CustomAcpProviderConfig {
+        id: trimmed_id.to_owned(),
+        display_name: label,
+        extends: "acp".to_owned(),
+        command,
+        args,
+        env,
+        credentials_dir_env,
+        workspace_only_catalog,
+        launch_wrap: None,
+    })
+}
+
+/// Extracts and validates [`CustomAcpProviderConfig`] from a persisted [`ProviderInstanceRecord`].
+pub fn custom_acp_config_from_record(
+    record: &ProviderInstanceRecord,
+) -> Result<CustomAcpProviderConfig, ProviderInstanceError> {
+    if record.extends != "acp" {
+        return Err(ProviderInstanceError::InvalidCustomConfig(format!(
+            "instance '{}' has extends='{}', expected 'acp'",
+            record.instance_id, record.extends
+        )));
+    }
+    custom_acp_config_from_parts(&record.instance_id, &record.display_name, &record.config)
+}
+
 /// Runtime adapter wrapping a parent [`ProviderClient`] for a derived **Provider instance**.
 ///
 /// Inherits parent capabilities, refresh policy, binary fingerprint, native-tool declaration,
@@ -500,6 +703,10 @@ impl ProviderInstanceAdapter {
 impl ProviderClient for ProviderInstanceAdapter {
     fn provider_id(&self) -> &str {
         &self.record.instance_id
+    }
+
+    fn label(&self) -> &str {
+        &self.record.display_name
     }
 
     fn capabilities(&self) -> AgentCapabilityFlags {
@@ -620,6 +827,7 @@ impl ProviderClient for ProviderInstanceAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tempfile::TempDir;
 
     #[test]
@@ -642,5 +850,59 @@ mod tests {
         assert_eq!(err.code(), "corrupt_provider_instances_config");
         let on_disk = fs::read(&cfg_path).expect("read config after error");
         assert_eq!(on_disk, corrupt_payload);
+    }
+
+    #[test]
+    fn custom_acp_extends_acp_validates_config_and_persists_without_registered_parent() {
+        let tmp = TempDir::new().expect("temp dir");
+        let db = Arc::new(
+            DaemonDatabase::open(&tmp.path().join("daemon.sqlite")).expect("open daemon db"),
+        );
+        let store = ProviderInstanceStore::new(tmp.path().to_path_buf(), db);
+
+        let missing_cmd = store
+            .create(
+                CreateProviderInstanceInput {
+                    instance_id: "my-acp".to_owned(),
+                    extends: "acp".to_owned(),
+                    display_name: "My ACP".to_owned(),
+                    config: serde_json::from_value(json!({ "args": ["--acp"] })).unwrap(),
+                    credentials_dir: None,
+                    isolate_credentials: false,
+                },
+                None,
+            )
+            .expect_err("extends=acp without config.command must fail");
+        assert_eq!(missing_cmd.code(), "invalid_custom_provider_config");
+
+        let created = store
+            .create(
+                CreateProviderInstanceInput {
+                    instance_id: "my-acp".to_owned(),
+                    extends: "acp".to_owned(),
+                    display_name: "My ACP".to_owned(),
+                    config: serde_json::from_value(json!({
+                        "command": "node",
+                        "args": ["./agent.mjs", "--acp"],
+                        "env": { "FOO": "bar" },
+                        "credentialsDirEnv": "MY_ACP_HOME",
+                        "workspaceOnlyCatalog": true
+                    }))
+                    .unwrap(),
+                    credentials_dir: None,
+                    isolate_credentials: true,
+                },
+                None,
+            )
+            .expect("extends=acp with valid command must succeed without registered parent");
+        assert_eq!(created.extends, "acp");
+        assert!(created.owns_directory);
+        let acp_cfg =
+            custom_acp_config_from_record(&created).expect("valid custom acp config");
+        assert_eq!(acp_cfg.command, "node");
+        assert_eq!(acp_cfg.args, vec!["./agent.mjs", "--acp"]);
+        assert_eq!(acp_cfg.env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(acp_cfg.credentials_dir_env.as_deref(), Some("MY_ACP_HOME"));
+        assert!(acp_cfg.workspace_only_catalog);
     }
 }

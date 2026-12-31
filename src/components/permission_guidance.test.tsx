@@ -90,3 +90,25 @@ test("Mobile (android 412x915): speech permission guidance toggles Open Settings
   await app.press("id:pg-retry");
   await app.waitFor("text:retries:1");
 });
+
+test("Desktop (macos 1280x800): ERR_ACCESS_DENIED guidance renders cleanly, redacts resources, and hides Open Settings", async () => {
+  const app = await open("./PermissionGuidanceFixture.tsx", {
+    platform: "macos",
+    width: 1280,
+    height: 800,
+  });
+
+  await app.waitFor("id:pg");
+  await app.waitFor("Notifications permission denied");
+  expect(app.texts()).not.toContain("Open Settings");
+
+  await app.press("id:select-network");
+  await app.waitFor("Network access blocked");
+  await app.waitFor("id:pg-resource");
+  expect(app.texts().join("\n")).not.toContain("secret_tok_999");
+
+  await app.press("id:pg-retry");
+  await app.waitFor("text:retries:1");
+  await app.press("id:pg-dismiss");
+  await app.waitFor("id:fixture-dismissed");
+});

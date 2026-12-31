@@ -1,4 +1,4 @@
-import { platform, Scroll, signal, Text, View, type JSX } from "nsh";
+import { computed, platform, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import {
   AdaptiveModalSheet,
@@ -72,6 +72,7 @@ function taskStatusMeta(status: TaskStatus): {
  */
 export function TasksTrack(props: TasksTrackProps): JSX.Element {
   const expanded = signal(false);
+  const hasTasks = computed(() => props.items.length > 0);
   const isDesktop = () => props.forceDesktop ?? platform.desktop;
 
   const renderRows = (list: readonly TaskTrackItemDto[]) => (
@@ -246,7 +247,7 @@ export function TasksTrack(props: TasksTrackProps): JSX.Element {
 
   return (
     <View testID={props.testID ?? "composer-tasks-track"}>
-      {() => (props.items.length > 0 ? <TasksTrackBody /> : null)}
+      {() => (hasTasks() ? <TasksTrackBody /> : null)}
     </View>
   );
 }

@@ -11,6 +11,7 @@ import {
 } from "../ui";
 import {
   resolveAvailableModels,
+  resolveProviderLabel,
   switchModel,
   switchProvider,
   type DraftOptionSelection,
@@ -44,6 +45,10 @@ export interface CombinedModelSelectorProps {
   readonly onNotice?: (message: string) => void;
   /** Optional registration hook returning a disposer so `Mod+/` can toggle this selector. */
   readonly registerToggle?: (toggle: () => void) => () => void;
+  /** Optional callback to refresh a single provider catalog on demand (e.g. cold ACP providers). */
+  readonly onRefreshProvider?: (providerId: string) => void;
+  /** Provider ID currently refreshing on demand. */
+  readonly refreshingProvider?: string | null;
   /** Optional stable test identifier. */
   readonly testID?: string;
 }
@@ -75,11 +80,14 @@ export function CombinedModelSelector(props: CombinedModelSelectorProps): JSX.El
     const match = models.find((m) => m.id === props.selection.model);
     if (match) return match.label;
     if (props.selection.model) return props.selection.model;
-    const cat = props.catalogs.find((c) => c.provider === props.selection.provider);
-    return cat?.displayName ?? props.selection.provider ?? t("modelSelector.selectModel");
+    return resolveProviderLabel(props.catalogs, props.selection.provider) || t("modelSelector.selectModel");
   };
 
   const selectModel = (providerId: string, modelId: string) => {
+    if (props.selection.provider === providerId && props.selection.model === modelId) {
+      sheetOpen.set(false);
+      return;
+    }
     let next = props.selection;
     if (next.provider !== providerId) {
       next = switchProvider(props.catalogs, next, providerId);
@@ -207,6 +215,28 @@ export function CombinedModelSelector(props: CombinedModelSelectorProps): JSX.El
                     if (drilled) {
                       const cat = cats.find((c) => c.provider === drilled);
                       if (!cat) return null;
+                      if (cat.models.length === 0) {
+                        return (
+                          <View class="gap-2 py-4">
+                            <Text class="text-center text-xs text-muted-foreground">
+                              {props.refreshingProvider === cat.provider
+                                ? t("ui.pending")
+                                : cat.error ?? cat.diagnostic ?? t("composerDeep.controlsProviderNoModels")}
+                            </Text>
+                            {props.onRefreshProvider &&
+                            cat.enabled !== false &&
+                            props.refreshingProvider !== cat.provider ? (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onPress={() => props.onRefreshProvider?.(cat.provider)}
+                              >
+                                {t("composerDeep.controlsRefresh")}
+                              </Button>
+                            ) : null}
+                          </View>
+                        );
+                      }
                       return (
                         <>
                           {cat.models.map((m) => (
@@ -257,13 +287,25 @@ export function CombinedModelSelector(props: CombinedModelSelectorProps): JSX.El
                             variant="ghost"
                             size="md"
                             class="w-full justify-between"
-                            onPress={() => activeProvider.set(c.provider)}
+                            onPress={() => {
+                              activeProvider.set(c.provider);
+                              if (
+                                c.catalogRefresh === "on_demand" &&
+                                c.enabled !== false &&
+                                c.installed !== false &&
+                                c.models.length === 0 &&
+                                !c.error &&
+                                props.refreshingProvider !== c.provider
+                              ) {
+                                props.onRefreshProvider?.(c.provider);
+                              }
+                            }}
                           >
                             <View class="w-full flex-row items-center justify-between gap-2">
                               <View class="flex-row items-center gap-2">
                                 <ProviderIcon provider={c.provider} size="sm" />
                                 <Text class="text-sm font-medium text-foreground">
-                                  {c.displayName ?? c.provider}
+                                  {resolveProviderLabel(props.catalogs, c.provider)}
                                 </Text>
                               </View>
                               <Icon name="chevron-right" size="sm" tone="muted-foreground" />
@@ -289,6 +331,8 @@ export function CombinedModelSelector(props: CombinedModelSelectorProps): JSX.El
             onOpenProfilesDialog={props.onOpenProfilesDialog}
             onNotice={props.onNotice}
             registerToggle={props.registerToggle}
+            onRefreshProvider={props.onRefreshProvider}
+            refreshingProvider={props.refreshingProvider}
           />
         )
       }

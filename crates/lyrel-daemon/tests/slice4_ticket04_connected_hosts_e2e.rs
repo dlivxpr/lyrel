@@ -866,7 +866,7 @@ async fn single_virtual_channel_overflow_isolates_sibling_session_and_physical_l
     let b = TestDaemon::start_with_hosts_config(
         "srv_b_ovf",
         ConnectedHostsConfig {
-            max_channel_buffered_bytes: 1500, // Large enough for server_info handshake, small enough for hosts.list to overflow!
+            max_channel_buffered_bytes: 4096, // Large enough for server_info handshake, small enough for hosts.list to overflow!
             ..ConnectedHostsConfig::default()
         },
     )
@@ -892,8 +892,8 @@ async fn single_virtual_channel_overflow_isolates_sibling_session_and_physical_l
         .to_owned();
     wait_for_host_status(&mut owner_a, &reg_id, "online").await;
 
-    // Seed several host records on B so `hosts.list` on Channel 1 exceeds 1200 bytes.
-    for i in 0..8 {
+    // Seed several host records on B so `hosts.list` on Channel 1 exceeds 4096 bytes.
+    for i in 0..30 {
         b.state
             .connected_hosts
             .add(

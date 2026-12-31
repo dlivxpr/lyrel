@@ -55,7 +55,11 @@ import {
   TimelinePluginCard,
 } from "../plugins";
 import { AttachmentLightbox } from "./AttachmentLightbox";
-import { TurnFooterBar } from "./TimelineCards";
+import {
+  ProviderSwitchCard,
+  TurnFooterBar,
+  type ProviderSwitchContextSummaryDto,
+} from "./TimelineCards";
 import {
   buildTimelineDisplayEntries,
   classifyDocumentImageLayouts,
@@ -1551,25 +1555,51 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
             );
           }
 
+          if (entry.itemType === "provider_switch") {
+            const fromP = typeof payload.fromProvider === "string" ? payload.fromProvider : "";
+            const toP = typeof payload.toProvider === "string" ? payload.toProvider : "";
+            const fromM = typeof payload.fromModel === "string" ? payload.fromModel : null;
+            const toM = typeof payload.toModel === "string" ? payload.toModel : null;
+            const ctxRaw =
+              payload.context && typeof payload.context === "object"
+                ? (payload.context as Record<string, unknown>)
+                : null;
+            const ctx: ProviderSwitchContextSummaryDto | null =
+              ctxRaw && typeof ctxRaw.includedItems === "number"
+                ? {
+                    includedItems: ctxRaw.includedItems,
+                    charCount: typeof ctxRaw.charCount === "number" ? ctxRaw.charCount : 0,
+                    budgetChars: typeof ctxRaw.budgetChars === "number" ? ctxRaw.budgetChars : 0,
+                    truncated: Boolean(ctxRaw.truncated),
+                    omittedReasons: Array.isArray(ctxRaw.omittedReasons)
+                      ? (ctxRaw.omittedReasons.filter((r) => typeof r === "string") as string[])
+                      : undefined,
+                  }
+                : null;
+            return (
+              <ProviderSwitchCard
+                id={entry.id}
+                fromProvider={fromP}
+                toProvider={toP}
+                fromModel={fromM}
+                toModel={toM}
+                context={ctx}
+                expanded={isExpanded(entry.id)}
+                onToggleExpand={(id) => toggleExpandedWithAnchor(id)}
+              />
+            );
+          }
+
           const isCompaction = entry.itemType === "compaction";
-          const isSwitch = entry.itemType === "provider_switch";
           const markerLabel = isCompaction
             ? t("timeline.compactionTitle")
-            : isSwitch
-              ? (() => {
-                  const fromP = typeof payload.fromProvider === "string" ? payload.fromProvider : "";
-                  const toP = typeof payload.toProvider === "string" ? payload.toProvider : "";
-                  return fromP && toP ? `${fromP} → ${toP}` : t("timeline.providerSwitchTitle");
-                })()
-              : entry.itemType;
+            : entry.itemType;
           return (
             <View class="flex-row items-center gap-3 py-2">
               <View class="h-px flex-1 bg-border" />
               <View class="flex-row items-center gap-1.5">
                 {isCompaction ? (
                   <Icon name="scissors" size="xs" tone="muted-foreground" />
-                ) : isSwitch ? (
-                  <Icon name="arrow-right-left" size="xs" tone="muted-foreground" />
                 ) : null}
                 <Text class="text-[13px] text-muted-foreground">{markerLabel}</Text>
               </View>

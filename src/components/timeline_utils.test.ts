@@ -3,6 +3,7 @@ import type { TimelineItemDto } from "lyrel-native";
 import { TextView } from "../ui";
 import {
   buildForkPayload,
+  buildTimelineDisplayEntries,
   buildTurnSummaries,
   classifyDocumentImageLayouts,
   computeAnchorAfterPrepend,
@@ -358,4 +359,95 @@ test("permission, rewind unknown, fork boundary, and turn summary helpers enforc
   expect(summaries[0].durationMs).toBe(2500);
   expect(summaries[0].copyText).toBe("World reply");
   expect(summaries[0].completed).toBe(true);
+});
+
+test("provider_switch markers never emit turn_footer and active streaming turns hide premature turn_footer", () => {
+  const items: TimelineItemDto[] = [
+    {
+      id: "u1",
+      seqStart: 1,
+      seqEnd: 1,
+      provider: "pi",
+      itemType: "user_message",
+      item: { type: "user_message", text: "Hi Pi" },
+      turnId: "t1",
+      turnTrigger: true,
+      timestamp: "2026-12-31T08:00:00.000Z",
+      streaming: false,
+    },
+    {
+      id: "a1",
+      seqStart: 2,
+      seqEnd: 2,
+      provider: "pi",
+      itemType: "assistant_message",
+      item: { type: "assistant_message", text: "OK" },
+      turnId: "t1",
+      turnTrigger: false,
+      timestamp: "2026-12-31T08:00:02.000Z",
+      streaming: false,
+    },
+    {
+      id: "seq:3",
+      seqStart: 3,
+      seqEnd: 3,
+      provider: "kimi",
+      itemType: "provider_switch",
+      item: {
+        type: "provider_switch",
+        fromProvider: "pi",
+        toProvider: "kimi",
+        context: { includedItems: 2, charCount: 20, budgetChars: 16000 },
+      },
+      turnId: undefined,
+      turnTrigger: false,
+      timestamp: "2026-12-31T08:00:03.000Z",
+      streaming: false,
+    },
+    {
+      id: "u2",
+      seqStart: 4,
+      seqEnd: 4,
+      provider: "kimi",
+      itemType: "user_message",
+      item: { type: "user_message", text: "Hi Kimi" },
+      turnId: "t2",
+      turnTrigger: true,
+      timestamp: "2026-12-31T08:00:04.000Z",
+      streaming: false,
+    },
+    {
+      id: "a2",
+      seqStart: 5,
+      seqEnd: 5,
+      provider: "kimi",
+      itemType: "assistant_message",
+      item: { type: "assistant_message", text: "Streaming..." },
+      turnId: "t2",
+      turnTrigger: false,
+      timestamp: "2026-12-31T08:00:04.050Z",
+      streaming: true,
+    },
+  ];
+
+  // While turn 2 is actively streaming (isRunning = true):
+  // - provider_switch must NEVER produce a TurnSummary or turn_footer
+  // - active turn t2 must NOT emit a premature turn_footer ("Worked for 0s")
+  const activeSummaries = buildTurnSummaries(items, true, "t2");
+  expect(activeSummaries.map((s) => [s.turnId, s.completed])).toEqual([
+    ["t1", true],
+    ["t2", false],
+  ]);
+
+  const streamingDisplay = buildTimelineDisplayEntries(items, true, "t2", true);
+  const footersWhileRunning = streamingDisplay.filter((e) => e.kind === "turn_footer");
+  expect(footersWhileRunning.map((f) => f.id)).toEqual(["footer:t1"]);
+  expect(streamingDisplay.some((e) => e.id === "seq:3" && e.kind === "item")).toBe(true);
+  expect(streamingDisplay.some((e) => e.id === "footer:seq:3")).toBe(false);
+
+  // Once turn 2 completes (isRunning = false):
+  // - both t1 and t2 emit turn_footer, while provider_switch STILL emits no footer.
+  const settledDisplay = buildTimelineDisplayEntries(items, false, null, true);
+  const footersAfterDone = settledDisplay.filter((e) => e.kind === "turn_footer");
+  expect(footersAfterDone.map((f) => f.id)).toEqual(["footer:t1", "footer:t2"]);
 });

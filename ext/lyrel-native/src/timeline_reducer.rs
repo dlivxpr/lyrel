@@ -231,6 +231,18 @@ fn extract_item_searchable_text(item: &TimelineItemDto) -> String {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
+        "provider_switch" => {
+            let from_p = obj
+                .get("fromProvider")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let to_p = obj.get("toProvider").and_then(Value::as_str).unwrap_or("");
+            if !from_p.is_empty() || !to_p.is_empty() {
+                format!("{from_p} -> {to_p}")
+            } else {
+                String::new()
+            }
+        }
         "todo" => obj
             .get("items")
             .and_then(Value::as_array)
@@ -746,6 +758,9 @@ impl TimelineReducerCore {
                 let evt = payload.get("event").unwrap_or(payload);
                 self.ingest_stream_event(evt, now_ms);
             }
+            "agent.timeline.replacement" => {
+                let _ = self.apply_page(payload, PageMergeMode::Replace, now_ms);
+            }
             "agent.timeline.rewind" => {
                 if let Some(retire_from) = payload
                     .get("retirement")
@@ -795,40 +810,47 @@ impl TimelineReducerCore {
             .and_then(Value::as_str)
             .unwrap_or("");
         match kind {
-            "timeline" => {
-                if let Some(item) = event.get("item").or_else(|| event.get("row")) {
-                    // Fold outer `turnId` / `seq` / `timestamp` if item omits them
-                    if item.is_object() {
-                        let mut merged = item.clone();
-                        if let Some(obj) = merged.as_object_mut() {
-                            if !obj.contains_key("seq")
-                                && let Some(s) = event.get("seq")
-                            {
-                                obj.insert("seq".to_owned(), s.clone());
-                            }
-                            if !obj.contains_key("turnId")
-                                && let Some(t) = event.get("turnId")
-                            {
+            "timeline" | "timeline_item" => {
+                if let Some(row) = event.get("row").filter(|v| v.get("seqStart").is_some()) {
+                    self.ingest_row(row, now_ms);
+                } else if let Some(candidate) = event.get("item").or_else(|| event.get("row"))
+                    && candidate.is_object()
+                {
+                    if candidate.get("seqStart").is_some() && candidate.get("item").is_some() {
+                        self.ingest_row(candidate, now_ms);
+                    } else if let Some(seq_start) = event
+                        .get("seqStart")
+                        .or_else(|| event.get("seq"))
+                        .or_else(|| candidate.get("seqStart"))
+                        .or_else(|| candidate.get("seq"))
+                        .and_then(Value::as_u64)
+                    {
+                        let seq_end = event
+                            .get("seqEnd")
+                            .or_else(|| candidate.get("seqEnd"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(seq_start);
+                        let mut wrapped = json!({
+                            "seqStart": seq_start,
+                            "seqEnd": seq_end,
+                            "provider": event.get("provider").and_then(Value::as_str).unwrap_or("stream"),
+                            "turnTrigger": event.get("turnTrigger").and_then(Value::as_bool).unwrap_or(false),
+                            "timestamp": event.get("timestamp").and_then(Value::as_str).unwrap_or(""),
+                            "item": candidate.clone(),
+                        });
+                        if let Some(obj) = wrapped.as_object_mut() {
+                            if let Some(t) = event.get("turnId") {
                                 obj.insert("turnId".to_owned(), t.clone());
                             }
-                            if !obj.contains_key("timestamp")
-                                && let Some(ts) = event.get("timestamp")
-                            {
-                                obj.insert("timestamp".to_owned(), ts.clone());
+                            if let Some(ident) = event.get("identity") {
+                                obj.insert("identity".to_owned(), ident.clone());
                             }
-                            if !obj.contains_key("turnMetrics")
-                                && let Some(tm) = event.get("turnMetrics")
-                            {
-                                obj.insert("turnMetrics".to_owned(), tm.clone());
+                            if let Some(cmid) = event.get("clientMessageId") {
+                                obj.insert("clientMessageId".to_owned(), cmid.clone());
                             }
                         }
-                        self.ingest_row(&merged, now_ms);
+                        self.ingest_row(&wrapped, now_ms);
                     }
-                }
-            }
-            "timeline_item" => {
-                if let Some(row) = event.get("row").or_else(|| event.get("item")) {
-                    self.ingest_row(row, now_ms);
                 }
             }
             "text_delta" | "timeline_delta" | "reasoning_delta" => {
@@ -879,10 +901,20 @@ impl TimelineReducerCore {
                     self.active_turn_id = None;
                     self.is_running = false;
                 }
+                let has_error = event
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let interrupted = event
+                    .get("interrupted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 self.status_text = Some(match kind {
                     "turn_failed" => "error".to_owned(),
                     "turn_canceled" => "canceled".to_owned(),
                     _ if next_pending => "running".to_owned(),
+                    _ if has_error => "error".to_owned(),
+                    _ if interrupted => "canceled".to_owned(),
                     _ => "idle".to_owned(),
                 });
                 if let Some(usage) = event.get("usage") {
@@ -919,6 +951,48 @@ impl TimelineReducerCore {
                 self.output_tokens = event.get("outputTokens").and_then(Value::as_u64);
                 self.pending_coalesced_events += 1;
                 self.mark_dirty(now_ms);
+            }
+            "model_changed" => {
+                // Runtime model/thinking/mode change updates session metadata cleanly without
+                // injecting synthetic timeline rows or disrupting active streaming items.
+                self.total_ingested_events += 1;
+                self.pending_coalesced_events += 1;
+                self.mark_dirty(now_ms);
+            }
+            "error" => {
+                self.total_ingested_events += 1;
+                if let Some(seq) = event
+                    .get("seqStart")
+                    .or_else(|| event.get("seq"))
+                    .and_then(Value::as_u64)
+                {
+                    let wrapped = json!({
+                        "seqStart": seq,
+                        "seqEnd": seq,
+                        "provider": event.get("provider").and_then(Value::as_str).unwrap_or("stream"),
+                        "turnId": event.get("turnId"),
+                        "turnTrigger": false,
+                        "timestamp": event.get("timestamp").and_then(Value::as_str).unwrap_or(""),
+                        "item": {
+                            "type": "error",
+                            "message": event.get("message").and_then(Value::as_str).unwrap_or("Error"),
+                            "code": event.get("code"),
+                        }
+                    });
+                    self.ingest_row(&wrapped, now_ms);
+                } else {
+                    self.active_turn_id = None;
+                    self.is_running = false;
+                    self.status_text = Some("error".to_owned());
+                    for item in self.items_by_id.values_mut() {
+                        if item.streaming {
+                            item.streaming = false;
+                            self.pending_changed_ids.insert(item.id.clone());
+                        }
+                    }
+                    self.pending_coalesced_events += 1;
+                    self.mark_dirty(now_ms);
+                }
             }
             _ => {}
         }
@@ -1510,5 +1584,151 @@ mod tests {
             items[0].item.get("text").and_then(Value::as_str),
             Some("thinking step 1")
         );
+    }
+
+    #[test]
+    fn reduces_provider_switch_markers_model_changed_errors_and_replacement_cleanly() {
+        let mut r = TimelineReducerCore::new("ag_sw", 16);
+
+        // 1. Imported / paged history containing provider_switch & error items
+        let imported = json!({
+            "epoch": "ep_import_1",
+            "hasOlder": false,
+            "entries": [
+                sample_row(1, "user_message", "u1", "start on omp", "t1"),
+                sample_row(2, "assistant_message", "a1", "done on omp", "t1"),
+                {
+                    "seqStart": 3,
+                    "seqEnd": 3,
+                    "provider": "pi",
+                    "turnTrigger": false,
+                    "timestamp": "2026-12-31T08:00:02Z",
+                    "item": {
+                        "type": "provider_switch",
+                        "fromProvider": "omp",
+                        "toProvider": "pi",
+                        "fromModel": "claude-sonnet-4",
+                        "toModel": "kimi-k2",
+                        "context": {
+                            "includedItems": 2,
+                            "charCount": 24,
+                            "budgetChars": 32000,
+                            "truncated": false,
+                            "omittedReasons": []
+                        }
+                    }
+                },
+                {
+                    "seqStart": 4,
+                    "seqEnd": 4,
+                    "provider": "pi",
+                    "turnId": "t2",
+                    "turnTrigger": false,
+                    "timestamp": "2026-12-31T08:00:03Z",
+                    "item": {
+                        "type": "error",
+                        "message": "rate limit reached",
+                        "code": "provider_error"
+                    }
+                }
+            ]
+        });
+        let b1 = r.apply_page(&imported, PageMergeMode::Replace, 0);
+        assert_eq!(b1.items.len(), 4);
+        assert_eq!(b1.items[2].item_type, "provider_switch");
+        assert_eq!(b1.items[2].id, "seq:3");
+        assert_eq!(b1.items[2].item["fromProvider"], "omp");
+        assert_eq!(b1.items[2].item["toProvider"], "pi");
+        assert_eq!(b1.items[3].item_type, "error");
+
+        // Searchable text finds provider_switch endpoints cleanly
+        let find_res = r.find_in_pane("pi", None);
+        assert_eq!(find_res.total_matches, 1);
+        assert_eq!(find_res.matches[0].item_id, "seq:3");
+
+        // 2. Live Paseo-style `type: "timeline"` stream event with `provider_switch` + `model_changed`
+        r.ingest_notification(
+            &json!({
+                "type": "agent_stream",
+                "payload": {
+                    "agentId": "ag_sw",
+                    "event": {
+                        "type": "timeline",
+                        "seq": 5,
+                        "provider": "kimi",
+                        "timestamp": "2026-12-31T08:00:04Z",
+                        "item": {
+                            "type": "provider_switch",
+                            "fromProvider": "pi",
+                            "toProvider": "kimi",
+                            "context": { "includedItems": 4, "charCount": 80, "budgetChars": 32000 }
+                        }
+                    }
+                }
+            }),
+            10,
+        );
+        r.ingest_notification(
+            &json!({
+                "type": "agent_stream",
+                "payload": {
+                    "agentId": "ag_sw",
+                    "event": {
+                        "kind": "model_changed",
+                        "model": "kimi-k2-thinking",
+                        "thinking": "high",
+                        "mode": "default"
+                    }
+                }
+            }),
+            12,
+        );
+        let b2 = r.flush_if_due(32).expect("batch due after 16ms");
+        assert_eq!(b2.items.len(), 5);
+        assert_eq!(b2.items[4].item_type, "provider_switch");
+        assert_eq!(b2.items[4].item["toProvider"], "kimi");
+
+        // 3. Interrupted / failed turn_completed updates status_text accurately and stops streaming
+        r.ingest_text_delta(6, "stream_1", Some("t3"), "partial", "", 40);
+        r.ingest_stream_event(
+            &json!({
+                "kind": "turn_completed",
+                "turnId": "t3",
+                "interrupted": true
+            }),
+            42,
+        );
+        let b3 = r.flush_if_due(60).expect("canceled batch");
+        assert_eq!(b3.status_text.as_deref(), Some("canceled"));
+        assert!(!b3.is_running);
+        assert!(!b3.items.last().unwrap().streaming);
+
+        r.ingest_stream_event(
+            &json!({
+                "kind": "turn_completed",
+                "turnId": "t4",
+                "interrupted": false,
+                "error": "process exited with status 1"
+            }),
+            70,
+        );
+        let b4 = r.flush_if_due(90).expect("error batch");
+        assert_eq!(b4.status_text.as_deref(), Some("error"));
+
+        // 4. `agent.timeline.replacement` replaces cleanly without stale entries
+        r.ingest_notification(
+            &json!({
+                "type": "agent.timeline.replacement",
+                "payload": {
+                    "epoch": "ep_replaced",
+                    "hasOlder": false,
+                    "entries": [sample_row(1, "user_message", "u_rep", "reconciled", "t1")]
+                }
+            }),
+            100,
+        );
+        let snap = r.items_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].id, "u_rep");
     }
 }

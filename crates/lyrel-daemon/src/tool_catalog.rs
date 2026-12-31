@@ -546,6 +546,7 @@ struct StoredTokenEntry {
 /// Providers declaring `supports_native_paseo_tools() == true` MUST skip token issuance.
 pub struct ToolCatalogTokenRegistry {
     by_agent: Mutex<HashMap<String, StoredTokenEntry>>,
+    staged_by_agent: Mutex<HashMap<String, StoredTokenEntry>>,
 }
 
 impl Default for ToolCatalogTokenRegistry {
@@ -558,7 +559,38 @@ impl ToolCatalogTokenRegistry {
     pub fn new() -> Self {
         Self {
             by_agent: Mutex::new(HashMap::new()),
+            staged_by_agent: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn build_token_entry(
+        agent_id: &str,
+        filter: ToolFilter,
+        tool_policy: ToolPolicy,
+        endpoint_url: &str,
+    ) -> Option<(StoredTokenEntry, McpSessionEndpoint)> {
+        let mut raw = [0u8; 32];
+        if let Err(err) = getrandom::fill(&mut raw) {
+            eprintln!("[tool_catalog] OS CSPRNG failed while issuing MCP token: {err}");
+            return None;
+        }
+        let token = format!("lyrel_mcp_{}", URL_SAFE_NO_PAD.encode(raw));
+        let token_hash = hash_token(&token);
+        let binding = AgentMcpBinding {
+            agent_id: agent_id.to_owned(),
+            filter,
+            tool_policy,
+        };
+        Some((
+            StoredTokenEntry {
+                token_hash,
+                binding,
+            },
+            McpSessionEndpoint {
+                url: endpoint_url.to_owned(),
+                token,
+            },
+        ))
     }
 
     /// Issues a per-agent MCP endpoint & bearer token ONLY when the provider does not support
@@ -575,37 +607,80 @@ impl ToolCatalogTokenRegistry {
             self.revoke_agent(agent_id);
             return None;
         }
-        let mut raw = [0u8; 32];
-        if let Err(err) = getrandom::fill(&mut raw) {
-            eprintln!("[tool_catalog] OS CSPRNG failed while issuing MCP token: {err}");
+        let Some((entry, endpoint)) =
+            Self::build_token_entry(agent_id, filter, tool_policy, endpoint_url)
+        else {
             self.revoke_agent(agent_id);
             return None;
-        }
-        let token = format!("lyrel_mcp_{}", URL_SAFE_NO_PAD.encode(raw));
-        let token_hash = hash_token(&token);
-        let binding = AgentMcpBinding {
-            agent_id: agent_id.to_owned(),
-            filter,
-            tool_policy,
         };
         let mut guard = self.by_agent.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(
-            agent_id.to_owned(),
-            StoredTokenEntry {
-                token_hash,
-                binding,
-            },
-        );
-        Some(McpSessionEndpoint {
-            url: endpoint_url.to_owned(),
-            token,
-        })
+        guard.insert(agent_id.to_owned(), entry);
+        Some(endpoint)
+    }
+
+    /// Stages a candidate MCP token for `agent_id` WITHOUT overwriting or revoking the
+    /// currently active token in `by_agent`, so a failed provider switch leaves the
+    /// surviving session's token intact.
+    pub fn issue_staged_for_agent(
+        &self,
+        agent_id: &str,
+        supports_native_paseo_tools: bool,
+        filter: ToolFilter,
+        tool_policy: ToolPolicy,
+        endpoint_url: &str,
+    ) -> Option<McpSessionEndpoint> {
+        if supports_native_paseo_tools || !filter.paseo_tools {
+            self.discard_staged_agent(agent_id);
+            return None;
+        }
+        let Some((entry, endpoint)) =
+            Self::build_token_entry(agent_id, filter, tool_policy, endpoint_url)
+        else {
+            self.discard_staged_agent(agent_id);
+            return None;
+        };
+        let mut guard = self
+            .staged_by_agent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(agent_id.to_owned(), entry);
+        Some(endpoint)
+    }
+
+    /// Promotes a previously staged token for `agent_id` to become the active binding.
+    pub fn commit_staged_agent(&self, agent_id: &str) {
+        let staged = self
+            .staged_by_agent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(agent_id);
+        if let Some(entry) = staged {
+            self.by_agent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(agent_id.to_owned(), entry);
+        }
+    }
+
+    /// Discards any unpromoted staged token for `agent_id` without altering `by_agent`.
+    pub fn discard_staged_agent(&self, agent_id: &str) {
+        self.staged_by_agent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(agent_id);
     }
 
     /// Updates the stored `ToolPolicy` for an active agent token binding.
     pub fn update_policy(&self, agent_id: &str, tool_policy: ToolPolicy) {
         let mut guard = self.by_agent.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get_mut(agent_id) {
+            entry.binding.tool_policy = tool_policy.clone();
+        }
+        let mut staged = self
+            .staged_by_agent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = staged.get_mut(agent_id) {
             entry.binding.tool_policy = tool_policy;
         }
     }
@@ -614,8 +689,12 @@ impl ToolCatalogTokenRegistry {
     pub fn lookup_constant_time(&self, candidate_token: &str) -> Option<AgentMcpBinding> {
         let candidate_hash = hash_token(candidate_token);
         let guard = self.by_agent.lock().unwrap_or_else(|e| e.into_inner());
+        let staged = self
+            .staged_by_agent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut matched: Option<AgentMcpBinding> = None;
-        for entry in guard.values() {
+        for entry in guard.values().chain(staged.values()) {
             let eq = constant_time_eq(&entry.token_hash, &candidate_hash);
             if eq {
                 matched = Some(entry.binding.clone());
@@ -626,11 +705,19 @@ impl ToolCatalogTokenRegistry {
 
     /// Revokes any MCP bearer token held by `agent_id`.
     pub fn revoke_agent(&self, agent_id: &str) -> bool {
-        self.by_agent
+        let active = self
+            .by_agent
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(agent_id)
-            .is_some()
+            .is_some();
+        let staged = self
+            .staged_by_agent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(agent_id)
+            .is_some();
+        active || staged
     }
 
     /// Returns the number of currently active per-agent MCP tokens.

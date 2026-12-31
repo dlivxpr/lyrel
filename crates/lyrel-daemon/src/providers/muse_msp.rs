@@ -24,15 +24,18 @@ use crate::agent_types::{
     AgentCapabilityFlags, AgentModeDefinition, AgentModelDefinition, AgentPersistenceHandle,
     AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession, AgentSessionConfig,
     AgentSlashCommand, AgentStatus, AgentStreamEvent, BinaryFingerprint, BoxFuture,
-    CatalogRefreshPolicy, LaunchWrap, OutOfBandCommandResult, PermissionRequest,
-    PermissionResponse, ProviderCatalog, ProviderClient, RewindResult, RewindScope, SteerOptions,
-    SteerResult, resolve_binary_on_path, stat_binary_fingerprint,
+    CatalogRefreshPolicy, ImportableProviderSession, LaunchWrap, OutOfBandCommandResult,
+    PermissionRequest, PermissionResponse, ProviderCatalog, ProviderClient,
+    ProviderInstallationHooks, RewindResult, RewindScope, SteerOptions, SteerResult,
+    resolve_binary_on_path, stat_binary_fingerprint,
 };
 use crate::managed_processes::ManagedProcessLedger;
+use crate::provider_installation::CliProviderInstallationHooks;
 use crate::providers::acp_client::{
     AcpPermissionDecision, DEFAULT_ACP_MAX_LINE_BYTES, DEFAULT_ACP_REQUEST_TIMEOUT,
     IncomingRpcMessage, NdjsonRpcTransport, evaluate_acp_permission, parse_permission_options,
 };
+use crate::providers::omp::merge_session_custom_env_and_args;
 
 /// Canonical provider identifier for **Muse Code**.
 pub const MUSE_CODE_PROVIDER_ID: &str = "muse-code";
@@ -135,12 +138,15 @@ impl MuseMspProvider {
         env
     }
 
-    async fn spawn_and_initialize(
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_and_initialize_with_custom(
         &self,
         role_kind: &str,
         cwd: Option<&str>,
         credentials_dir: Option<&str>,
         launch_wrap: Option<&LaunchWrap>,
+        custom_env: &BTreeMap<String, String>,
+        custom_args: &[String],
         cancel: CancellationToken,
     ) -> Result<
         (
@@ -157,14 +163,17 @@ impl MuseMspProvider {
             )));
         }
 
-        let env = self.effective_env(credentials_dir);
+        let mut env = self.effective_env(credentials_dir);
+        env.extend(custom_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut args = self.config.args.clone();
+        args.extend(custom_args.iter().cloned());
         let wrap = launch_wrap.or(self.config.launch_wrap.as_ref());
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
         let transport = NdjsonRpcTransport::spawn(
             MUSE_CODE_PROVIDER_ID,
             role_kind,
             &self.config.command,
-            &self.config.args,
+            &args,
             cwd,
             &env,
             wrap,
@@ -288,18 +297,49 @@ impl MuseMspProvider {
         Ok(sessions)
     }
 
+    async fn spawn_and_initialize(
+        &self,
+        role_kind: &str,
+        cwd: Option<&str>,
+        credentials_dir: Option<&str>,
+        launch_wrap: Option<&LaunchWrap>,
+        cancel: CancellationToken,
+    ) -> Result<
+        (
+            Arc<NdjsonRpcTransport>,
+            Value,
+            mpsc::UnboundedReceiver<IncomingRpcMessage>,
+        ),
+        AgentProviderError,
+    > {
+        let empty_env = BTreeMap::new();
+        self.spawn_and_initialize_with_custom(
+            role_kind,
+            cwd,
+            credentials_dir,
+            launch_wrap,
+            &empty_env,
+            &[],
+            cancel,
+        )
+        .await
+    }
+
     async fn open_session(
         &self,
         resume_handle: Option<AgentPersistenceHandle>,
         config: AgentSessionConfig,
     ) -> Result<Arc<MuseMspSession>, AgentProviderError> {
         let cancel = CancellationToken::new();
+        let (custom_env, custom_args) = merge_session_custom_env_and_args(&config);
         let (transport, _init, incoming_rx) = self
-            .spawn_and_initialize(
+            .spawn_and_initialize_with_custom(
                 "msp",
                 Some(&config.cwd),
                 config.credentials_dir.as_deref(),
                 config.launch_wrap.as_ref(),
+                &custom_env,
+                &custom_args,
                 cancel.clone(),
             )
             .await?;
@@ -378,6 +418,62 @@ impl ProviderClient for MuseMspProvider {
         MUSE_CODE_PROVIDER_ID
     }
 
+    fn label(&self) -> &str {
+        "Muse Code"
+    }
+
+    fn description(&self) -> &str {
+        "Muse coding agent via Muse Server Protocol (MSP)"
+    }
+
+    fn list_importable_sessions(
+        &self,
+        cwd: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<ImportableProviderSession>, AgentProviderError>> {
+        let cwd_filter = cwd.map(ToOwned::to_owned);
+        let query_filter = query.map(|q| q.trim().to_ascii_lowercase());
+        Box::pin(async move {
+            if resolve_binary_on_path(&self.config.command).is_none() {
+                return Ok(Vec::new());
+            }
+            let sessions = self
+                .list_sessions(cwd_filter.as_deref(), CancellationToken::new())
+                .await
+                .unwrap_or_default();
+            let mut out = Vec::new();
+            for s in sessions {
+                let s_cwd = s.cwd.unwrap_or_default();
+                if let Some(ref q) = query_filter
+                    && !q.is_empty()
+                {
+                    let hay = format!(
+                        "{} {} {s_cwd}",
+                        s.session_id,
+                        s.title.as_deref().unwrap_or_default()
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(q) {
+                        continue;
+                    }
+                }
+                out.push(ImportableProviderSession {
+                    provider_handle_id: s.session_id,
+                    cwd: s_cwd,
+                    title: s.title,
+                    first_prompt_preview: None,
+                    last_prompt_preview: None,
+                    last_activity_at: s.updated_at.unwrap_or_default(),
+                });
+                if limit > 0 && out.len() >= limit {
+                    break;
+                }
+            }
+            Ok(out)
+        })
+    }
+
     fn capabilities(&self) -> AgentCapabilityFlags {
         muse_capabilities()
     }
@@ -393,6 +489,17 @@ impl ProviderClient for MuseMspProvider {
 
     fn launch_wrap(&self) -> Option<LaunchWrap> {
         self.config.launch_wrap.clone()
+    }
+
+    fn installation(&self) -> Option<Arc<dyn ProviderInstallationHooks>> {
+        Some(Arc::new(CliProviderInstallationHooks {
+            provider: MUSE_CODE_PROVIDER_ID.to_owned(),
+            binary: self.config.command.clone(),
+            inspect_args: vec!["--version".to_owned()],
+            check_updates_args: vec!["--version".to_owned()],
+            update_args: Vec::new(),
+            install_method: None,
+        }))
     }
 
     fn is_available(&self) -> BoxFuture<'_, bool> {
@@ -477,6 +584,7 @@ impl ProviderClient for MuseMspProvider {
                                     .get("description")
                                     .and_then(Value::as_str)
                                     .map(ToOwned::to_owned),
+                                ..Default::default()
                             })
                         })
                         .collect()

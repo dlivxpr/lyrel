@@ -11,12 +11,14 @@ import { COMMAND_IDS, commandBus } from "../actions";
 import {
   ModelBrowserPopover,
   RichComposer,
+  normalizeDraftOptions,
   parseProviderSnapshots,
   registerActiveComposerFocus,
   resolveAvailableModels,
   resolveAvailableThinkingOptions,
   type ProviderCatalogSnapshot,
 } from "../composer";
+import { defaultModeFor } from "../composer/draft_options";
 import { openImportSessionSheet } from "./AppShell";
 import { localDaemonBootstrapError, localDaemonBootstrapPhase } from "../runtime/localDaemonBootstrap";
 import { navigate } from "../router";
@@ -465,17 +467,41 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
           ? deriveWorkspaceTitleFromPrompt(text)
           : proj?.displayName ?? t("terminal.title");
       const chosenModel = activeModelOption();
-      const provider = composerOptions?.provider || chosenModel?.provider || "pi";
-      const model =
+      const rawProvider = composerOptions?.provider || chosenModel?.provider || "pi";
+      const rawModel =
         composerOptions?.model !== undefined
-          ? composerOptions.model ?? undefined
-          : chosenModel?.modelId;
-      const thinking =
+          ? composerOptions.model ?? null
+          : (chosenModel?.modelId ?? null);
+      const rawThinking =
         composerOptions?.thinking !== undefined
-          ? composerOptions.thinking ?? undefined
-          : selectedThinking() || undefined;
-      const agentMode = composerOptions?.mode ?? undefined;
-      const agentOptions = composerOptions?.options;
+          ? composerOptions.thinking ?? null
+          : (selectedThinking() || null);
+      const rawAgentMode = composerOptions?.mode ?? null;
+      const rawAgentOptions = composerOptions?.options ?? {};
+      const normalizedSelection = normalizeDraftOptions(catalogs(), {
+        provider: rawProvider,
+        model: rawModel,
+        mode: rawAgentMode,
+        thinking: rawThinking,
+        options: rawAgentOptions,
+      });
+      const provider = normalizedSelection.provider || rawProvider;
+      const model =
+        normalizedSelection.model && normalizedSelection.model.trim()
+          ? normalizedSelection.model
+          : undefined;
+      const thinking =
+        normalizedSelection.thinking && normalizedSelection.thinking.trim()
+          ? normalizedSelection.thinking
+          : undefined;
+      const agentMode =
+        normalizedSelection.mode && normalizedSelection.mode.trim()
+          ? normalizedSelection.mode
+          : undefined;
+      const agentOptions =
+        Object.keys(normalizedSelection.options).length > 0
+          ? normalizedSelection.options
+          : undefined;
       const fingerprint = JSON.stringify({
         hostId: host.hostId,
         projectId: proj?.projectId ?? null,
@@ -1006,6 +1032,11 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                   isRunning={false}
                   initialProvider={activeModelOption()?.provider}
                   initialModel={activeModelOption()?.modelId}
+                  initialMode={
+                    defaultModeFor(
+                      catalogs().find((c) => c.provider === activeModelOption()?.provider),
+                    ) ?? undefined
+                  }
                   initialThinking={selectedThinking() || undefined}
                   onOptionsChange={(next) => {
                     if (next.provider && next.model) {

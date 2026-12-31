@@ -13,10 +13,10 @@
 //! - Default [`CatalogRefreshPolicy::OnDemand`] so ACP providers skip background polling and
 //!   persist cross-restart snapshots to disk via `ProviderSnapshotManager`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -31,12 +31,15 @@ use crate::agent_types::{
     AgentCapabilityFlags, AgentModeDefinition, AgentModelDefinition, AgentPersistenceHandle,
     AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession, AgentSessionConfig,
     AgentSlashCommand, AgentStatus, AgentStreamEvent, AgentThinkingOption, BinaryFingerprint,
-    BoxFuture, CatalogRefreshPolicy, LaunchWrap, OutOfBandCommandResult, PermissionOption,
-    PermissionOptionKind, PermissionRequest, PermissionResponse, ProviderCatalog, ProviderClient,
-    RewindResult, RewindScope, SteerOptions, SteerResult, TaskTrackItem, ToolCallDetail,
-    ToolPolicy, ToolPolicyDecision, resolve_binary_on_path, stat_binary_fingerprint,
+    BoxFuture, CatalogRefreshPolicy, ImportableProviderSession, LaunchWrap, OutOfBandCommandResult,
+    PermissionOption, PermissionOptionKind, PermissionRequest, PermissionResponse, ProviderCatalog,
+    ProviderClient, ProviderInstallationHooks, RewindResult, RewindScope, SteerOptions,
+    SteerResult, TaskTrackItem, ToolCallDetail, ToolPolicy, ToolPolicyDecision,
+    resolve_binary_on_path, stat_binary_fingerprint,
 };
 use crate::managed_processes::ManagedProcessLedger;
+use crate::provider_installation::CliProviderInstallationHooks;
+use crate::providers::omp::merge_session_custom_env_and_args;
 
 /// ACP protocol version advertised during `initialize`.
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
@@ -1165,11 +1168,16 @@ pub enum AcpModelDiscoveryMode {
 pub struct AcpProviderSpec {
     pub provider_id: String,
     pub display_name: String,
+    pub description: String,
+    pub docs_url: Option<String>,
+    pub default_mode_id: Option<String>,
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     /// Optional env var carrying an isolated credentials directory when provided.
     pub credentials_dir_env: Option<String>,
+    /// Optional parent provider ID returned by [`ProviderClient::parent_provider_id`].
+    pub parent_provider_id: Option<String>,
     /// Opt-in flag: true when provider must be explicitly configured before becoming available.
     pub requires_configuration: bool,
     /// Set to `true` once the user has explicitly supplied configuration for an opt-in provider.
@@ -1180,10 +1188,31 @@ pub struct AcpProviderSpec {
     pub select_initial_model_explicitly: bool,
     /// Optional wait for the initial slash-command notification during catalog discovery (e.g. Trae `10s`).
     pub initial_commands_wait: Option<Duration>,
+    /// Optional extra `clientCapabilities._meta` merged during `initialize` (e.g. Cursor).
+    pub client_capability_meta: Option<Value>,
     /// Optional vendor notification name delivering slash commands (e.g. Kiro `_kiro.dev/commands/available`).
     pub extra_commands_notification: Option<String>,
     /// Optional mode ID enabling auto-allow behavior (e.g. Copilot `allow-all`).
     pub auto_allow_mode_id: Option<String>,
+    /// Synthetic `"full-access"` mode ID backed by this native ACP mode ID + auto-approve
+    /// (e.g. Antigravity `default`, Hermes `ask`).
+    pub synthetic_full_access_native_mode: Option<String>,
+    /// True when changing models changes available `thought_level` options (Antigravity).
+    pub per_model_thinking_options: bool,
+    /// Minimum CLI semver required before use (e.g. Antigravity `1.5.1`).
+    pub min_version: Option<(u64, u64, u64)>,
+    /// Emit SSH sign-in troubleshooting hints when running over SSH (Antigravity).
+    pub ssh_auth_hint: bool,
+    /// Ignore relayed subagent tool calls matching `<uuid>:<subcall>` (Antigravity).
+    pub ignore_relayed_subagent_tool_calls: bool,
+    /// Inject `antigravity.systemPrompt.append` metadata on `session/new` & `session/load` when supported.
+    pub inject_antigravity_system_prompt_meta: bool,
+    /// Defer `session/prompt` turn completion while non-daemon / non-recurring tools remain running.
+    pub defer_turn_on_running_tools: bool,
+    /// Forward mid-turn `steer_active_turn` as `session/prompt` when the ACP agent steers queued prompts.
+    pub steer_pending_prompt: bool,
+    /// Split legacy `<model>-<effort>` identifiers into `(model, effort)` on `set_model`.
+    pub split_legacy_model_effort: bool,
     /// True when the provider supports the `fast` dynamic option (e.g. Cursor).
     pub supports_fast_option: bool,
     /// Discovery flow used in `fetch_catalog`.
@@ -1213,17 +1242,31 @@ impl AcpProviderSpec {
         Self {
             provider_id: provider_id.into(),
             display_name: display_name.into(),
+            description: String::new(),
+            docs_url: None,
+            default_mode_id: None,
             command: command.into(),
             args,
             env: BTreeMap::new(),
             credentials_dir_env: None,
+            parent_provider_id: None,
             requires_configuration: false,
             configured: true,
             workspace_only_catalog: false,
             select_initial_model_explicitly: false,
             initial_commands_wait: None,
+            client_capability_meta: None,
             extra_commands_notification: None,
             auto_allow_mode_id: None,
+            synthetic_full_access_native_mode: None,
+            per_model_thinking_options: false,
+            min_version: None,
+            ssh_auth_hint: false,
+            ignore_relayed_subagent_tool_calls: false,
+            inject_antigravity_system_prompt_meta: false,
+            defer_turn_on_running_tools: false,
+            steer_pending_prompt: false,
+            split_legacy_model_effort: false,
             supports_fast_option: false,
             model_discovery_mode: AcpModelDiscoveryMode::Standard,
             catalog_refresh: CatalogRefreshPolicy::OnDemand,
@@ -1337,13 +1380,14 @@ impl AcpProvider {
             });
         }
 
+        let spawn_cwd = workspace_cwd.filter(|p| std::path::Path::new(p).is_dir());
         let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
         let transport = NdjsonRpcTransport::spawn(
             &self.spec.provider_id,
             "acp-probe",
             &self.spec.command,
             &self.spec.args,
-            workspace_cwd,
+            spawn_cwd,
             &self.spec.env,
             self.spec.launch_wrap.as_ref(),
             self.ledger.clone(),
@@ -1428,18 +1472,22 @@ impl AcpProvider {
         config_options_store: &Arc<Mutex<Vec<AcpConfigOption>>>,
         cancel: CancellationToken,
     ) -> Result<ProviderCatalog, AgentProviderError> {
+        let mut client_caps = json!({
+            "terminal": true,
+            "fs": {
+                "readTextFile": false,
+                "writeTextFile": false
+            }
+        });
+        if let Some(ref meta) = self.spec.client_capability_meta {
+            client_caps["_meta"] = meta.clone();
+        }
         let init_res = transport
             .request(
                 "initialize",
                 json!({
                     "protocolVersion": ACP_PROTOCOL_VERSION,
-                    "clientCapabilities": {
-                        "terminal": true,
-                        "fs": {
-                            "readTextFile": false,
-                            "writeTextFile": false
-                        }
-                    },
+                    "clientCapabilities": client_caps,
                     "clientInfo": {
                         "name": "lyrel-daemon",
                         "version": env!("CARGO_PKG_VERSION")
@@ -1449,6 +1497,10 @@ impl AcpProvider {
                 cancel.clone(),
             )
             .await?;
+
+        if let Some(min_ver) = self.spec.min_version {
+            check_acp_agent_min_version(&self.spec.provider_id, &init_res, min_ver)?;
+        }
 
         let capabilities = merge_agent_capabilities(&self.spec.default_capabilities, &init_res);
 
@@ -1463,7 +1515,7 @@ impl AcpProvider {
                 )
                 .await?;
             let models = parse_models_from_cursor_response(&self.spec.provider_id, &resp);
-            let modes = parse_modes_from_value(&resp);
+            let modes = self.decorate_modes(parse_modes_from_value(&resp));
             if let Some(wait) = self.spec.initial_commands_wait {
                 wait_for_initial_commands(commands_store, commands_notify, wait, &cancel).await;
             }
@@ -1516,25 +1568,49 @@ impl AcpProvider {
             &session_resp,
             &initial_config_options,
         );
-        let modes = parse_modes_from_session(&session_resp, &initial_config_options);
+        let modes = self.decorate_modes(parse_modes_from_session(
+            &session_resp,
+            &initial_config_options,
+        ));
 
-        // Kimi specialization: probe `thought_level` individually for every advertised model.
-        if self.spec.model_discovery_mode == AcpModelDiscoveryMode::KimiProbeThoughtLevels
+        // Probe per-model thinking levels (Kimi and Antigravity).
+        if (self.spec.model_discovery_mode == AcpModelDiscoveryMode::KimiProbeThoughtLevels
+            || self.spec.per_model_thinking_options)
             && !probe_session_id.is_empty()
         {
+            let model_cfg_id = initial_config_options
+                .iter()
+                .find(|o| o.is_model())
+                .map(|o| o.id.as_str())
+                .unwrap_or("model")
+                .to_owned();
             for model in &mut models {
-                let set_res = transport
-                    .request(
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": probe_session_id,
-                            "configId": "model",
-                            "value": model.id,
-                        }),
-                        Some(self.spec.request_timeout),
-                        cancel.clone(),
-                    )
-                    .await;
+                let set_res = if initial_config_options.iter().any(|o| o.is_model()) {
+                    transport
+                        .request(
+                            "session/set_config_option",
+                            json!({
+                                "sessionId": probe_session_id,
+                                "configId": model_cfg_id,
+                                "value": model.id,
+                            }),
+                            Some(self.spec.request_timeout),
+                            cancel.clone(),
+                        )
+                        .await
+                } else {
+                    transport
+                        .request(
+                            "session/set_model",
+                            json!({
+                                "sessionId": probe_session_id,
+                                "modelId": model.id,
+                            }),
+                            Some(self.spec.request_timeout),
+                            cancel.clone(),
+                        )
+                        .await
+                };
                 let opts = match set_res {
                     Ok(resp) => {
                         let parsed = resp
@@ -1546,9 +1622,11 @@ impl AcpProvider {
                                     .unwrap_or_else(|e| e.into_inner())
                                     .clone()
                             });
-                        *config_options_store
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = parsed.clone();
+                        if !parsed.is_empty() {
+                            *config_options_store
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = parsed.clone();
+                        }
                         parsed
                     }
                     Err(_) => config_options_store
@@ -1614,17 +1692,21 @@ impl AcpProvider {
             )));
         }
 
-        let env = self.effective_env(config.credentials_dir.as_deref());
+        let mut env = self.effective_env(config.credentials_dir.as_deref());
+        let (custom_env, custom_args) = merge_session_custom_env_and_args(&config);
+        env.extend(custom_env);
+        let mut spawn_args = self.spec.args.clone();
+        spawn_args.extend(custom_args);
         let launch_wrap = config
             .launch_wrap
             .as_ref()
             .or(self.spec.launch_wrap.as_ref());
-        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
         let transport = NdjsonRpcTransport::spawn(
             &self.spec.provider_id,
             "acp",
             &self.spec.command,
-            &self.spec.args,
+            &spawn_args,
             Some(&config.cwd),
             &env,
             launch_wrap,
@@ -1635,18 +1717,22 @@ impl AcpProvider {
         .await?;
 
         let cancel = CancellationToken::new();
+        let mut client_caps = json!({
+            "terminal": true,
+            "fs": {
+                "readTextFile": false,
+                "writeTextFile": false
+            }
+        });
+        if let Some(ref meta) = self.spec.client_capability_meta {
+            client_caps["_meta"] = meta.clone();
+        }
         let init_res = match transport
             .request(
                 "initialize",
                 json!({
                     "protocolVersion": ACP_PROTOCOL_VERSION,
-                    "clientCapabilities": {
-                        "terminal": true,
-                        "fs": {
-                            "readTextFile": false,
-                            "writeTextFile": false
-                        }
-                    },
+                    "clientCapabilities": client_caps,
                     "clientInfo": {
                         "name": "lyrel-daemon",
                         "version": env!("CARGO_PKG_VERSION")
@@ -1664,6 +1750,13 @@ impl AcpProvider {
             }
         };
 
+        if let Some(min_ver) = self.spec.min_version
+            && let Err(err) = check_acp_agent_min_version(&self.spec.provider_id, &init_res, min_ver)
+        {
+            transport.close().await;
+            return Err(err);
+        }
+
         let caps = merge_agent_capabilities(&self.spec.default_capabilities, &init_res);
         let agent_caps = init_res.get("agentCapabilities").unwrap_or(&Value::Null);
         let supports_load = agent_caps
@@ -1676,6 +1769,40 @@ impl AcpProvider {
             .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
 
         let mcp_servers = build_acp_mcp_servers(&config);
+        let append_system_prompt = config
+            .open_patch
+            .as_ref()
+            .and_then(|p| p.append_system_prompt.clone())
+            .or_else(|| {
+                config
+                    .provider_options
+                    .get("systemPrompt")
+                    .or_else(|| config.provider_options.get("system_prompt"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .filter(|s| !s.trim().is_empty());
+        let supports_antigravity_append = self.spec.inject_antigravity_system_prompt_meta
+            && init_res
+                .get("_meta")
+                .and_then(|m| m.get("antigravity"))
+                .and_then(|a| a.get("systemPrompt"))
+                .and_then(|s| s.get("append"))
+                .and_then(Value::as_bool)
+                .unwrap_or(self.spec.inject_antigravity_system_prompt_meta);
+        let session_meta = if supports_antigravity_append
+            && let Some(ref prompt) = append_system_prompt
+        {
+            Some(json!({
+                "antigravity": {
+                    "systemPrompt": {
+                        "append": prompt,
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         let (session_id, open_resp, open_method) = if let Some(handle) = resume_handle {
             let sid = handle.session_id.clone();
@@ -1691,14 +1818,20 @@ impl AcpProvider {
                         .to_owned(),
                 });
             };
+            let mut open_params = json!({
+                "sessionId": sid,
+                "cwd": config.cwd,
+                "mcpServers": mcp_servers,
+            });
+            if method == "session/load"
+                && let Some(ref meta) = session_meta
+            {
+                open_params["_meta"] = meta.clone();
+            }
             let resp = match transport
                 .request(
                     method,
-                    json!({
-                        "sessionId": sid,
-                        "cwd": config.cwd,
-                        "mcpServers": mcp_servers,
-                    }),
+                    open_params,
                     Some(self.spec.request_timeout),
                     cancel.clone(),
                 )
@@ -1717,13 +1850,17 @@ impl AcpProvider {
                 .to_owned();
             (returned_sid, resp, method)
         } else {
+            let mut new_params = json!({
+                "cwd": config.cwd,
+                "mcpServers": mcp_servers,
+            });
+            if let Some(ref meta) = session_meta {
+                new_params["_meta"] = meta.clone();
+            }
             let resp = match transport
                 .request(
                     "session/new",
-                    json!({
-                        "cwd": config.cwd,
-                        "mcpServers": mcp_servers,
-                    }),
+                    new_params,
                     Some(self.spec.request_timeout),
                     cancel.clone(),
                 )
@@ -1747,6 +1884,11 @@ impl AcpProvider {
             .get("configOptions")
             .map(parse_config_options)
             .unwrap_or_default();
+        let known_model_ids: Vec<String> =
+            parse_models_from_session(&self.spec.provider_id, &open_resp, &initial_config_options)
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
         let initial_model = config.model.clone().or_else(|| {
             open_resp
                 .get("models")
@@ -1774,6 +1916,13 @@ impl AcpProvider {
                 })
         });
 
+        let mut buffered_replay = Vec::new();
+        if open_method == "session/load" || open_method == "session/resume" {
+            while let Ok(msg) = incoming_rx.try_recv() {
+                buffered_replay.push(msg);
+            }
+        }
+
         let session = AcpSession::new(
             self.spec.clone(),
             session_id,
@@ -1782,8 +1931,10 @@ impl AcpProvider {
             caps,
             transport,
             initial_config_options,
+            known_model_ids,
             initial_model,
             initial_mode,
+            buffered_replay,
             incoming_rx,
         );
 
@@ -1819,6 +1970,140 @@ impl ProviderClient for AcpProvider {
         &self.spec.provider_id
     }
 
+    fn label(&self) -> &str {
+        &self.spec.display_name
+    }
+
+    fn description(&self) -> &str {
+        &self.spec.description
+    }
+
+    fn docs_url(&self) -> Option<&str> {
+        self.spec.docs_url.as_deref()
+    }
+
+    fn default_mode_id(&self) -> Option<&str> {
+        self.spec.default_mode_id.as_deref()
+    }
+
+    fn list_importable_sessions(
+        &self,
+        cwd: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<ImportableProviderSession>, AgentProviderError>> {
+        let cwd_filter = cwd.map(ToOwned::to_owned);
+        let query_filter = query.map(|q| q.trim().to_ascii_lowercase());
+        Box::pin(async move {
+            if !self.is_binary_present() {
+                return Ok(Vec::new());
+            }
+            let spawn_cwd = cwd_filter
+                .as_deref()
+                .filter(|p| std::path::Path::new(p).is_dir());
+            let (incoming_tx, _incoming_rx) = mpsc::unbounded_channel();
+            let transport = match NdjsonRpcTransport::spawn(
+                &self.spec.provider_id,
+                "acp-list",
+                &self.spec.command,
+                &self.spec.args,
+                spawn_cwd,
+                &self.spec.env,
+                self.spec.launch_wrap.as_ref(),
+                self.ledger.clone(),
+                self.spec.max_line_bytes,
+                incoming_tx,
+            )
+            .await
+            {
+                Ok(t) => t,
+                Err(_) => return Ok(Vec::new()),
+            };
+            let cancel = CancellationToken::new();
+            let init_res = transport
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": ACP_PROTOCOL_VERSION,
+                        "clientCapabilities": { "terminal": false, "fs": { "readTextFile": false, "writeTextFile": false } },
+                        "clientInfo": { "name": "lyrel-daemon", "version": env!("CARGO_PKG_VERSION") }
+                    }),
+                    Some(self.spec.request_timeout),
+                    cancel.clone(),
+                )
+                .await;
+            let mut out = Vec::new();
+            if let Ok(init) = init_res {
+                let supports_list = init
+                    .get("agentCapabilities")
+                    .and_then(|a| a.get("sessionCapabilities"))
+                    .and_then(|s| s.get("list"))
+                    .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+                if supports_list {
+                    let params = match cwd_filter.as_deref() {
+                        Some(c) if !c.trim().is_empty() => json!({ "cwd": c }),
+                        _ => json!({}),
+                    };
+                    if let Ok(resp) = transport
+                        .request("session/list", params, Some(self.spec.request_timeout), cancel)
+                        .await
+                        && let Some(items) = resp.get("sessions").and_then(Value::as_array)
+                    {
+                        for item in items {
+                            let Some(sid) = item
+                                .get("sessionId")
+                                .or_else(|| item.get("id"))
+                                .and_then(Value::as_str)
+                            else {
+                                continue;
+                            };
+                            let item_cwd = item
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let title = item
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            let last_activity_at = item
+                                .get("updatedAt")
+                                .or_else(|| item.get("lastActivityAt"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            if let Some(ref q) = query_filter
+                                && !q.is_empty()
+                            {
+                                let hay = format!(
+                                    "{sid} {} {item_cwd}",
+                                    title.as_deref().unwrap_or_default()
+                                )
+                                .to_ascii_lowercase();
+                                if !hay.contains(q) {
+                                    continue;
+                                }
+                            }
+                            out.push(ImportableProviderSession {
+                                provider_handle_id: sid.to_owned(),
+                                cwd: item_cwd,
+                                title,
+                                first_prompt_preview: None,
+                                last_prompt_preview: None,
+                                last_activity_at,
+                            });
+                            if limit > 0 && out.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            transport.close().await;
+            Ok(out)
+        })
+    }
+
     fn capabilities(&self) -> AgentCapabilityFlags {
         self.spec.default_capabilities.clone()
     }
@@ -1836,9 +2121,40 @@ impl ProviderClient for AcpProvider {
         self.spec.launch_wrap.clone()
     }
 
+    fn parent_provider_id(&self) -> Option<&str> {
+        self.spec.parent_provider_id.as_deref()
+    }
+
+    fn installation(&self) -> Option<Arc<dyn ProviderInstallationHooks>> {
+        if self.spec.is_custom_command {
+            return None;
+        }
+        Some(Arc::new(CliProviderInstallationHooks {
+            provider: self.spec.provider_id.clone(),
+            binary: self.spec.command.clone(),
+            inspect_args: vec!["--version".to_owned()],
+            check_updates_args: vec!["--version".to_owned()],
+            update_args: Vec::new(),
+            install_method: None,
+        }))
+    }
+
     fn is_available(&self) -> BoxFuture<'_, bool> {
-        let available = self.is_binary_present();
-        Box::pin(async move { available })
+        let configured = self.is_configured();
+        let command = self.spec.command.clone();
+        let min_version = self.spec.min_version;
+        Box::pin(async move {
+            if !configured {
+                return false;
+            }
+            let Some(path) = resolve_binary_on_path(&command) else {
+                return false;
+            };
+            let Some(min_ver) = min_version else {
+                return true;
+            };
+            check_cached_binary_min_version(&path, min_ver).await
+        })
     }
 
     fn fetch_catalog(
@@ -1859,10 +2175,15 @@ impl ProviderClient for AcpProvider {
         let workspace_only = self.spec.workspace_only_catalog;
         let custom = self.spec.is_custom_command;
         Box::pin(async move {
+            let ssh_note = if self.spec.ssh_auth_hint && is_ssh_session() {
+                " sshHint=Antigravity auth in SSH sessions requires signing in via a local browser or forwarded auth"
+            } else {
+                ""
+            };
             format!(
                 "provider={id} transport=acp command={cmd} configured={configured} \
                  binary={} refresh={refresh:?} workspaceOnlyCatalog={workspace_only} \
-                 customCommand={custom}",
+                 customCommand={custom}{ssh_note}",
                 present
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "<missing>".to_owned())
@@ -1899,14 +2220,20 @@ struct AcpSessionInner {
     active_turn_id: Option<String>,
     active_turn_cancel: Option<CancellationToken>,
     current_model: Option<String>,
+    known_model_ids: Vec<String>,
     current_mode: Option<String>,
     current_thinking: Option<String>,
+    synthetic_full_access_active: bool,
     config_options: Vec<AcpConfigOption>,
     slash_commands: Vec<AgentSlashCommand>,
     pending_permissions: HashMap<String, Value>,
+    running_deferred_tools: HashSet<String>,
     assistant_buffer: String,
+    user_buffer: String,
     reasoning_buffer: String,
     current_message_id: Option<String>,
+    collecting_replay: bool,
+    replay_items: Vec<Value>,
     closed: bool,
 }
 
@@ -1921,6 +2248,7 @@ pub struct AcpSession {
     terminals: Arc<AcpTerminalManager>,
     inner: Arc<Mutex<AcpSessionInner>>,
     events_tx: broadcast::Sender<AgentStreamEvent>,
+    running_tools_notify: Arc<Notify>,
     pump_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -1934,25 +2262,36 @@ impl AcpSession {
         capabilities: AgentCapabilityFlags,
         transport: Arc<NdjsonRpcTransport>,
         initial_config_options: Vec<AcpConfigOption>,
+        known_model_ids: Vec<String>,
         initial_model: Option<String>,
         initial_mode: Option<String>,
+        buffered_replay: Vec<IncomingRpcMessage>,
         mut incoming_rx: mpsc::UnboundedReceiver<IncomingRpcMessage>,
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(1_024);
         let terminals = Arc::new(AcpTerminalManager::default());
+        let synthetic_full_access_active = spec.synthetic_full_access_native_mode.is_some()
+            && initial_mode.as_deref() == Some("full-access");
+        let collecting_replay = !buffered_replay.is_empty();
         let inner = Arc::new(Mutex::new(AcpSessionInner {
             status: AgentStatus::Idle,
             active_turn_id: None,
             active_turn_cancel: None,
             current_model: initial_model,
+            known_model_ids,
             current_mode: initial_mode,
             current_thinking: config.thinking.clone(),
+            synthetic_full_access_active,
             config_options: initial_config_options,
             slash_commands: Vec::new(),
             pending_permissions: HashMap::new(),
+            running_deferred_tools: HashSet::new(),
             assistant_buffer: String::new(),
+            user_buffer: String::new(),
             reasoning_buffer: String::new(),
             current_message_id: None,
+            collecting_replay,
+            replay_items: Vec::new(),
             closed: false,
         }));
 
@@ -1966,8 +2305,23 @@ impl AcpSession {
             terminals,
             inner,
             events_tx,
+            running_tools_notify: Arc::new(Notify::new()),
             pump_handle: Mutex::new(None),
         });
+
+        for msg in buffered_replay {
+            if let IncomingRpcMessage::Notification { method, params } = msg {
+                session.handle_notification(&method, &params);
+            }
+        }
+        {
+            let mut guard = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.collecting_replay = false;
+            guard.assistant_buffer.clear();
+            guard.user_buffer.clear();
+            guard.reasoning_buffer.clear();
+            guard.current_message_id = None;
+        }
 
         let weak_self = Arc::downgrade(&session);
         let handle = tokio::spawn(async move {
@@ -2084,58 +2438,122 @@ impl AcpSession {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             match kind {
+                "user_message_chunk" => {
+                    let text = extract_content_text(update.get("content").unwrap_or(update));
+                    if text.is_empty() {
+                        return;
+                    }
+                    let (replay, turn_id, accumulated) = {
+                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.assistant_buffer.clear();
+                        guard.current_message_id = None;
+                        guard.user_buffer.push_str(&text);
+                        (
+                            guard.collecting_replay,
+                            guard.active_turn_id.clone(),
+                            guard.user_buffer.clone(),
+                        )
+                    };
+                    let item = json!({
+                        "type": "user_message",
+                        "text": accumulated,
+                        "delta": text,
+                    });
+                    if replay {
+                        self.inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .replay_items
+                            .push(item);
+                    } else {
+                        self.emit(AgentStreamEvent::TimelineItem {
+                            item,
+                            turn_id,
+                            turn_trigger: false,
+                            client_message_id: None,
+                            identity: None,
+                        });
+                    }
+                }
                 "agent_message_chunk" => {
                     let text = extract_content_text(update.get("content").unwrap_or(update));
                     if text.is_empty() {
                         return;
                     }
-                    let (msg_id, turn_id, accumulated) = {
+                    let (replay, msg_id, turn_id, accumulated) = {
                         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.user_buffer.clear();
                         guard.assistant_buffer.push_str(&text);
                         let mid = guard
                             .current_message_id
                             .get_or_insert_with(|| format!("amsg_{}", Uuid::new_v4().simple()))
                             .clone();
                         (
+                            guard.collecting_replay,
                             mid,
                             guard.active_turn_id.clone(),
                             guard.assistant_buffer.clone(),
                         )
                     };
-                    self.emit(AgentStreamEvent::TimelineItem {
-                        item: json!({
-                            "type": "assistant_message",
-                            "messageId": msg_id,
-                            "text": accumulated,
-                            "delta": text,
-                        }),
-                        turn_id,
-                        turn_trigger: false,
-                        client_message_id: None,
-                        identity: Some(msg_id),
+                    let item = json!({
+                        "type": "assistant_message",
+                        "messageId": msg_id,
+                        "text": accumulated,
+                        "delta": text,
                     });
+                    if replay {
+                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(last) = guard.replay_items.last_mut()
+                            && last.get("messageId").and_then(Value::as_str) == Some(msg_id.as_str())
+                        {
+                            *last = item;
+                        } else {
+                            guard.replay_items.push(item);
+                        }
+                    } else {
+                        self.emit(AgentStreamEvent::TimelineItem {
+                            item,
+                            turn_id,
+                            turn_trigger: false,
+                            client_message_id: None,
+                            identity: Some(msg_id),
+                        });
+                    }
                 }
                 "agent_thought_chunk" => {
                     let text = extract_content_text(update.get("content").unwrap_or(update));
                     if text.is_empty() {
                         return;
                     }
-                    let (turn_id, accumulated) = {
+                    let (replay, turn_id, accumulated) = {
                         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         guard.reasoning_buffer.push_str(&text);
-                        (guard.active_turn_id.clone(), guard.reasoning_buffer.clone())
+                        (
+                            guard.collecting_replay,
+                            guard.active_turn_id.clone(),
+                            guard.reasoning_buffer.clone(),
+                        )
                     };
-                    self.emit(AgentStreamEvent::TimelineItem {
-                        item: json!({
-                            "type": "reasoning",
-                            "text": accumulated,
-                            "delta": text,
-                        }),
-                        turn_id,
-                        turn_trigger: false,
-                        client_message_id: None,
-                        identity: None,
+                    let item = json!({
+                        "type": "reasoning",
+                        "text": accumulated,
+                        "delta": text,
                     });
+                    if replay {
+                        self.inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .replay_items
+                            .push(item);
+                    } else {
+                        self.emit(AgentStreamEvent::TimelineItem {
+                            item,
+                            turn_id,
+                            turn_trigger: false,
+                            client_message_id: None,
+                            identity: None,
+                        });
+                    }
                 }
                 "tool_call" | "tool_call_update" => {
                     let call_id = update
@@ -2144,6 +2562,11 @@ impl AcpSession {
                         .and_then(Value::as_str)
                         .unwrap_or("tool")
                         .to_owned();
+                    if self.spec.ignore_relayed_subagent_tool_calls
+                        && is_relayed_subagent_tool_call_id(&call_id)
+                    {
+                        return;
+                    }
                     let title = update
                         .get("title")
                         .and_then(Value::as_str)
@@ -2154,22 +2577,56 @@ impl AcpSession {
                         .and_then(Value::as_str)
                         .unwrap_or("running")
                         .to_owned();
+                    let tool_name = update.get("kind").and_then(Value::as_str).unwrap_or("tool");
                     let detail = map_acp_tool_detail(update);
+
+                    if self.spec.defer_turn_on_running_tools {
+                        let is_running = matches!(
+                            status.as_str(),
+                            "running" | "pending" | "in_progress"
+                        );
+                        let raw_input = update.get("rawInput").unwrap_or(&Value::Null);
+                        let keeps_open = should_defer_turn_for_tool(tool_name, raw_input);
+                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if is_running && keeps_open {
+                            guard.running_deferred_tools.insert(call_id.clone());
+                        } else {
+                            guard.running_deferred_tools.remove(&call_id);
+                            if guard.running_deferred_tools.is_empty() {
+                                self.running_tools_notify.notify_waiters();
+                            }
+                        }
+                    }
+
+                    let replay = self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .collecting_replay;
                     let turn_id = self.active_turn_id();
-                    self.emit(AgentStreamEvent::TimelineItem {
-                        item: json!({
-                            "type": "tool_call",
-                            "callId": call_id,
-                            "name": update.get("kind").and_then(Value::as_str).unwrap_or("tool"),
-                            "title": title,
-                            "status": status,
-                            "detail": detail,
-                        }),
-                        turn_id,
-                        turn_trigger: false,
-                        client_message_id: None,
-                        identity: Some(call_id),
+                    let item = json!({
+                        "type": "tool_call",
+                        "callId": call_id,
+                        "name": tool_name,
+                        "title": title,
+                        "status": status,
+                        "detail": detail,
                     });
+                    if replay {
+                        self.inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .replay_items
+                            .push(item);
+                    } else {
+                        self.emit(AgentStreamEvent::TimelineItem {
+                            item,
+                            turn_id,
+                            turn_trigger: false,
+                            client_message_id: None,
+                            identity: Some(call_id),
+                        });
+                    }
                 }
                 "plan" => {
                     let items: Vec<TaskTrackItem> = update
@@ -2295,6 +2752,32 @@ impl AcpSession {
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("perm_{}", Uuid::new_v4().simple()));
+
+                let synthetic_full = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .synthetic_full_access_active;
+                if synthetic_full
+                    && let Some(allow_opt) = options
+                        .iter()
+                        .find(|o| o.kind == PermissionOptionKind::AllowAlways)
+                        .or_else(|| options.iter().find(|o| o.kind.is_allow()))
+                {
+                    let _ = self
+                        .transport
+                        .respond_result(
+                            id,
+                            json!({
+                                "outcome": {
+                                    "outcome": "selected",
+                                    "optionId": allow_opt.option_id,
+                                }
+                            }),
+                        )
+                        .await;
+                    return;
+                }
 
                 match evaluate_acp_permission(&self.config.tool_policy, &tool_name, &options) {
                     AcpPermissionDecision::AutoAllow { option_id } => {
@@ -2432,13 +2915,14 @@ impl AcpSession {
         Ok(resp)
     }
 
-    fn has_config_option(&self, predicate: impl Fn(&AcpConfigOption) -> bool) -> bool {
+    fn config_option_id(&self, predicate: impl Fn(&AcpConfigOption) -> bool) -> Option<String> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .config_options
             .iter()
-            .any(predicate)
+            .find(|o| predicate(o))
+            .map(|o| o.id.clone())
     }
 }
 
@@ -2483,6 +2967,7 @@ impl AgentSession for AcpSession {
                 guard.active_turn_cancel = Some(cancel.clone());
                 guard.assistant_buffer.clear();
                 guard.reasoning_buffer.clear();
+                guard.running_deferred_tools.clear();
                 guard.current_message_id = None;
             }
 
@@ -2523,9 +3008,40 @@ impl AgentSession for AcpSession {
                         "prompt": content_blocks,
                     }),
                     None,
-                    cancel,
+                    cancel.clone(),
                 )
                 .await;
+
+            // Antigravity `deferTurnOnRunningTools`: wait for background/running non-daemon
+            // tools to finish after `session/prompt` returns `end_turn`, unless interrupted.
+            if self.spec.defer_turn_on_running_tools
+                && let Ok(ref resp) = rpc_res
+                && resp.get("stopReason").and_then(Value::as_str) == Some("end_turn")
+            {
+                loop {
+                    let has_running = !self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .running_deferred_tools
+                        .is_empty();
+                    if !has_running || cancel.is_cancelled() {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = self.running_tools_notify.notified() => {}
+                    }
+                }
+            }
+
+            let last_assistant_text = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .assistant_buffer
+                .clone();
 
             let (status, interrupted, error_msg) = match rpc_res {
                 Ok(resp) => {
@@ -2546,10 +3062,31 @@ impl AgentSession for AcpSession {
                                 .unwrap_or(0),
                         });
                     }
-                    (AgentStatus::Idle, was_cancelled, None)
+                    if let Some(err) = parse_acp_turn_error(
+                        &resp,
+                        &last_assistant_text,
+                        self.spec.ssh_auth_hint,
+                    ) {
+                        (AgentStatus::Error, false, Some(err))
+                    } else {
+                        (AgentStatus::Idle, was_cancelled, None)
+                    }
                 }
                 Err(AgentProviderError::Cancelled) => (AgentStatus::Idle, true, None),
-                Err(err) => (AgentStatus::Error, false, Some(err.to_string())),
+                Err(err) => {
+                    let msg = if self.spec.ssh_auth_hint
+                        && is_ssh_session()
+                        && is_auth_error_text(&err.to_string())
+                    {
+                        format!(
+                            "{} (SSH session detected: sign in locally or forward Antigravity auth)",
+                            err
+                        )
+                    } else {
+                        err.to_string()
+                    };
+                    (AgentStatus::Error, false, Some(msg))
+                }
             };
 
             {
@@ -2559,6 +3096,7 @@ impl AgentSession for AcpSession {
                 }
                 guard.active_turn_id = None;
                 guard.active_turn_cancel = None;
+                guard.running_deferred_tools.clear();
             }
             self.emit(AgentStreamEvent::TurnCompleted {
                 turn_id: turn_id.clone(),
@@ -2580,12 +3118,45 @@ impl AgentSession for AcpSession {
 
     fn steer_active_turn(
         &self,
-        _prompt: AgentPromptInput,
+        prompt: AgentPromptInput,
         _options: SteerOptions,
     ) -> BoxFuture<'_, SteerResult> {
-        Box::pin(async {
-            SteerResult::Unavailable {
-                reason: "ACP protocol does not support mid-turn steer".to_owned(),
+        Box::pin(async move {
+            if !self.spec.steer_pending_prompt {
+                return SteerResult::Unavailable {
+                    reason: "ACP protocol does not support mid-turn steer".to_owned(),
+                };
+            }
+            let Some(turn_id) = self.active_turn_id() else {
+                return SteerResult::Unavailable {
+                    reason: "no active turn".to_owned(),
+                };
+            };
+            let mut content_blocks = vec![json!({
+                "type": "text",
+                "text": prompt.text,
+            })];
+            for att in &prompt.attachments {
+                content_blocks.push(att.clone());
+            }
+            match self
+                .transport
+                .notify(
+                    "session/prompt",
+                    json!({
+                        "sessionId": self.session_id,
+                        "prompt": content_blocks,
+                    }),
+                )
+                .await
+            {
+                Ok(()) => SteerResult::Accepted {
+                    turn_id,
+                    denied_blocking_permission: false,
+                },
+                Err(err) => SteerResult::Failed {
+                    reason: err.to_string(),
+                },
             }
         })
     }
@@ -2697,10 +3268,22 @@ impl AgentSession for AcpSession {
 
     fn set_model(&self, model: String) -> BoxFuture<'_, Result<(), AgentProviderError>> {
         Box::pin(async move {
+            // Antigravity compat: split `<model>-<effort>` when literal model ID isn't known.
+            let (effective_model, split_effort) = if self.spec.split_legacy_model_effort {
+                let known = &self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .known_model_ids;
+                split_antigravity_legacy_model_effort(&model, known)
+            } else {
+                (model.clone(), None)
+            };
+
             let cancel = CancellationToken::new();
-            let used_config = self.has_config_option(AcpConfigOption::is_model);
-            if used_config {
-                self.set_config_option_value("model", Value::String(model.clone()))
+            let model_cfg_id = self.config_option_id(AcpConfigOption::is_model);
+            if let Some(cfg_id) = model_cfg_id {
+                self.set_config_option_value(&cfg_id, Value::String(effective_model.clone()))
                     .await?;
             } else {
                 let res = self
@@ -2709,7 +3292,7 @@ impl AgentSession for AcpSession {
                         "session/set_model",
                         json!({
                             "sessionId": self.session_id,
-                            "modelId": model,
+                            "modelId": effective_model,
                         }),
                         Some(self.spec.request_timeout),
                         cancel.clone(),
@@ -2717,14 +3300,17 @@ impl AgentSession for AcpSession {
                     .await;
                 if res.is_err() {
                     // Fallback to config option for agents that accept `model` dynamically.
-                    self.set_config_option_value("model", Value::String(model.clone()))
+                    self.set_config_option_value("model", Value::String(effective_model.clone()))
                         .await?;
                 }
             }
             self.inner
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .current_model = Some(model);
+                .current_model = Some(effective_model);
+            if let Some(effort) = split_effort {
+                let _ = self.set_thinking(Some(effort)).await;
+            }
             Ok(())
         })
     }
@@ -2733,8 +3319,12 @@ impl AgentSession for AcpSession {
         Box::pin(async move {
             // Preserve full URI mode IDs verbatim (e.g. Copilot URI mode IDs).
             let cancel = CancellationToken::new();
-            if self.has_config_option(AcpConfigOption::is_mode) {
-                self.set_config_option_value("mode", Value::String(mode.clone()))
+            let (wire_mode, synthetic_full) = match self.spec.synthetic_full_access_native_mode.as_deref() {
+                Some(native) if mode == "full-access" => (native.to_owned(), true),
+                _ => (mode.clone(), false),
+            };
+            if let Some(cfg_id) = self.config_option_id(AcpConfigOption::is_mode) {
+                self.set_config_option_value(&cfg_id, Value::String(wire_mode))
                     .await?;
             } else {
                 self.transport
@@ -2742,17 +3332,16 @@ impl AgentSession for AcpSession {
                         "session/set_mode",
                         json!({
                             "sessionId": self.session_id,
-                            "modeId": mode,
+                            "modeId": wire_mode,
                         }),
                         Some(self.spec.request_timeout),
                         cancel,
                     )
                     .await?;
             }
-            self.inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .current_mode = Some(mode);
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.current_mode = Some(mode);
+            guard.synthetic_full_access_active = synthetic_full;
             Ok(())
         })
     }
@@ -2763,7 +3352,10 @@ impl AgentSession for AcpSession {
     ) -> BoxFuture<'_, Result<(), AgentProviderError>> {
         Box::pin(async move {
             if let Some(ref level) = thinking {
-                self.set_config_option_value("thought_level", Value::String(level.clone()))
+                let thought_cfg_id = self
+                    .config_option_id(AcpConfigOption::is_thought_level)
+                    .unwrap_or_else(|| "thought_level".to_owned());
+                self.set_config_option_value(&thought_cfg_id, Value::String(level.clone()))
                     .await?;
             }
             self.inner
@@ -2811,6 +3403,14 @@ impl AgentSession for AcpSession {
             .launch_wrap
             .as_ref()
             .or(self.spec.launch_wrap.as_ref())
+    }
+
+    fn initial_replay_items(&self) -> Vec<Value> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay_items
+            .clone()
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
@@ -3026,6 +3626,7 @@ fn parse_modes_from_session(
                 id: opt.value.clone(), // Preserve full URI mode IDs verbatim.
                 label: opt.name.clone(),
                 description: opt.description.clone(),
+                ..Default::default()
             })
             .collect();
     }
@@ -3061,6 +3662,7 @@ fn parse_modes_from_value(val: &Value) -> Vec<AgentModeDefinition> {
                 id: id.to_owned(), // Preserve full URI mode IDs verbatim.
                 label,
                 description,
+                ..Default::default()
             })
         })
         .collect()
@@ -3176,4 +3778,296 @@ async fn wait_for_initial_commands(
         _ = notified => {}
         _ = tokio::time::sleep(timeout) => {}
     }
+}
+
+impl AcpProvider {
+    fn decorate_modes(&self, mut modes: Vec<AgentModeDefinition>) -> Vec<AgentModeDefinition> {
+        if let Some(ref native_id) = self.spec.synthetic_full_access_native_mode {
+            let has_full = modes.iter().any(|m| m.id == "full-access");
+            if !has_full {
+                let base_idx = modes.iter().position(|m| &m.id == native_id);
+                let desc = Some(format!(
+                    "Automatically approves tool calls (maps to native ACP mode '{native_id}')."
+                ));
+                let full_def = AgentModeDefinition {
+                    id: "full-access".to_owned(),
+                    label: "Full access".to_owned(),
+                    description: desc,
+                    is_unattended: Some(true),
+                    permission_tier: Some("unrestricted".to_owned()),
+                    ..Default::default()
+                };
+                if let Some(idx) = base_idx {
+                    modes.insert(idx, full_def);
+                } else {
+                    modes.insert(0, full_def);
+                }
+            }
+        }
+        modes
+    }
+}
+
+fn check_acp_agent_min_version(
+    provider_id: &str,
+    init_res: &Value,
+    min_ver: (u64, u64, u64),
+) -> Result<(), AgentProviderError> {
+    let raw = init_res
+        .get("agentInfo")
+        .and_then(|i| i.get("version"))
+        .and_then(Value::as_str);
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let Some(parsed) = parse_simple_semver(raw) else {
+        return Ok(());
+    };
+    if parsed < min_ver {
+        return Err(AgentProviderError::Other {
+            code: "provider_version_unsupported",
+            message: format!(
+                "{provider_id} version {raw} is unsupported; minimum required is {}.{}.{}",
+                min_ver.0, min_ver.1, min_ver.2
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn parse_simple_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = raw
+        .trim()
+        .strip_prefix('v')
+        .unwrap_or(raw.trim())
+        .split(['-', '+'])
+        .next()?;
+    let mut parts = cleaned.split('.');
+    let maj = parts.next()?.parse::<u64>().ok()?;
+    let min = parts.next()?.parse::<u64>().ok()?;
+    let pat = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    Some((maj, min, pat))
+}
+
+fn is_ssh_session() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_CLIENT").is_some()
+        || std::env::var_os("SSH_TTY").is_some()
+}
+
+fn is_auth_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("auth")
+        || lower.contains("sign in")
+        || lower.contains("login")
+        || lower.contains("unauthorized")
+        || lower.contains("credential")
+}
+
+/// Returns `true` when `call_id` matches Antigravity relayed subagent format `<uuid>:<call>`.
+pub fn is_relayed_subagent_tool_call_id(call_id: &str) -> bool {
+    let Some((prefix, rest)) = call_id.split_once(':') else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    Uuid::parse_str(prefix).is_ok()
+}
+
+fn parse_acp_turn_error(
+    resp: &Value,
+    last_assistant_message: &str,
+    ssh_auth_hint: bool,
+) -> Option<String> {
+    let err_val = resp
+        .get("error")
+        .or_else(|| resp.get("_meta").and_then(|m| m.get("error")));
+    if let Some(err) = err_val
+        && !err.is_null()
+    {
+        let raw_msg = if let Some(s) = err.as_str() {
+            s.to_owned()
+        } else {
+            err.get("message")
+                .or_else(|| err.get("detail"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| err.to_string())
+        };
+        if !raw_msg.trim().is_empty() {
+            if ssh_auth_hint && is_ssh_session() && is_auth_error_text(&raw_msg) {
+                return Some(format!(
+                    "{raw_msg} (SSH session detected: sign in locally or forward Antigravity auth)"
+                ));
+            }
+            return Some(raw_msg);
+        }
+    }
+    let stop_reason = resp.get("stopReason").and_then(Value::as_str);
+    if stop_reason == Some("error") {
+        return Some("Agent turn stopped with error".to_owned());
+    }
+    if stop_reason == Some("end_turn")
+        && !last_assistant_message.is_empty()
+        && let Some(parsed) = parse_antigravity_turn_error(last_assistant_message)
+    {
+        if ssh_auth_hint && is_ssh_session() && is_auth_error_text(&parsed) {
+            return Some(format!(
+                "{parsed} (SSH session detected: sign in locally or forward Antigravity auth)"
+            ));
+        }
+        return Some(parsed);
+    }
+    None
+}
+
+/// Ports Paseo `plugins/antigravity-provider/server/turn-error.ts` (`parseTurnError`):
+/// extracts status code and executor errors placed inside assistant text on `end_turn`.
+pub fn parse_antigravity_turn_error(text: &str) -> Option<String> {
+    let normalized = text.replace("\r\n", "\n");
+
+    // 1. Trailing warning: `\n⚠️?\s+<line>\n$`
+    if let Some(stripped_end) = normalized.strip_suffix('\n')
+        && let Some((_, last_line)) = stripped_end.rsplit_once('\n')
+        && let Some(candidate) = strip_warning_prefix(last_line)
+        && (is_status_error_line(candidate) || is_executor_error_line(candidate))
+    {
+        return Some(candidate.to_owned());
+    }
+
+    // 2. Standalone warning: `^\n?⚠️?\s*<line>\n?$`
+    let trimmed_nl = normalized
+        .strip_prefix('\n')
+        .unwrap_or(&normalized)
+        .strip_suffix('\n')
+        .unwrap_or(normalized.strip_prefix('\n').unwrap_or(&normalized));
+    if !trimmed_nl.contains('\n')
+        && let Some(candidate) = strip_warning_prefix_loose(trimmed_nl)
+        && is_status_error_line(candidate)
+    {
+        return Some(candidate.to_owned());
+    }
+
+    // 3. Legacy executor error (optional warning icon + arbitrary whitespace)
+    let legacy = normalized
+        .trim_start_matches(['⚠', '\u{fe0f}', ' ', '\t', '\n'])
+        .trim_end_matches('\n');
+    if is_executor_error_line(legacy) {
+        return Some(legacy.to_owned());
+    }
+
+    None
+}
+
+fn strip_warning_prefix(line: &str) -> Option<&str> {
+    let after_icon = line.strip_prefix('⚠')?.trim_start_matches('\u{fe0f}');
+    let rest = after_icon.trim_start_matches([' ', '\t']);
+    (rest.len() < after_icon.len() && !rest.is_empty()).then_some(rest)
+}
+
+fn strip_warning_prefix_loose(line: &str) -> Option<&str> {
+    let after_icon = line.strip_prefix('⚠')?.trim_start_matches('\u{fe0f}');
+    let rest = after_icon.trim_start_matches([' ', '\t']);
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn is_status_error_line(line: &str) -> bool {
+    let Some((code_part, rest)) = line.split_once(" (code ") else {
+        return false;
+    };
+    let mut chars = code_part.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase()
+        || !chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        return false;
+    }
+    let Some((digits, msg)) = rest.split_once("): ") else {
+        return false;
+    };
+    digits.len() == 3 && digits.chars().all(|c| c.is_ascii_digit()) && !msg.is_empty()
+}
+
+fn is_executor_error_line(line: &str) -> bool {
+    (line.starts_with("agent executor error: ") || line.starts_with("failed to construct executor: "))
+        && !line.contains('\n')
+}
+
+fn should_defer_turn_for_tool(tool_name: &str, input: &Value) -> bool {
+    let Some(obj) = input.as_object() else {
+        return true;
+    };
+    if obj.get("IsDaemon").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let recurring_schedule = tool_name == "schedule"
+        && obj
+            .get("CronExpression")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    !recurring_schedule
+}
+
+fn split_antigravity_legacy_model_effort(
+    model: &str,
+    known_model_ids: &[String],
+) -> (String, Option<String>) {
+    if known_model_ids.iter().any(|id| id == model) {
+        return (model.to_owned(), None);
+    }
+    for suffix in ["xhigh", "high", "medium", "low", "minimal"] {
+        let needle = format!("-{suffix}");
+        if let Some(base) = model.strip_suffix(&needle)
+            && known_model_ids.iter().any(|id| id == base)
+        {
+            return (base.to_owned(), Some(suffix.to_owned()));
+        }
+    }
+    (model.to_owned(), None)
+}
+
+async fn check_cached_binary_min_version(path: &std::path::Path, min_ver: (u64, u64, u64)) -> bool {
+    type VersionCache = Mutex<HashMap<(String, u64, i64), bool>>;
+    static CACHE: OnceLock<VersionCache> = OnceLock::new();
+    let fp = stat_binary_fingerprint(path);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(ref f) = fp
+        && let Some(&cached) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(f.path.clone(), f.size, f.mtime_ms))
+    {
+        return cached;
+    }
+
+    let mut cmd = Command::new(path);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let ok = match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            text.split_whitespace()
+                .find_map(parse_simple_semver)
+                .is_none_or(|parsed| parsed >= min_ver)
+        }
+        _ => true,
+    };
+
+    if let Some(f) = fp {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((f.path, f.size, f.mtime_ms), ok);
+    }
+    ok
 }

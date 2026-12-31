@@ -22,7 +22,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -31,13 +31,16 @@ use crate::agent_types::{
     AgentCapabilityFlags, AgentModeDefinition, AgentModelDefinition, AgentPersistenceHandle,
     AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession, AgentSessionConfig,
     AgentSlashCommand, AgentStatus, AgentStreamEvent, AgentThinkingOption, BinaryFingerprint,
-    BoxFuture, CatalogRefreshPolicy, LaunchWrap, OutOfBandCommandResult, PermissionOption,
-    PermissionOptionKind, PermissionRequest, PermissionResponse, ProviderCatalog, ProviderClient,
-    QuestionOption, QuestionPromptStep, RewindResult, RewindScope, SteerOptions, SteerResult,
-    TaskTrackItem, ToolCallDetail, resolve_binary_on_path, stat_binary_fingerprint,
+    BoxFuture, CatalogRefreshPolicy, ImportableProviderSession, LaunchWrap, OutOfBandCommandResult,
+    PermissionOption, PermissionOptionKind, PermissionRequest, PermissionResponse, ProviderCatalog,
+    ProviderClient, ProviderInstallationHooks, QuestionOption, QuestionPromptStep, RewindResult,
+    RewindScope, SteerOptions, SteerResult, TaskTrackItem, ToolCallDetail,
+    resolve_binary_on_path, stat_binary_fingerprint,
 };
 use crate::atomic_fs::{ensure_private_dir, write_file_atomic};
 use crate::managed_processes::ManagedProcessLedger;
+use crate::provider_installation::CliProviderInstallationHooks;
+use crate::providers::omp::merge_session_custom_env_and_args;
 use crate::providers::jsonl_rpc::{
     DEFAULT_CONTROL_TIMEOUT, DEFAULT_FORCE_SHUTDOWN_TIMEOUT, DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
     GracefulSignalScope, JsonlRpcConfig, JsonlRpcError, JsonlRpcEvent, JsonlRpcProcess,
@@ -744,6 +747,7 @@ impl PiProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_rpc(
         &self,
         cwd: Option<&str>,
@@ -752,6 +756,8 @@ impl PiProvider {
         extension_path: Option<&Path>,
         launch_wrap: Option<LaunchWrap>,
         agent_id: Option<&str>,
+        custom_env: &BTreeMap<String, String>,
+        custom_args: &[String],
     ) -> Result<Arc<JsonlRpcProcess>, AgentProviderError> {
         let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
         if let Some(file) = session_file {
@@ -767,6 +773,10 @@ impl PiProvider {
             args.push(ext.to_string_lossy().into_owned());
         }
         args.extend(self.config.extra_args.iter().cloned());
+        args.extend(custom_args.iter().cloned());
+
+        let mut env = self.config.env.clone();
+        env.extend(custom_env.iter().map(|(k, v)| (k.clone(), v.clone())));
 
         let ledger_registration = self
             .config
@@ -784,7 +794,7 @@ impl PiProvider {
             program: self.config.command.clone(),
             args,
             cwd: cwd.map(PathBuf::from),
-            env: self.config.env.clone(),
+            env,
             remove_env: Vec::new(),
             launch_wrap: launch_wrap.or_else(|| self.config.launch_wrap.clone()),
             control_timeout: self.config.control_timeout,
@@ -836,6 +846,7 @@ impl PiProvider {
                 .or_else(|| Some(h.session_id.clone()))
         });
 
+        let (custom_env, custom_args) = merge_session_custom_env_and_args(&config);
         let proc = self
             .spawn_rpc(
                 Some(&config.cwd),
@@ -844,6 +855,8 @@ impl PiProvider {
                 generated_extension.as_deref(),
                 config.launch_wrap.clone(),
                 Some(&config.agent_id),
+                &custom_env,
+                &custom_args,
             )
             .await?;
 
@@ -868,13 +881,20 @@ impl PiProvider {
             .await
         {
             for model in parse_pi_models(&resp) {
-                model_caps.insert(model.id.clone(), model_supports_images(&model));
+                let supports_img = model_supports_images(&model);
+                model_caps.insert(model.id.clone(), supports_img);
+                if let Some(raw_id) = model.metadata.get("modelId").and_then(Value::as_str) {
+                    model_caps.insert(raw_id.to_owned(), supports_img);
+                }
                 if let Some(p) = model
                     .metadata
                     .get("upstreamProvider")
                     .and_then(Value::as_str)
                 {
                     model_providers.insert(model.id.clone(), p.to_owned());
+                    if let Some(raw_id) = model.metadata.get("modelId").and_then(Value::as_str) {
+                        model_providers.insert(raw_id.to_owned(), p.to_owned());
+                    }
                 }
             }
         }
@@ -946,6 +966,83 @@ impl ProviderClient for PiProvider {
         PI_PROVIDER_ID
     }
 
+    fn label(&self) -> &str {
+        "Pi"
+    }
+
+    fn description(&self) -> &str {
+        "Pi coding agent CLI via RPC mode"
+    }
+
+    fn docs_url(&self) -> Option<&str> {
+        Some("https://github.com/badlogic/pi-mono")
+    }
+
+    fn default_mode_id(&self) -> Option<&str> {
+        Some("default")
+    }
+
+    fn list_importable_sessions(
+        &self,
+        cwd: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<ImportableProviderSession>, AgentProviderError>> {
+        let env_map = self.config.env.clone();
+        let cwd_filter = cwd.map(ToOwned::to_owned);
+        let query_filter = query.map(|q| q.trim().to_ascii_lowercase());
+        Box::pin(async move {
+            let roots = resolve_pi_session_roots(&env_map);
+            let mut imported = Vec::new();
+            for root in roots {
+                if !root.is_dir() {
+                    continue;
+                }
+                collect_pi_sessions_recursive(&root, &mut imported);
+            }
+            imported.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| a.path.cmp(&b.path)));
+            let mut out = Vec::new();
+            for sess in imported {
+                if let Some(ref target_cwd) = cwd_filter {
+                    let matches_cwd = sess
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|c| c.trim_end_matches('/') == target_cwd.trim_end_matches('/'));
+                    if !matches_cwd {
+                        continue;
+                    }
+                }
+                if let Some(ref q) = query_filter
+                    && !q.is_empty()
+                {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        sess.session_id,
+                        sess.title.as_deref().unwrap_or_default(),
+                        sess.first_prompt_preview.as_deref().unwrap_or_default(),
+                        sess.cwd.as_deref().unwrap_or_default()
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(q) {
+                        continue;
+                    }
+                }
+                out.push(ImportableProviderSession {
+                    provider_handle_id: sess.path,
+                    cwd: sess.cwd.unwrap_or_default(),
+                    title: sess.title,
+                    first_prompt_preview: sess.first_prompt_preview,
+                    last_prompt_preview: sess.last_prompt_preview,
+                    last_activity_at: sess.timestamp.unwrap_or_default(),
+                });
+                if limit > 0 && out.len() >= limit {
+                    break;
+                }
+            }
+            Ok(out)
+        })
+    }
+
     fn capabilities(&self) -> AgentCapabilityFlags {
         Self::pi_capabilities()
     }
@@ -960,6 +1057,17 @@ impl ProviderClient for PiProvider {
 
     fn launch_wrap(&self) -> Option<LaunchWrap> {
         self.config.launch_wrap.clone()
+    }
+
+    fn installation(&self) -> Option<Arc<dyn ProviderInstallationHooks>> {
+        Some(Arc::new(CliProviderInstallationHooks {
+            provider: PI_PROVIDER_ID.to_owned(),
+            binary: self.config.command.clone(),
+            inspect_args: vec!["--version".to_owned()],
+            check_updates_args: vec!["--version".to_owned()],
+            update_args: Vec::new(),
+            install_method: None,
+        }))
     }
 
     fn is_available(&self) -> BoxFuture<'_, bool> {
@@ -977,9 +1085,10 @@ impl ProviderClient for PiProvider {
             if cancel.is_cancelled() {
                 return Err(AgentProviderError::Cancelled);
             }
+            let empty_env = BTreeMap::new();
             let proc = tokio::select! {
                 _ = cancel.cancelled() => return Err(AgentProviderError::Cancelled),
-                res = self.spawn_rpc(cwd_owned.as_deref(), None, None, None, None, Some("catalog")) => res?,
+                res = self.spawn_rpc(cwd_owned.as_deref(), None, None, None, None, Some("catalog"), &empty_env, &[]) => res?,
             };
             let models_res = tokio::select! {
                 _ = cancel.cancelled() => {
@@ -995,9 +1104,20 @@ impl ProviderClient for PiProvider {
                 }
                 res = proc.request(json!({ "type": "get_commands" })) => res,
             };
+            let state_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    proc.shutdown().await;
+                    return Err(AgentProviderError::Cancelled);
+                }
+                res = proc.request(json!({ "type": "get_state" })) => res,
+            };
             proc.shutdown().await;
 
-            let models = models_res.map(|r| parse_pi_models(&r)).unwrap_or_default();
+            let mut models = models_res.map(|r| parse_pi_models(&r)).unwrap_or_default();
+            if let Ok(ref state) = state_res {
+                let data = state.get("data").unwrap_or(state);
+                mark_pi_default_model(&mut models, data);
+            }
             let cmds = cmds_res.map(|r| parse_pi_commands(&r)).unwrap_or_default();
             let slash_commands = cmds
                 .into_iter()
@@ -1018,6 +1138,7 @@ impl ProviderClient for PiProvider {
                     id: "default".to_owned(),
                     label: "Default".to_owned(),
                     description: Some("Standard Pi RPC execution mode.".to_owned()),
+                    ..Default::default()
                 }],
                 slash_commands,
                 controls: Vec::new(),
@@ -1074,6 +1195,7 @@ struct ActivePiTool {
 struct PiSessionState {
     status: AgentStatus,
     active_turn_id: Option<String>,
+    active_turn_gen: Option<u64>,
     model: Option<String>,
     thinking: Option<String>,
     session_file: Option<String>,
@@ -1095,6 +1217,8 @@ pub struct PiAgentSession {
     events: broadcast::Sender<AgentStreamEvent>,
     state: Arc<Mutex<PiSessionState>>,
     turn_seq: AtomicU64,
+    turn_gen: AtomicU64,
+    turn_abort_notify: Arc<Notify>,
     closed: AtomicBool,
     generated_extension: Option<PathBuf>,
     images_dir: PathBuf,
@@ -1122,6 +1246,7 @@ impl PiAgentSession {
         let state = Arc::new(Mutex::new(PiSessionState {
             status: AgentStatus::Idle,
             active_turn_id: None,
+            active_turn_gen: None,
             model,
             thinking,
             session_file,
@@ -1155,6 +1280,7 @@ impl PiAgentSession {
                         let mut guard = pump_state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.status = AgentStatus::Closed;
                         guard.active_turn_id = None;
+                        guard.active_turn_gen = None;
                         guard.pending_ui.clear();
                         drop(guard);
                         let _ = pump_events.send(AgentStreamEvent::StatusChanged {
@@ -1177,6 +1303,8 @@ impl PiAgentSession {
             events,
             state,
             turn_seq: AtomicU64::new(1),
+            turn_gen: AtomicU64::new(1),
+            turn_abort_notify: Arc::new(Notify::new()),
             closed: AtomicBool::new(false),
             generated_extension,
             images_dir,
@@ -1256,10 +1384,12 @@ impl AgentSession for PiAgentSession {
                 self.session_nonce,
                 self.turn_seq.fetch_add(1, Ordering::Relaxed)
             );
+            let my_gen = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.status = AgentStatus::Running;
                 st.active_turn_id = Some(turn_id.clone());
+                st.active_turn_gen = Some(my_gen);
                 st.streaming_thinking.clear();
                 st.streaming_text.clear();
                 st.active_tools.clear();
@@ -1303,36 +1433,59 @@ impl AgentSession for PiAgentSession {
             let mut interrupted = false;
             let error;
             loop {
-                match rx.recv().await {
-                    Ok(JsonlRpcEvent::Message(msg)) => {
-                        let mtype = msg.get("type").and_then(Value::as_str).unwrap_or_default();
-                        if mtype == "agent_end" || mtype == "turn_completed" {
-                            interrupted = msg
-                                .get("interrupted")
-                                .or_else(|| msg.get("aborted"))
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            error = msg
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned);
+                if self.turn_gen.load(Ordering::SeqCst) != my_gen {
+                    interrupted = true;
+                    error = None;
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = self.turn_abort_notify.notified() => {
+                        if self.turn_gen.load(Ordering::SeqCst) != my_gen {
+                            interrupted = true;
+                            error = None;
                             break;
                         }
                     }
-                    Ok(JsonlRpcEvent::Exited { stderr_tail, .. }) => {
-                        error = Some(if stderr_tail_nonempty(&stderr_tail) {
-                            format!("Pi process exited: {stderr_tail}")
-                        } else {
-                            "Pi process exited during turn".to_owned()
-                        });
-                        break;
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(JsonlRpcEvent::Message(msg)) => {
+                                let mtype = msg.get("type").and_then(Value::as_str).unwrap_or_default();
+                                if mtype == "agent_end" || mtype == "turn_completed" {
+                                    if self.turn_gen.load(Ordering::SeqCst) != my_gen {
+                                        // Stale agent_end from an already-aborted turn generation.
+                                        continue;
+                                    }
+                                    let (msg_interrupted, msg_error) = extract_pi_agent_end_outcome(&msg);
+                                    interrupted = msg
+                                        .get("interrupted")
+                                        .or_else(|| msg.get("aborted"))
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(msg_interrupted);
+                                    error = msg
+                                        .get("error")
+                                        .and_then(Value::as_str)
+                                        .map(ToOwned::to_owned)
+                                        .or(msg_error);
+                                    break;
+                                }
+                            }
+                            Ok(JsonlRpcEvent::Exited { stderr_tail, .. }) => {
+                                error = Some(if stderr_tail_nonempty(&stderr_tail) {
+                                    format!("Pi process exited: {stderr_tail}")
+                                } else {
+                                    "Pi process exited during turn".to_owned()
+                                });
+                                break;
+                            }
+                            Err(broadcast::error::RecvError::Closed) => {
+                                error = Some("Pi process exited during turn".to_owned());
+                                break;
+                            }
+                            Ok(JsonlRpcEvent::ParseError { .. } | JsonlRpcEvent::LineTooLong { .. })
+                            | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        }
                     }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        error = Some("Pi process exited during turn".to_owned());
-                        break;
-                    }
-                    Ok(JsonlRpcEvent::ParseError { .. } | JsonlRpcEvent::LineTooLong { .. })
-                    | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 }
             }
 
@@ -1343,8 +1496,11 @@ impl AgentSession for PiAgentSession {
             };
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.status = next_status;
-                st.active_turn_id = None;
+                if st.active_turn_gen == Some(my_gen) {
+                    st.status = next_status;
+                    st.active_turn_id = None;
+                    st.active_turn_gen = None;
+                }
             }
             let _ = self.events.send(AgentStreamEvent::StatusChanged {
                 status: next_status,
@@ -1412,12 +1568,16 @@ impl AgentSession for PiAgentSession {
                 }
             }
             let _ = self.proc.request(json!({ "type": "abort" })).await;
+            self.turn_gen.fetch_add(1, Ordering::SeqCst);
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.status == AgentStatus::Running {
                     st.status = AgentStatus::Idle;
                 }
+                st.active_turn_id = None;
+                st.active_turn_gen = None;
             }
+            self.turn_abort_notify.notify_waiters();
             retracted
         })
     }
@@ -1463,11 +1623,15 @@ impl AgentSession for PiAgentSession {
 
     fn set_model(&self, model: String) -> BoxFuture<'_, Result<(), AgentProviderError>> {
         Box::pin(async move {
-            let upstream_provider = {
+            let (split_provider, split_model_id) = match model.split_once('/') {
+                Some((p, id)) if !p.is_empty() && !id.is_empty() => (Some(p.to_owned()), id.to_owned()),
+                _ => (None, model.clone()),
+            };
+            let upstream_provider = split_provider.or_else(|| {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.model_providers.get(&model).cloned()
-            };
-            let mut req = json!({ "type": "set_model", "modelId": model });
+            });
+            let mut req = json!({ "type": "set_model", "modelId": split_model_id });
             if let Some(p) = upstream_provider {
                 req["provider"] = Value::String(p);
             }
@@ -2155,12 +2319,20 @@ fn parse_pi_models(resp: &Value) -> Vec<AgentModelDefinition> {
     };
     arr.iter()
         .filter_map(|item| {
-            let id = item.get("id").and_then(Value::as_str)?;
+            let raw_id = item.get("id").and_then(Value::as_str)?;
+            let upstream = item
+                .get("provider")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let aliases = match upstream {
+                Some(p) if !raw_id.contains('/') => vec![format!("{p}/{raw_id}")],
+                _ => Vec::new(),
+            };
             let label = item
                 .get("label")
                 .or_else(|| item.get("name"))
                 .and_then(Value::as_str)
-                .unwrap_or(id);
+                .unwrap_or(raw_id);
             let mut metadata = BTreeMap::new();
             if let Some(input) = item.get("input") {
                 metadata.insert("input".to_owned(), input.clone());
@@ -2180,17 +2352,18 @@ fn parse_pi_models(resp: &Value) -> Vec<AgentModelDefinition> {
             if let Some(max_tok) = item.get("maxTokens").or_else(|| item.get("max_tokens")) {
                 metadata.insert("maxTokens".to_owned(), max_tok.clone());
             }
-            if let Some(upstream) = item.get("provider").and_then(Value::as_str) {
+            if let Some(p) = upstream {
                 metadata.insert(
                     "upstreamProvider".to_owned(),
-                    Value::String(upstream.to_owned()),
+                    Value::String(p.to_owned()),
                 );
+                metadata.insert("modelId".to_owned(), Value::String(raw_id.to_owned()));
             }
             let (thinking_options, default_thinking_option_id) = resolve_pi_thinking_options(item);
             Some(AgentModelDefinition {
                 provider: PI_PROVIDER_ID.to_owned(),
-                id: id.to_owned(),
-                aliases: Vec::new(),
+                id: raw_id.to_owned(),
+                aliases,
                 label: label.to_owned(),
                 description: item
                     .get("description")
@@ -2296,6 +2469,182 @@ fn map_rpc_error(err: JsonlRpcError) -> AgentProviderError {
     }
 }
 
+fn mark_pi_default_model(models: &mut [AgentModelDefinition], state_data: &Value) {
+    let Some(active_model) = state_data.get("model") else {
+        return;
+    };
+    let active_id = active_model
+        .get("id")
+        .or_else(|| active_model.get("modelId"))
+        .and_then(Value::as_str);
+    let active_provider = active_model.get("provider").and_then(Value::as_str);
+    let Some(active_id) = active_id else {
+        return;
+    };
+    let composed = active_provider.map(|p| format!("{p}/{active_id}"));
+    for m in models {
+        let model_id_meta = m.metadata.get("modelId").and_then(Value::as_str);
+        let matches = m.id == active_id
+            || composed.as_deref() == Some(m.id.as_str())
+            || model_id_meta == Some(active_id);
+        if matches {
+            m.is_default = Some(true);
+        }
+    }
+}
+
+fn extract_pi_agent_end_outcome(msg: &Value) -> (bool, Option<String>) {
+    let Some(messages) = msg.get("messages").and_then(Value::as_array) else {
+        return (false, None);
+    };
+    for m in messages.iter().rev() {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or_default();
+        if role != "assistant" {
+            continue;
+        }
+        let stop_reason = m
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if stop_reason == "aborted" {
+            return (true, None);
+        }
+        if stop_reason == "error" {
+            let err_msg = m
+                .get("errorMessage")
+                .or_else(|| m.get("error"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| Some("Pi agent error".to_owned()));
+            return (false, err_msg);
+        }
+        return (false, None);
+    }
+    (false, None)
+}
+
+#[derive(Debug)]
+struct PiDiscoveredSession {
+    session_id: String,
+    path: String,
+    cwd: Option<String>,
+    timestamp: Option<String>,
+    title: Option<String>,
+    first_prompt_preview: Option<String>,
+    last_prompt_preview: Option<String>,
+}
+
+fn resolve_pi_session_roots(env_map: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let session_dir = env_map
+        .get("PI_CODING_AGENT_SESSION_DIR")
+        .cloned()
+        .or_else(|| std::env::var("PI_CODING_AGENT_SESSION_DIR").ok());
+    if let Some(dir) = session_dir
+        && !dir.trim().is_empty()
+    {
+        roots.push(PathBuf::from(dir));
+    }
+    let agent_dir = env_map
+        .get("PI_CODING_AGENT_DIR")
+        .cloned()
+        .or_else(|| std::env::var("PI_CODING_AGENT_DIR").ok());
+    if let Some(dir) = agent_dir
+        && !dir.trim().is_empty()
+    {
+        roots.push(PathBuf::from(dir).join("sessions"));
+    }
+    if let Some(home) = env_map
+        .get("HOME")
+        .cloned()
+        .or_else(|| std::env::var("HOME").ok())
+        .map(PathBuf::from)
+    {
+        roots.push(home.join(".pi").join("agent").join("sessions"));
+    }
+    roots
+}
+
+fn collect_pi_sessions_recursive(dir: &Path, out: &mut Vec<PiDiscoveredSession>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_pi_sessions_recursive(&path, out);
+        } else if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            && let Ok(parsed) = import_pi_session_jsonl(&path)
+        {
+            let mut timestamp = None;
+            let mut title = None;
+            let mut first_prompt = None;
+            let mut last_prompt = None;
+            for entry in &parsed.entries {
+                if timestamp.is_none()
+                    && entry.get("type").and_then(Value::as_str) == Some("session")
+                {
+                    timestamp = entry
+                        .get("timestamp")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                }
+                if entry.get("type").and_then(Value::as_str) == Some("session_info")
+                    && let Some(name) = entry.get("name").and_then(Value::as_str)
+                    && !name.trim().is_empty()
+                {
+                    title = Some(name.trim().to_owned());
+                }
+                let msg = entry.get("message").unwrap_or(entry);
+                if msg.get("role").and_then(Value::as_str) == Some("user") {
+                    let text = msg
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| {
+                            msg.get("content").and_then(Value::as_array).map(|arr| {
+                                arr.iter()
+                                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                        })
+                        .or_else(|| msg.get("text").and_then(Value::as_str).map(ToOwned::to_owned));
+                    if let Some(t) = text {
+                        let trimmed = t.trim();
+                        if !trimmed.is_empty() {
+                            if first_prompt.is_none() {
+                                first_prompt = Some(trimmed.chars().take(160).collect());
+                            }
+                            last_prompt = Some(trimmed.chars().take(160).collect());
+                        }
+                    }
+                }
+            }
+            if timestamp.is_none()
+                && let Ok(meta) = std::fs::metadata(&path)
+                && let Ok(modified) = meta.modified()
+            {
+                let dt: chrono::DateTime<Utc> = modified.into();
+                timestamp = Some(dt.to_rfc3339_opts(SecondsFormat::Millis, true));
+            }
+            if title.is_none() {
+                title = first_prompt.clone();
+            }
+            out.push(PiDiscoveredSession {
+                session_id: parsed.session_id,
+                path: path.to_string_lossy().into_owned(),
+                cwd: parsed.cwd,
+                timestamp,
+                title,
+                first_prompt_preview: first_prompt,
+                last_prompt_preview: last_prompt,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod pi_normalization_tests {
     use super::*;
@@ -2304,6 +2653,7 @@ mod pi_normalization_tests {
         Arc::new(Mutex::new(PiSessionState {
             status: AgentStatus::Running,
             active_turn_id: Some("pi-turn-1".to_owned()),
+            active_turn_gen: Some(1),
             model: Some("k3.2-flash".to_owned()),
             thinking: Some("medium".to_owned()),
             session_file: None,

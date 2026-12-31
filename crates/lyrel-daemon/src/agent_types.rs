@@ -138,13 +138,46 @@ pub struct AgentModelDefinition {
 }
 
 /// Provider mode descriptor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentModeDefinition {
     pub id: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_unattended: Option<bool>,
+}
+
+/// Native session descriptor returned by [`ProviderClient::list_importable_sessions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportableProviderSession {
+    pub provider_handle_id: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_prompt_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt_preview: Option<String>,
+    pub last_activity_at: String,
+}
+
+/// Normalizes Paseo provider ID aliases (`"traecli"` -> `"trae"`, `"muse"` -> `"muse-code"`)
+/// to canonical Lyrel provider IDs.
+pub fn normalize_provider_id(id: &str) -> &str {
+    match id.trim() {
+        "traecli" => "trae",
+        "muse" => "muse-code",
+        _ => id.trim(),
+    }
 }
 
 /// Slash command descriptor advertised by a provider.
@@ -650,6 +683,14 @@ pub enum AgentStreamEvent {
         input_tokens: u64,
         output_tokens: u64,
     },
+    ModelChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+    },
 }
 
 /// Catalog refresh scheduling policy declared by a [`ProviderClient`].
@@ -896,7 +937,7 @@ pub struct AgentOpenPatch {
 }
 
 /// Configuration used when creating or resuming a provider session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSessionConfig {
     pub agent_id: String,
@@ -922,6 +963,12 @@ pub struct AgentSessionConfig {
     /// Optional isolated credentials directory owned by a provider instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials_dir: Option<String>,
+    /// Per-provider custom environment variables injected into the agent process.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_env: BTreeMap<String, String>,
+    /// Per-provider custom CLI arguments appended to the agent invocation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_args: Vec<String>,
     /// Per-agent HTTP MCP bridge endpoint; omitted for providers with native Lyrel tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_endpoint: Option<McpSessionEndpoint>,
@@ -1007,6 +1054,46 @@ pub fn convert_legacy_options(
 pub trait ProviderClient: Send + Sync {
     /// Stable provider identifier (e.g. `"mock"`, `"mock-slow"`, or an instance ID).
     fn provider_id(&self) -> &str;
+
+    /// Human-readable display label (defaults to `provider_id()`).
+    fn label(&self) -> &str {
+        self.provider_id()
+    }
+
+    /// Short human-readable description of this provider.
+    fn description(&self) -> &str {
+        ""
+    }
+
+    /// Optional setup/troubleshooting documentation URL.
+    fn docs_url(&self) -> Option<&str> {
+        None
+    }
+
+    /// Default mode ID for new sessions, if any.
+    fn default_mode_id(&self) -> Option<&str> {
+        None
+    }
+
+    /// Whether this provider is enabled by default (`!requires_opt_in()`).
+    fn enabled_by_default(&self) -> bool {
+        !self.requires_opt_in()
+    }
+
+    /// Optional mode visual metadata override (`icon`, `color_tier`, `permission_tier`, `is_unattended`).
+    fn mode_visuals(&self, _mode_id: &str) -> Option<AgentModeDefinition> {
+        None
+    }
+
+    /// Lists native importable sessions stored by this provider outside Lyrel.
+    fn list_importable_sessions(
+        &self,
+        _cwd: Option<&str>,
+        _query: Option<&str>,
+        _limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<ImportableProviderSession>, AgentProviderError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 
     /// Capability flags advertised by this provider.
     fn capabilities(&self) -> AgentCapabilityFlags;
@@ -1199,6 +1286,11 @@ pub trait AgentSession: Send + Sync {
     /// Whether this session uses native Lyrel tool injection (skipping HTTP MCP bridge).
     fn supports_native_paseo_tools(&self) -> bool {
         false
+    }
+
+    /// Optional initial timeline replay items supplied when importing or resuming a session.
+    fn initial_replay_items(&self) -> Vec<Value> {
+        Vec::new()
     }
 
     /// Closes the runtime session cleanly.

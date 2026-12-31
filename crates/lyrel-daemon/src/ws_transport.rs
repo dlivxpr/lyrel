@@ -1055,14 +1055,16 @@ async fn handle_text_envelope(
                 let authz = SessionAuthorization::from_permissions(admission.permissions.clone());
                 send_server_info(
                     sender,
-                    state.access.server_id(),
-                    &token.public_session_id,
-                    &admission,
-                    &caps,
-                    state.speech.capabilities(),
-                    state.is_desktop_managed(),
-                    state.access.has_host_password(),
-                    token.credential_id(),
+                    ServerInfoParams {
+                        server_id: state.access.server_id(),
+                        session_id: &token.public_session_id,
+                        admission: &admission,
+                        caps: &caps,
+                        voice_caps: state.speech.capabilities(),
+                        desktop_managed: state.is_desktop_managed(),
+                        password_configured: state.access.has_host_password(),
+                        current_credential_id: token.credential_id(),
+                    },
                 );
                 let tws = Arc::new(TerminalWsState::new(source_id, caps.terminal_replay_mode()));
                 *terminal_ws_state = Some(tws);
@@ -1334,14 +1336,16 @@ async fn finalize_admission(
             let authz = SessionAuthorization::from_permissions(admission.permissions.clone());
             send_server_info(
                 sender,
-                state.access.server_id(),
-                &token.public_session_id,
-                &admission,
-                &caps,
-                state.speech.capabilities(),
-                state.is_desktop_managed(),
-                state.access.has_host_password(),
-                token.credential_id(),
+                ServerInfoParams {
+                    server_id: state.access.server_id(),
+                    session_id: &token.public_session_id,
+                    admission: &admission,
+                    caps: &caps,
+                    voice_caps: state.speech.capabilities(),
+                    desktop_managed: state.is_desktop_managed(),
+                    password_configured: state.access.has_host_password(),
+                    current_credential_id: token.credential_id(),
+                },
             );
 
             // Spawn live agent event forwarder only for sessions holding workspace read access.
@@ -1435,33 +1439,40 @@ async fn finalize_admission(
     }
 }
 
-fn send_server_info(
-    sender: &OutboundSender,
-    server_id: &str,
-    session_id: &str,
-    admission: &SessionAdmission,
-    caps: &NegotiatedSessionCaps,
+struct ServerInfoParams<'a> {
+    server_id: &'a str,
+    session_id: &'a str,
+    admission: &'a SessionAdmission,
+    caps: &'a NegotiatedSessionCaps,
     voice_caps: VoiceCapabilities,
     desktop_managed: bool,
     password_configured: bool,
-    current_credential_id: Option<&str>,
-) {
+    current_credential_id: Option<&'a str>,
+}
+
+fn send_server_info(sender: &OutboundSender, params: ServerInfoParams<'_>) {
     let mut extra = serde_json::Map::new();
-    extra.insert("serverId".to_owned(), json!(server_id));
-    extra.insert("sessionId".to_owned(), json!(session_id));
+    extra.insert("serverId".to_owned(), json!(params.server_id));
+    extra.insert("sessionId".to_owned(), json!(params.session_id));
     extra.insert("version".to_owned(), json!(env!("CARGO_PKG_VERSION")));
-    extra.insert("desktopManaged".to_owned(), json!(desktop_managed));
-    extra.insert("passwordConfigured".to_owned(), json!(password_configured));
+    extra.insert("desktopManaged".to_owned(), json!(params.desktop_managed));
+    extra.insert(
+        "passwordConfigured".to_owned(),
+        json!(params.password_configured),
+    );
     extra.insert("passwordManagedByEnv".to_owned(), json!(false));
-    if let Some(cid) = current_credential_id {
+    if let Some(cid) = params.current_credential_id {
         extra.insert("currentCredentialId".to_owned(), json!(cid));
     }
-    extra.insert("accountId".to_owned(), json!(admission.account_id));
-    extra.insert("accountLabel".to_owned(), json!(admission.account_label));
-    extra.insert("permissions".to_owned(), json!(admission.permissions));
+    extra.insert("accountId".to_owned(), json!(params.admission.account_id));
+    extra.insert(
+        "accountLabel".to_owned(),
+        json!(params.admission.account_label),
+    );
+    extra.insert("permissions".to_owned(), json!(params.admission.permissions));
     extra.insert(
         "subscriptionOwnership".to_owned(),
-        json!(match caps.subscription_ownership() {
+        json!(match params.caps.subscription_ownership() {
             SubscriptionOwnership::Modern => "modern",
             SubscriptionOwnership::Legacy => "legacy",
         }),
@@ -1471,7 +1482,7 @@ fn send_server_info(
         serde_json::to_value(default_server_features()).unwrap_or_default(),
     );
     let server_caps = ServerCapabilities {
-        voice: Some(voice_caps),
+        voice: Some(params.voice_caps),
         ..ServerCapabilities::default()
     };
     extra.insert(

@@ -210,12 +210,36 @@ async fn raw_http_request(
     req.push_str("Connection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
     if !body.is_empty() {
-        stream.write_all(body).await.unwrap();
+        match stream.write_all(body).await {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(e) => panic!("write request body failed: {e}"),
+        }
     }
-    stream.flush().await.unwrap();
+    match stream.flush().await {
+        Ok(()) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) => {}
+        Err(e) => panic!("flush request failed: {e}"),
+    }
 
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
+    match stream.read_to_end(&mut raw).await {
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) && !raw.is_empty() => {}
+        Err(e) => panic!("read response failed: {e}"),
+    }
     let text = String::from_utf8_lossy(&raw).into_owned();
     let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let mut lines = head.split("\r\n");

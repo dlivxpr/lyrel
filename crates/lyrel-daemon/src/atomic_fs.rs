@@ -304,24 +304,13 @@ where
 }
 
 /// Returns whether `err` represents a transient `EPERM`/`EBUSY`/`EACCES` lock on Windows.
+///
+/// Callers gate retry loops on `PlatformKind::Windows` / `cfg!(windows)`. Raw OS codes
+/// `5 | 32 | 33` correspond to Windows `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`,
+/// and `ERROR_LOCK_VIOLATION` so unit tests simulating Windows errors via `MockRetryOps`
+/// behave identically across platforms.
 pub fn is_retryable_windows_error(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        // Windows: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
-        matches!(err.raw_os_error(), Some(5 | 32 | 33))
-    }
-    #[cfg(unix)]
-    {
-        // POSIX: EPERM (1), EACCES (13), EBUSY (16)
-        matches!(err.raw_os_error(), Some(1 | 13 | 16))
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        false
-    }
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Opens a file with `O_CREAT | O_EXCL` and private permissions for callers writing locks.

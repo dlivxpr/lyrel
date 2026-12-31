@@ -826,6 +826,7 @@ async fn plugin_provider_streaming_turn_and_launch_wrap_contract() {
             credentials_dir: None,
             mcp_endpoint: None,
             open_patch: None,
+            ..Default::default()
         })
         .await
         .expect("create direct session");

@@ -9,8 +9,9 @@ import {
   type TimelineItemDto,
 } from "lyrel-native";
 import { COMMAND_IDS, commandBus, GLOBAL_NON_OVERLAY_WHEN } from "../actions";
-import { pushMobileSheetTab } from "../store";
+import { defaultSendBehavior, pushMobileSheetTab } from "../store";
 import { createHostApiVoiceAdapter, voiceSessionStore } from "../voice";
+import { resolveProviderLabel } from "../composer/draft_options";
 import {
   extractRetractedSteerTexts,
   filterVisibleSubagents,
@@ -153,10 +154,12 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   const outputTokens = signal<number | null>(null);
   const contextMaxTokens = signal<number | null>(null);
   const hydratedProvider = signal<string | undefined>(props.initialProvider);
-  const hydratedModel = signal<string | undefined>(props.initialModel);
-  const hydratedMode = signal<string | undefined>(undefined);
-  const hydratedThinking = signal<string | undefined>(props.initialThinking);
+  const hydratedModel = signal<string | null | undefined>(props.initialModel);
+  const hydratedMode = signal<string | null | undefined>(undefined);
+  const hydratedThinking = signal<string | null | undefined>(props.initialThinking);
   const hydratedOptions = signal<Record<string, unknown> | undefined>(undefined);
+  const hydrationRevision = signal(0);
+  const composerError = signal<string | null>(null);
   const stagedSwitch = signal<DraftOptionSelection | null>(null);
   const archivedAt = signal<string | null>(null);
   const parentAgentId = signal<string | null>(null);
@@ -350,6 +353,80 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     }
   };
 
+  type HydratedAgentRecordShape = {
+    id?: string;
+    title?: string | null;
+    provider?: string;
+    model?: string | null;
+    mode?: string | null;
+    thinking?: string | null;
+    thinkingOptionId?: string | null;
+    currentModeId?: string | null;
+    providerOptions?: Record<string, unknown> | null;
+    archivedAt?: string | null;
+    parentAgentId?: string | null;
+    runtimeInfo?: {
+      model?: string | null;
+      modeId?: string | null;
+      thinkingOptionId?: string | null;
+    } | null;
+    lastUsage?: {
+      inputTokens?: number | null;
+      outputTokens?: number | null;
+      contextWindowUsedTokens?: number | null;
+      contextWindowMaxTokens?: number | null;
+      totalCostUsd?: number | null;
+    } | null;
+  };
+
+  const applyAgentRecordHydration = (rec: HydratedAgentRecordShape): void => {
+    batch(() => {
+      if (typeof rec.provider === "string" && rec.provider) {
+        hydratedProvider.set(rec.provider);
+      }
+      if (rec.runtimeInfo?.model !== undefined || "model" in rec) {
+        const modelVal = rec.runtimeInfo?.model !== undefined ? rec.runtimeInfo.model : rec.model;
+        hydratedModel.set(typeof modelVal === "string" && modelVal ? modelVal : null);
+      }
+      if (
+        rec.runtimeInfo?.modeId !== undefined ||
+        "currentModeId" in rec ||
+        "mode" in rec
+      ) {
+        const modeVal =
+          rec.runtimeInfo?.modeId !== undefined
+            ? rec.runtimeInfo.modeId
+            : rec.currentModeId !== undefined
+              ? rec.currentModeId
+              : rec.mode;
+        hydratedMode.set(typeof modeVal === "string" && modeVal ? modeVal : null);
+      }
+      if (
+        rec.runtimeInfo?.thinkingOptionId !== undefined ||
+        "thinkingOptionId" in rec ||
+        "thinking" in rec
+      ) {
+        const thinkingVal =
+          rec.runtimeInfo?.thinkingOptionId !== undefined
+            ? rec.runtimeInfo.thinkingOptionId
+            : rec.thinkingOptionId !== undefined
+              ? rec.thinkingOptionId
+              : rec.thinking;
+        hydratedThinking.set(
+          typeof thinkingVal === "string" && thinkingVal ? thinkingVal : null,
+        );
+      }
+      if (rec.providerOptions && typeof rec.providerOptions === "object") {
+        hydratedOptions.set({ ...rec.providerOptions });
+      } else if ("providerOptions" in rec) {
+        hydratedOptions.set({});
+      }
+      if (!stagedSwitch()) {
+        hydrationRevision.update((v) => v + 1);
+      }
+    });
+  };
+
   const fetchPendingPermissions = async (): Promise<void> => {
     if (!activeApi || disposed) return;
     try {
@@ -360,30 +437,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
       )) as {
         payload?: {
           pendingPermissions?: PermissionRequestDto[];
-          agent?: {
-            title?: string | null;
-            provider?: string;
-            model?: string | null;
-            mode?: string | null;
-            thinking?: string | null;
-            thinkingOptionId?: string | null;
-            currentModeId?: string | null;
-            providerOptions?: Record<string, unknown> | null;
-            archivedAt?: string | null;
-            parentAgentId?: string | null;
-            runtimeInfo?: {
-              model?: string | null;
-              modeId?: string | null;
-              thinkingOptionId?: string | null;
-            } | null;
-            lastUsage?: {
-              inputTokens?: number | null;
-              outputTokens?: number | null;
-              contextWindowUsedTokens?: number | null;
-              contextWindowMaxTokens?: number | null;
-              totalCostUsd?: number | null;
-            } | null;
-          };
+          agent?: HydratedAgentRecordShape;
         };
       };
       if (!disposed) {
@@ -415,25 +469,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
                 // Optional parent lookup.
               });
           }
-          if (typeof rec.provider === "string" && rec.provider) {
-            hydratedProvider.set(rec.provider);
-          }
-          const modelVal = rec.runtimeInfo?.model ?? rec.model;
-          if (typeof modelVal === "string" && modelVal) {
-            hydratedModel.set(modelVal);
-          }
-          const modeVal = rec.runtimeInfo?.modeId ?? rec.currentModeId ?? rec.mode;
-          if (typeof modeVal === "string" && modeVal) {
-            hydratedMode.set(modeVal);
-          }
-          const thinkingVal =
-            rec.runtimeInfo?.thinkingOptionId ?? rec.thinkingOptionId ?? rec.thinking;
-          if (typeof thinkingVal === "string" && thinkingVal) {
-            hydratedThinking.set(thinkingVal);
-          }
-          if (rec.providerOptions && typeof rec.providerOptions === "object") {
-            hydratedOptions.set({ ...rec.providerOptions });
-          }
+          applyAgentRecordHydration(rec);
           const usage = rec.lastUsage;
           if (usage) {
             if (typeof usage.inputTokens === "number") inputTokens.set(usage.inputTokens);
@@ -786,30 +822,45 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   const applyStagedProviderSwitchIfNeeded = async (): Promise<void> => {
     const sw = stagedSwitch();
     if (!sw || !activeApi) return;
-    await activeApi.rawRpc(
-      {
-        type: "agent.provider.switch.request",
+    const activeTurnBehavior =
+      isRunning() && defaultSendBehavior() === "interrupt" ? "interrupt" : "reject";
+    try {
+      const resp = (await activeApi.switchAgentProvider({
         agentId: props.agentId,
         provider: sw.provider,
-        model: sw.model,
-        modelId: sw.model,
-        modeId: sw.mode,
-        thinkingOptionId: sw.thinking,
-        providerOptions: sw.options,
-      },
-      false,
-      15_000,
-    );
-    batch(() => {
-      hydratedProvider.set(sw.provider);
-      hydratedModel.set(sw.model ?? undefined);
-      hydratedThinking.set(sw.thinking ?? undefined);
-      stagedSwitch.set(null);
-    });
-    lastAppliedOptions = {
-      ...sw,
-      options: sw.options ? { ...sw.options } : {},
-    };
+        model: sw.model ?? null,
+        modeId: sw.mode ?? null,
+        thinkingOptionId: sw.thinking ?? null,
+        providerOptionsJson:
+          sw.options && Object.keys(sw.options).length > 0
+            ? JSON.stringify(sw.options)
+            : null,
+        activeTurnBehavior,
+        clearPendingPermissions: false,
+      })) as { payload?: { agent?: HydratedAgentRecordShape } } | null;
+      const switchedAgent = resp?.payload?.agent;
+      batch(() => {
+        stagedSwitch.set(null);
+        composerError.set(null);
+        if (switchedAgent) {
+          applyAgentRecordHydration(switchedAgent);
+        } else {
+          hydratedProvider.set(sw.provider);
+          hydratedModel.set(sw.model ?? null);
+          hydratedMode.set(sw.mode ?? null);
+          hydratedThinking.set(sw.thinking ?? null);
+          hydratedOptions.set(sw.options ? { ...sw.options } : {});
+          hydrationRevision.update((v) => v + 1);
+        }
+      });
+    } catch (err) {
+      const msg = String(err);
+      if (!disposed) {
+        composerError.set(msg);
+        statusBanner.set(msg);
+      }
+      throw err;
+    }
   };
 
   const handleSend = async (
@@ -821,6 +872,8 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     if (!activeApi) {
       throw new Error(t("composer.disconnected"));
     }
+    composerError.set(null);
+    statusBanner.set(null);
     const optimisticId = `optimistic:${clientMessageId}`;
     const shouldInsertOptimistic = text.trim().length > 0;
     if (shouldInsertOptimistic) {
@@ -1061,12 +1114,14 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     }
   };
 
-  let lastAppliedOptions: DraftOptionSelection | null = null;
+  let mutationChain: Promise<void> = Promise.resolve();
 
   const handleOptionsChange = (next: DraftOptionSelection): void => {
     if (!activeApi || !connected()) return;
+    composerError.set(null);
     const liveProvider = hydratedProvider() ?? props.initialProvider ?? "";
-    if (liveProvider && next.provider && next.provider !== liveProvider) {
+    if (!liveProvider) return;
+    if (next.provider && next.provider !== liveProvider) {
       stagedSwitch.set({
         ...next,
         options: next.options ? { ...next.options } : {},
@@ -1076,98 +1131,148 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     if (stagedSwitch()) {
       stagedSwitch.set(null);
     }
-    const api = activeApi;
-    const prev = lastAppliedOptions;
-    lastAppliedOptions = {
-      ...next,
-      options: next.options ? { ...next.options } : {},
-    };
 
-    if (next.model && (!prev || prev.model !== next.model)) {
-      void api
-        .rawRpc(
-          {
-            type: "set_agent_model_request",
-            agentId: props.agentId,
-            modelId: next.model,
-            model: next.model,
-          },
-          false,
-          10_000,
-        )
-        .catch((err) => {
-          if (!disposed) statusBanner.set(String(err));
-        });
-    }
-    if (next.mode && (!prev || prev.mode !== next.mode)) {
-      void api
-        .rawRpc(
-          {
-            type: "set_agent_mode_request",
-            agentId: props.agentId,
-            modeId: next.mode,
-            mode: next.mode,
-          },
-          false,
-          10_000,
-        )
-        .catch((err) => {
-          if (!disposed) statusBanner.set(String(err));
-        });
-    }
-    if (!prev || prev.thinking !== next.thinking) {
-      if (next.thinking !== null || prev !== null) {
-        void api
-          .rawRpc(
-            {
-              type: "set_agent_thinking_request",
-              agentId: props.agentId,
-              thinkingOptionId: next.thinking,
-              thinking: next.thinking,
-            },
-            false,
-            10_000,
-          )
-          .catch((err) => {
-            if (!disposed) statusBanner.set(String(err));
-          });
+    const hModel = hydratedModel() ?? null;
+    const hMode = hydratedMode() ?? null;
+    const hThinking = hydratedThinking() ?? null;
+    const hOpts = hydratedOptions() ?? {};
+    const nextModel = next.model ?? null;
+    const nextMode = next.mode ?? null;
+    const nextThinking = next.thinking ?? null;
+    const nextOpts = next.options ?? {};
+
+    const modelChanged = nextModel !== hModel;
+    const modeChanged = nextMode !== null && nextMode !== hMode;
+    const thinkingChanged = nextThinking !== hThinking;
+    const optsPatch: Record<string, unknown> = {};
+    let optsChanged = false;
+    for (const [k, v] of Object.entries(nextOpts)) {
+      if (JSON.stringify(hOpts[k]) !== JSON.stringify(v)) {
+        optsPatch[k] = v;
+        optsChanged = true;
       }
     }
-    const prevOptsJson = JSON.stringify(prev?.options ?? {});
-    const nextOptsJson = JSON.stringify(next.options ?? {});
-    if (
-      next.options &&
-      Object.keys(next.options).length > 0 &&
-      prevOptsJson !== nextOptsJson
-    ) {
-      void api
-        .rawRpc(
-          {
-            type: "agent.config.apply.request",
-            agentId: props.agentId,
-            config: { options: next.options },
-            providerOptions: next.options,
-          },
-          false,
-          10_000,
-        )
-        .catch((err) => {
-          if (!disposed) statusBanner.set(String(err));
-        });
+    for (const k of Object.keys(hOpts)) {
+      if (!(k in nextOpts)) {
+        optsPatch[k] = null;
+        optsChanged = true;
+      }
     }
+
+    if (!modelChanged && !modeChanged && !thinkingChanged && !optsChanged) {
+      return;
+    }
+
+    const api = activeApi;
+    const changeCount =
+      Number(modelChanged) +
+      Number(modeChanged) +
+      Number(thinkingChanged) +
+      Number(optsChanged);
+
+    mutationChain = mutationChain.then(async () => {
+      if (disposed || !connected()) return;
+      const currentLiveProvider = hydratedProvider() ?? props.initialProvider ?? "";
+      if (currentLiveProvider !== liveProvider) return;
+      try {
+        let resp: unknown = null;
+        if (changeCount > 1 || optsChanged) {
+          resp = await api.applyAgentConfig({
+            agentId: props.agentId,
+            ...(modelChanged
+              ? nextModel === null
+                ? { clearModel: true }
+                : { modelId: nextModel }
+              : {}),
+            ...(modeChanged && nextMode ? { modeId: nextMode } : {}),
+            ...(thinkingChanged
+              ? nextThinking === null
+                ? { clearThinking: true }
+                : { thinkingOptionId: nextThinking }
+              : {}),
+            ...(optsChanged ? { optionsJson: JSON.stringify(optsPatch) } : {}),
+            expectedProvider: liveProvider,
+          });
+        } else if (modelChanged) {
+          resp = await api.setAgentModel(props.agentId, nextModel, liveProvider);
+        } else if (modeChanged && nextMode) {
+          resp = await api.setAgentMode(props.agentId, nextMode, liveProvider);
+        } else if (thinkingChanged) {
+          resp = await api.setAgentThinking(props.agentId, nextThinking, liveProvider);
+        }
+        if (disposed) return;
+        const updatedAgent = (
+          resp as { payload?: { agent?: HydratedAgentRecordShape } } | null
+        )?.payload?.agent;
+        if (updatedAgent) {
+          applyAgentRecordHydration(updatedAgent);
+        } else {
+          batch(() => {
+            if (modelChanged) hydratedModel.set(nextModel);
+            if (modeChanged) hydratedMode.set(nextMode);
+            if (thinkingChanged) hydratedThinking.set(nextThinking);
+            if (optsChanged) hydratedOptions.set({ ...nextOpts });
+            if (!stagedSwitch()) {
+              hydrationRevision.update((v) => v + 1);
+            }
+          });
+        }
+      } catch (err) {
+        if (disposed) return;
+        const msg = String(err);
+        batch(() => {
+          composerError.set(msg);
+          statusBanner.set(msg);
+          if (!stagedSwitch()) {
+            hydrationRevision.update((v) => v + 1);
+          }
+        });
+      }
+    });
   };
 
   const handleStop = async (): Promise<void> => {
     if (!activeApi) return;
-    const resp = await activeApi.interruptAgent(props.agentId);
-    const retracted = extractRetractedSteerTexts(resp);
-    batch(() => {
-      queueHeld.set(true);
-      if (retracted.length > 0) {
-        retractedSteerTexts.set(retracted);
+    try {
+      const resp = await activeApi.interruptAgent(props.agentId);
+      const retracted = extractRetractedSteerTexts(resp);
+      batch(() => {
+        isRunning.set(false);
+        activeTurnId.set(null);
+        pendingPermissions.set([]);
+        composerError.set(null);
+        queueHeld.set(true);
+        if (retracted.length > 0) {
+          retractedSteerTexts.set(retracted);
+        }
+      });
+      await refreshQueue();
+    } catch (err) {
+      if (!disposed) {
+        const msg = err instanceof Error ? err.message : String(err);
+        composerError.set(msg);
+        statusBanner.set(`${t("agentStream.abortFailed")}: ${msg}`);
       }
-    });
-    await refreshQueue();
+    }
+  };
+
+  const handleRetryFromError = (): void => {
+    if (props.readOnly || !activeApi || isRunning()) return;
+    composerError.set(null);
+    statusBanner.set(null);
+    const lastPrompt = sentMessages()[0];
+    if (lastPrompt && connected()) {
+      const cmid = `retry_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      void handleSend(lastPrompt, cmid, []).catch((err) => {
+        if (!disposed) {
+          const msg = err instanceof Error ? err.message : String(err);
+          composerError.set(msg);
+          statusBanner.set(msg);
+        }
+      });
+      return;
+    }
+    void runGapResync();
   };
 
   // Register `mod+f` pane-find AND `escape` interrupt (when no overlay is open and turn is running).
@@ -1214,14 +1319,21 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         type?: string;
         payload?: {
           agentId?: string;
+          agent?: HydratedAgentRecordShape;
           request?: PermissionRequestDto;
           requestId?: string;
           permissionId?: string;
           autoDeniedForSteer?: boolean;
+          status?: string;
           meta?: { held?: boolean };
           event?: {
             type?: string;
             kind?: string;
+            nextTurnPending?: boolean;
+            error?: string | null;
+            model?: string | null;
+            thinking?: string | null;
+            mode?: string | null;
             items?: unknown[];
             retractedSteerTexts?: unknown[];
             usage?: {
@@ -1232,13 +1344,32 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           };
         };
       };
-      if (!evt || evt.payload?.agentId !== agentId) return;
-      const pid = evt.payload.permissionId ?? evt.payload.requestId;
+      const payload = evt?.payload;
+      const targetAgentId = payload?.agentId ?? payload?.agent?.id;
+      if (!evt || !payload || targetAgentId !== agentId) return;
+      if (evt.type === "agent_update" && payload.agent) {
+        applyAgentRecordHydration(payload.agent);
+        return;
+      }
+      if (evt.type === "agent_status" && typeof payload.status === "string") {
+        const nextStatus = payload.status;
+        batch(() => {
+          isRunning.set(nextStatus === "running" || nextStatus === "initializing");
+          if (nextStatus !== "running" && nextStatus !== "initializing") {
+            activeTurnId.set(null);
+          }
+          if (nextStatus === "error" || nextStatus === "closed") {
+            pendingPermissions.set([]);
+          }
+        });
+        return;
+      }
+      const pid = payload.permissionId ?? payload.requestId;
       if (
         (evt.type === "agent_permission_request" || evt.type === "permission_requested") &&
-        evt.payload.request
+        payload.request
       ) {
-        const req = evt.payload.request;
+        const req = payload.request;
         pendingPermissions.update((prev) => {
           if (prev.some((p) => p.permissionId === req.permissionId)) return prev;
           return [...prev, req];
@@ -1248,18 +1379,18 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         pid
       ) {
         pendingPermissions.update((prev) => prev.filter((p) => p.permissionId !== pid));
-        if (evt.payload.autoDeniedForSteer) {
+        if (payload.autoDeniedForSteer) {
           statusBanner.set(t("composerTracks.steerAutoDeniedNotice"));
         }
       } else if (evt.type === "agent.queue.sync.update") {
-        if (typeof evt.payload.meta?.held === "boolean") {
-          queueHeld.set(evt.payload.meta.held);
+        if (typeof payload.meta?.held === "boolean") {
+          queueHeld.set(payload.meta.held);
         }
         void refreshQueue();
       } else if (evt.type === "agent.provider_subagents.update") {
         void refreshSubagents();
-      } else if (evt.type === "agent_stream" && evt.payload.event) {
-        const streamEv = evt.payload.event;
+      } else if (evt.type === "agent_stream" && payload.event) {
+        const streamEv = payload.event;
         const evTag = streamEv.type ?? streamEv.kind;
         if (evTag === "tasks_updated") {
           const nextTasks = parseTaskItemsArray(streamEv.items);
@@ -1271,6 +1402,22 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           evTag === "turn_failed" ||
           evTag === "turn_canceled"
         ) {
+          if (!streamEv.nextTurnPending) {
+            batch(() => {
+              isRunning.set(false);
+              activeTurnId.set(null);
+            });
+          }
+          if (
+            (evTag === "turn_failed" || typeof streamEv.error === "string") &&
+            typeof streamEv.error === "string" &&
+            streamEv.error.trim().length > 0
+          ) {
+            batch(() => {
+              pendingPermissions.set([]);
+              composerError.set(streamEv.error ?? null);
+            });
+          }
           if (streamEv.usage) {
             if (typeof streamEv.usage.inputTokens === "number") {
               inputTokens.set(streamEv.usage.inputTokens);
@@ -1296,6 +1443,21 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           void refreshSubagents();
         } else if (evTag === "permission_requested" || evTag === "permission_resolved") {
           void fetchPendingPermissions();
+        } else if (evTag === "model_changed") {
+          batch(() => {
+            if (streamEv.model !== undefined) {
+              hydratedModel.set(streamEv.model ?? null);
+            }
+            if (streamEv.thinking !== undefined) {
+              hydratedThinking.set(streamEv.thinking ?? null);
+            }
+            if (streamEv.mode !== undefined) {
+              hydratedMode.set(streamEv.mode ?? null);
+            }
+            if (!stagedSwitch()) {
+              hydrationRevision.update((v) => v + 1);
+            }
+          });
         } else if (evTag === "usage_updated" && streamEv.usage) {
           if (typeof streamEv.usage.inputTokens === "number") {
             inputTokens.set(streamEv.usage.inputTokens);
@@ -1622,6 +1784,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         onLoadOlder={() => void loadOlderTurns()}
         onRequestRewind={(summary) => void handleRequestRewind(summary)}
         onRequestUserRewind={(input) => void handleUserRewind(input)}
+        onRetry={props.readOnly ? undefined : handleRetryFromError}
         onFork={(summary, target) => void handleFork(summary, target)}
         onWorkspaceLinkJump={props.onWorkspaceLinkJump}
         bottomSlot={(() => {
@@ -1695,6 +1858,8 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
               initialMode={hydratedMode()}
               initialThinking={hydratedThinking()}
               initialOptions={hydratedOptions()}
+              hydrationRevision={hydrationRevision()}
+              externalError={composerError()}
               contextInputTokens={inputTokens()}
               contextOutputTokens={outputTokens()}
               contextMaxTokens={contextMaxTokens()}
@@ -1760,12 +1925,16 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
                 if (!sw) return null;
                 return {
                   provider: sw.provider,
-                  providerLabel: sw.provider,
+                  providerLabel: resolveProviderLabel([], sw.provider),
                   model: sw.model,
                   modelLabel: sw.model,
                 };
               })()}
-              onCancelStagedSwitch={() => stagedSwitch.set(null)}
+              onCancelStagedSwitch={() => {
+                stagedSwitch.set(null);
+                composerError.set(null);
+                hydrationRevision.update((v) => v + 1);
+              }}
               onArchiveAgent={props.onArchiveAgent}
               onReplaceWithDraft={props.onReplaceWithDraft}
               editorRef={props.editorRef}

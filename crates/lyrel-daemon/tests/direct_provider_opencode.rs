@@ -493,6 +493,7 @@ fn test_session_config(agent_id: &str, cwd: &str, enable_mcp: bool) -> AgentSess
         credentials_dir: None,
         mcp_endpoint: None,
         open_patch: None,
+        ..Default::default()
     }
 }
 

@@ -200,9 +200,6 @@ pub fn is_symlink_or_reparse(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -211,7 +208,7 @@ pub fn is_symlink_or_reparse(path: &Path) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 /// Resolves a path by canonicalizing its deepest existing ancestor and re-appending remaining parts.
@@ -332,11 +329,11 @@ pub fn relative_inside_root(root: &Path, target: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     #[cfg(windows)]
     fn relative_inside_root_handles_windows_mixed_slashes() {
+        use super::{Path, relative_inside_root};
+
         let root = Path::new(r"C:\Temp\demo-repo");
         let target = Path::new("C:/Temp/demo-repo/src/index.ts");
         assert_eq!(

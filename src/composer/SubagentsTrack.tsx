@@ -1,4 +1,4 @@
-import { platform, Scroll, signal, Text, View, type JSX } from "nsh";
+import { computed, platform, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { pushMobileSheetTab } from "../store";
 import {
@@ -37,6 +37,7 @@ export function SubagentsTrack(props: SubagentsTrackProps): JSX.Element {
   const expanded = signal(false);
   const isDesktop = () => props.forceDesktop ?? platform.desktop;
   const visibleItems = () => filterVisibleSubagents(props.items);
+  const hasVisibleItems = computed(() => visibleItems().length > 0);
 
   const handleOpen = (item: SubagentTrackItem) => {
     if (isDesktop()) {
@@ -250,7 +251,7 @@ export function SubagentsTrack(props: SubagentsTrackProps): JSX.Element {
 
   return (
     <View testID={props.testID ?? "composer-subagents-track"}>
-      {() => (visibleItems().length > 0 ? <SubagentsTrackBody /> : null)}
+      {() => (hasVisibleItems() ? <SubagentsTrackBody /> : null)}
     </View>
   );
 }

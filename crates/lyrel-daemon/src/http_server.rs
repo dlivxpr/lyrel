@@ -74,9 +74,11 @@ use crate::paths::provider_snapshots_cache_path;
 use crate::plugins::{PluginRuntimeConfig, PluginRuntimeService};
 use crate::projects::{ProjectError, ProjectRegistry};
 use crate::provider_installation::ProviderInstallationService;
-use crate::provider_instances::{ProviderInstanceAdapter, ProviderInstanceStore};
+use crate::provider_instances::{
+    ProviderInstanceAdapter, ProviderInstanceStore, custom_acp_config_from_record,
+};
 use crate::provider_snapshots::ProviderSnapshotManager;
-use crate::providers::{ClaudeCodeProvider, CodexConfig, CodexProvider};
+use crate::providers::{ClaudeCodeProvider, CodexConfig, CodexProvider, build_custom_acp_provider};
 use crate::receipts::{CreationReceiptStore, MessageReceiptStore};
 use crate::relay_transport::{RelayController, RelayError};
 use crate::revocation::RevocationBus;
@@ -589,21 +591,27 @@ impl SharedDaemonState {
         let snapshot_cache = provider_snapshots_cache_path(&lyrel_home);
         let daemon_config = Arc::new(DaemonConfigStore::open(&lyrel_home));
         for p in &providers {
-            if p.requires_opt_in()
-                && let Some(enabled) = daemon_config.provider_enabled(p.provider_id())
-            {
+            if let Some(enabled) = daemon_config.provider_enabled(p.provider_id()) {
                 let _ = p.set_enabled(enabled);
             }
         }
         let snapshots =
             Arc::new(ProviderSnapshotManager::new(providers).with_disk_cache(snapshot_cache));
+        snapshots.set_preferences(daemon_config.provider_preferences());
         let provider_instances = Arc::new(ProviderInstanceStore::new(
             lyrel_home.clone(),
             Arc::clone(&database),
         ));
         if let Ok(instances) = provider_instances.list() {
             for inst in instances {
-                if let Some(parent) = snapshots.get_provider(&inst.extends) {
+                if inst.extends == "acp" {
+                    if let Ok(cfg) = custom_acp_config_from_record(&inst)
+                        && let Ok(custom) =
+                            build_custom_acp_provider(cfg, Some(Arc::clone(&managed_processes)))
+                    {
+                        snapshots.upsert_provider(custom);
+                    }
+                } else if let Some(parent) = snapshots.get_provider(&inst.extends) {
                     snapshots.upsert_provider(Arc::new(ProviderInstanceAdapter::new(inst, parent)));
                 }
             }

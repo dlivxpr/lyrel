@@ -267,6 +267,14 @@ pub struct ProjectConfigWriteResultDto {
 pub struct AvailableProviderDto {
     /// Provider or instance identifier.
     pub provider: String,
+    /// Human-readable display label.
+    pub label: Option<String>,
+    /// Short provider description.
+    pub description: Option<String>,
+    /// Setup/troubleshooting documentation URL.
+    pub docs_url: Option<String>,
+    /// Default mode ID for new sessions, when applicable.
+    pub default_mode_id: Option<String>,
     /// Whether the provider reports itself as available right now.
     pub available: bool,
     /// Parent provider ID when derived (`extends`) or `"acp"` for custom command providers.
@@ -287,6 +295,95 @@ pub struct AvailableProviderDto {
     pub enabled: bool,
     /// Whether the provider's binary/runtime is installed on the host, independent of opt-in.
     pub installed: bool,
+    /// Provider readiness status (`"ready" | "loading" | "error" | "unavailable"`).
+    pub status: Option<String>,
+    /// Diagnostic summary when unavailable or errored.
+    pub diagnostic: Option<String>,
+}
+
+/// Input DTO for switching an existing agent session to another provider (`agent.provider.switch.request`).
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct SwitchAgentProviderInputDto {
+    /// Target agent session identifier.
+    pub agent_id: String,
+    /// Target provider identifier.
+    pub provider: String,
+    /// Optional target model identifier.
+    pub model: Option<String>,
+    /// Optional target mode identifier.
+    pub mode_id: Option<String>,
+    /// Optional target thinking option identifier.
+    pub thinking_option_id: Option<String>,
+    /// Optional JSON-serialized provider options object.
+    pub provider_options_json: Option<String>,
+    /// Active turn handling (`"reject" | "interrupt"`).
+    pub active_turn_behavior: Option<String>,
+    /// Whether pending permissions may be auto-denied when interrupting.
+    pub clear_pending_permissions: Option<bool>,
+}
+
+/// Input DTO for applying bundled agent configuration (`agent.config.apply.request`).
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct ApplyAgentConfigInputDto {
+    /// Target agent session identifier.
+    pub agent_id: String,
+    /// Optional model identifier (`""` or omitted leaves unchanged; pass `clear_model: true` to clear).
+    pub model_id: Option<String>,
+    /// When `true`, explicitly sends `"modelId": null`.
+    pub clear_model: Option<bool>,
+    /// Optional mode identifier.
+    pub mode_id: Option<String>,
+    /// Optional thinking option identifier.
+    pub thinking_option_id: Option<String>,
+    /// When `true`, explicitly sends `"thinkingOptionId": null`.
+    pub clear_thinking: Option<bool>,
+    /// Optional JSON-serialized provider options object.
+    pub options_json: Option<String>,
+    /// Optional expected current provider ID guard.
+    pub expected_provider: Option<String>,
+}
+
+/// Diagnostic response DTO returned by `provider_diagnostic_request`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct ProviderDiagnosticDto {
+    /// Provider identifier.
+    pub provider: String,
+    /// Diagnostic text for troubleshooting.
+    pub diagnostic: String,
+}
+
+/// Persisted provider ordering & per-provider preferences (`lyrel.provider.preferences_*`).
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct ProviderPreferencesDto {
+    /// Explicit provider display order.
+    pub order: Vec<String>,
+    /// JSON-serialized map of provider ID -> preference entry.
+    pub overrides_json: String,
+}
+
+/// Input DTO for updating provider preferences (`lyrel.provider.preferences_set.request`).
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct SetProviderPreferencesInputDto {
+    /// When set, updates only this provider's preference entry.
+    pub provider: Option<String>,
+    /// Enablement override for `provider`.
+    pub enabled: Option<bool>,
+    /// JSON-serialized string-to-string custom env map for `provider`.
+    pub custom_env_json: Option<String>,
+    /// Custom CLI arguments for `provider`.
+    pub custom_args: Option<Vec<String>>,
+    /// Default model ID for `provider`.
+    pub default_model: Option<String>,
+    /// Default mode ID for `provider`.
+    pub default_mode: Option<String>,
+    /// Default thinking option ID for `provider`.
+    pub default_thinking: Option<String>,
+    /// JSON-serialized default provider options object for `provider`.
+    pub provider_options_json: Option<String>,
+    /// Explicit full order list (when updating whole `ProviderPreferences`).
+    pub order: Option<Vec<String>>,
+    /// JSON-serialized full overrides map (when updating whole `ProviderPreferences`).
+    pub overrides_json: Option<String>,
 }
 
 /// Persisted **Provider instance** record returned by `lyrel.provider_instance.*`.
@@ -659,44 +756,74 @@ pub fn parse_available_providers(resp: &Value) -> Vec<AvailableProviderDto> {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .map(|item| AvailableProviderDto {
-                    provider: req_str(item, "provider"),
-                    available: item
+                .map(|item| {
+                    let available = item
                         .get("available")
                         .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    extends: opt_str(item, "extends"),
-                    display_name: opt_str(item, "displayName"),
-                    catalog_refresh: opt_str(item, "catalogRefresh"),
-                    supports_native_paseo_tools: item
-                        .get("supportsNativePaseoTools")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    has_installation_hooks: item
-                        .get("hasInstallationHooks")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    requires_configuration: item
-                        .get("requiresConfiguration")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    requires_opt_in: item
-                        .get("requiresOptIn")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                    installed: item
+                        .unwrap_or(false);
+                    let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                    let installed = item
                         .get("installed")
                         .and_then(Value::as_bool)
-                        .unwrap_or_else(|| {
-                            item.get("available")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                        }),
+                        .unwrap_or(available);
+                    AvailableProviderDto {
+                        provider: req_str(item, "provider"),
+                        label: opt_str(item, "label"),
+                        description: opt_str(item, "description"),
+                        docs_url: opt_str(item, "docsUrl"),
+                        default_mode_id: opt_str(item, "defaultModeId"),
+                        available,
+                        extends: opt_str(item, "extends"),
+                        display_name: opt_str(item, "displayName"),
+                        catalog_refresh: opt_str(item, "catalogRefresh"),
+                        supports_native_paseo_tools: item
+                            .get("supportsNativePaseoTools")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        has_installation_hooks: item
+                            .get("hasInstallationHooks")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        requires_configuration: item
+                            .get("requiresConfiguration")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        requires_opt_in: item
+                            .get("requiresOptIn")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        enabled,
+                        installed,
+                        status: opt_str(item, "status"),
+                        diagnostic: opt_str(item, "diagnostic"),
+                    }
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub fn parse_provider_diagnostic(resp: &Value) -> ProviderDiagnosticDto {
+    let p = payload_of(resp);
+    ProviderDiagnosticDto {
+        provider: req_str(p, "provider"),
+        diagnostic: req_str(p, "diagnostic"),
+    }
+}
+
+pub fn parse_provider_preferences(resp: &Value) -> ProviderPreferencesDto {
+    let p = payload_of(resp);
+    let prefs = p.get("preferences").unwrap_or(p);
+    let order = str_vec(prefs, "order");
+    let overrides_json = prefs
+        .get("overrides")
+        .filter(|v| v.is_object())
+        .and_then(|v| serde_json::to_string(v).ok())
+        .unwrap_or_else(|| "{}".to_owned());
+    ProviderPreferencesDto {
+        order,
+        overrides_json,
+    }
 }
 
 pub fn parse_provider_instance_value(v: &Value) -> ProviderInstanceDto {
@@ -916,5 +1043,72 @@ mod tests {
         let parsed = parse_update_outcome(&upd);
         assert!(parsed.success);
         assert_eq!(parsed.duration_ms, 420);
+    }
+
+    #[test]
+    fn parses_enriched_available_providers_preferences_and_diagnostics() {
+        let avail_resp = json!({
+            "payload": {
+                "providers": [{
+                    "provider": "claude",
+                    "name": "Claude Code",
+                    "label": "Claude Code",
+                    "description": "Anthropic coding agent",
+                    "docsUrl": "https://docs.anthropic.com",
+                    "defaultModeId": "default",
+                    "enabled": true,
+                    "requiresOptIn": false,
+                    "requiresConfiguration": false,
+                    "available": true,
+                    "installed": true,
+                    "hasInstallationHooks": true,
+                    "status": "ready",
+                    "modes": [{
+                        "id": "bypassPermissions",
+                        "label": "Bypass Permissions",
+                        "icon": "danger",
+                        "colorTier": "danger",
+                        "permissionTier": "unattended",
+                        "isUnattended": true
+                    }]
+                }]
+            }
+        });
+        let providers = parse_available_providers(&avail_resp);
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].provider, "claude");
+        assert_eq!(providers[0].label.as_deref(), Some("Claude Code"));
+        assert_eq!(providers[0].default_mode_id.as_deref(), Some("default"));
+        assert_eq!(providers[0].status.as_deref(), Some("ready"));
+        assert!(providers[0].enabled);
+        assert!(providers[0].installed);
+        assert!(providers[0].has_installation_hooks);
+
+        let prefs_resp = json!({
+            "payload": {
+                "preferences": {
+                    "order": ["omp", "pi", "kimi"],
+                    "overrides": {
+                        "kimi": {
+                            "enabled": true,
+                            "defaultModel": "kimi-k2"
+                        }
+                    }
+                }
+            }
+        });
+        let prefs = parse_provider_preferences(&prefs_resp);
+        assert_eq!(prefs.order, vec!["omp", "pi", "kimi"]);
+        assert!(prefs.overrides_json.contains("kimi-k2"));
+
+        let diag_resp = json!({
+            "payload": {
+                "provider": "omp",
+                "diagnostic": "omp binary OK"
+            }
+        });
+        let diag = parse_provider_diagnostic(&diag_resp);
+        assert_eq!(diag.provider, "omp");
+        assert_eq!(diag.diagnostic, "omp binary OK");
     }
 }
