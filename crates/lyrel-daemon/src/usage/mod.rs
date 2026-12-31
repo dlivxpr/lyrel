@@ -306,12 +306,66 @@ pub trait UsageSource: Send + Sync {
     }
     /// Discovers read-only local accounts and login errors within `scope`.
     fn discover(&self, scope: &UsageDiscoveryScope) -> UsageDiscoveryResult;
+    /// Optional async discovery hook (used by subprocess multi-account sources like `omp`).
+    /// Defaults to delegating to synchronous [`Self::discover`].
+    fn discover_async<'a>(
+        &'a self,
+        scope: &'a UsageDiscoveryScope,
+        _ctx: &'a UsageFetchContext,
+    ) -> UsageFuture<'a, UsageDiscoveryResult> {
+        let result = self.discover(scope);
+        Box::pin(async move { result })
+    }
     /// Fetches a normalized [`UsageReport`] for one discovered account.
     fn fetch<'a>(
         &'a self,
         account: &'a UsageAccountRef,
         ctx: &'a UsageFetchContext,
     ) -> UsageFuture<'a, UsageReport>;
+}
+
+/// Resolves a CLI executable from `cli_overrides`, `PATH`, and common desktop install dirs.
+pub fn resolve_cli_binary_with_fallbacks(
+    scope: &UsageDiscoveryScope,
+    override_keys: &[&str],
+    names: &[&str],
+) -> Option<PathBuf> {
+    for key in override_keys {
+        if let Some(bin) = scope.cli_override(key) {
+            return Some(bin.to_path_buf());
+        }
+    }
+    if let Some(path_var) = scope.path_env.as_deref() {
+        for dir in std::env::split_paths(path_var) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    // Fallback dirs for GUI-launched daemons whose PATH excludes Homebrew / user bin dirs.
+    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
+    if !cfg!(windows) {
+        fallback_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        fallback_dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    if let Some(home) = &scope.home_dir {
+        fallback_dirs.push(home.join(".local").join("bin"));
+        fallback_dirs.push(home.join(".bun").join("bin"));
+        fallback_dirs.push(home.join(".cache").join(".bun").join("bin"));
+        fallback_dirs.push(home.join(".cargo").join("bin"));
+    }
+    for dir in fallback_dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Composes a stable, opaque daemon **Report ID** (`<source_id>:<16hex>`).

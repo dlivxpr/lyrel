@@ -289,6 +289,11 @@ export function UsageFixtureSurface(props: UsageFixtureProps): JSX.Element {
     workspaceScriptTunnels: true,
     speechSettings: true,
     workflows: true,
+    tailscale: true,
+    connectedClients: true,
+    daemonPasswordManagement: true,
+    daemonStatusRpc: true,
+    terminalsSurviveRestart: true,
   });
 
   const sampleReports = buildSampleUsageReports();

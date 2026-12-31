@@ -1,6 +1,6 @@
 import { cleanup, effect, locale, Scroll, signal, Storage, Text, View, windowSize, type JSX } from "nsh";
 import { setLocale, t } from "nsh/i18n";
-import { DesktopDaemon, HostRuntime, type HostApi } from "lyrel-native";
+import { HostRuntime, type HostApi } from "lyrel-native";
 import { AboutSettingsSection } from "../about";
 import { COMMAND_IDS, commandBus, formatShortcutLabel } from "../actions";
 import { BrowserDataSettingsSection } from "../browser";
@@ -21,7 +21,6 @@ import { NotificationsSettingsSection } from "../notifications";
 import { reopenOnboarding } from "../onboarding";
 import { PluginsSettingsSection } from "../plugins/ui";
 import { currentRoute, navigate } from "../router";
-import { localDaemonBootstrapPhase, localDaemonHome } from "../runtime/localDaemonBootstrap";
 import { resetShortcutOverrides } from "../store/shortcuts_store";
 import {
   autoExpandReasoning,
@@ -58,9 +57,7 @@ import {
   type SidebarTitleSource,
 } from "../store";
 import {
-  AdaptiveModalSheet,
   AlertDialog,
-  Badge,
   Button,
   DEFAULT_CONTENT_MAX_WIDTH,
   Icon,
@@ -74,7 +71,6 @@ import {
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
-  StatusPill,
   Switch,
   WindowDragBar,
   type IconName,
@@ -86,18 +82,17 @@ import { AgentProfilesListAndItem } from "./settings/AgentProfilesPage";
 import { AppearanceSection } from "./settings/AppearanceSection";
 import { ClientHostDetailPage, ClientHostsSection } from "./settings/ClientHostsPage";
 import { CommunityLinks } from "./settings/CommunityLinks";
+import { DaemonSection } from "./settings/DaemonSection";
 import { DesktopPermissionsSection } from "./settings/DesktopPermissionsSection";
 import { EditorSection } from "./settings/EditorSection";
 import { ExternalAppLinksRow } from "./settings/ExternalAppLinksRow";
 import { FilesSection } from "./settings/FilesSection";
-import { IdleRuntimeCleanupRow } from "./settings/IdleRuntimeCleanupRow";
 import { IntegrationsSection } from "./settings/IntegrationsSection";
 import { MetadataGenerationPage } from "./settings/MetadataGenerationPage";
 import { OpenLocationSection } from "./settings/OpenLocationSection";
 import { ProjectsScreen } from "./settings/ProjectsScreen";
 import { ProjectSettingsScreen } from "./settings/ProjectSettingsScreen";
 import { ProvidersListAndItem } from "./settings/ProviderSettings";
-import { RestartRecoveryRow } from "./settings/RestartRecoveryRow";
 import {
   isMasterDetailSettingsSection,
   normalizeSettingsSection,
@@ -167,14 +162,11 @@ export function SettingsPage(): JSX.Element {
     .catch(() => {});
 
   const scrollbackDraft = signal(String(terminalScrollback()));
-  const daemonLogs = signal<string[]>([]);
-  const daemonLogsOpen = signal(false);
   const daemonConfigLoaded = signal(false);
   const archiveMergedPrs = signal(false);
   const resumeOnStartup = signal(false);
   const resumePrompt = signal("Resume working.");
   const idleRuntimeCleanup = signal(true);
-  const daemonRestarting = signal(false);
 
   // Drill-down sub-item selections within Settings sections
   const mobileDetail = signal(false);
@@ -755,195 +747,26 @@ export function SettingsPage(): JSX.Element {
     </View>
   );
 
-  const renderDaemonSection = (): JSX.Element => {
-    const loadTail = () => {
-      try {
-        const home = localDaemonHome() ?? DesktopDaemon.defaultHome();
-        daemonLogs.set(DesktopDaemon.readLogs(home, 80));
-      } catch {
-        daemonLogs.set([]);
-      }
-      daemonLogsOpen.set(true);
-    };
-
-    const handleRestartLocalDaemon = async () => {
-      const host = resolvedHost();
-      const home = localDaemonHome() ?? DesktopDaemon.defaultHome();
-      const choice = await AlertDialog.show({
-        title: t("settings.host.daemon.restart.confirmTitle", {
-          name: host?.label ?? "Local Daemon",
-        }),
-        description: t("settings.host.daemon.restart.confirmMessage"),
-        actions: [
-          { id: "cancel", label: t("common.actions.cancel"), role: "cancel" },
-          {
-            id: "restart",
-            label: t("settings.host.daemon.restart.confirm"),
-            role: "destructive",
-          },
-        ],
-      });
-      if (choice.action !== "restart") return;
-      daemonRestarting.set(true);
-      try {
-        DesktopDaemon.stop(home, true);
-        await refreshDirectoryMirror();
-      } catch {
-        // External/unmanaged daemons are intentionally preserved by DesktopDaemon.stop
-      } finally {
-        daemonRestarting.set(false);
-      }
-    };
-
-    return (
-      <View class="gap-6">
-        {/* Identity & Connection Badges */}
-        <View testID="host-page-identity" class="flex-row flex-wrap items-center gap-1.5">
-          {() => {
-            const cur = resolvedHost();
-            const connected = cur?.state === "connected";
-            return (
-              <>
-                <StatusPill
-                  size="sm"
-                  dot
-                  tone={
-                    connected || localDaemonBootstrapPhase() === "ready"
-                      ? "success"
-                      : "muted"
-                  }
-                >
-                  {connected
-                    ? t("shell.sidebar.connected")
-                    : localDaemonBootstrapPhase()}
-                </StatusPill>
-                {cur ? (
-                  <Badge variant="outline" size="sm">
-                    {cur.url}
-                  </Badge>
-                ) : null}
-              </>
-            );
-          }}
-        </View>
-
-        <SettingsSection
-          testID="host-page-daemon-lifecycle-card"
-          title={t("desktop.daemon.title")}
-        >
-          <SettingsCard>
-            <SettingsRow
-              label={t("settingsDaemon.statusTitle")}
-              description={localDaemonHome() ?? "~/.lyrel"}
-              control={
-                <StatusPill
-                  size="sm"
-                  dot
-                  tone={
-                    localDaemonBootstrapPhase() === "ready" || activeHostId()
-                      ? "success"
-                      : "muted"
-                  }
-                >
-                  {activeHostId()
-                    ? t("shell.sidebar.connected")
-                    : localDaemonBootstrapPhase()}
-                </StatusPill>
-              }
-            />
-            <SettingsRow
-              label={t("settingsDaemon.logsTitle")}
-              description={t("settingsDaemon.logsDesc")}
-              control={
-                <Button variant="outline" size="sm" onPress={loadTail}>
-                  {t("settingsDaemon.refreshLogs")}
-                </Button>
-              }
-            />
-          </SettingsCard>
-        </SettingsSection>
-
-        {() =>
-          daemonConfigLoaded() ? (
-            <SettingsSection title={t("settings.host.daemon.runtimeTitle")}>
-              <SettingsCard>
-                <RestartRecoveryRow
-                  hostId={activeHostId()}
-                  enabled={resumeOnStartup()}
-                  resumePrompt={resumePrompt()}
-                  isConnected={resolvedHost()?.state === "connected"}
-                  onUpdated={(patch) => {
-                    if (patch.resumeOnStartup !== undefined) {
-                      resumeOnStartup.set(patch.resumeOnStartup);
-                    }
-                    if (patch.resumePrompt !== undefined) {
-                      resumePrompt.set(patch.resumePrompt);
-                    }
-                  }}
-                />
-                <IdleRuntimeCleanupRow
-                  hostId={activeHostId()}
-                  checked={idleRuntimeCleanup()}
-                  isConnected={resolvedHost()?.state === "connected"}
-                  onUpdated={(next) => idleRuntimeCleanup.set(next)}
-                />
-              </SettingsCard>
-            </SettingsSection>
-          ) : null
+  const renderDaemonSection = (): JSX.Element => (
+    <DaemonSection
+      host={resolvedHost()}
+      daemonConfigLoaded={daemonConfigLoaded()}
+      resumeOnStartup={resumeOnStartup()}
+      resumePrompt={resumePrompt()}
+      idleRuntimeCleanup={idleRuntimeCleanup()}
+      onConfigUpdated={(patch) => {
+        if (patch.resumeOnStartup !== undefined) {
+          resumeOnStartup.set(patch.resumeOnStartup);
         }
-
-        <SettingsSection title={t("settings.host.daemon.dangerZone")}>
-          <SettingsCard testID="host-page-restart-card">
-            <SettingsRow
-              label={t("settings.host.daemon.restart.title")}
-              hint={t("settings.host.daemon.restart.hint")}
-              control={
-                <Button
-                  testID="host-page-restart-button"
-                  variant="outline"
-                  size="sm"
-                  loading={daemonRestarting()}
-                  disabled={daemonRestarting()}
-                  onPress={() => void handleRestartLocalDaemon()}
-                >
-                  <View class="flex-row items-center gap-1.5">
-                    <Icon name="rotate-cw" size="sm" tone="foreground" />
-                    <Text class="text-xs font-medium text-foreground">
-                      {daemonRestarting()
-                        ? t("settings.host.daemon.restart.restarting")
-                        : t("settings.host.daemon.restart.confirm")}
-                    </Text>
-                  </View>
-                </Button>
-              }
-            />
-          </SettingsCard>
-        </SettingsSection>
-
-        <AdaptiveModalSheet
-          testID="managed-daemon-logs-dialog"
-          open={daemonLogsOpen()}
-          title={t("desktop.daemon.logs.modalTitle")}
-          maxWidth={680}
-          height={480}
-          onOpenChange={({ open }) => {
-            if (!open) daemonLogsOpen.set(false);
-          }}
-        >
-          <View class="gap-2">
-            <Text class="font-mono text-xs text-muted-foreground">
-              {localDaemonHome() ?? "~/.lyrel"}
-            </Text>
-            <Text class="font-mono text-xs text-foreground">
-              {daemonLogs().length > 0
-                ? daemonLogs().join("\n")
-                : t("desktop.daemon.logs.empty")}
-            </Text>
-          </View>
-        </AdaptiveModalSheet>
-      </View>
-    );
-  };
+        if (patch.resumePrompt !== undefined) {
+          resumePrompt.set(patch.resumePrompt);
+        }
+        if (patch.idleRuntimeCleanup !== undefined) {
+          idleRuntimeCleanup.set(patch.idleRuntimeCleanup);
+        }
+      }}
+    />
+  );
 
   const renderWorkspacesSection = (): JSX.Element => (
     <View class="gap-6">

@@ -139,6 +139,11 @@ test("Pure helpers: formatModelSize, validateOpenaiBaseUrl, permission detection
     workspaceScriptTunnels: true,
     speechSettings: false,
     workflows: true,
+    tailscale: false,
+    connectedClients: false,
+    daemonPasswordManagement: false,
+    daemonStatusRpc: false,
+    terminalsSurviveRestart: false,
   })).toBe(false);
 });
 

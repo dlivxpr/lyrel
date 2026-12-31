@@ -44,6 +44,16 @@ pub struct HostServerFeaturesDto {
     pub speech_settings: bool,
     /// Whether the host supports `lyrel.workflow.*` durable workflow RPCs (`workflows`, ADR-0001).
     pub workflows: bool,
+    /// Whether the host supports `daemon.tailscale.set.request` (`tailscale`).
+    pub tailscale: bool,
+    /// Whether the host supports `daemon.clients.list.request` (`connectedClients`).
+    pub connected_clients: bool,
+    /// Whether the host supports `daemon.auth.password.set.request` (`daemonPasswordManagement`).
+    pub daemon_password_management: bool,
+    /// Whether the host supports `daemon.get_status.request` (`daemonStatusRpc`).
+    pub daemon_status_rpc: bool,
+    /// Whether terminals survive daemon restarts (`terminalsSurviveRestart`).
+    pub terminals_survive_restart: bool,
 }
 
 /// Parses `server_info.features` JSON into [`HostServerFeaturesDto`].
@@ -62,6 +72,11 @@ pub fn parse_server_features(server_info: &Value) -> HostServerFeaturesDto {
         workspace_script_tunnels: flag("workspaceScriptTunnels"),
         speech_settings: flag("speechSettings"),
         workflows: flag("workflows"),
+        tailscale: flag("tailscale"),
+        connected_clients: flag("connectedClients"),
+        daemon_password_management: flag("daemonPasswordManagement"),
+        daemon_status_rpc: flag("daemonStatusRpc"),
+        terminals_survive_restart: flag("terminalsSurviveRestart"),
     }
 }
 
@@ -1275,6 +1290,252 @@ pub fn parse_daemon_usage_enabled(resp: &Value) -> bool {
         .and_then(|u| u.get("enabled"))
         .and_then(Value::as_bool)
         .unwrap_or(true)
+}
+
+// -----------------------------------------------------------------------------
+// Daemon status, Tailscale, Connected clients, Password & Restart DTOs
+// -----------------------------------------------------------------------------
+
+/// Tailscale listener status reported by `daemon.get_status` / `daemon.tailscale.set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleStatusDto {
+    /// Detected Tailscale IPv4 address (`100.64.0.0/10`), if running.
+    pub ip: Option<String>,
+    /// Active or configured `<ip>:<port>` address, if any.
+    pub address: Option<String>,
+    /// One of `"on"`, `"off"`, `"waiting"`, or `"unavailable"`.
+    pub state: String,
+    /// Optional lock reason (`"main"` or `"launch"`).
+    pub locked_by: Option<String>,
+    /// Optional lock source when `lockedBy == "launch"`.
+    pub locked_by_source: Option<String>,
+    /// True when the main listener is a Unix socket or named pipe.
+    pub main_is_socket: Option<bool>,
+    /// True when turning Tailscale off would disconnect the caller.
+    pub disconnects_current_connection: bool,
+}
+
+/// Result returned by `HostApi.setTailscaleEnabled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleSetResultDto {
+    /// Updated Tailscale status snapshot.
+    pub tailscale: TailscaleStatusDto,
+    /// True when disabling Tailscale requires explicit confirmation.
+    pub confirmation_required: bool,
+}
+
+/// Daemon status snapshot returned by `HostApi.getDaemonStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStatusDto {
+    /// Daemon server ID.
+    pub server_id: String,
+    /// Daemon version string, if reported.
+    pub version: Option<String>,
+    /// Worker PID, if reported.
+    pub pid: Option<u32>,
+    /// ISO-8601 start timestamp, if reported.
+    pub started_at: Option<String>,
+    /// Main bound listen address, if reported.
+    pub listen: Option<String>,
+    /// Whether this daemon is managed by the desktop app.
+    pub desktop_managed: bool,
+    /// Whether a host password is configured.
+    pub password_configured: bool,
+    /// Whether the host password is managed by environment variable.
+    pub password_managed_by_env: bool,
+    /// Optional Tailscale status snapshot.
+    pub tailscale: Option<TailscaleStatusDto>,
+}
+
+/// Summary of an active connected client session returned by `HostApi.listDaemonClients`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSessionSummaryDto {
+    /// Public session identifier (e.g. `"sess_1"`).
+    pub session_id: String,
+    /// Client identifier.
+    pub client_id: String,
+    /// Client type (`"mobile"`, `"browser"`, `"cli"`, `"mcp"`, `"hub"`).
+    pub client_type: String,
+    /// Owning account ID.
+    pub account_id: String,
+    /// Optional enrolled device credential ID.
+    pub credential_id: Option<String>,
+    /// Optional client display name.
+    pub name: Option<String>,
+    /// Optional platform name.
+    pub platform: Option<String>,
+    /// Optional application kind.
+    pub app_kind: Option<String>,
+    /// Optional app version.
+    pub app_version: Option<String>,
+    /// Optional OS name.
+    pub os_name: Option<String>,
+    /// Optional hardware device model.
+    pub device_model: Option<String>,
+    /// Optional browser name.
+    pub browser_name: Option<String>,
+    /// Transport (`"local"`, `"direct"`, `"tailscale"`, `"relay"`).
+    pub transport: String,
+    /// Optional remote IP address.
+    pub remote_ip: Option<String>,
+    /// Optional auth method label.
+    pub auth_method: Option<String>,
+    /// ISO-8601 connected timestamp.
+    pub connected_at: String,
+    /// Effective permission identifiers.
+    pub permissions: Vec<String>,
+    /// Optional parent session ID for routed sessions.
+    pub via_session_id: Option<String>,
+    /// Session state (`"online"`).
+    pub state: String,
+}
+
+/// Result returned by `HostApi.listDaemonClients`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonClientsListResultDto {
+    /// Active connected client sessions.
+    pub sessions: Vec<DaemonSessionSummaryDto>,
+    /// Optional subscription ID when `observe: true` was passed.
+    pub subscription_id: Option<String>,
+}
+
+/// Result returned by `HostApi.setDaemonPassword`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonPasswordSetResultDto {
+    /// Whether a host password is now configured.
+    pub password_configured: bool,
+    /// Count of password-only sessions evicted by this change.
+    pub disconnected_session_count: u32,
+    /// Optional enrolled credential ID of the caller.
+    pub enrolled_credential_id: Option<String>,
+}
+
+/// Result returned by `HostApi.restartServer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartServerResultDto {
+    /// Restart status (`"restarting"`).
+    pub status: String,
+    /// Whether detached terminal workers are preserved across this restart.
+    pub keep_terminals: bool,
+}
+
+/// Parses a `TailscaleStatus` JSON object.
+pub fn parse_tailscale_status(v: &Value) -> Result<TailscaleStatusDto, String> {
+    Ok(TailscaleStatusDto {
+        ip: opt_str(v, "ip"),
+        address: opt_str(v, "address"),
+        state: opt_str(v, "state").unwrap_or_else(|| "unavailable".to_owned()),
+        locked_by: opt_str(v, "lockedBy"),
+        locked_by_source: opt_str(v, "lockedBySource"),
+        main_is_socket: opt_bool(v, "mainIsSocket"),
+        disconnects_current_connection: opt_bool(v, "disconnectsCurrentConnection").unwrap_or(false),
+    })
+}
+
+/// Parses `daemon.get_status.response`.
+pub fn parse_daemon_status(resp: &Value) -> Result<DaemonStatusDto, String> {
+    let p = payload_of(resp);
+    let tailscale = match p.get("tailscale") {
+        Some(ts) if ts.is_object() => Some(parse_tailscale_status(ts)?),
+        _ => None,
+    };
+    Ok(DaemonStatusDto {
+        server_id: opt_str(p, "serverId").unwrap_or_default(),
+        version: opt_str(p, "version"),
+        pid: p.get("pid").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
+        started_at: opt_str(p, "startedAt"),
+        listen: opt_str(p, "listen"),
+        desktop_managed: opt_bool(p, "desktopManaged").unwrap_or(false),
+        password_configured: opt_bool(p, "passwordConfigured").unwrap_or(false),
+        password_managed_by_env: opt_bool(p, "passwordManagedByEnv").unwrap_or(false),
+        tailscale,
+    })
+}
+
+/// Parses `daemon.tailscale.set.response`.
+pub fn parse_tailscale_set_response(resp: &Value) -> Result<TailscaleSetResultDto, String> {
+    let p = payload_of(resp);
+    let ts_val = p.get("tailscale").ok_or_else(|| {
+        coded_error(CODE_RPC_ERROR, "missing tailscale in response", false)
+    })?;
+    Ok(TailscaleSetResultDto {
+        tailscale: parse_tailscale_status(ts_val)?,
+        confirmation_required: opt_bool(p, "confirmationRequired").unwrap_or(false),
+    })
+}
+
+/// Parses a single `DaemonSessionSummary` JSON object.
+pub fn parse_daemon_session_summary(v: &Value) -> Result<DaemonSessionSummaryDto, String> {
+    let permissions = v
+        .get("permissions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(DaemonSessionSummaryDto {
+        session_id: req_str(v, "sessionId")?,
+        client_id: opt_str(v, "clientId").unwrap_or_default(),
+        client_type: opt_str(v, "clientType").unwrap_or_else(|| "browser".to_owned()),
+        account_id: opt_str(v, "accountId").unwrap_or_default(),
+        credential_id: opt_str(v, "credentialId"),
+        name: opt_str(v, "name"),
+        platform: opt_str(v, "platform"),
+        app_kind: opt_str(v, "appKind"),
+        app_version: opt_str(v, "appVersion"),
+        os_name: opt_str(v, "osName"),
+        device_model: opt_str(v, "deviceModel"),
+        browser_name: opt_str(v, "browserName"),
+        transport: opt_str(v, "transport").unwrap_or_else(|| "direct".to_owned()),
+        remote_ip: opt_str(v, "remoteIp"),
+        auth_method: opt_str(v, "authMethod"),
+        connected_at: opt_str(v, "connectedAt").unwrap_or_default(),
+        permissions,
+        via_session_id: opt_str(v, "viaSessionId"),
+        state: opt_str(v, "state").unwrap_or_else(|| "online".to_owned()),
+    })
+}
+
+/// Parses `daemon.clients.list.response`.
+pub fn parse_daemon_clients_list(resp: &Value) -> Result<DaemonClientsListResultDto, String> {
+    let p = payload_of(resp);
+    let sessions = p
+        .get("sessions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(parse_daemon_session_summary)
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    Ok(DaemonClientsListResultDto {
+        sessions,
+        subscription_id: opt_str(p, "subscriptionId"),
+    })
+}
+
+/// Parses `daemon.auth.password.set.response`.
+pub fn parse_daemon_password_set(resp: &Value) -> Result<DaemonPasswordSetResultDto, String> {
+    let p = payload_of(resp);
+    Ok(DaemonPasswordSetResultDto {
+        password_configured: opt_bool(p, "passwordConfigured").unwrap_or(false),
+        disconnected_session_count: p
+            .get("disconnectedSessionCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
+        enrolled_credential_id: opt_str(p, "enrolledCredentialId"),
+    })
 }
 
 #[cfg(test)]

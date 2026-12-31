@@ -10,7 +10,8 @@ import {
   type MergedWorkspaceLabelDto,
 } from "lyrel-native";
 import { applyScriptStatusUpdate } from "../automation/scripts/store";
-import { applyUsageStreamEvent } from "../usage/store";
+import { createHostUsageClient } from "../usage/api";
+import { applyUsageStreamEvent, syncHostUsage } from "../usage/store";
 
 export interface DirectoryWorkspaceView {
   readonly hostId: string;
@@ -353,6 +354,14 @@ export async function startDirectorySync(): Promise<() => void> {
           }
         }
         void refreshDirectoryMirror();
+        if (evt.kind === "connected" && evt.hostId) {
+          try {
+            const { client, dispose } = createHostUsageClient(evt.hostId);
+            void syncHostUsage(client, { hostId: evt.hostId }).finally(() => dispose());
+          } catch {
+            // Non-fatal: host may already be disposed during shutdown/tests.
+          }
+        }
       }
     });
   }

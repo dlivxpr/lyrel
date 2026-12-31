@@ -67,6 +67,7 @@ fn pid_lock_records_required_fields_heartbeat_and_stale_takeover_with_boot_id_an
         desktop_managed: Some(false),
         heartbeat: Some(true),
         boot_id: current_boot_id().map(|_| "stale-boot-id".to_owned()),
+        version: None,
     };
     lyrel_daemon::atomic_fs::write_json_atomic(&home.join("lyrel.pid"), &stale_lock).unwrap();
 
@@ -75,6 +76,7 @@ fn pid_lock_records_required_fields_heartbeat_and_stale_takeover_with_boot_id_an
     assert_eq!(acquired.pid, std::process::id());
     assert_eq!(acquired.heartbeat, Some(true));
     assert_eq!(acquired.desktop_managed, Some(true));
+    assert_eq!(acquired.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
 
     // Verify all required camelCase JSON fields exist on disk.
     let raw: serde_json::Value =
@@ -121,6 +123,7 @@ fn pid_lock_records_required_fields_heartbeat_and_stale_takeover_with_boot_id_an
         desktop_managed: Some(true),
         heartbeat: Some(true),
         boot_id: updated.boot_id.clone(),
+        version: updated.version.clone(),
     };
     lyrel_daemon::atomic_fs::write_json_atomic(&home.join("lyrel.pid"), &live_other).unwrap();
     let err = acquire_pid_lock(home, Some(std::process::id().wrapping_add(1)), false).unwrap_err();

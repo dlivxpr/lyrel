@@ -82,22 +82,28 @@ use crate::slice4_dto::{
     parse_relay_status_response, parse_triggers_validate_response,
 };
 use crate::slice5_dto::{
+    DaemonClientsListResultDto, DaemonPasswordSetResultDto, DaemonStatusDto,
     DaemonUsageSettingDto, HostServerFeaturesDto, McpServerAccessSnapshotDto,
     McpServerApprovalCodeCreateResultDto, McpServerApprovalDecideInputDto,
     McpServerApprovalDecideResultDto, McpServerConfigureInputDto,
     McpServerCredentialRevokeResultDto, McpServerStatusDto, McpServerTokenCreateInputDto,
-    McpServerTokenCreateResultDto, TunnelExposureCloseResultDto, TunnelExposureDto,
-    TunnelExposureOpenInputDto, TunnelProviderInfoDto, UsageListReportsInputDto,
-    UsageListReportsResultDto, build_mcp_server_approval_decide_request,
-    build_mcp_server_configure_request, parse_daemon_usage_enabled,
-    parse_mcp_server_access_snapshot, parse_mcp_server_approval_code_create_response,
-    parse_mcp_server_approval_decide_response, parse_mcp_server_credential_revoke_response,
-    parse_mcp_server_status, parse_mcp_server_token_create_response, parse_tunnel_exposure,
+    McpServerTokenCreateResultDto, RestartServerResultDto, TailscaleSetResultDto,
+    TunnelExposureCloseResultDto, TunnelExposureDto, TunnelExposureOpenInputDto,
+    TunnelProviderInfoDto, UsageListReportsInputDto, UsageListReportsResultDto,
+    build_mcp_server_approval_decide_request, build_mcp_server_configure_request,
+    parse_daemon_clients_list, parse_daemon_password_set, parse_daemon_status,
+    parse_daemon_usage_enabled, parse_mcp_server_access_snapshot,
+    parse_mcp_server_approval_code_create_response, parse_mcp_server_approval_decide_response,
+    parse_mcp_server_credential_revoke_response, parse_mcp_server_status,
+    parse_mcp_server_token_create_response, parse_tailscale_set_response, parse_tunnel_exposure,
     parse_tunnel_exposure_close_response, parse_tunnel_exposures_list_response,
     parse_tunnel_providers_list_response,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::slice5_dto::{UsageStreamEventDto, parse_server_features, parse_usage_report_entry};
+use crate::slice5_dto::{
+    UsageStreamEventDto, parse_daemon_session_summary, parse_server_features,
+    parse_usage_report_entry,
+};
 use crate::slice6_dto::{
     BrowserAutomationEventDto, BrowserHostRegistrationDto, BrowserProfileDto,
     BrowserProxyStatusDto, ScheduleActionResultDto, ScheduleCreateInputDto,
@@ -2249,6 +2255,23 @@ async fn finish_connected_host(
                                         serde_json::to_string(&detail).ok(),
                                     );
                                 }
+                            }
+                            "daemon.clients.changed" => {
+                                let sessions: Vec<_> = payload
+                                    .get("sessions")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|v| parse_daemon_session_summary(v).ok())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let detail = json!({ "sessions": sessions });
+                                fwd_rt.emit_event(
+                                    "daemonClientsChanged",
+                                    &fwd_host_id,
+                                    serde_json::to_string(&detail).ok(),
+                                );
                             }
                             "status"
                                 if payload.get("status").and_then(Value::as_str)
@@ -6612,6 +6635,107 @@ impl HostApi {
         Ok(DaemonUsageSettingDto {
             enabled: parse_daemon_usage_enabled(&resp),
             supported: true,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Daemon status, Tailscale, Connected clients, Host password & Restart
+    // -------------------------------------------------------------------------
+
+    /// Fetches daemon runtime status including version, PID, listen address, password state,
+    /// and Tailscale availability (`daemon.get_status.request`).
+    pub async fn get_daemon_status(
+        this: Instance<Self>,
+        include_providers: Option<bool>,
+        force_refresh: Option<bool>,
+    ) -> Result<DaemonStatusDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "daemon.get_status.request" });
+        if let Some(inc) = include_providers {
+            msg["includeProviders"] = Value::Bool(inc);
+        }
+        if let Some(force) = force_refresh {
+            msg["forceRefresh"] = Value::Bool(force);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 10_000).await?;
+        parse_daemon_status(&resp)
+    }
+
+    /// Enables or disables the Tailscale extra listener on the daemon (`daemon.tailscale.set.request`).
+    pub async fn set_tailscale_enabled(
+        this: Instance<Self>,
+        enabled: bool,
+        confirmed: Option<bool>,
+    ) -> Result<TailscaleSetResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "daemon.tailscale.set.request",
+            "enabled": enabled,
+        });
+        if let Some(c) = confirmed {
+            msg["confirmed"] = Value::Bool(c);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
+        parse_tailscale_set_response(&resp)
+    }
+
+    /// Lists active connected client sessions (`daemon.clients.list.request`).
+    /// When `observe` is `true`, updates arrive on `HostRuntime.onEvent` with `kind: "daemonClientsChanged"`.
+    pub async fn list_daemon_clients(
+        this: Instance<Self>,
+        observe: Option<bool>,
+        include_internal: Option<bool>,
+    ) -> Result<DaemonClientsListResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "daemon.clients.list.request" });
+        if let Some(obs) = observe {
+            msg["observe"] = Value::Bool(obs);
+        }
+        if let Some(inc) = include_internal {
+            msg["includeInternal"] = Value::Bool(inc);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 10_000).await?;
+        parse_daemon_clients_list(&resp)
+    }
+
+    /// Sets, changes, or clears the daemon host password (`daemon.auth.password.set.request`).
+    pub async fn set_daemon_password(
+        this: Instance<Self>,
+        password: Option<String>,
+        current_password: Option<String>,
+    ) -> Result<DaemonPasswordSetResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "daemon.auth.password.set.request",
+            "password": password,
+        });
+        if let Some(cur) = current_password {
+            msg["currentPassword"] = Value::String(cur);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
+        parse_daemon_password_set(&resp)
+    }
+
+    /// Requests a supervised daemon restart (`restart_server_request`).
+    pub async fn restart_server(
+        this: Instance<Self>,
+        reason: Option<String>,
+        kill_terminals: Option<bool>,
+    ) -> Result<RestartServerResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let keep_terminals = kill_terminals != Some(true);
+        let mut msg = json!({
+            "type": "restart_server_request",
+            "killTerminals": !keep_terminals,
+        });
+        if let Some(r) = reason {
+            msg["reason"] = Value::String(r);
+        }
+        // The daemon replies with status="server_restarting" and reloads its worker shortly after.
+        let _ = send_host_rpc(&host_id, msg, false, 5_000).await;
+        Ok(RestartServerResultDto {
+            status: "restarting".to_owned(),
+            keep_terminals,
         })
     }
 

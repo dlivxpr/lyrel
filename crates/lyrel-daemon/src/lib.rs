@@ -59,6 +59,7 @@ pub mod schedules;
 pub mod schema;
 pub mod speech;
 pub mod supervisor;
+pub mod tailscale_listeners;
 pub mod terminal_activity;
 pub mod terminal_hooks;
 pub mod terminal_profiles;

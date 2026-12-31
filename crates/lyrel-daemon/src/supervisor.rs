@@ -643,6 +643,12 @@ pub fn run_worker(config: WorkerConfig) -> Result<(), SupervisorError> {
         }
     };
 
+    shared_state.set_runtime_metadata(
+        Some(config.supervisor_ipc.clone()),
+        config.desktop_managed,
+        worker_pid,
+    );
+
     let pruner_shutdown = CancellationToken::new();
     let (pruner_handle, snapshot_refresh_handle) = {
         let _rt_guard = rt.enter();

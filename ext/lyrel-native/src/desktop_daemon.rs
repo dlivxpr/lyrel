@@ -126,6 +126,23 @@ pub struct SidecarUpdateCoordinationDto {
     pub guidance: String,
 }
 
+/// Result of inspecting or mutating the user-level `lyrel` CLI install (`~/.local/bin/lyrel`).
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct CliInstallStatusDto {
+    /// Whether a file or symlink exists at the target install path.
+    pub installed: bool,
+    /// Whether the target install path points to this app's CLI binary (safe to uninstall).
+    pub owned_by_app: bool,
+    /// Whether a runnable `lyrel` CLI source binary was located on disk.
+    pub available: bool,
+    /// Target filesystem path (`~/.local/bin/lyrel` or `lyrel.cmd` on Windows).
+    pub target_path: String,
+    /// Resolved source CLI binary path, if located.
+    pub source_path: Option<String>,
+    /// Whether the shell startup file was updated with `~/.local/bin` on this call.
+    pub shell_updated: bool,
+}
+
 /// Desktop local daemon manager exposed to TSX as `DesktopDaemon`.
 #[module]
 pub struct DesktopDaemon;
@@ -490,6 +507,477 @@ impl DesktopDaemon {
             )
         }
     }
+
+    /// Returns the filesystem path to `$LYREL_HOME/daemon.log`.
+    pub fn log_path(home: String) -> Result<String, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = home;
+            Err(feature_unavailable_error(
+                "DesktopDaemon.logPath",
+                "daemon log path is unavailable on web",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(std::path::Path::new(&home)
+                .join("daemon.log")
+                .to_string_lossy()
+                .into_owned())
+        }
+    }
+
+    /// Returns a formatted multi-line status report for the local daemon at `home`.
+    pub fn full_status(home: String) -> Result<String, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = home;
+            Err(feature_unavailable_error(
+                "DesktopDaemon.fullStatus",
+                "daemon status inspection is unavailable on web",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            build_full_daemon_status_text(std::path::Path::new(&home))
+        }
+    }
+
+    /// Inspects whether the `lyrel` CLI is installed under `~/.local/bin`.
+    pub fn cli_install_status() -> Result<CliInstallStatusDto, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(feature_unavailable_error(
+                "DesktopDaemon.cliInstallStatus",
+                "CLI install inspection is unavailable on web",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let home = user_home_dir()?;
+            let source = resolve_cli_source_executable_path();
+            Ok(get_cli_install_status_in_home(&home, source.as_deref()))
+        }
+    }
+
+    /// Installs the `lyrel` CLI symlink (or `.cmd` trampoline on Windows) into `~/.local/bin`
+    /// and ensures `~/.local/bin` is added to the user's shell rc if missing from `PATH`.
+    pub fn install_cli() -> Result<CliInstallStatusDto, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(feature_unavailable_error(
+                "DesktopDaemon.installCli",
+                "CLI installation is unavailable on web",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let home = user_home_dir()?;
+            let source = resolve_cli_source_executable_path().ok_or_else(|| {
+                coded_error(
+                    CODE_DAEMON_MANAGER_ERROR,
+                    "Lyrel CLI executable not found on disk; build lyrel-cli or bundle the sidecar",
+                    false,
+                )
+            })?;
+            let shell_env = std::env::var("SHELL").ok();
+            let path_env = std::env::var("PATH").ok();
+            install_cli_in_home(
+                &home,
+                &source,
+                shell_env.as_deref(),
+                path_env.as_deref(),
+            )
+        }
+    }
+
+    /// Uninstalls the `lyrel` CLI from `~/.local/bin` only if it was installed by this app.
+    pub fn uninstall_cli() -> Result<CliInstallStatusDto, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(feature_unavailable_error(
+                "DesktopDaemon.uninstallCli",
+                "CLI uninstallation is unavailable on web",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let home = user_home_dir()?;
+            let source = resolve_cli_source_executable_path();
+            uninstall_cli_in_home(&home, source.as_deref())
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn user_home_dir() -> Result<std::path::PathBuf, String> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| {
+            coded_error(
+                CODE_DAEMON_MANAGER_ERROR,
+                "unable to resolve user home directory",
+                false,
+            )
+        })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_full_daemon_status_text(
+    home: &std::path::Path,
+    probe: &LocalDaemonProbeDto,
+    ipc_status: Option<&serde_json::Value>,
+) -> String {
+    let log_file = home.join("daemon.log");
+    let worker_pid = ipc_status
+        .and_then(|val| val.get("worker_pid").or_else(|| val.get("workerPid")))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let primary_pid = worker_pid.or(probe.pid);
+    let pid_str = primary_pid
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "—".to_owned());
+    let listen_str = probe.listen.as_deref().unwrap_or("—");
+    let server_id_str = probe.server_id.as_deref().unwrap_or("—");
+    let version_str = match probe.version.as_deref().map(str::trim) {
+        Some(v) if !v.is_empty() && v.starts_with('v') => v.to_owned(),
+        Some(v) if !v.is_empty() => format!("v{v}"),
+        _ => "—".to_owned(),
+    };
+    let status_str = if probe.found {
+        if ipc_status.is_some() {
+            "running"
+        } else {
+            "not responding"
+        }
+    } else {
+        "not running"
+    };
+    let ownership_str = if !probe.found {
+        "none"
+    } else if probe.desktop_managed {
+        "desktop-managed"
+    } else {
+        "external (attach-only)"
+    };
+    let mut lines = vec![
+        format!("Status:     {status_str}"),
+        format!("PID:        {pid_str}"),
+    ];
+    if let (Some(wp), Some(sp)) = (worker_pid, probe.pid)
+        && wp != sp
+    {
+        lines.push(format!("Supervisor: {sp}"));
+    }
+    lines.extend([
+        format!("Ownership:  {ownership_str}"),
+        format!("Listen:     {listen_str}"),
+        format!("Server ID:  {server_id_str}"),
+        format!("Version:    {version_str}"),
+        format!("Home:       {}", home.display()),
+        format!("Log file:   {}", log_file.display()),
+    ]);
+    lines.join("\n")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_full_daemon_status_text(home: &std::path::Path) -> Result<String, String> {
+    let probe = probe_local_daemon(home)?;
+    let ipc_status = if probe.found {
+        probe.owner_endpoint.as_deref().and_then(|ep| {
+            crate::transport::send_local_ipc_json(ep, &serde_json::json!({ "type": "status" }))
+                .ok()
+        })
+    } else {
+        None
+    };
+    Ok(format_full_daemon_status_text(
+        home,
+        &probe,
+        ipc_status.as_ref(),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cli_local_bin_dir(user_home: &std::path::Path) -> std::path::PathBuf {
+    user_home.join(".local").join("bin")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cli_target_path(user_home: &std::path::Path) -> std::path::PathBuf {
+    let filename = if cfg!(windows) { "lyrel.cmd" } else { "lyrel" };
+    cli_local_bin_dir(user_home).join(filename)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_cli_source_executable_path() -> Option<std::path::PathBuf> {
+    let cur_exe = std::env::current_exe().ok();
+    resolve_cli_source_executable_for_platform(SidecarPlatform::current(), cur_exe.as_deref())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_cli_source_executable_for_platform(
+    platform: SidecarPlatform,
+    current_exe: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let cli_bin = platform.binary_name();
+    let not_self = |p: &std::path::Path| current_exe.is_none_or(|cur| !is_same_executable(p, cur));
+
+    for env_key in ["LYREL_CLI_EXE", "LYREL_SIDECAR_EXE"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = std::path::PathBuf::from(trimmed);
+                if p.is_file() && not_self(&p) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(cur_exe) = current_exe
+        && let Some(parent) = cur_exe.parent()
+    {
+        for candidate in native_asset_exe_candidates(platform, parent, cli_bin) {
+            if candidate.is_file() && not_self(&candidate) {
+                return Some(candidate);
+            }
+        }
+        for candidate in [
+            parent.join("sidecar").join(cli_bin),
+            parent.join("bin").join(cli_bin),
+            parent.join(cli_bin),
+        ] {
+            if candidate.is_file() && not_self(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if matches!(platform, SidecarPlatform::MacOs)
+            && let Some(contents) = parent.parent()
+        {
+            let c = contents.join("Resources").join(cli_bin);
+            if c.is_file() && not_self(&c) {
+                return Some(c);
+            }
+        }
+        let mut cursor = Some(parent);
+        for _ in 0..6 {
+            if let Some(dir) = cursor {
+                roots.push(dir.to_path_buf());
+                cursor = dir.parent();
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    for root in roots {
+        for candidate in [
+            root.join("target").join("debug").join(cli_bin),
+            root.join("target").join("release").join(cli_bin),
+        ] {
+            if candidate.is_file() && not_self(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(not(target_arch = "wasm32"), windows))]
+fn build_windows_cmd_trampoline(source: &std::path::Path) -> String {
+    let s = source.to_string_lossy();
+    [
+        "@echo off".to_owned(),
+        format!("set \"BUNDLED_CLI={s}\""),
+        "if not exist \"%BUNDLED_CLI%\" (".to_owned(),
+        "  echo Lyrel CLI not found at %BUNDLED_CLI% — is Lyrel installed? 1>&2".to_owned(),
+        "  exit /b 1".to_owned(),
+        ")".to_owned(),
+        "call \"%BUNDLED_CLI%\" %*".to_owned(),
+        "exit /b %errorlevel%".to_owned(),
+    ]
+    .join("\r\n")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn path_or_symlink_exists(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_own_cli_install(target: &std::path::Path, source: Option<&std::path::Path>) -> bool {
+    let Some(src) = source else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        std::fs::read_to_string(target)
+            .map(|c| c == build_windows_cmd_trampoline(src))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::read_link(target)
+            .map(|linked| linked == src)
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn get_cli_install_status_in_home(
+    user_home: &std::path::Path,
+    source: Option<&std::path::Path>,
+) -> CliInstallStatusDto {
+    let target = cli_target_path(user_home);
+    let installed = path_or_symlink_exists(&target);
+    let owned_by_app = installed && is_own_cli_install(&target, source);
+    CliInstallStatusDto {
+        installed,
+        owned_by_app,
+        available: source.is_some(),
+        target_path: target.to_string_lossy().into_owned(),
+        source_path: source.map(|p| p.to_string_lossy().into_owned()),
+        shell_updated: false,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_local_bin_in_shell_rc(
+    user_home: &std::path::Path,
+    shell_env: Option<&str>,
+    path_env: Option<&str>,
+) -> bool {
+    if cfg!(windows) {
+        return false;
+    }
+    let local_bin = cli_local_bin_dir(user_home);
+    let local_bin_str = local_bin.to_string_lossy();
+    if let Some(pv) = path_env
+        && pv
+            .split(':')
+            .any(|seg| seg == local_bin_str.as_ref() || seg == "~/.local/bin")
+    {
+        return false;
+    }
+    let Some(shell) = shell_env.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let shell_name = std::path::Path::new(shell)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let (rc_file, export_line) = match shell_name {
+        "zsh" => (
+            user_home.join(".zshrc"),
+            "export PATH=\"$HOME/.local/bin:$PATH\"",
+        ),
+        "bash" => (
+            if cfg!(target_os = "macos") {
+                user_home.join(".bash_profile")
+            } else {
+                user_home.join(".bashrc")
+            },
+            "export PATH=\"$HOME/.local/bin:$PATH\"",
+        ),
+        "fish" => (
+            user_home.join(".config").join("fish").join("config.fish"),
+            "fish_add_path $HOME/.local/bin",
+        ),
+        _ => return false,
+    };
+    if let Ok(existing) = std::fs::read_to_string(&rc_file)
+        && existing.contains(".local/bin")
+    {
+        return false;
+    }
+    if let Some(parent) = rc_file.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    use std::io::Write as _;
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&rc_file)
+    else {
+        return false;
+    };
+    let snippet = format!("\n# Added by Lyrel\n{export_line}\n");
+    file.write_all(snippet.as_bytes()).is_ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn install_cli_in_home(
+    user_home: &std::path::Path,
+    source: &std::path::Path,
+    shell_env: Option<&str>,
+    path_env: Option<&str>,
+) -> Result<CliInstallStatusDto, String> {
+    let bin_dir = cli_local_bin_dir(user_home);
+    std::fs::create_dir_all(&bin_dir).map_err(|err| {
+        coded_error(
+            CODE_DAEMON_MANAGER_ERROR,
+            format!("failed to create {}: {err}", bin_dir.display()),
+            false,
+        )
+    })?;
+    let target = cli_target_path(user_home);
+    if path_or_symlink_exists(&target) {
+        std::fs::remove_file(&target).map_err(|err| {
+            coded_error(
+                CODE_DAEMON_MANAGER_ERROR,
+                format!("failed to replace {}: {err}", target.display()),
+                false,
+            )
+        })?;
+    }
+    #[cfg(windows)]
+    {
+        let content = build_windows_cmd_trampoline(source);
+        std::fs::write(&target, content).map_err(|err| {
+            coded_error(
+                CODE_DAEMON_MANAGER_ERROR,
+                format!("failed to write {}: {err}", target.display()),
+                false,
+            )
+        })?;
+    }
+    #[cfg(not(windows))]
+    {
+        std::os::unix::fs::symlink(source, &target).map_err(|err| {
+            coded_error(
+                CODE_DAEMON_MANAGER_ERROR,
+                format!("failed to symlink {}: {err}", target.display()),
+                false,
+            )
+        })?;
+    }
+    let shell_updated = ensure_local_bin_in_shell_rc(user_home, shell_env, path_env);
+    let mut status = get_cli_install_status_in_home(user_home, Some(source));
+    status.shell_updated = shell_updated;
+    Ok(status)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn uninstall_cli_in_home(
+    user_home: &std::path::Path,
+    source: Option<&std::path::Path>,
+) -> Result<CliInstallStatusDto, String> {
+    let target = cli_target_path(user_home);
+    if is_own_cli_install(&target, source) {
+        std::fs::remove_file(&target).map_err(|err| {
+            coded_error(
+                CODE_DAEMON_MANAGER_ERROR,
+                format!("failed to remove {}: {err}", target.display()),
+                false,
+            )
+        })?;
+    }
+    Ok(get_cli_install_status_in_home(user_home, source))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1982,5 +2470,81 @@ mod tests {
             resolve_local_daemon_executable_path_for_platform(platform, Some(&native_asset))
                 .is_none_or(|p| !is_same_executable(&p, &native_asset))
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn cli_install_updates_rc_once_and_preserves_foreign_binary() {
+        let root = TempDir::new().unwrap();
+        let user_home = root.path().join("home");
+        let source_cli = root.path().join("lyrel");
+        std::fs::create_dir_all(&user_home).unwrap();
+        std::fs::write(&source_cli, b"#!/bin/sh\necho lyrel\n").unwrap();
+
+        let before = get_cli_install_status_in_home(&user_home, Some(&source_cli));
+        assert!(!before.installed);
+        assert!(before.available);
+        assert!(!before.owned_by_app);
+
+        let installed =
+            install_cli_in_home(&user_home, &source_cli, Some("/bin/zsh"), Some("/usr/bin"))
+                .unwrap();
+        assert!(installed.installed);
+        assert!(installed.owned_by_app);
+        assert!(installed.shell_updated);
+
+        let zshrc = std::fs::read_to_string(user_home.join(".zshrc")).unwrap();
+        assert_eq!(zshrc.matches(".local/bin").count(), 1);
+
+        // Re-install is idempotent on .zshrc.
+        let reinstalled =
+            install_cli_in_home(&user_home, &source_cli, Some("/bin/zsh"), Some("/usr/bin"))
+                .unwrap();
+        assert!(!reinstalled.shell_updated);
+        let zshrc_after = std::fs::read_to_string(user_home.join(".zshrc")).unwrap();
+        assert_eq!(zshrc_after.matches(".local/bin").count(), 1);
+
+        // Uninstall removes our own symlink.
+        let removed = uninstall_cli_in_home(&user_home, Some(&source_cli)).unwrap();
+        assert!(!removed.installed);
+        assert!(!removed.owned_by_app);
+
+        // Foreign binary at target path must be preserved.
+        let target = cli_target_path(&user_home);
+        std::fs::write(&target, b"#!/bin/sh\necho foreign\n").unwrap();
+        let kept = uninstall_cli_in_home(&user_home, Some(&source_cli)).unwrap();
+        assert!(kept.installed);
+        assert!(!kept.owned_by_app);
+        assert!(target.is_file());
+    }
+
+    #[test]
+    fn full_daemon_status_reports_pid_and_log_path() {
+        let root = TempDir::new().unwrap();
+        let text = build_full_daemon_status_text(root.path()).unwrap();
+        assert!(text.contains("Status:     not running"));
+        assert!(text.contains("PID:        —"));
+        assert!(text.contains("daemon.log"));
+
+        std::fs::write(
+            root.path().join("lyrel.pid"),
+            serde_json::json!({
+                "pid": 12345,
+                "listen": "127.0.0.1:6789",
+                "serverId": "srv_test",
+                "desktopManaged": true,
+                "version": "0.1.0"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let probe = probe_local_daemon(root.path()).unwrap();
+        let ipc = serde_json::json!({ "type": "ok", "status": "running", "worker_pid": 12399 });
+        let running = format_full_daemon_status_text(root.path(), &probe, Some(&ipc));
+        assert!(running.contains("Status:     running"));
+        assert!(running.contains("PID:        12399"));
+        assert!(running.contains("Supervisor: 12345"));
+        assert!(running.contains("Version:    v0.1.0"));
+        assert!(running.contains("Server ID:  srv_test"));
     }
 }

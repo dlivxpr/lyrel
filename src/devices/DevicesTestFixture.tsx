@@ -2,6 +2,7 @@ import { effect, mount, Scroll, signal, Storage, Text, View, type JSX } from "ns
 import { setLocale } from "nsh/i18n";
 import { QrCodec, type AccessAccountDto, type AccessInvitationCreateInputDto, type AccessInvitationSummaryDto, type AccessPolicyDto, type RelayStatusDto } from "lyrel-native";
 import {
+  AddHostPairingPanel,
   DevicesGovernanceSection,
   type ActiveSessionEntry,
   type DevicesGovernanceClient,
@@ -238,6 +239,59 @@ function DevicesFixtureApp(): JSX.Element {
         scopeJson: input.clear ? null : JSON.stringify({ projectIds: input.projectIds }),
       };
     },
+    async getDaemonStatus() {
+      const tsOn = mode() === "tailscale_on";
+      return {
+        serverId: "srv_t09",
+        version: "0.1.0",
+        pid: 4242,
+        startedAt: "2026-12-27T00:00:00Z",
+        listen: "127.0.0.1:6789",
+        desktopManaged: true,
+        passwordConfigured: false,
+        passwordManagedByEnv: false,
+        tailscale: tsOn
+          ? {
+              ip: "100.64.0.10",
+              address: "100.64.0.10:6789",
+              state: "on",
+              lockedBy: null,
+              lockedBySource: null,
+              mainIsSocket: false,
+              disconnectsCurrentConnection: false,
+            }
+          : {
+              ip: null,
+              address: null,
+              state: "unavailable",
+              lockedBy: null,
+              lockedBySource: null,
+              mainIsSocket: false,
+              disconnectsCurrentConnection: false,
+            },
+      };
+    },
+    async setTailscaleEnabled(enabled) {
+      return {
+        tailscale: {
+          ip: enabled ? "100.64.0.10" : null,
+          address: enabled ? "100.64.0.10:6789" : null,
+          state: enabled ? "on" : "off",
+          lockedBy: null,
+          lockedBySource: null,
+          mainIsSocket: false,
+          disconnectsCurrentConnection: false,
+        },
+        confirmationRequired: false,
+      };
+    },
+    async setDaemonPassword(password) {
+      return {
+        passwordConfigured: Boolean(password && password.length > 0),
+        disconnectedSessionCount: 0,
+        enrolledCredentialId: null,
+      };
+    },
   };
 
   const mockPairing: PairingClient = {
@@ -307,12 +361,18 @@ function DevicesFixtureApp(): JSX.Element {
       <View class="gap-4 p-4">
         {() =>
           mode() === null ? null : (
-            <DevicesGovernanceSection
-              client={mockClient}
-              pairingClient={mockPairing}
-              activeSessions={sessionsState}
-              onHostPaired={(hostId, label) => lastPaired.set(`${hostId}:${label}`)}
-            />
+            <View class="gap-4">
+              <DevicesGovernanceSection
+                client={mockClient}
+                pairingClient={mockPairing}
+                activeSessions={sessionsState}
+                onHostPaired={(hostId, label) => lastPaired.set(`${hostId}:${label}`)}
+              />
+              <AddHostPairingPanel
+                client={mockPairing}
+                onPaired={(hostId, label) => lastPaired.set(`${hostId}:${label}`)}
+              />
+            </View>
           )
         }
         <View testID="fixture-audit-log" class="gap-1 p-2">

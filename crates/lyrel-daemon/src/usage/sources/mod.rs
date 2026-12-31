@@ -30,7 +30,7 @@ pub fn default_all_sources() -> Vec<Arc<dyn UsageSource>> {
         Arc::new(grok::GrokUsageSource),
         Arc::new(kimi::KimiUsageSource),
         Arc::new(minimax::MiniMaxUsageSource),
-        Arc::new(omp::OmpUsageSource),
+        Arc::new(omp::OmpUsageSource::new()),
         Arc::new(opencode_go::OpenCodeGoUsageSource),
         Arc::new(openrouter_host::OpenRouterHostUsageSource),
         Arc::new(zai::ZaiUsageSource),

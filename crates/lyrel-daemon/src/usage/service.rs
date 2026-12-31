@@ -245,7 +245,7 @@ impl UsageService {
                 continue;
             }
 
-            let discovery = source.discover(&scope);
+            let discovery = source.discover_async(&scope, &ctx).await;
             let login_errors: Option<Vec<UsageLoginError>> = (!discovery.login_errors.is_empty())
                 .then(|| {
                     discovery

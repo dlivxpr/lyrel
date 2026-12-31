@@ -59,6 +59,7 @@ test("SettingsPage responsive breakpoints: list (<720), split (720..1279), and t
   });
   await split.waitFor("id:settings-sidebar");
   await split.waitFor("id:settings-detail-pane");
+  await split.waitFor("id:settings-integrations-cli-switch");
   await split.press("id:settings-nav-chat");
   await split.waitFor("id:settings-open-location-section");
   await split.waitFor("id:file-panel-settings");
@@ -240,11 +241,14 @@ test("SettingsPage triple layout (>=1280) with live isolated Host: AgentProfiles
     await app.waitFor("id:host-page-auto-archive-merged-workspaces-card");
     await app.waitFor("id:metadata-generation-settings");
 
-    // 6. Daemon -> RestartRecoveryRow + IdleRuntimeCleanupRow
+    // 6. Daemon -> Identity/Version badge + RestartRecoveryRow + IdleRuntimeCleanupRow + Restart/Close terminals
     await app.press("id:settings-nav-daemon");
-    await app.waitFor("id:host-page-daemon-lifecycle-card");
+    await app.waitFor("id:host-page-identity");
+    await app.waitFor("id:host-page-version-badge");
     await app.waitFor("id:host-page-restart-recovery-card");
     await app.waitFor("id:host-page-idle-runtime-cleanup-switch");
+    await app.waitFor("id:host-page-restart-button");
+    await app.waitFor("id:host-page-restart-close-terminals-button");
 
     // 7. Terminals -> TerminalProfileEditModal
     await app.press("id:settings-nav-terminals");

@@ -4,7 +4,6 @@ import type { UsageReportEntryDto } from "lyrel-native";
 import { commandBus } from "../actions";
 import { hostsMirror } from "../components/directory_state";
 import {
-  Badge,
   Button,
   currentDensity,
   Dialog,
@@ -12,29 +11,14 @@ import {
   Icon,
   IconButton,
   Popover,
-  ProviderIcon,
   SegmentedControl,
   Select,
   Switch,
-  QuotaBarChart,
-  QuotaGauge,
-  Separator,
   Sheet,
-  StatusPill,
   Surface,
-  type QuotaBarItem,
 } from "../ui";
 import { createHostUsageClient, type UsageClient } from "./api";
-import {
-  extractReportMetrics,
-  formatAmount,
-  formatDeferredRetryLabel,
-  formatDisplayPct,
-  formatResetLabel,
-  formatUsageSourceName,
-  resolveUsedPct,
-  resolveUsageStatusTone,
-} from "./format";
+import { UsageReportCard } from "./UsageReportCard";
 import {
   projectUsageReports,
   resolveUsageHostId,
@@ -43,13 +27,10 @@ import {
 } from "./options";
 import {
   closeUsageModal,
-  isReportPinned,
   openUsageModal,
-  pinnedReportIds,
   setUsageDisplayMode,
   setUsageSidebarVisible,
   syncHostUsage,
-  togglePinnedReportId,
   usageDisplayMode,
   usageError,
   usageSidebarVisible,
@@ -87,150 +68,6 @@ export interface UsageModalProps {
   testID?: string;
 }
 
-function buildQuotaBarItems(
-  report: UsageReportEntryDto,
-  nowMs: number,
-  mode: UsageDisplayMode = "used",
-): QuotaBarItem[] {
-  const metrics = extractReportMetrics(report);
-  return metrics.windows.map((w) => {
-    const used = resolveUsedPct(w) ?? 0;
-    const reset = formatResetLabel(w.resetsAt, nowMs);
-    const tone =
-      w.tone === "danger" || used >= 95
-        ? "critical"
-        : w.tone === "warning" || used >= 80
-          ? "warning"
-          : "series";
-    return {
-      id: `${report.id}:${w.id}`,
-      label: w.shortLabel ?? w.label,
-      used: Math.round(used),
-      limit: 100,
-      valueLabel: formatDisplayPct(w, mode) ?? `${Math.round(used)}%`,
-      detail: reset ? t("usage.modal.resetsIn", { time: reset }) : undefined,
-      tone,
-    };
-  });
-}
-
-function renderStatusBanner(
-  report: UsageReportEntryDto,
-  nowMs: number,
-): JSX.Element | null {
-  if (report.refreshDeferred) {
-    const retry =
-      formatDeferredRetryLabel(report.refreshDeferred.retryAt, nowMs) ??
-      t("usage.time.now");
-    return (
-      <Surface
-        testID={`usage-banner-deferred-${report.id}`}
-        variant="muted"
-        class="flex-row items-start gap-2 border border-warning/40 px-3 py-2"
-      >
-        <Icon name="alert-triangle" size="sm" tone="warning" />
-        <View class="min-w-0 flex-1 gap-0.5">
-          <Text class="text-xs font-semibold text-foreground">
-            {t("usage.status.deferred")}
-          </Text>
-          <Text class="text-xs text-muted-foreground">
-            {t("usage.status.deferredDetail", {
-              reason: report.refreshDeferred.reason,
-              time: retry,
-            })}
-          </Text>
-        </View>
-      </Surface>
-    );
-  }
-
-  if (report.status === "error") {
-    const retry = report.retryAt
-      ? formatDeferredRetryLabel(report.retryAt, nowMs)
-      : null;
-    return (
-      <Surface
-        testID={`usage-banner-error-${report.id}`}
-        variant="muted"
-        class="flex-row items-start gap-2 border border-destructive/40 px-3 py-2"
-      >
-        <Icon name="alert-circle" size="sm" tone="destructive" />
-        <View class="min-w-0 flex-1 gap-0.5">
-          <Text class="text-xs font-semibold text-destructive">
-            {t("usage.status.error")}
-          </Text>
-          <Text class="text-xs text-foreground">
-            {report.error ?? t("usage.status.error")}
-          </Text>
-          {retry ? (
-            <Text class="text-xs text-muted-foreground">
-              {t("usage.status.errorRetry", { time: retry })}
-            </Text>
-          ) : null}
-        </View>
-      </Surface>
-    );
-  }
-
-  if (report.status === "unavailable") {
-    const problem = report.problem;
-    let detail = t("usage.status.unavailable");
-    if (problem?.kind === "expired") {
-      detail = t("usage.status.unavailableExpired", {
-        time: problem.expiresAt ?? "—",
-      });
-    } else if (problem?.kind === "rejected") {
-      detail = t("usage.status.unavailableRejected", {
-        status: problem.status ?? 401,
-      });
-    } else if (problem?.kind === "no_quota") {
-      detail = problem.detail ?? t("usage.status.unavailableNoQuota");
-    }
-    return (
-      <Surface
-        testID={`usage-banner-unavailable-${report.id}`}
-        variant="muted"
-        class="flex-row items-start gap-2 border border-warning/40 px-3 py-2"
-      >
-        <Icon name="info" size="sm" tone="warning" />
-        <View class="min-w-0 flex-1 gap-0.5">
-          <Text class="text-xs font-semibold text-foreground">
-            {t("usage.status.unavailable")}
-          </Text>
-          <Text class="text-xs text-muted-foreground">{detail}</Text>
-          {problem?.refreshedBy ? (
-            <Text class="text-xs text-muted-foreground">
-              {t("usage.status.refreshedBy", { tool: problem.refreshedBy })}
-            </Text>
-          ) : null}
-        </View>
-      </Surface>
-    );
-  }
-
-  if (report.status === "not_fetched") {
-    return (
-      <Surface
-        testID={`usage-banner-not-fetched-${report.id}`}
-        variant="muted"
-        class="flex-row items-start gap-2 border border-border px-3 py-2"
-      >
-        <Icon name="info" size="sm" tone="muted-foreground" />
-        <View class="min-w-0 flex-1 gap-0.5">
-          <Text class="text-xs font-semibold text-foreground">
-            {t("usage.status.notFetched")}
-          </Text>
-          <Text class="text-xs text-muted-foreground">
-            {t("usage.status.notFetchedDetail")}
-          </Text>
-        </View>
-      </Surface>
-    );
-  }
-
-  return null;
-}
-
 /**
  * Route-less **Usage** modal displaying all **Usage reports** for the active Host.
  * - Desktop: centered `Dialog` (`src/ui`).
@@ -242,6 +79,7 @@ function renderStatusBanner(
  */
 export function UsageModal(props: UsageModalProps): JSX.Element {
   const localRefreshing = signal(false);
+  const refreshingReportIds = signal<ReadonlySet<string>>(new Set());
   const optionsOpen = signal(false);
   const selectedHostId = signal<string | null>(usageModalHostId());
   const selectedSourceIds = signal<readonly string[] | null>(null);
@@ -292,6 +130,72 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
   });
 
   cleanup(() => detachOverlay());
+
+  // Auto-sync live reports once per open transition when no reports are loaded yet.
+  let autoSyncedForOpen = false;
+  effect(() => {
+    const open = isOpen();
+    if (!open) {
+      autoSyncedForOpen = false;
+      return;
+    }
+    if (autoSyncedForOpen || props.reports !== undefined || !isEnabled()) return;
+    autoSyncedForOpen = true;
+    queueMicrotask(() => {
+      if (!isOpen() || usageReports().length > 0 || usageLoading()) return;
+      if (props.client) {
+        void syncHostUsage(props.client);
+        return;
+      }
+      const hostId =
+        selectedHostId() ??
+        usageModalHostId() ??
+        hostsMirror().find((h) => h.state === "connected")?.hostId ??
+        null;
+      if (hostId) {
+        const { client, dispose } = createHostUsageClient(hostId);
+        void syncHostUsage(client, { hostId }).finally(() => dispose());
+      }
+    });
+  });
+
+  const handleRefreshSingle = async (reportId: string) => {
+    if (refreshingReportIds().has(reportId) || !isEnabled()) return;
+    refreshingReportIds.update((prev) => {
+      const next = new Set(prev);
+      next.add(reportId);
+      return next;
+    });
+    try {
+      if (props.client) {
+        await syncHostUsage(props.client, { forceRefresh: true, reportIds: [reportId] });
+      } else {
+        const hostId =
+          selectedHostId() ??
+          usageModalHostId() ??
+          hostsMirror().find((h) => h.state === "connected")?.hostId ??
+          null;
+        if (hostId) {
+          const { client, dispose } = createHostUsageClient(hostId);
+          try {
+            await syncHostUsage(client, {
+              forceRefresh: true,
+              reportIds: [reportId],
+              hostId,
+            });
+          } finally {
+            dispose();
+          }
+        }
+      }
+    } finally {
+      refreshingReportIds.update((prev) => {
+        const next = new Set(prev);
+        next.delete(reportId);
+        return next;
+      });
+    }
+  };
 
   const toggleSource = (sourceId: string) => {
     const all = sourceOptions().map((source) => source.id);
@@ -538,257 +442,16 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
               />
             ) : (
               <View class="gap-3">
-                {reports.map((report) => {
-                  const metrics = extractReportMetrics(report);
-                  const sourceName = formatUsageSourceName(report);
-                  const pinned = () => {
-                    // Read reactive signal so pin buttons stay synced immediately.
-                    void pinnedReportIds();
-                    return isReportPinned(report.id);
-                  };
-                  const barItems = buildQuotaBarItems(report, nowMs(), localDisplayMode());
-                  const primaryWindow =
-                    metrics.windows.find((w) => w.summary) ??
-                    metrics.windows[0] ??
-                    null;
-                  const primaryPct = primaryWindow
-                    ? resolveUsedPct(primaryWindow)
-                    : null;
-
-                  return (
-                    <Surface
-                      testID={`usage-report-card-${report.id}`}
-                      variant="card"
-                      class="gap-3 p-3.5"
-                    >
-                      <View class="flex-row flex-wrap items-center justify-between gap-2">
-                        <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                          <ProviderIcon
-                            provider={report.icon ?? report.sourceId}
-                            size="md"
-                            accessibilityLabel={sourceName}
-                          />
-                          <View class="min-w-0 flex-1">
-                            <View class="flex-row flex-wrap items-center gap-1.5">
-                              <Text class="text-sm font-semibold text-foreground">
-                                {sourceName}
-                              </Text>
-                              {report.accountLabel ? (
-                                <Text class="text-xs text-muted-foreground">
-                                  {report.accountLabel}
-                                </Text>
-                              ) : null}
-                              {metrics.planLabel ? (
-                                <Badge variant="outline" size="sm">
-                                  {metrics.planLabel}
-                                </Badge>
-                              ) : null}
-                              {report.refresh === "manual" ? (
-                                <Badge variant="secondary" size="sm">
-                                  {t("usage.modal.manualRefreshBadge")}
-                                </Badge>
-                              ) : null}
-                            </View>
-                            {metrics.usingLastSuccessful ? (
-                              <Text class="text-xs text-muted-foreground">
-                                {t("usage.modal.lastKnownSnapshot")}
-                              </Text>
-                            ) : null}
-                          </View>
-                        </View>
-
-                        <View class="flex-row items-center gap-1.5">
-                          <StatusPill
-                            size="sm"
-                            dot
-                            tone={
-                              report.refreshDeferred
-                                ? "warning"
-                                : report.status === "error"
-                                  ? "destructive"
-                                  : report.status === "unavailable"
-                                    ? "warning"
-                                    : report.status === "not_fetched"
-                                      ? "muted"
-                                      : "success"
-                            }
-                          >
-                            {report.refreshDeferred
-                              ? t("usage.status.deferred")
-                              : report.status === "error"
-                                ? t("usage.status.error")
-                                : report.status === "unavailable"
-                                  ? t("usage.status.unavailable")
-                                  : report.status === "not_fetched"
-                                    ? t("usage.status.notFetched")
-                                    : t("usage.status.available")}
-                          </StatusPill>
-
-                          <Button
-                            testID={`usage-pin-btn-${report.id}`}
-                            variant={pinned() ? "secondary" : "outline"}
-                            size="sm"
-                            selected={pinned()}
-                            accessibilityLabel={
-                              pinned()
-                                ? t("usage.modal.unpinAriaLabel", { name: sourceName })
-                                : t("usage.modal.pinAriaLabel", { name: sourceName })
-                            }
-                            onPress={() => togglePinnedReportId(report.id)}
-                          >
-                            {pinned()
-                              ? t("usage.modal.pinnedAction")
-                              : t("usage.modal.pinAction")}
-                          </Button>
-                        </View>
-                      </View>
-
-                      {renderStatusBanner(report, nowMs())}
-
-                      {barItems.length > 0 ? (
-                        <View class="flex-row flex-wrap items-center gap-3">
-                          {primaryWindow && primaryPct !== null ? (
-                            <QuotaGauge
-                              testID={`usage-gauge-${report.id}`}
-                              value={primaryPct}
-                              max={100}
-                              size="sm"
-                              label={primaryWindow.shortLabel ?? primaryWindow.label}
-                              subtitle={
-                                formatResetLabel(primaryWindow.resetsAt, nowMs())
-                                  ? t("usage.modal.resetsIn", {
-                                    time:
-                                      formatResetLabel(
-                                        primaryWindow.resetsAt,
-                                        nowMs(),
-                                      ) ?? "",
-                                  })
-                                  : undefined
-                              }
-                              reducedMotion={props.reducedMotion}
-                            />
-                          ) : null}
-                          <View class="min-w-48 flex-1">
-                            <QuotaBarChart
-                              testID={`usage-bar-chart-${report.id}`}
-                              items={barItems}
-                              orientation="horizontal"
-                              height={Math.max(108, barItems.length * 44)}
-                              reducedMotion={props.reducedMotion}
-                            />
-                          </View>
-                        </View>
-                      ) : null}
-
-                      {metrics.windows.length > 0 ? (
-                        <View class="gap-1.5">
-                          {metrics.windows.map((w) => {
-                            const usedPct = resolveUsedPct(w);
-                            const reset = formatResetLabel(w.resetsAt, nowMs());
-                            return (
-                              <View class="flex-row flex-wrap items-center justify-between gap-2">
-                                <Text class="text-xs font-medium text-foreground">
-                                  {w.label}
-                                </Text>
-                                <View class="flex-row items-center gap-2">
-                                  {reset ? (
-                                    <Text class="text-xs text-muted-foreground tabular-nums">
-                                      {t("usage.modal.resetsIn", { time: reset })}
-                                    </Text>
-                                  ) : null}
-                                  {usedPct !== null ? (
-                                    <Badge
-                                      variant={
-                                        resolveUsageStatusTone(w.tone, usedPct) ===
-                                          "destructive"
-                                          ? "destructive"
-                                          : resolveUsageStatusTone(
-                                            w.tone,
-                                            usedPct,
-                                          ) === "warning"
-                                            ? "warning"
-                                            : "outline"
-                                      }
-                                      size="sm"
-                                    >
-                                      {formatDisplayPct(w, localDisplayMode()) ?? `${Math.round(usedPct)}%`}
-                                    </Badge>
-                                  ) : null}
-                                </View>
-                              </View>
-                            );
-                          })}
-                        </View>
-                      ) : null}
-
-                      {metrics.balances.length > 0 ? (
-                        <View class="gap-1.5">
-                          <Separator />
-                          <Text class="text-xs font-semibold text-muted-foreground">
-                            {t("usage.modal.balancesHeading")}
-                          </Text>
-                          {metrics.balances.map((b) => (
-                            <View class="flex-row flex-wrap items-center justify-between gap-2">
-                              <Text class="text-xs font-medium text-foreground">
-                                {b.label}
-                              </Text>
-                              <View class="flex-row flex-wrap items-center gap-3">
-                                {b.used !== null && b.used !== undefined ? (
-                                  <Text class="text-xs text-foreground tabular-nums">
-                                    {`${t("usage.modal.usedLabel")}: ${formatAmount(b.used, b.unit)}`}
-                                  </Text>
-                                ) : null}
-                                {b.remaining !== null && b.remaining !== undefined ? (
-                                  <Text class="text-xs text-foreground tabular-nums">
-                                    {`${t("usage.modal.remainingLabel")}: ${formatAmount(b.remaining, b.unit)}`}
-                                  </Text>
-                                ) : null}
-                                {b.limit !== null && b.limit !== undefined ? (
-                                  <Text class="text-xs text-muted-foreground tabular-nums">
-                                    {`${t("usage.modal.limitLabel")}: ${formatAmount(b.limit, b.unit)}`}
-                                  </Text>
-                                ) : null}
-                              </View>
-                            </View>
-                          ))}
-                        </View>
-                      ) : null}
-
-                      {metrics.details.length > 0 ? (
-                        <View class="gap-1">
-                          <Separator />
-                          <Text class="text-xs font-semibold text-muted-foreground">
-                            {t("usage.modal.detailsHeading")}
-                          </Text>
-                          {metrics.details.map((d) => (
-                            <View class="flex-row items-center justify-between gap-2">
-                              <Text class="text-xs text-muted-foreground">
-                                {d.label}
-                              </Text>
-                              <Text class="text-xs text-foreground tabular-nums">
-                                {d.value}
-                              </Text>
-                            </View>
-                          ))}
-                        </View>
-                      ) : null}
-
-                      {report.loginErrors.length > 0 ? (
-                        <View class="gap-1">
-                          <Separator />
-                          <Text class="text-xs font-semibold text-warning">
-                            {t("usage.status.loginErrorsHeading")}
-                          </Text>
-                          {report.loginErrors.map((le) => (
-                            <Text class="text-xs text-muted-foreground">
-                              {`${le.harness}: ${le.error ?? le.problem?.detail ?? le.problem?.kind ?? le.status}`}
-                            </Text>
-                          ))}
-                        </View>
-                      ) : null}
-                    </Surface>
-                  );
-                })}
+                {reports.map((report) => (
+                  <UsageReportCard
+                    report={report}
+                    displayMode={localDisplayMode()}
+                    nowMs={nowMs()}
+                    refreshing={refreshingReportIds().has(report.id)}
+                    reducedMotion={props.reducedMotion}
+                    onRefreshReport={(id) => void handleRefreshSingle(id)}
+                  />
+                ))}
               </View>
             )}
           </View>

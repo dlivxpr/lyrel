@@ -1,33 +1,30 @@
-import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
+import { cleanup, effect, openUrl, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
-import type {
-  AccessAccountDto,
-  AccessCredentialDto,
-  AccessInvitationSummaryDto,
-  AccessPolicyDto,
-  RelayStatusDto,
+import {
+  HostRuntime,
+  type AccessAccountDto,
+  type AccessCredentialDto,
+  type AccessInvitationSummaryDto,
+  type AccessPolicyDto,
+  type DaemonSessionSummaryDto,
+  type RelayStatusDto,
+  type TailscaleStatusDto,
 } from "lyrel-native";
-import { hostsMirror, refreshDirectoryMirror } from "../components/directory_state";
+import { hostsMirror } from "../components/directory_state";
 import {
   Alert,
   AlertDialog,
   Badge,
   Button,
-  Field,
   Icon,
-  Input,
   SettingsCard,
   SettingsCollapsibleRow,
+  SettingsDetailRow,
   SettingsRow,
   SettingsSection,
   Spinner,
-  StatusPill,
   Switch,
-  Toggle,
-  ToggleGroup,
-  type StatusPillTone,
 } from "../ui";
-import { AddHostPairingPanel } from "./AddHostPairingPanel";
 import {
   createHostDevicesClient,
   defaultPairingClient,
@@ -35,14 +32,18 @@ import {
   type DevicesGovernanceClient,
   type PairingClient,
 } from "./api";
+import { DaemonPasswordDialog } from "./DaemonPasswordDialog";
 import { PairingInvitationOverlay } from "./PairingInvitationOverlay";
 import {
   classifySecurityRejection,
-  parseCsvList,
   redactSecretsInMessage,
   type SecurityRejectionInfo,
 } from "./permissions";
+import { RelayRow } from "./RelayRow";
 import { SecurityRejectionAlert } from "./SecurityRejectionAlert";
+import { TailscaleRow } from "./TailscaleRow";
+
+const CONNECTIVITY_DOCS_URL = "https://lyrel.dev/docs/connectivity";
 
 /** Props for [`DevicesGovernanceSection`]. */
 export interface DevicesGovernanceSectionProps {
@@ -52,7 +53,7 @@ export interface DevicesGovernanceSectionProps {
   client?: DevicesGovernanceClient;
   /** Optional pairing client adapter (defaults to live `lyrel-native`, `Clipboard`, and `Picker`). */
   pairingClient?: PairingClient;
-  /** Optional enumerated active sessions supplied by caller/future daemon RPC. */
+  /** Optional enumerated active sessions supplied by caller/test harness. */
   activeSessions?: readonly ActiveSessionEntry[];
   /** Optional reduced-motion override forwarded to modal overlays. */
   reducedMotion?: boolean;
@@ -60,37 +61,14 @@ export interface DevicesGovernanceSectionProps {
   onHostPaired?: (hostId: string, label: string) => void | Promise<void>;
 }
 
-function relayStateMeta(state: string): {
-  tone: StatusPillTone;
-  labelKey:
-    | "devices.relay.stateDisabled"
-    | "devices.relay.stateConnecting"
-    | "devices.relay.stateConnected"
-    | "devices.relay.stateBackoff"
-    | "devices.relay.stateError";
-} {
-  switch (state) {
-    case "connected":
-      return { tone: "success", labelKey: "devices.relay.stateConnected" };
-    case "connecting":
-      return { tone: "info", labelKey: "devices.relay.stateConnecting" };
-    case "backoff":
-      return { tone: "warning", labelKey: "devices.relay.stateBackoff" };
-    case "error":
-      return { tone: "destructive", labelKey: "devices.relay.stateError" };
-    default:
-      return { tone: "muted", labelKey: "devices.relay.stateDisabled" };
-  }
-}
-
 /**
- * Devices & Access Governance panel mounted in the Settings Host area:
- * - Opt-in **Relay** configuration with independent `useTls` / `publicUseTls` toggles
- * - Access policy selector (`open` / `protected`) + one-way `relay_requires_auth` lock
- * - Authorized **Principal** / **Device** accounts & enrolled credentials with `AlertDialog` revocation
- * - Active sessions list & direct session scope/evict controls
- * - **Pairing invitation** Dialog (desktop) / Sheet (mobile) with Owner/Operator/Viewer presets
- * - Cross-platform Add **Host** / Pair **Device** panel
+ * Paseo-aligned Devices settings page:
+ * 1. Sign-in status banner
+ * 2. Access control (Host password + Require sign-in switch + relay auth lock)
+ * 3. Authorized accounts & enrolled devices + Pair/invite overlay
+ * 4. Pending invitations
+ * 5. Live connected clients (from `daemon.clients.list` + `daemonClientsChanged`)
+ * 6. Ways to connect (`RelayRow` + `TailscaleRow`)
  */
 export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): JSX.Element {
   const loading = signal(false);
@@ -107,25 +85,27 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
   const relaySaving = signal(false);
   const relayFormError = signal<string | null>(null);
   const relayCopied = signal(false);
+  const relayModalOpen = signal(false);
+
+  // Tailscale & daemon status state.
+  const tailscaleStatus = signal<TailscaleStatusDto | null>(null);
+  const tailscaleBusy = signal(false);
+  const tailscaleError = signal<string | null>(null);
+  const passwordConfigured = signal(false);
+  const passwordManagedByEnv = signal(false);
+  const passwordDialogOpen = signal(false);
+
+  // Live connected clients state.
+  const liveClients = signal<DaemonSessionSummaryDto[]>([]);
 
   // Access policy draft state.
   const accessPolicy = signal<AccessPolicyDto | null>(null);
-  const policyModeDraft = signal<"open" | "protected">("open");
-  const relayRequiresAuthDraft = signal(false);
   const policySaving = signal(false);
 
   // Accounts & invitations.
   const accounts = signal<AccessAccountDto[]>([]);
   const invitations = signal<AccessInvitationSummaryDto[]>([]);
   const inviteOverlayOpen = signal(false);
-
-  // Direct session scope / evict controls.
-  const sessionIdDraft = signal("");
-  const scopeProjectsDraft = signal("");
-  const scopeWorkspacesDraft = signal("");
-  const scopePathsDraft = signal("");
-  const sessionBusy = signal(false);
-  const sessionError = signal<string | null>(null);
 
   const pairingClient = () => props.pairingClient ?? defaultPairingClient;
   const activeHost = () => {
@@ -161,13 +141,9 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
   const requireClient = async <T,>(
     fn: (client: DevicesGovernanceClient) => Promise<T>,
   ): Promise<T> => {
-    if (props.client) {
-      return fn(props.client);
-    }
+    if (props.client) return fn(props.client);
     const host = activeHost();
-    if (!host) {
-      throw new Error(t("devices.noConnectedHost"));
-    }
+    if (!host) throw new Error(t("devices.noConnectedHost"));
     const handle = createHostDevicesClient(host.hostId);
     try {
       return await fn(handle.client);
@@ -194,10 +170,44 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
 
   let loadSeq = 0;
   let disposed = false;
+  let stopClientEvents: (() => void) | null = null;
 
   cleanup(() => {
     disposed = true;
     loadSeq += 1;
+    stopClientEvents?.();
+    stopClientEvents = null;
+  });
+
+  // Subscribe to live `daemonClientsChanged` events when connected to a real host.
+  effect(() => {
+    const host = activeHost();
+    if (!host || props.client) {
+      stopClientEvents?.();
+      stopClientEvents = null;
+      return;
+    }
+    const targetId = host.hostId;
+    void HostRuntime.onEvent((evt) => {
+      if (disposed || evt.kind !== "daemonClientsChanged" || evt.hostId !== targetId || !evt.detail) {
+        return;
+      }
+      try {
+        const parsed = JSON.parse(evt.detail) as { sessions?: DaemonSessionSummaryDto[] };
+        if (Array.isArray(parsed.sessions)) {
+          liveClients.set(parsed.sessions);
+        }
+      } catch {
+        // Ignore malformed event payloads.
+      }
+    }).then((stop) => {
+      if (disposed) {
+        stop();
+      } else {
+        stopClientEvents?.();
+        stopClientEvents = stop;
+      }
+    });
   });
 
   const surfaceError = (err: unknown) => {
@@ -217,18 +227,20 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
     errorMsg.set(null);
     try {
       const loaded = await withClient(async (client) => {
-        const [relay, status, accRes, invRes] = await Promise.all([
+        const [relay, status, accRes, invRes, dStatus, clientsRes] = await Promise.all([
           client.getRelayStatus(),
           client.accessStatusGet(),
           client.accessAccountsList(false),
           client
             .accessInvitationList()
             .catch(() => ({ invitations: [] as AccessInvitationSummaryDto[] })),
+          client.getDaemonStatus?.(false, false).catch(() => null) ?? Promise.resolve(null),
+          client.listDaemonClients?.(true, false).catch(() => null) ?? Promise.resolve(null),
         ]);
-        return { relay, status, accRes, invRes };
+        return { relay, status, accRes, invRes, dStatus, clientsRes };
       });
       if (!loaded || disposed || seq !== loadSeq) return;
-      const { relay, status, accRes, invRes } = loaded;
+      const { relay, status, accRes, invRes, dStatus, clientsRes } = loaded;
 
       relayStatus.set(relay);
       relayEnabledDraft.set(relay.enabled);
@@ -239,11 +251,17 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
       relayPublicUseTlsDraft.set(relay.publicUseTls);
 
       accessPolicy.set(status.policy);
-      policyModeDraft.set(status.policy.mode === "protected" ? "protected" : "open");
-      relayRequiresAuthDraft.set(status.policy.relayRequiresAuth);
-
       accounts.set(accRes.accounts);
       invitations.set(invRes.invitations.length > 0 ? invRes.invitations : (accRes.invitations ?? []));
+
+      if (dStatus) {
+        passwordConfigured.set(dStatus.passwordConfigured);
+        passwordManagedByEnv.set(dStatus.passwordManagedByEnv);
+        tailscaleStatus.set(dStatus.tailscale ?? null);
+      }
+      if (clientsRes) {
+        liveClients.set(clientsRes.sessions);
+      }
     } catch (err) {
       if (disposed || seq !== loadSeq) return;
       surfaceError(err);
@@ -269,16 +287,18 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
         accessPolicy.set(null);
         accounts.set([]);
         invitations.set([]);
+        liveClients.set([]);
+        tailscaleStatus.set(null);
       });
     }
   });
 
-  const handleSaveRelay = async () => {
+  const saveRelayConfig = async (nextEnabled: boolean) => {
     if (!hasClientSource() || relaySaving()) return;
-    const enabled = relayEnabledDraft();
     const endpoint = relayEndpointDraft().trim();
-    if (enabled && !endpoint) {
+    if (nextEnabled && !endpoint) {
       relayFormError.set(t("devices.relay.endpointRequired"));
+      relayModalOpen.set(true);
       return;
     }
     relaySaving.set(true);
@@ -288,7 +308,7 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
     try {
       const updated = await withClient((client) =>
         client.updateRelayConfig({
-          enabled,
+          enabled: nextEnabled,
           endpoint: endpoint || null,
           useTls: relayUseTlsDraft(),
           publicUseTls: relayPublicUseTlsDraft(),
@@ -300,6 +320,7 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
       relayEndpointDraft.set(updated.endpoint);
       relayUseTlsDraft.set(updated.useTls);
       relayPublicUseTlsDraft.set(updated.publicUseTls);
+      relayModalOpen.set(false);
       noticeMsg.set(t("devices.relay.savedNotice"));
     } catch (err) {
       if (disposed) return;
@@ -308,35 +329,47 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
         securityRejection.set(rejection);
       } else {
         relayFormError.set(redactSecretsInMessage(err instanceof Error ? err.message : String(err)));
+        relayModalOpen.set(true);
       }
     } finally {
       if (!disposed) relaySaving.set(false);
     }
   };
 
-  const handleCopyRelayUrl = async (url: string) => {
-    const ok = await pairingClient().copyText(url);
-    relayCopied.set(ok);
-  };
-
-  const handleApplyPolicy = async () => {
+  const handleToggleAccessControl = async (nextProtected: boolean) => {
     if (!hasClientSource() || policySaving()) return;
+    const confirm = await AlertDialog.show({
+      title: nextProtected
+        ? t("devices.policy.enableConfirmTitle")
+        : t("devices.policy.disableConfirmTitle"),
+      description: nextProtected
+        ? t("devices.policy.enableConfirmBody")
+        : t("devices.policy.disableConfirmBody"),
+      actions: [
+        { id: "cancel", label: t("devices.cancel"), role: "cancel" },
+        {
+          id: "confirm",
+          label: nextProtected
+            ? t("devices.policy.modeProtectedLabel")
+            : t("devices.policy.modeOpenLabel"),
+          role: nextProtected ? "default" : "destructive",
+        },
+      ],
+    });
+    if (confirm.action !== "confirm" || disposed) return;
     policySaving.set(true);
     noticeMsg.set(null);
     errorMsg.set(null);
     try {
       const lockedOn = Boolean(accessPolicy()?.relayRequiresAuth);
-      const nextRelayAuth = lockedOn || policyModeDraft() === "protected" ? true : relayRequiresAuthDraft();
       const result = await withClient((client) =>
         client.accessPolicySet({
-          mode: policyModeDraft(),
-          relayRequiresAuth: nextRelayAuth,
+          mode: nextProtected ? "protected" : "open",
+          relayRequiresAuth: lockedOn || nextProtected,
         }),
       );
       if (!result || disposed) return;
       accessPolicy.set(result.policy);
-      policyModeDraft.set(result.policy.mode === "protected" ? "protected" : "open");
-      relayRequiresAuthDraft.set(result.policy.relayRequiresAuth);
       const base = t("devices.policy.savedNotice");
       noticeMsg.set(
         result.disconnectedSessionCount > 0
@@ -350,27 +383,118 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
     }
   };
 
+  const handleRequireRelayInvites = async () => {
+    if (!hasClientSource() || policySaving()) return;
+    policySaving.set(true);
+    noticeMsg.set(null);
+    errorMsg.set(null);
+    try {
+      const result = await withClient((client) =>
+        client.accessPolicySet({
+          mode: accessPolicy()?.mode === "protected" ? "protected" : "open",
+          relayRequiresAuth: true,
+        }),
+      );
+      if (!result || disposed) return;
+      accessPolicy.set(result.policy);
+      noticeMsg.set(t("devices.policy.savedNotice"));
+    } catch (err) {
+      if (!disposed) surfaceError(err);
+    } finally {
+      if (!disposed) policySaving.set(false);
+    }
+  };
+
+  const handleRefreshTailscale = async () => {
+    if (!hasClientSource() || tailscaleBusy()) return;
+    tailscaleBusy.set(true);
+    tailscaleError.set(null);
+    try {
+      const status = await withClient((c) => c.getDaemonStatus?.(false, true) ?? Promise.resolve(null));
+      if (!disposed && status) {
+        tailscaleStatus.set(status.tailscale ?? null);
+      }
+    } catch (err) {
+      if (!disposed) {
+        tailscaleError.set(redactSecretsInMessage(err instanceof Error ? err.message : String(err)));
+      }
+    } finally {
+      if (!disposed) tailscaleBusy.set(false);
+    }
+  };
+
+  const handleSetTailscaleEnabled = async (enabled: boolean, confirmed: boolean) => {
+    if (!hasClientSource() || tailscaleBusy()) return;
+    tailscaleBusy.set(true);
+    tailscaleError.set(null);
+    try {
+      const res = await withClient(
+        (c) => c.setTailscaleEnabled?.(enabled, confirmed) ?? Promise.resolve(null),
+      );
+      if (!disposed && res) {
+        tailscaleStatus.set(res.tailscale);
+        if (res.confirmationRequired) {
+          const choice = await AlertDialog.show({
+            title: t("devices.tailscale.confirmTitle"),
+            description: t("devices.tailscale.confirmMessage"),
+            actions: [
+              { id: "cancel", label: t("common.actions.cancel"), role: "cancel" },
+              {
+                id: "confirm",
+                label: t("devices.tailscale.confirmAction"),
+                role: "destructive",
+              },
+            ],
+          });
+          if (choice.action === "confirm") {
+            const forced = await withClient(
+              (c) => c.setTailscaleEnabled?.(false, true) ?? Promise.resolve(null),
+            );
+            if (!disposed && forced) tailscaleStatus.set(forced.tailscale);
+          }
+        }
+      }
+    } catch (err) {
+      if (!disposed) {
+        tailscaleError.set(redactSecretsInMessage(err instanceof Error ? err.message : String(err)));
+      }
+    } finally {
+      if (!disposed) tailscaleBusy.set(false);
+    }
+  };
+
+  const handleSetPassword = async (password: string | null, currentPassword?: string) => {
+    const res = await requireClient((c) => {
+      if (!c.setDaemonPassword) throw new Error(t("devices.access.passwordUnavailable"));
+      return c.setDaemonPassword(password, currentPassword);
+    });
+    if (!disposed) {
+      passwordConfigured.set(res.passwordConfigured);
+      noticeMsg.set(
+        res.passwordConfigured
+          ? t("devices.access.passwordUpdated")
+          : t("devices.access.passwordRemoved"),
+      );
+    }
+  };
+
   const handleRevokeAccount = async (acc: AccessAccountDto) => {
     if (!hasClientSource()) return;
     const confirm = await AlertDialog.show({
       title: t("devices.accounts.revokeAccountTitle"),
-      description: t("devices.accounts.revokeAccountBody", {
-        label: acc.label,
-        id: acc.id,
-      }),
+      description: t("devices.accounts.revokeAccountBody", { label: acc.label, id: acc.id }),
       actions: [
         { id: "cancel", label: t("devices.cancel"), role: "cancel" },
         { id: "revoke", label: t("devices.accounts.revokeAccount"), role: "destructive" },
       ],
     });
     if (confirm.action !== "revoke" || disposed) return;
-    errorMsg.set(null);
-    noticeMsg.set(null);
     try {
       await withClient((client) => client.accessAccountRevoke(acc.id));
-      if (disposed) return;
-      noticeMsg.set(t("devices.accounts.revokedAccountNotice", { id: acc.id }));
-      await refreshAll();
+      if (!disposed) {
+        noticeMsg.set(t("devices.accounts.revokedAccountNotice", { id: acc.id }));
+        await refreshAll();
+      }
     } catch (err) {
       if (!disposed) surfaceError(err);
     }
@@ -380,131 +504,42 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
     if (!hasClientSource()) return;
     const confirm = await AlertDialog.show({
       title: t("devices.accounts.revokeCredentialTitle"),
-      description: t("devices.accounts.revokeCredentialBody", {
-        label: cred.label,
-        id: cred.id,
-      }),
+      description: t("devices.accounts.revokeCredentialBody", { label: cred.label, id: cred.id }),
       actions: [
         { id: "cancel", label: t("devices.cancel"), role: "cancel" },
         { id: "revoke", label: t("devices.accounts.revokeCredential"), role: "destructive" },
       ],
     });
     if (confirm.action !== "revoke" || disposed) return;
-    errorMsg.set(null);
-    noticeMsg.set(null);
     try {
       await withClient((client) => client.accessCredentialRevoke(cred.id));
-      if (disposed) return;
-      noticeMsg.set(t("devices.accounts.revokedCredentialNotice", { id: cred.id }));
-      await refreshAll();
+      if (!disposed) {
+        noticeMsg.set(t("devices.accounts.revokedCredentialNotice", { id: cred.id }));
+        await refreshAll();
+      }
     } catch (err) {
       if (!disposed) surfaceError(err);
     }
   };
 
-  const handleEvictAccountSessions = async (acc: AccessAccountDto) => {
+  const handleEvictSession = async (sessionId: string) => {
     if (!hasClientSource()) return;
-    const confirm = await AlertDialog.show({
-      title: t("devices.accounts.evictAccountTitle"),
-      description: t("devices.accounts.evictAccountBody", {
-        label: acc.label,
-        id: acc.id,
-      }),
-      actions: [
-        { id: "cancel", label: t("devices.cancel"), role: "cancel" },
-        { id: "evict", label: t("devices.accounts.evictAccountSessions"), role: "destructive" },
-      ],
-    });
-    if (confirm.action !== "evict" || disposed) return;
-    errorMsg.set(null);
-    noticeMsg.set(null);
-    try {
-      const res = await withClient((client) => client.accessSessionEvict({ accountId: acc.id }));
-      if (!res || disposed) return;
-      noticeMsg.set(t("devices.accounts.evictedSessionsNotice", { count: String(res.evicted) }));
-      await refreshAll();
-    } catch (err) {
-      if (!disposed) surfaceError(err);
-    }
-  };
-
-  const handleEvictSingleSession = async (sessionId: string) => {
-    const targetId = sessionId.trim();
-    if (!hasClientSource()) return;
-    if (!targetId) {
-      sessionError.set(t("devices.sessions.sessionIdRequired"));
-      return;
-    }
     const confirm = await AlertDialog.show({
       title: t("devices.sessions.evictTitle"),
-      description: t("devices.sessions.evictBody", { id: targetId }),
+      description: t("devices.sessions.evictBody", { id: sessionId }),
       actions: [
         { id: "cancel", label: t("devices.cancel"), role: "cancel" },
         { id: "evict", label: t("devices.sessions.evictAction"), role: "destructive" },
       ],
     });
     if (confirm.action !== "evict" || disposed) return;
-    sessionBusy.set(true);
-    sessionError.set(null);
-    noticeMsg.set(null);
     try {
-      const res = await withClient((client) => client.accessSessionEvict({ sessionId: targetId }));
+      const res = await withClient((client) => client.accessSessionEvict({ sessionId }));
       if (!res || disposed) return;
-      noticeMsg.set(
-        t("devices.sessions.evictedNotice", {
-          id: targetId,
-          count: String(res.evicted),
-        }),
-      );
+      noticeMsg.set(t("devices.sessions.evictedNotice", { id: sessionId, count: String(res.evicted) }));
       await refreshAll();
     } catch (err) {
-      if (!disposed) {
-        sessionError.set(redactSecretsInMessage(err instanceof Error ? err.message : String(err)));
-      }
-    } finally {
-      if (!disposed) sessionBusy.set(false);
-    }
-  };
-
-  const handleSetSessionScope = async (clear: boolean) => {
-    const targetId = sessionIdDraft().trim();
-    if (!hasClientSource() || sessionBusy()) return;
-    if (!targetId) {
-      sessionError.set(t("devices.sessions.sessionIdRequired"));
-      return;
-    }
-    sessionBusy.set(true);
-    sessionError.set(null);
-    noticeMsg.set(null);
-    try {
-      const res = await withClient((client) =>
-        client.accessSessionSetScope(
-          clear
-            ? { sessionId: targetId, clear: true }
-            : {
-                sessionId: targetId,
-                projectIds: parseCsvList(scopeProjectsDraft()),
-                workspaceIds: parseCsvList(scopeWorkspacesDraft()),
-                pathPrefixes: parseCsvList(scopePathsDraft()),
-              },
-        ),
-      );
-      if (!res || disposed) return;
-      if (!res.updated) {
-        sessionError.set(t("devices.sessions.scopeNotFound", { id: targetId }));
-      } else {
-        noticeMsg.set(
-          clear
-            ? t("devices.sessions.scopeCleared", { id: targetId })
-            : t("devices.sessions.scopeUpdated", { id: targetId }),
-        );
-      }
-    } catch (err) {
-      if (!disposed) {
-        sessionError.set(redactSecretsInMessage(err instanceof Error ? err.message : String(err)));
-      }
-    } finally {
-      if (!disposed) sessionBusy.set(false);
+      if (!disposed) surfaceError(err);
     }
   };
 
@@ -519,13 +554,12 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
       ],
     });
     if (confirm.action !== "revoke" || disposed) return;
-    errorMsg.set(null);
-    noticeMsg.set(null);
     try {
       await withClient((client) => client.accessInvitationRevoke(inv.id));
-      if (disposed) return;
-      noticeMsg.set(t("devices.invitations.revokedNotice", { id: inv.id }));
-      await refreshAll();
+      if (!disposed) {
+        noticeMsg.set(t("devices.invitations.revokedNotice", { id: inv.id }));
+        await refreshAll();
+      }
     } catch (err) {
       if (!disposed) surfaceError(err);
     }
@@ -571,20 +605,26 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
       {() => {
         if (!hasClientSource()) return null;
         const isProtected = accessPolicy()?.mode === "protected" || relayAuthLocked();
-        return isProtected ? (
+        return (
           <SettingsCard testID="devices-sign-in-banner">
             <SettingsRow
-              leading={<Icon name="lock" size="sm" tone="muted-foreground" />}
-              label={t("devices.signIn.inviteRequired")}
-              hint={t("devices.signIn.inviteRequiredHint")}
-            />
-          </SettingsCard>
-        ) : (
-          <SettingsCard testID="devices-sign-in-banner">
-            <SettingsRow
-              leading={<Icon name="lock-open" size="sm" tone="muted-foreground" />}
-              label={t("devices.signIn.notRequired")}
-              hint={t("devices.signIn.notRequiredHint")}
+              leading={
+                <Icon
+                  name={isProtected ? "lock" : "lock-open"}
+                  size="sm"
+                  tone="muted-foreground"
+                />
+              }
+              label={
+                isProtected
+                  ? t("devices.signIn.inviteRequired")
+                  : t("devices.signIn.notRequired")
+              }
+              hint={
+                isProtected
+                  ? t("devices.signIn.inviteRequiredHint")
+                  : t("devices.signIn.notRequiredHint")
+              }
             />
           </SettingsCard>
         );
@@ -627,236 +667,74 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
           );
         }
 
+        const isProtected = accessPolicy()?.mode === "protected";
+
         return (
           <View class="gap-6">
-            {() =>
-              loading() && !relayStatus() && !accessPolicy() ? (
-                <View class="flex-row items-center gap-2 py-2">
-                  <Spinner size="sm" />
-                  <Text class="text-xs text-muted-foreground">{t("ui.loading")}</Text>
-                </View>
-              ) : null
-            }
+            {loading() && !relayStatus() && !accessPolicy() ? (
+              <View class="flex-row items-center gap-2 py-2">
+                <Spinner size="sm" />
+                <Text class="text-xs text-muted-foreground">{t("ui.loading")}</Text>
+              </View>
+            ) : null}
 
-            {/* --- 1. Opt-in Relay Configuration --- */}
-            <SettingsSection
-              title={t("devices.relay.heading")}
-              info={t("devices.relay.desc")}
-            >
-              <SettingsCard>
-                <SettingsRow
-                  leading={<Icon name="radio" size="sm" tone="muted-foreground" />}
-                  label={t("devices.relay.heading")}
-                  control={
-                    <View>
-                      {() => {
-                        const meta = relayStateMeta(relayStatus()?.state ?? "disabled");
-                        return (
-                          <StatusPill
-                            testID="devices-relay-status-pill"
-                            size="sm"
-                            dot
-                            tone={meta.tone}
-                          >
-                            {t(meta.labelKey)}
-                          </StatusPill>
-                        );
-                      }}
-                    </View>
-                  }
-                />
-
-                <SettingsRow
-                  label={t("devices.relay.enabledLabel")}
-                  control={
-                    <Switch
-                      testID="devices-relay-enabled-switch"
-                      size="sm"
-                      checked={relayEnabledDraft()}
-                      accessibilityLabel={t("devices.relay.enabledLabel")}
-                      onChange={({ checked }) => {
-                        relayEnabledDraft.set(checked);
-                        relayFormError.set(null);
-                      }}
-                    />
-                  }
-                />
-
-                {() =>
-                  relayEnabledDraft() || relayStatus()?.enabled || relayFormError() ? (
-                    <View class="border-t border-border bg-surface-0">
-                      <View class="gap-3 border-b border-border px-4 py-3.5">
-                        <Field
-                          label={t("devices.relay.endpointLabel")}
-                          error={relayFormError() ?? undefined}
-                          loading={relaySaving()}
-                          onSubmit={handleSaveRelay}
-                        >
-                          <Input
-                            testID="devices-relay-endpoint-input"
-                            size="sm"
-                            value={relayEndpointDraft()}
-                            placeholder={t("devices.relay.endpointPlaceholder")}
-                            onChange={({ value }) => {
-                              relayEndpointDraft.set(value);
-                              relayFormError.set(null);
-                            }}
-                          />
-                        </Field>
-                      </View>
-
-                      <SettingsRow
-                        label={t("devices.relay.useTlsLabel")}
-                        hint={t("devices.relay.useTlsDesc")}
-                        control={
-                          <Switch
-                            testID="devices-relay-use-tls-switch"
-                            size="sm"
-                            checked={relayUseTlsDraft()}
-                            accessibilityLabel={t("devices.relay.useTlsLabel")}
-                            onChange={({ checked }) => relayUseTlsDraft.set(checked)}
-                          />
-                        }
-                      />
-
-                      <SettingsRow
-                        label={t("devices.relay.publicUseTlsLabel")}
-                        hint={t("devices.relay.publicUseTlsDesc")}
-                        control={
-                          <Switch
-                            testID="devices-relay-public-use-tls-switch"
-                            size="sm"
-                            checked={relayPublicUseTlsDraft()}
-                            accessibilityLabel={t("devices.relay.publicUseTlsLabel")}
-                            onChange={({ checked }) => relayPublicUseTlsDraft.set(checked)}
-                          />
-                        }
-                      />
-
-                      {() => {
-                        const err = relayStatus()?.lastError;
-                        return err ? (
-                          <View class="border-b border-border px-4 py-3">
-                            <Alert variant="error">{redactSecretsInMessage(err)}</Alert>
-                          </View>
-                        ) : null;
-                      }}
-
-                      {() => {
-                        const pairingUrl = relayStatus()?.pairingUrl;
-                        return pairingUrl ? (
-                          <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-0 px-4 py-3">
-                            <View class="min-w-0 flex-1 gap-0.5">
-                              <Text class="text-xs font-medium text-foreground">
-                                {t("devices.relay.pairingUrlLabel")}
-                              </Text>
-                              <Text class="text-xs font-mono text-muted-foreground">{pairingUrl}</Text>
-                            </View>
-                            <Button
-                              testID="devices-relay-copy-url-btn"
-                              variant="outline"
-                              size="sm"
-                              onPress={() => void handleCopyRelayUrl(pairingUrl)}
-                            >
-                              <Icon
-                                name={relayCopied() ? "check" : "copy"}
-                                size="sm"
-                                tone="muted-foreground"
-                              />
-                              <Text class="text-xs font-medium text-foreground">
-                                {relayCopied() ? t("devices.copied") : t("devices.relay.copyPairingUrl")}
-                              </Text>
-                            </Button>
-                          </View>
-                        ) : null;
-                      }}
-
-                      <View class="flex-row justify-end px-4 py-3">
-                        <Button
-                          testID="devices-relay-save-btn"
-                          variant="primary"
-                          size="sm"
-                          loading={relaySaving()}
-                          disabled={relaySaving()}
-                          onPress={() => void handleSaveRelay()}
-                        >
-                          {relaySaving() ? t("devices.relay.saving") : t("devices.relay.saveAction")}
-                        </Button>
-                      </View>
-                    </View>
-                  ) : null
-                }
-              </SettingsCard>
-            </SettingsSection>
-
-            {/* --- 2. Access Policy & One-way relay_requires_auth Lock --- */}
+            {/* --- 1. Access Control (Host password + Access control switch) --- */}
             <SettingsSection title={t("devices.policy.heading")}>
-              <SettingsCard>
-                <View class="flex-row flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3.5">
-                  <Text class="text-sm font-medium text-foreground">
-                    {t("devices.policy.modeLabel")}
-                  </Text>
-                  <ToggleGroup
-                    testID="devices-policy-mode-group"
-                    size="sm"
-                    value={policyModeDraft()}
-                    onChange={({ value }) => {
-                      policyModeDraft.set(value === "protected" ? "protected" : "open");
-                      if (value === "protected") {
-                        relayRequiresAuthDraft.set(true);
-                      }
-                    }}
-                  >
-                    <Toggle value="open" testID="devices-policy-mode-open">
-                      {t("devices.policy.modeOpenLabel")}
-                    </Toggle>
-                    <Toggle value="protected" testID="devices-policy-mode-protected">
-                      {t("devices.policy.modeProtectedLabel")}
-                    </Toggle>
-                  </ToggleGroup>
-                </View>
-
+              <SettingsCard testID="devices-access-card">
+                <SettingsDetailRow
+                  testID="devices-password-row"
+                  label={t("devices.access.passwordLabel")}
+                  summary={
+                    passwordConfigured()
+                      ? t("devices.access.passwordOn")
+                      : t("devices.access.passwordOff")
+                  }
+                  hint={
+                    passwordManagedByEnv()
+                      ? t("devices.access.passwordEnvHint")
+                      : undefined
+                  }
+                  disabled={passwordManagedByEnv()}
+                  onPress={() => passwordDialogOpen.set(true)}
+                />
                 <SettingsRow
-                  label={t("devices.policy.relayRequiresAuthLabel")}
+                  label={t("devices.policy.modeProtectedLabel")}
+                  hint={
+                    relayAuthLocked()
+                      ? t("devices.policy.relayRequiresAuthLocked")
+                      : t("devices.policy.relayRequiresAuthUnlocked")
+                  }
                   control={
                     <Switch
-                      testID="devices-policy-relay-auth-switch"
+                      testID="devices-access-control-switch"
                       size="sm"
-                      checked={relayAuthLocked() || relayRequiresAuthDraft()}
-                      disabled={relayAuthLocked()}
-                      accessibilityLabel={t("devices.policy.relayRequiresAuthLabel")}
-                      onChange={({ checked }) => {
-                        if (!relayAuthLocked()) {
-                          relayRequiresAuthDraft.set(checked);
-                        }
-                      }}
+                      checked={isProtected}
+                      disabled={policySaving()}
+                      accessibilityLabel={t("devices.policy.modeProtectedLabel")}
+                      onChange={({ checked }) => void handleToggleAccessControl(checked)}
                     />
                   }
                 />
-                <View class="border-b border-border px-4 py-2">
-                  <Text testID="devices-policy-relay-auth-hint" class="text-xs text-muted-foreground">
-                    {relayAuthLocked()
-                      ? t("devices.policy.relayRequiresAuthLocked")
-                      : t("devices.policy.relayRequiresAuthUnlocked")}
-                  </Text>
-                </View>
-
-                <View class="flex-row justify-end px-4 py-3">
-                  <Button
-                    testID="devices-policy-save-btn"
-                    variant="outline"
-                    size="sm"
-                    loading={policySaving()}
-                    disabled={policySaving()}
-                    onPress={() => void handleApplyPolicy()}
-                  >
-                    {t("devices.policy.saveAction")}
-                  </Button>
-                </View>
+                {!relayAuthLocked() && relayStatus()?.enabled ? (
+                  <SettingsRow
+                    label={t("devices.policy.relayRequiresAuthLabel")}
+                    control={
+                      <Button
+                        testID="devices-require-relay-invites-btn"
+                        variant="outline"
+                        size="sm"
+                        disabled={policySaving()}
+                        onPress={() => void handleRequireRelayInvites()}
+                      >
+                        {t("devices.policy.saveAction")}
+                      </Button>
+                    }
+                  />
+                ) : null}
               </SettingsCard>
             </SettingsSection>
 
-            {/* --- 3. Authorized Principals & Device Credentials --- */}
+            {/* --- 2. Authorized Accounts & Enrolled Devices --- */}
             <SettingsSection title={t("devices.accounts.heading")}>
               {() => {
                 const list = accounts();
@@ -893,9 +771,7 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
                               : t("devices.accounts.principalBadge")}
                           </Badge>
                         }
-                        summary={
-                          acc.credentials?.length ? String(acc.credentials.length) : undefined
-                        }
+                        summary={acc.credentials?.length ? String(acc.credentials.length) : undefined}
                       >
                         <View class="gap-3 px-4 py-3">
                           <View class="flex-row flex-wrap items-start justify-between gap-2">
@@ -903,7 +779,7 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
                               testID={`devices-account-permissions-${acc.id}`}
                               class="min-w-0 flex-1 flex-row flex-wrap gap-1"
                             >
-                              {acc.permissions && acc.permissions.length > 0 ? (
+                              {acc.permissions?.length ? (
                                 acc.permissions.map((perm) => (
                                   <Badge variant="outline" size="sm">
                                     {perm}
@@ -915,33 +791,20 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
                                 </Text>
                               )}
                             </View>
-                            <View class="shrink-0 flex-row flex-wrap items-center gap-1.5">
-                              <Button
-                                testID={`devices-evict-account-${acc.id}`}
-                                variant="outline"
-                                size="sm"
-                                onPress={() => void handleEvictAccountSessions(acc)}
-                              >
-                                {t("devices.accounts.evictAccountSessions")}
-                              </Button>
-                              <Button
-                                testID={`devices-revoke-account-${acc.id}`}
-                                variant="destructive"
-                                size="sm"
-                                onPress={() => void handleRevokeAccount(acc)}
-                              >
-                                {t("devices.accounts.revokeAccount")}
-                              </Button>
-                            </View>
+                            <Button
+                              testID={`devices-revoke-account-${acc.id}`}
+                              variant="destructive"
+                              size="sm"
+                              onPress={() => void handleRevokeAccount(acc)}
+                            >
+                              {t("devices.accounts.revokeAccount")}
+                            </Button>
                           </View>
 
-                          <View class="gap-1.5">
-                            <Text class="text-xs font-medium text-muted-foreground">
-                              {t("devices.accounts.credentialsHeading")}
-                            </Text>
-                            {acc.credentials && acc.credentials.length > 0 ? (
-                              acc.credentials.map((cred) => (
-                                <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-surface-1 px-3 py-2">
+                          {acc.credentials?.length ? (
+                            <View class="gap-1.5">
+                              {acc.credentials.map((cred) => (
+                                <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-1 px-3 py-2">
                                   <View class="min-w-0 flex-1 gap-0.5">
                                     <View class="flex-row flex-wrap items-center gap-1.5">
                                       <Icon name="lock" size="xs" tone="muted-foreground" />
@@ -967,13 +830,9 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
                                     {t("devices.accounts.revokeCredential")}
                                   </Button>
                                 </View>
-                              ))
-                            ) : (
-                              <Text class="text-xs text-muted-foreground">
-                                {t("devices.accounts.noCredentials")}
-                              </Text>
-                            )}
-                          </View>
+                              ))}
+                            </View>
+                          ) : null}
                         </View>
                       </SettingsCollapsibleRow>
                     ))}
@@ -982,14 +841,64 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
               }}
             </SettingsSection>
 
-            {/* --- 4. Active Sessions & Scope Controls --- */}
+            {/* --- 3. Pending Invitations --- */}
+            {() => {
+              const list = invitations();
+              if (list.length === 0) return null;
+              return (
+                <SettingsSection title={t("devices.invitations.heading")}>
+                  <SettingsCard>
+                    {list.map((inv) => (
+                      <SettingsRow
+                        testID={`devices-invitation-row-${inv.id}`}
+                        label={
+                          inv.targetKind === "existing_account"
+                            ? t("devices.invitations.targetExisting", {
+                                id: inv.targetAccountId ?? inv.id,
+                              })
+                            : t("devices.invitations.targetNew", {
+                                label: inv.targetLabel ?? inv.id,
+                              })
+                        }
+                        hint={t("devices.invitations.expiresAt", { time: inv.expiresAt })}
+                        control={
+                          <Button
+                            testID={`devices-revoke-invitation-${inv.id}`}
+                            variant="destructive"
+                            size="sm"
+                            onPress={() => void handleRevokeInvitation(inv)}
+                          >
+                            {t("devices.invitations.revokeAction")}
+                          </Button>
+                        }
+                      />
+                    ))}
+                  </SettingsCard>
+                </SettingsSection>
+              );
+            }}
+
+            {/* --- 4. Connected Clients (Live) --- */}
             <SettingsSection title={t("devices.sessions.heading")}>
-              <SettingsCard>
+              <SettingsCard testID="devices-connected-clients-card">
                 {() => {
-                  const sessions = props.activeSessions ?? [];
+                  const sessions: DaemonSessionSummaryDto[] =
+                    liveClients().length > 0
+                      ? liveClients()
+                      : (props.activeSessions ?? []).map((s) => ({
+                          sessionId: s.sessionId,
+                          clientId: s.sessionId,
+                          clientType: s.clientType ?? "browser",
+                          accountId: s.accountId,
+                          name: s.label ?? null,
+                          transport: "direct",
+                          connectedAt: "",
+                          permissions: [],
+                          state: "online",
+                        }));
                   if (sessions.length === 0) {
                     return (
-                      <View class="border-b border-border px-4 py-3">
+                      <View class="px-4 py-3.5">
                         <Text class="text-xs text-muted-foreground">
                           {t("devices.sessions.empty")}
                         </Text>
@@ -997,163 +906,91 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
                     );
                   }
                   return sessions.map((sess) => (
-                    <View
+                    <SettingsCollapsibleRow
                       testID={`devices-session-row-${sess.sessionId}`}
-                      class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3"
+                      leading={
+                        <View class="size-2 rounded-full bg-status-dot-success" />
+                      }
+                      label={sess.name || sess.clientId || sess.sessionId}
+                      hint={`${sess.transport}${sess.platform ? ` · ${sess.platform}` : ""}`}
+                      summary={sess.authMethod ?? undefined}
                     >
-                      <View class="min-w-0 flex-1 gap-0.5">
-                        <View class="flex-row flex-wrap items-center gap-2">
-                          <Text class="text-xs font-mono font-medium text-foreground">
-                            {sess.sessionId}
-                          </Text>
-                          <Badge variant="outline" size="sm">
-                            {sess.accountId}
-                          </Badge>
+                      <View class="gap-2 px-4 py-3">
+                        <SettingsRow label="Session ID" control={<Text class="font-mono text-xs text-muted-foreground">{sess.sessionId}</Text>} />
+                        <SettingsRow label="Account" control={<Text class="text-xs text-muted-foreground">{sess.accountId}</Text>} />
+                        {sess.remoteIp ? (
+                          <SettingsRow label="IP" control={<Text class="font-mono text-xs text-muted-foreground">{sess.remoteIp}</Text>} />
+                        ) : null}
+                        <View class="flex-row justify-end pt-1">
+                          <Button
+                            testID={`devices-evict-session-${sess.sessionId}`}
+                            variant="destructive"
+                            size="sm"
+                            onPress={() => void handleEvictSession(sess.sessionId)}
+                          >
+                            {t("devices.sessions.evictAction")}
+                          </Button>
                         </View>
-                        <Text class="text-xs text-muted-foreground">
-                          {sess.scope
-                            ? t("devices.sessions.scopeLabel", { scope: sess.scope })
-                            : t("devices.sessions.noScope")}
-                        </Text>
                       </View>
-                      <Button
-                        testID={`devices-evict-session-${sess.sessionId}`}
-                        variant="destructive"
-                        size="sm"
-                        onPress={() => void handleEvictSingleSession(sess.sessionId)}
-                      >
-                        {t("devices.sessions.evictAction")}
-                      </Button>
-                    </View>
+                    </SettingsCollapsibleRow>
                   ));
                 }}
-
-                <View class="gap-3 bg-surface-0 px-4 py-3.5">
-                  <Field
-                    label={t("devices.sessions.sessionIdLabel")}
-                    error={sessionError() ?? undefined}
-                    loading={sessionBusy()}
-                  >
-                    <Input
-                      testID="devices-session-id-input"
-                      size="sm"
-                      value={sessionIdDraft()}
-                      placeholder={t("devices.sessions.sessionIdPlaceholder")}
-                      onChange={({ value }) => {
-                        sessionIdDraft.set(value);
-                        sessionError.set(null);
-                      }}
-                    />
-                  </Field>
-                  <View class="flex-row flex-wrap gap-2">
-                    <View class="min-w-44 flex-1">
-                      <Field label={t("devices.sessions.projectIdsLabel")}>
-                        <Input
-                          testID="devices-session-projects-input"
-                          size="sm"
-                          value={scopeProjectsDraft()}
-                          onChange={({ value }) => scopeProjectsDraft.set(value)}
-                        />
-                      </Field>
-                    </View>
-                    <View class="min-w-44 flex-1">
-                      <Field label={t("devices.sessions.workspaceIdsLabel")}>
-                        <Input
-                          testID="devices-session-workspaces-input"
-                          size="sm"
-                          value={scopeWorkspacesDraft()}
-                          onChange={({ value }) => scopeWorkspacesDraft.set(value)}
-                        />
-                      </Field>
-                    </View>
-                    <View class="min-w-44 flex-1">
-                      <Field label={t("devices.sessions.pathPrefixesLabel")}>
-                        <Input
-                          testID="devices-session-paths-input"
-                          size="sm"
-                          value={scopePathsDraft()}
-                          onChange={({ value }) => scopePathsDraft.set(value)}
-                        />
-                      </Field>
-                    </View>
-                  </View>
-                  <View class="flex-row flex-wrap justify-end gap-2">
-                    <Button
-                      testID="devices-session-clear-scope-btn"
-                      variant="outline"
-                      size="sm"
-                      disabled={sessionBusy()}
-                      onPress={() => void handleSetSessionScope(true)}
-                    >
-                      {t("devices.sessions.clearScope")}
-                    </Button>
-                    <Button
-                      testID="devices-session-apply-scope-btn"
-                      variant="outline"
-                      size="sm"
-                      disabled={sessionBusy()}
-                      onPress={() => void handleSetSessionScope(false)}
-                    >
-                      {t("devices.sessions.applyScope")}
-                    </Button>
-                    <Button
-                      testID="devices-session-evict-btn"
-                      variant="destructive"
-                      size="sm"
-                      disabled={sessionBusy()}
-                      onPress={() => void handleEvictSingleSession(sessionIdDraft())}
-                    >
-                      {t("devices.sessions.evictAction")}
-                    </Button>
-                  </View>
-                </View>
               </SettingsCard>
             </SettingsSection>
 
-            {/* --- 5. Active Pairing Invitations --- */}
-            <SettingsSection title={t("devices.invitations.heading")}>
-              <SettingsCard>
-                {() => {
-                  const list = invitations();
-                  if (list.length === 0) {
-                    return (
-                      <View class="px-4 py-3.5">
-                        <Text class="text-xs text-muted-foreground">
-                          {t("devices.invitations.empty")}
-                        </Text>
-                      </View>
-                    );
+            {/* --- 5. Ways to connect (Relay + Tailscale) --- */}
+            <SettingsSection
+              title={t("devices.waysToConnect")}
+              linkLabel={t("devices.docs")}
+              onLinkPress={() => {
+                void openUrl(CONNECTIVITY_DOCS_URL).catch(() => {});
+              }}
+            >
+              <SettingsCard testID="devices-connectivity-card">
+                <RelayRow
+                  status={relayStatus()}
+                  enabledDraft={relayEnabledDraft()}
+                  endpointDraft={relayEndpointDraft()}
+                  useTlsDraft={relayUseTlsDraft()}
+                  publicUseTlsDraft={relayPublicUseTlsDraft()}
+                  saving={relaySaving()}
+                  formError={relayFormError()}
+                  copied={relayCopied()}
+                  modalOpen={relayModalOpen()}
+                  onOpenModal={() => relayModalOpen.set(true)}
+                  onCloseModal={() => relayModalOpen.set(false)}
+                  onEnabledChange={(checked) => {
+                    relayEnabledDraft.set(checked);
+                    relayFormError.set(null);
+                    if (!checked || relayEndpointDraft().trim()) {
+                      void saveRelayConfig(checked);
+                    } else {
+                      relayModalOpen.set(true);
+                    }
+                  }}
+                  onEndpointChange={(v) => {
+                    relayEndpointDraft.set(v);
+                    relayFormError.set(null);
+                  }}
+                  onUseTlsChange={(v) => relayUseTlsDraft.set(v)}
+                  onPublicUseTlsChange={(v) => relayPublicUseTlsDraft.set(v)}
+                  onSave={() => void saveRelayConfig(relayEnabledDraft())}
+                  onCopyPairingUrl={(url) => {
+                    void pairingClient().copyText(url).then((ok) => relayCopied.set(ok));
+                  }}
+                />
+                <TailscaleRow
+                  status={tailscaleStatus()}
+                  busy={tailscaleBusy()}
+                  error={tailscaleError()}
+                  onRefresh={() => void handleRefreshTailscale()}
+                  onSetEnabled={(enabled, confirmed) =>
+                    void handleSetTailscaleEnabled(enabled, confirmed)
                   }
-                  return list.map((inv) => (
-                    <View
-                      testID={`devices-invitation-row-${inv.id}`}
-                      class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3 last:border-b-0"
-                    >
-                      <View class="min-w-0 flex-1 gap-0.5">
-                        <Text class="text-xs font-medium text-foreground">
-                          {inv.targetKind === "existing_account"
-                            ? t("devices.invitations.targetExisting", {
-                                id: inv.targetAccountId ?? inv.id,
-                              })
-                            : t("devices.invitations.targetNew", {
-                                label: inv.targetLabel ?? inv.id,
-                              })}
-                        </Text>
-                        <Text class="text-xs text-muted-foreground tabular-nums">
-                          {t("devices.invitations.expiresAt", { time: inv.expiresAt })}
-                        </Text>
-                      </View>
-                      <Button
-                        testID={`devices-revoke-invitation-${inv.id}`}
-                        variant="destructive"
-                        size="sm"
-                        onPress={() => void handleRevokeInvitation(inv)}
-                      >
-                        {t("devices.invitations.revokeAction")}
-                      </Button>
-                    </View>
-                  ));
-                }}
+                  onCopyAddress={(address) => {
+                    void pairingClient().copyText(address);
+                  }}
+                />
               </SettingsCard>
             </SettingsSection>
           </View>
@@ -1171,12 +1008,11 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
         onChanged={() => refreshAll()}
       />
 
-      <AddHostPairingPanel
-        client={pairingClient()}
-        onPaired={async (hostId, label) => {
-          await refreshDirectoryMirror().catch(() => {});
-          await props.onHostPaired?.(hostId, label);
-        }}
+      <DaemonPasswordDialog
+        open={passwordDialogOpen()}
+        configured={passwordConfigured()}
+        onOpenChange={(open) => passwordDialogOpen.set(open)}
+        onSubmit={handleSetPassword}
       />
     </View>
   );

@@ -320,6 +320,10 @@ pub fn default_server_features() -> ServerFeatures {
         workspace_script_tunnels: Some(true),
         speech_settings: Some(true),
         workflows: Some(true),
+        daemon_status_rpc: Some(true),
+        tailscale: Some(true),
+        connected_clients: Some(true),
+        daemon_password_management: Some(true),
         ..ServerFeatures::default()
     }
 }
@@ -1056,6 +1060,9 @@ async fn handle_text_envelope(
                     &admission,
                     &caps,
                     state.speech.capabilities(),
+                    state.is_desktop_managed(),
+                    state.access.has_host_password(),
+                    token.credential_id(),
                 );
                 let tws = Arc::new(TerminalWsState::new(source_id, caps.terminal_replay_mode()));
                 *terminal_ws_state = Some(tws);
@@ -1251,6 +1258,71 @@ async fn finalize_admission(
                 admission.kind.clone(),
                 transport_kind,
             );
+            let client_meta = crate::access::SessionClientMetadata {
+                client_id: hello.client_id.clone(),
+                client_type: match hello.client_type {
+                    lyrel_protocol::envelope::WsClientType::Mobile => "mobile",
+                    lyrel_protocol::envelope::WsClientType::Browser => "browser",
+                    lyrel_protocol::envelope::WsClientType::Cli => "cli",
+                    lyrel_protocol::envelope::WsClientType::Mcp => "mcp",
+                    lyrel_protocol::envelope::WsClientType::Hub => "hub",
+                }
+                .to_owned(),
+                name: hello.client_info.as_ref().and_then(|i| i.name.clone()),
+                platform: hello
+                    .client_info
+                    .as_ref()
+                    .and_then(|i| i.platform)
+                    .map(|p| {
+                        match p {
+                            lyrel_protocol::envelope::HelloClientPlatform::Macos => "macos",
+                            lyrel_protocol::envelope::HelloClientPlatform::Linux => "linux",
+                            lyrel_protocol::envelope::HelloClientPlatform::Windows => "windows",
+                            lyrel_protocol::envelope::HelloClientPlatform::Ios => "ios",
+                            lyrel_protocol::envelope::HelloClientPlatform::Android => "android",
+                            lyrel_protocol::envelope::HelloClientPlatform::Web => "web",
+                            lyrel_protocol::envelope::HelloClientPlatform::Unknown => "unknown",
+                        }
+                        .to_owned()
+                    }),
+                app_kind: hello.client_info.as_ref().and_then(|i| i.app_kind.clone()),
+                app_version: None,
+                os_name: hello.client_info.as_ref().and_then(|i| i.os_name.clone()),
+                device_model: hello
+                    .client_info
+                    .as_ref()
+                    .and_then(|i| i.device_model.clone()),
+                browser_name: hello
+                    .client_info
+                    .as_ref()
+                    .and_then(|i| i.browser_name.clone()),
+                remote_ip: None,
+                transport: match transport_kind {
+                    AccessTransport::Relay => "relay",
+                    AccessTransport::Direct => "direct",
+                }
+                .to_owned(),
+                auth_method: Some(
+                    match &admission.kind {
+                        crate::access::AdmissionSessionKind::OpenMode => "open",
+                        crate::access::AdmissionSessionKind::PasswordOnly => "password",
+                        crate::access::AdmissionSessionKind::DeviceCredential { .. } => "device",
+                        crate::access::AdmissionSessionKind::Plugin { .. } => "plugin",
+                        crate::access::AdmissionSessionKind::LocalOwnerIpc => "local",
+                    }
+                    .to_owned(),
+                ),
+                connected_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                permissions: admission.permissions.clone(),
+                internal: matches!(
+                    hello.client_type,
+                    lyrel_protocol::envelope::WsClientType::Hub
+                ),
+                via_session_id: None,
+            };
+            state
+                .active_sessions
+                .set_client_metadata(token.session_id, client_meta);
             *active_session_token = Some(token.clone());
             let caller = AccessCallerContext {
                 account_id: admission.account_id.clone(),
@@ -1267,6 +1339,9 @@ async fn finalize_admission(
                 &admission,
                 &caps,
                 state.speech.capabilities(),
+                state.is_desktop_managed(),
+                state.access.has_host_password(),
+                token.credential_id(),
             );
 
             // Spawn live agent event forwarder only for sessions holding workspace read access.
@@ -1367,11 +1442,20 @@ fn send_server_info(
     admission: &SessionAdmission,
     caps: &NegotiatedSessionCaps,
     voice_caps: VoiceCapabilities,
+    desktop_managed: bool,
+    password_configured: bool,
+    current_credential_id: Option<&str>,
 ) {
     let mut extra = serde_json::Map::new();
     extra.insert("serverId".to_owned(), json!(server_id));
     extra.insert("sessionId".to_owned(), json!(session_id));
     extra.insert("version".to_owned(), json!(env!("CARGO_PKG_VERSION")));
+    extra.insert("desktopManaged".to_owned(), json!(desktop_managed));
+    extra.insert("passwordConfigured".to_owned(), json!(password_configured));
+    extra.insert("passwordManagedByEnv".to_owned(), json!(false));
+    if let Some(cid) = current_credential_id {
+        extra.insert("currentCredentialId".to_owned(), json!(cid));
+    }
     extra.insert("accountId".to_owned(), json!(admission.account_id));
     extra.insert("accountLabel".to_owned(), json!(admission.account_label));
     extra.insert("permissions".to_owned(), json!(admission.permissions));
@@ -1756,6 +1840,239 @@ async fn handle_session_message(
                         );
                     }
                 }
+            }
+            DaemonInbound::DaemonGetStatusRequest(req) => {
+                let listen_status = if req.force_refresh == Some(true) {
+                    state.listener_manager.refresh_status(None).await
+                } else {
+                    state.listener_manager.status(None)
+                };
+                let relay_status = state
+                    .relay_controller()
+                    .ok()
+                    .map(|rc| rc.status());
+                let main_listen = state
+                    .listener_manager
+                    .main_addr()
+                    .map(|a| a.to_string());
+                let payload = json!({
+                    "requestId": req.request_id,
+                    "serverId": state.access.server_id(),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "pid": state.worker_pid(),
+                    "startedAt": state.started_at,
+                    "listen": main_listen,
+                    "desktopManaged": state.is_desktop_managed(),
+                    "relay": relay_status,
+                    "tailscale": listen_status.tailscale,
+                    "extraListeners": listen_status.extra_listeners,
+                    "passwordConfigured": state.access.has_host_password(),
+                    "passwordManagedByEnv": false,
+                    "providers": [],
+                });
+                send_session_outbound(
+                    sender,
+                    &DaemonOutbound::DaemonGetStatusResponse { payload },
+                );
+            }
+            DaemonInbound::DaemonTailscaleSetRequest(req) => {
+                let confirmed = req.confirmed == Some(true);
+                match state
+                    .listener_manager
+                    .set_tailscale_enabled(req.enabled, None, confirmed)
+                    .await
+                {
+                    Ok(res) => {
+                        send_session_outbound(
+                            sender,
+                            &DaemonOutbound::DaemonTailscaleSetResponse {
+                                payload: json!({
+                                    "requestId": req.request_id,
+                                    "tailscale": res.tailscale,
+                                    "confirmationRequired": res.confirmation_required,
+                                }),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        send_rpc_error(
+                            sender,
+                            &req.request_id,
+                            Some("daemon.tailscale.set.request"),
+                            "tailscale_error",
+                            &err,
+                        );
+                    }
+                }
+            }
+            DaemonInbound::DaemonClientsListRequest(req) => {
+                let include_internal = req.include_internal == Some(true);
+                let sessions = state.active_sessions.list_sessions(include_internal);
+                if req.observe != Some(true) {
+                    send_session_outbound(
+                        sender,
+                        &DaemonOutbound::DaemonClientsListResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "sessions": sessions,
+                            }),
+                        },
+                    );
+                } else {
+                    let forward_cancel = CancellationToken::new();
+                    let on_release_cancel = forward_cancel.clone();
+                    let Ok(ctx) = state.delivery.request_context(
+                        source_id,
+                        Some(req.request_id.clone()),
+                        None,
+                    ) else {
+                        return;
+                    };
+                    match state.delivery.begin_subscription(
+                        &ctx,
+                        "daemon-clients",
+                        None,
+                        None,
+                        Arc::new(|| true),
+                        Arc::new(move || on_release_cancel.cancel()),
+                    ) {
+                        Ok(sub) => {
+                            let sub_id = sub.response_id().to_owned();
+                            let mut rx = state.active_sessions.subscribe_changes();
+                            let sender_sub = sender.clone();
+                            let state_sub = Arc::clone(state);
+                            let sub_stop = session_cancel.clone();
+                            let sub_id_fwd = sub_id.clone();
+                            tokio::spawn(async move {
+                                loop {
+                                    tokio::select! {
+                                        _ = forward_cancel.cancelled() => break,
+                                        _ = sub_stop.cancelled() => break,
+                                        res = rx.recv() => match res {
+                                            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                                let updated = state_sub.active_sessions.list_sessions(include_internal);
+                                                send_session_outbound(
+                                                    &sender_sub,
+                                                    &DaemonOutbound::DaemonClientsChanged {
+                                                        payload: json!({
+                                                            "subscriptionId": sub_id_fwd,
+                                                            "sessions": updated,
+                                                        }),
+                                                    },
+                                                );
+                                            }
+                                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                        }
+                                    }
+                                }
+                            });
+                            send_session_outbound(
+                                sender,
+                                &DaemonOutbound::DaemonClientsListResponse {
+                                    payload: json!({
+                                        "requestId": req.request_id,
+                                        "subscriptionId": sub_id,
+                                        "sessions": sessions,
+                                    }),
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            send_rpc_error(
+                                sender,
+                                &req.request_id,
+                                Some("daemon.clients.list.request"),
+                                "invalid_subscription_id",
+                                &err.to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            DaemonInbound::DaemonAuthPasswordSetRequest(req) => {
+                let is_local_owner = caller.account_id == "owner"
+                    && matches!(
+                        session_token.map(|t| &t.kind),
+                        Some(crate::access::AdmissionSessionKind::LocalOwnerIpc)
+                            | Some(crate::access::AdmissionSessionKind::OpenMode)
+                    );
+                match state
+                    .access
+                    .set_host_password(
+                        is_local_owner,
+                        caller.credential_id.as_deref(),
+                        req.password.as_deref(),
+                        &state.active_sessions,
+                    )
+                    .await
+                {
+                    Ok(evicted) => {
+                        send_session_outbound(
+                            sender,
+                            &DaemonOutbound::DaemonAuthPasswordSetResponse {
+                                payload: json!({
+                                    "requestId": req.request_id,
+                                    "passwordConfigured": req.password.is_some(),
+                                    "disconnectedSessionCount": evicted,
+                                    "enrolledCredentialId": caller.credential_id,
+                                }),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        send_rpc_error(
+                            sender,
+                            &req.request_id,
+                            Some("daemon.auth.password.set.request"),
+                            err.code(),
+                            &err.to_string(),
+                        );
+                    }
+                }
+            }
+            DaemonInbound::RestartServerRequest(req) => {
+                let kill_terminals = req.kill_terminals == Some(true);
+                let keep_terminals = !kill_terminals;
+                let reason = req
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "settings_daemon_restart".to_owned());
+                let Some(ipc_endpoint) = state.supervisor_ipc() else {
+                    send_rpc_error(
+                        sender,
+                        &req.request_id,
+                        Some("restart_server_request"),
+                        "restart_unavailable",
+                        "Daemon is not running under a supervisor that supports restart",
+                    );
+                    return;
+                };
+                let mut extra = serde_json::Map::new();
+                extra.insert("requestId".to_owned(), json!(req.request_id));
+                extra.insert("keepTerminals".to_owned(), json!(keep_terminals));
+                send_session_outbound(
+                    sender,
+                    &DaemonOutbound::Status {
+                        payload: StatusPayload {
+                            status: "server_restarting".to_owned(),
+                            extra,
+                        },
+                    },
+                );
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(mut stream) =
+                            crate::ipc::connect_ipc(&ipc_endpoint, Duration::from_secs(5))
+                        {
+                            let _ = stream.write_json(&crate::ipc::ControlRequest::Reload {
+                                reason: Some(reason),
+                                keep_terminals,
+                            });
+                        }
+                    })
+                    .await;
+                });
             }
             other => {
                 send_rpc_error(

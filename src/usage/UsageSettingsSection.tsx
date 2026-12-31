@@ -2,18 +2,41 @@ import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { hostsMirror } from "../components/directory_state";
 import { redactSecretsInMessage } from "../runtime/errors";
-import { SettingsCard, SettingsRow, SettingsSection, Switch } from "../ui";
+import {
+  Alert,
+  Button,
+  Icon,
+  IconButton,
+  Popover,
+  SegmentedControl,
+  SettingsCard,
+  SettingsSection,
+  Switch,
+} from "../ui";
 import {
   createHostUsageClient,
   resolveEffectiveUsageSetting,
   type UsageClient,
 } from "./api";
 import {
+  projectUsageReports,
+  usageSourceOptions,
+  type UsageDisplayMode,
+} from "./options";
+import {
+  setUsageDisplayMode,
   setUsageLoading,
   setUsageSetting,
+  setUsageSidebarVisible,
   syncHostUsage,
+  usageDisplayMode,
+  usageError,
+  usageLoading,
+  usageReports,
   usageSetting,
+  usageSidebarVisible,
 } from "./store";
+import { UsageReportCard } from "./UsageReportCard";
 
 export interface UsageSettingsSectionProps {
   /** Optional explicit host ID selected in Settings (STD-04). When set and offline, never falls back to another host. */
@@ -25,11 +48,18 @@ export interface UsageSettingsSectionProps {
 }
 
 /**
- * Host-wide **Check usage** toggle section mounted in `SettingsPage`, aligned
- * with Paseo `SettingsSection` + `SettingsCard` + `SettingsRow`.
+ * Paseo-aligned Settings → Usage section:
+ * - Section header trailing controls: global Refresh (`forceRefresh: true`) + Options gear Popover
+ *   (Check usage switch, Show in sidebar switch, Display as used/remaining, Sources filter).
+ * - Body renders all discovered Usage report cards (with per-card Refresh & Pin), or honest
+ *   off / offline / loading / error / empty states with Turn on / Retry actions.
  */
 export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Element {
   const busy = signal(false);
+  const refreshingAll = signal(false);
+  const refreshingReportIds = signal<ReadonlySet<string>>(new Set());
+  const optionsOpen = signal(false);
+  const visibleSourceIds = signal<readonly string[] | null>(null);
   const notice = signal<string | null>(null);
   const errorMsg = signal<string | null>(null);
   let disposed = false;
@@ -124,78 +154,315 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
     }
   };
 
+  const handleRefreshAll = async () => {
+    if (refreshingAll() || !usageSetting().enabled) return;
+    const targetHostId = props.client ? undefined : activeHostId() ?? undefined;
+    refreshingAll.set(true);
+    errorMsg.set(null);
+    try {
+      await withClient((client) =>
+        syncHostUsage(client, { forceRefresh: true, hostId: targetHostId }),
+      );
+    } finally {
+      if (!disposed) refreshingAll.set(false);
+    }
+  };
+
+  const handleRefreshSingle = async (reportId: string) => {
+    if (refreshingReportIds().has(reportId) || !usageSetting().enabled) return;
+    const targetHostId = props.client ? undefined : activeHostId() ?? undefined;
+    refreshingReportIds.update((prev) => {
+      const next = new Set(prev);
+      next.add(reportId);
+      return next;
+    });
+    try {
+      await withClient((client) =>
+        syncHostUsage(client, {
+          forceRefresh: true,
+          reportIds: [reportId],
+          hostId: targetHostId,
+        }),
+      );
+    } finally {
+      if (!disposed) {
+        refreshingReportIds.update((prev) => {
+          const next = new Set(prev);
+          next.delete(reportId);
+          return next;
+        });
+      }
+    }
+  };
+
+  const toggleSource = (sourceId: string) => {
+    const all = usageSourceOptions(usageReports(), visibleSourceIds()).map(
+      (s) => s.id,
+    );
+    const current = visibleSourceIds() ?? all;
+    const next = current.includes(sourceId)
+      ? current.filter((id) => id !== sourceId)
+      : [...current, sourceId];
+    visibleSourceIds.set(next);
+  };
+
+  const hasHost = () => Boolean(props.client) || Boolean(activeHostId());
+
   return (
     <SettingsSection
       testID={props.testID ?? "usage-settings-section"}
       title={t("usage.settings.heading")}
+      trailing={
+        <View class="flex-row items-center gap-1">
+          {() =>
+            hasHost() && usageSetting().enabled ? (
+              <IconButton
+                testID="usage-section-refresh-btn"
+                icon="rotate-cw"
+                size="sm"
+                variant="ghost"
+                loading={refreshingAll() || usageLoading()}
+                disabled={refreshingAll() || usageLoading()}
+                accessibilityLabel={t("usage.modal.refresh")}
+                onPress={() => void handleRefreshAll()}
+              />
+            ) : null
+          }
+          <Popover
+            testID="usage-options-popover"
+            placement="bottom"
+            align="end"
+            open={optionsOpen()}
+            onOpenChange={({ open }) => optionsOpen.set(open)}
+            trigger={
+              <IconButton
+                testID="usage-options-btn"
+                icon="settings"
+                size="sm"
+                variant="ghost"
+                accessibilityLabel={t("usage.modal.options")}
+                hasPopup
+                expanded={optionsOpen()}
+              />
+            }
+          >
+            <View class="w-72 gap-3">
+              <Text class="text-sm font-semibold text-foreground">
+                {t("usage.modal.options")}
+              </Text>
+              {() => {
+                const setting = usageSetting();
+                return (
+                  <View class="gap-1">
+                    <View class="flex-row items-center justify-between gap-3">
+                      <View class="min-w-0 flex-1 gap-0.5">
+                        <Text class="text-xs font-medium text-foreground">
+                          {t("usage.settings.checkUsageLabel")}
+                        </Text>
+                        <Text class="text-xs text-muted-foreground">
+                          {t("usage.settings.checkUsageDesc")}
+                        </Text>
+                      </View>
+                      <Switch
+                        testID="usage-check-switch"
+                        size="sm"
+                        checked={setting.enabled}
+                        disabled={!setting.supported || busy() || !hasHost()}
+                        accessibilityLabel={t("usage.settings.checkUsageLabel")}
+                        onChange={({ checked }) => void handleToggle(checked)}
+                      />
+                    </View>
+                    {!setting.supported && hasHost() ? (
+                      <Text
+                        testID="usage-settings-unsupported-note"
+                        class="text-xs text-warning"
+                      >
+                        {t("usage.settings.unsupportedNote")}
+                      </Text>
+                    ) : null}
+                  </View>
+                );
+              }}
+              <View class="flex-row items-center justify-between gap-3 border-t border-border pt-2.5">
+                <Text class="min-w-0 flex-1 text-xs font-medium text-foreground">
+                  {t("usage.modal.sidebarOption")}
+                </Text>
+                <Switch
+                  testID="usage-show-in-sidebar"
+                  size="sm"
+                  checked={usageSidebarVisible()}
+                  accessibilityLabel={t("usage.modal.sidebarOption")}
+                  onChange={({ checked }) => setUsageSidebarVisible(checked)}
+                />
+              </View>
+              <View class="flex-row items-center justify-between gap-2 border-t border-border pt-2.5">
+                <Text class="text-xs font-medium text-muted-foreground">
+                  {t("usage.modal.displayOption")}
+                </Text>
+                <SegmentedControl
+                  testID="usage-settings-display-segmented"
+                  size="sm"
+                  value={usageDisplayMode()}
+                  items={(["used", "remaining"] as UsageDisplayMode[]).map(
+                    (mode) => ({
+                      value: mode,
+                      label: t(`usage.modal.${mode}Option` as Parameters<typeof t>[0]),
+                    }),
+                  )}
+                  onChange={({ value }) => {
+                    if (value === "used" || value === "remaining") {
+                      setUsageDisplayMode(value);
+                    }
+                  }}
+                />
+              </View>
+              {() => {
+                const sources = usageSourceOptions(usageReports(), visibleSourceIds());
+                if (sources.length === 0) return null;
+                return (
+                  <View class="gap-1 border-t border-border pt-2.5">
+                    <Text class="text-xs font-medium text-muted-foreground">
+                      {t("usage.modal.sourcesOption")}
+                    </Text>
+                    {sources.map((source) => (
+                      <Button
+                        testID={`usage-settings-source-${source.id}`}
+                        variant="ghost"
+                        size="sm"
+                        class="justify-start rounded-md"
+                        selected={source.visible}
+                        onPress={() => toggleSource(source.id)}
+                      >
+                        <View class="flex-row items-center gap-2">
+                          <View class="size-3.5 items-center justify-center">
+                            {source.visible ? (
+                              <Icon name="check" size="xs" tone="foreground" />
+                            ) : null}
+                          </View>
+                          <Text class="text-xs font-medium text-foreground">
+                            {source.label}
+                          </Text>
+                        </View>
+                      </Button>
+                    ))}
+                  </View>
+                );
+              }}
+            </View>
+          </Popover>
+        </View>
+      }
     >
-      <SettingsCard>
-        {() => {
-          const hasHost = Boolean(props.client) || Boolean(activeHostId());
-          const setting = usageSetting();
-
-          if (!hasHost) {
-            return (
+      {() => {
+        if (!hasHost()) {
+          return (
+            <SettingsCard>
               <View class="px-4 py-3.5">
                 <Text class="text-xs text-muted-foreground">
                   {t("usage.settings.noHostNote")}
                 </Text>
               </View>
-            );
-          }
-
-          return (
-            <>
-              <SettingsRow
-                label={t("usage.settings.checkUsageLabel")}
-                hint={t("usage.settings.checkUsageDesc")}
-                error={errorMsg()}
-                control={
-                  <Switch
-                    testID="usage-check-switch"
-                    size="sm"
-                    checked={setting.enabled}
-                    disabled={!setting.supported || busy()}
-                    accessibilityLabel={t("usage.settings.checkUsageLabel")}
-                    onChange={({ checked }) => void handleToggle(checked)}
-                  />
-                }
-              />
-              {!setting.supported ? (
-                <View class="border-t border-border px-4 py-2.5">
-                  <Text
-                    testID="usage-settings-unsupported-note"
-                    class="text-xs text-warning"
-                  >
-                    {t("usage.settings.unsupportedNote")}
-                  </Text>
-                </View>
-              ) : null}
-              {notice() ? (
-                <View class="border-t border-border px-4 py-2.5">
-                  <Text
-                    testID="usage-settings-notice"
-                    class="text-xs text-muted-foreground"
-                  >
-                    {notice()}
-                  </Text>
-                </View>
-              ) : null}
-              {errorMsg() ? (
-                <View class="border-t border-border px-4 py-2.5">
-                  <Text
-                    testID="usage-settings-error"
-                    role="alert"
-                    class="text-xs text-destructive"
-                  >
-                    {errorMsg()}
-                  </Text>
-                </View>
-              ) : null}
-            </>
+            </SettingsCard>
           );
-        }}
-      </SettingsCard>
+        }
+
+        const setting = usageSetting();
+        const reports = usageReports();
+        const visible = projectUsageReports(reports, {
+          visibleSourceIds: visibleSourceIds(),
+        });
+        const loading = usageLoading();
+        const topErr = errorMsg() ?? usageError();
+
+        return (
+          <View class="gap-3">
+            {notice() ? (
+              <Text testID="usage-settings-notice" class="text-xs text-muted-foreground">
+                {notice()}
+              </Text>
+            ) : null}
+
+            {topErr ? (
+              <Alert testID="usage-settings-error" variant="error">
+                {topErr}
+              </Alert>
+            ) : null}
+
+            {!setting.enabled ? (
+              <SettingsCard>
+                <View class="items-center gap-3 px-4 py-5">
+                  <Text class="text-xs text-muted-foreground">
+                    {t("usage.modal.disabledDesc")}
+                  </Text>
+                  <Button
+                    testID="usage-turn-on-btn"
+                    variant="primary"
+                    size="sm"
+                    disabled={busy() || !setting.supported}
+                    onPress={() => void handleToggle(true)}
+                  >
+                    {t("usage.settings.turnOn")}
+                  </Button>
+                </View>
+              </SettingsCard>
+            ) : loading && reports.length === 0 ? (
+              <SettingsCard>
+                <View class="items-center px-4 py-6">
+                  <Text class="text-xs text-muted-foreground">
+                    {t("ui.loading")}
+                  </Text>
+                </View>
+              </SettingsCard>
+            ) : reports.length === 0 ? (
+              <SettingsCard>
+                <View class="items-center gap-3 px-4 py-6">
+                  <Text class="text-xs text-muted-foreground">
+                    {t("usage.modal.emptyDesc")}
+                  </Text>
+                  <Button
+                    testID="usage-settings-retry-btn"
+                    variant="outline"
+                    size="sm"
+                    onPress={() => void handleRefreshAll()}
+                  >
+                    {t("usage.modal.refresh")}
+                  </Button>
+                </View>
+              </SettingsCard>
+            ) : visible.length === 0 ? (
+              <SettingsCard testID="usage-all-hidden">
+                <View class="items-center gap-3 px-4 py-6">
+                  <Text class="text-xs text-muted-foreground">
+                    {t("usage.settings.allHidden")}
+                  </Text>
+                  <Button
+                    testID="usage-choose-sources-btn"
+                    variant="outline"
+                    size="sm"
+                    onPress={() => optionsOpen.set(true)}
+                  >
+                    {t("usage.settings.chooseSources")}
+                  </Button>
+                </View>
+              </SettingsCard>
+            ) : (
+              <View class="gap-3">
+                {visible.map((report) => (
+                  <UsageReportCard
+                    report={report}
+                    displayMode={usageDisplayMode()}
+                    nowMs={Date.now()}
+                    showCharts={false}
+                    testIDPrefix="settings-"
+                    refreshing={refreshingReportIds().has(report.id)}
+                    onRefreshReport={(id) => void handleRefreshSingle(id)}
+                  />
+                ))}
+              </View>
+            )}
+          </View>
+        );
+      }}
     </SettingsSection>
   );
 }

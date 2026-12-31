@@ -40,28 +40,28 @@ test("Desktop (windows): Opt-in Relay config supports independent useTls / publi
   expect(payload.publicUseTls).toBe(true);
 });
 
-test("Desktop (windows): Access policy enforces one-way relay_requires_auth lock", async () => {
+test("Desktop (windows): Access policy enforces one-way relay_requires_auth lock and Tailscale row renders unavailable vs copyable address", async () => {
   const app = await open("./DevicesTestFixture.tsx", {
     platform: "windows",
     width: 1280,
     height: 800,
   });
 
-  await app.waitFor("id:devices-policy-relay-auth-switch");
+  // Tailscale unavailable state shows Get Tailscale link + refresh button.
+  await app.waitFor("id:devices-tailscale-row");
+  await app.waitFor("id:devices-tailscale-install-link");
+  await app.waitFor("id:devices-tailscale-refresh");
+
+  // Access control switch enables protected mode with confirmation dialog.
+  await app.waitFor("id:devices-access-control-switch");
   await app.waitFor("text:One-way latch: once turned on, Relay sessions will always require authentication.");
-
-  // Flip relay_requires_auth on and apply -> locks permanently.
-  await app.press("id:devices-policy-relay-auth-switch");
-  await app.press("id:devices-policy-save-btn");
-  await app.waitFor("text:Access policy updated.");
-  await app.waitFor("text:Locked on: once enabled, Relay auth cannot be turned off.");
-
-  // Attempting to press the locked switch must NOT disable it on subsequent save.
-  await app.press("id:devices-policy-relay-auth-switch").catch(() => {});
-  await app.press("id:devices-policy-save-btn");
+  app.onDialog(() => "Protected");
+  await app.press("id:devices-access-control-switch");
+  await app.waitUntil(() => textOf(app, "id:devices-governance-section").includes("Access policy updated."));
   await app.waitFor("text:Locked on: once enabled, Relay auth cannot be turned off.");
   const policyPayload = JSON.parse(textOf(app, "id:audit-policy").replace(/^POLICY=/, ""));
   expect(policyPayload.relayRequiresAuth).toBe(true);
+  expect(policyPayload.mode).toBe("protected");
 
   // Pre-locked host also starts locked.
   const lockedApp = await open("./DevicesTestFixture.tsx", {
@@ -71,6 +71,18 @@ test("Desktop (windows): Access policy enforces one-way relay_requires_auth lock
     storage: { [DEVICES_FIXTURE_MODE_KEY]: "relay_locked" },
   });
   await lockedApp.waitFor("text:Locked on: once enabled, Relay auth cannot be turned off.");
+
+  // Tailscale ON state renders Switch + copyable tailnet address.
+  const tsApp = await open("./DevicesTestFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: { [DEVICES_FIXTURE_MODE_KEY]: "tailscale_on" },
+  });
+  await tsApp.waitFor("id:devices-tailscale-switch");
+  await tsApp.waitFor("id:devices-tailscale-address");
+  await tsApp.press("id:devices-tailscale-copy-btn");
+  await tsApp.waitUntil(() => textOf(tsApp, "id:audit-copied").includes("100.64.0.10:6789"));
 });
 
 test("Desktop (windows): Pairing invitation Dialog expands Owner/Operator/Viewer presets into 9 explicit checkboxes, submits no role names, renders QR data URL, and copies links", async () => {
@@ -187,7 +199,9 @@ test("Desktop (windows): Destructive AlertDialog gates revoke account, credentia
   await app.press("id:devices-revoke-invitation-inv_active_1");
   await app.waitUntil(() => textOf(app, "id:audit-revoked").includes("invitation:inv_active_1|COUNT=2"));
 
-  // 4. Confirm evict single session.
+  // 4. Expand session row & confirm evict single session.
+  await app.press("id:devices-session-row-sess_live_42-toggle");
+  await app.waitFor("id:devices-evict-session-sess_live_42");
   app.onDialog(() => "Evict session");
   await app.press("id:devices-evict-session-sess_live_42");
   await app.waitUntil(() => textOf(app, "id:audit-revoked").includes("session:sess_live_42|COUNT=3"));

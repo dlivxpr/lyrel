@@ -53,6 +53,9 @@ pub struct PidLockInfo {
     /// Platform boot identifier (Linux `/proc/sys/kernel/random/boot_id` when available).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_id: Option<String>,
+    /// Daemon package version that created this lock file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// Errors raised during `lyrel.pid` lock acquisition, refresh, or release.
@@ -354,6 +357,7 @@ pub fn acquire_pid_lock(
         desktop_managed: Some(desktop_managed),
         heartbeat: Some(true),
         boot_id: current_boot_id(),
+        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
     };
 
     write_json_atomic(&path, &info)?;

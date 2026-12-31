@@ -74,6 +74,10 @@ export {
   setUsageSidebarVisible,
   type UsageSummaryLines,
 } from "./store";
+export {
+  UsageReportCard,
+  type UsageReportCardProps,
+} from "./UsageReportCard";
 export { UsageModal, type UsageModalProps } from "./UsageModal";
 export {
   UsageSettingsSection,

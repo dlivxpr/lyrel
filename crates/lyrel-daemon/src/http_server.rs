@@ -226,6 +226,16 @@ pub struct SharedDaemonState {
     pub daemon_shutdown: CancellationToken,
     /// Isolated `$LYREL_HOME` directory owned by this daemon instance.
     pub lyrel_home: PathBuf,
+    /// Dynamic Tailscale & extra TCP listener manager.
+    pub listener_manager: Arc<crate::tailscale_listeners::DaemonListenerManager>,
+    /// Daemon process start timestamp (RFC 3339 UTC).
+    pub started_at: String,
+    /// Optional supervisor owner IPC endpoint used by `restart_server_request`.
+    supervisor_ipc: Mutex<Option<String>>,
+    /// Whether this daemon was spawned with `--desktop-managed`.
+    desktop_managed: std::sync::atomic::AtomicBool,
+    /// Current worker OS PID (reported in `daemon.get_status.response`).
+    worker_pid: std::sync::atomic::AtomicU32,
     /// Lazily-initialized opt-in outbound **Relay** controller (`$LYREL_HOME/relay.json`).
     relay: Mutex<Option<Arc<RelayController>>>,
     /// Optional advertised direct endpoint populated from the bound listener address.
@@ -235,6 +245,42 @@ pub struct SharedDaemonState {
 }
 
 impl SharedDaemonState {
+    /// Records the supervisor IPC endpoint, managed ownership flag, and worker PID.
+    pub fn set_runtime_metadata(
+        &self,
+        supervisor_ipc: Option<String>,
+        desktop_managed: bool,
+        worker_pid: u32,
+    ) {
+        *self
+            .supervisor_ipc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = supervisor_ipc;
+        self.desktop_managed
+            .store(desktop_managed, std::sync::atomic::Ordering::Release);
+        self.worker_pid
+            .store(worker_pid, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns the supervisor IPC endpoint, if running under a supervisor.
+    pub fn supervisor_ipc(&self) -> Option<String> {
+        self.supervisor_ipc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns whether this daemon instance is desktop-managed.
+    pub fn is_desktop_managed(&self) -> bool {
+        self.desktop_managed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the worker OS PID.
+    pub fn worker_pid(&self) -> u32 {
+        self.worker_pid.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Returns the advertised direct endpoint used when composing pairing `InviteLinks`.
     pub fn advertised_direct_endpoint(&self) -> Option<DirectEndpoint> {
         self.advertised_direct_endpoint
@@ -793,15 +839,23 @@ impl SharedDaemonState {
             hub_cli_auth,
             hub,
             hub_executions,
-            daemon_config,
+            daemon_config: Arc::clone(&daemon_config),
             usage,
             schedules,
             speech,
             workflows,
             plugins,
             notifications,
-            daemon_shutdown,
+            daemon_shutdown: daemon_shutdown.clone(),
             lyrel_home,
+            listener_manager: Arc::new(crate::tailscale_listeners::DaemonListenerManager::new(
+                daemon_config,
+                daemon_shutdown,
+            )),
+            started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            supervisor_ipc: Mutex::new(None),
+            desktop_managed: std::sync::atomic::AtomicBool::new(false),
+            worker_pid: std::sync::atomic::AtomicU32::new(std::process::id()),
             relay: Mutex::new(None),
             advertised_direct_endpoint: Mutex::new(None),
             relay_pairing_url: Mutex::new(None),
@@ -847,6 +901,7 @@ pub struct DaemonHttpServer {
     tunnels: Arc<TunnelManager>,
     speech: Arc<SpeechService>,
     plugins: Arc<PluginRuntimeService>,
+    listener_manager: Arc<crate::tailscale_listeners::DaemonListenerManager>,
     task: JoinHandle<()>,
 }
 
@@ -938,6 +993,8 @@ impl DaemonHttpServer {
             fatal_shutdown.cancel();
         });
         workspace_scripts.ensure_monitors_started();
+        let state_for_listeners = Arc::clone(&state);
+        let listener_manager = Arc::clone(&state.listener_manager);
         let ctx = AppContext {
             state,
             config: Arc::new(config),
@@ -945,6 +1002,13 @@ impl DaemonHttpServer {
         };
 
         let app = build_router(ctx);
+        let extra_app = app.clone();
+        tokio::spawn(async move {
+            state_for_listeners
+                .listener_manager
+                .attach_server(local_addr, extra_app)
+                .await;
+        });
         let serve_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app)
@@ -963,6 +1027,7 @@ impl DaemonHttpServer {
             tunnels,
             speech,
             plugins,
+            listener_manager,
             task,
         })
     }
@@ -976,6 +1041,7 @@ impl DaemonHttpServer {
     pub async fn shutdown(self) {
         self.daemon_shutdown.cancel();
         self.shutdown.cancel();
+        self.listener_manager.stop_all();
         self.plugins.shutdown_all().await;
         self.mcp_server.shutdown().await;
         self.workspace_scripts.shutdown().await;

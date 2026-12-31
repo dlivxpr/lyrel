@@ -9,6 +9,52 @@ import { refreshDirectoryMirror } from "../components/directory_state";
 
 export const LOCAL_DAEMON_HOST_ID = "local";
 const SKIP_AUTO_DAEMON_KEY = "lyrel.bootstrap.skipAutoDaemon";
+const MANAGE_BUILTIN_DAEMON_KEY = "lyrel.desktop.manageBuiltInDaemon";
+const KEEP_RUNNING_AFTER_QUIT_KEY = "lyrel.desktop.keepRunningAfterQuit";
+
+const manageBuiltInDaemonSignal = signal(true);
+const keepRunningAfterQuitSignal = signal(false);
+
+export function manageBuiltInDaemon(): boolean {
+  return manageBuiltInDaemonSignal();
+}
+
+export function keepRunningAfterQuit(): boolean {
+  return keepRunningAfterQuitSignal();
+}
+
+export async function hydrateDesktopDaemonPrefs(): Promise<void> {
+  try {
+    const [m, k] = await Promise.all([
+      Storage.getItem(MANAGE_BUILTIN_DAEMON_KEY),
+      Storage.getItem(KEEP_RUNNING_AFTER_QUIT_KEY),
+    ]);
+    if (m === "false") manageBuiltInDaemonSignal.set(false);
+    else if (m === "true") manageBuiltInDaemonSignal.set(true);
+    if (k === "true") keepRunningAfterQuitSignal.set(true);
+    else if (k === "false") keepRunningAfterQuitSignal.set(false);
+  } catch {
+    // Storage unavailable; keep defaults.
+  }
+}
+
+export async function setManageBuiltInDaemon(enabled: boolean): Promise<void> {
+  manageBuiltInDaemonSignal.set(enabled);
+  try {
+    await Storage.setItem(MANAGE_BUILTIN_DAEMON_KEY, String(enabled));
+  } catch {
+    // Non-fatal in restricted storage environments.
+  }
+}
+
+export async function setKeepRunningAfterQuit(enabled: boolean): Promise<void> {
+  keepRunningAfterQuitSignal.set(enabled);
+  try {
+    await Storage.setItem(KEEP_RUNNING_AFTER_QUIT_KEY, String(enabled));
+  } catch {
+    // Non-fatal in restricted storage environments.
+  }
+}
 
 export type LocalDaemonBootstrapPhase =
   | "idle"
@@ -152,6 +198,10 @@ export async function ensureLocalDesktopDaemon(): Promise<boolean> {
   }
   try {
     if ((await Storage.getItem(SKIP_AUTO_DAEMON_KEY)) === "1") {
+      return false;
+    }
+    await hydrateDesktopDaemonPrefs();
+    if (!manageBuiltInDaemonSignal()) {
       return false;
     }
   } catch {

@@ -85,6 +85,11 @@ test("syncHostUsage guards stale responses on host switch/disable and redacts se
       workspaceScriptTunnels: false,
       speechSettings: false,
       workflows: false,
+      tailscale: false,
+      connectedClients: false,
+      daemonPasswordManagement: false,
+      daemonStatusRpc: false,
+      terminalsSurviveRestart: false,
     }),
     usageGetEnabled: async () => ({ enabled: true, supported: true }),
     usageSubscribeReports: async () => true,
@@ -170,18 +175,24 @@ test("Desktop (windows): Check usage toggle off hides sidebar item & stops polli
     storage: { [USAGE_FIXTURE_MODE_KEY]: "default" },
   });
 
-  await app.waitFor("id:usage-check-switch");
+  await app.waitFor("id:usage-options-btn");
   await app.waitFor("id:usage-sidebar-item");
   expect(app.shows("id:usage-sidebar-summary")).toBe(true);
 
-  // Toggle Check usage off -> immediately stops polling and hides sidebar item.
+  // Settings -> Usage renders Antigravity (not_fetched) with per-card Refresh button.
+  await app.waitFor("id:settings-usage-card-refresh-rep_antigravity_manual");
+
+  // Open Options gear popover and toggle Check usage off -> immediately stops polling and hides sidebar item.
+  await app.press("id:usage-options-btn");
+  await app.waitFor("id:usage-check-switch");
   await app.press("id:usage-check-switch");
   await app.waitFor("text:Check usage disabled. Discovery and polling stopped.");
+  await app.waitFor("id:usage-turn-on-btn");
   expect(textOf(app, "id:audit-enabled")).toContain("ENABLED=false");
   expect(textOf(app, "id:audit-subscribes")).toContain("false");
   expect(app.shows("id:usage-sidebar-item")).toBe(false);
 
-  // Legacy host without usageSetting -> defaults enabled and shows honest unsupported note.
+  // Legacy host without usageSetting -> defaults enabled and shows honest unsupported note in options popover.
   const legacyApp = await open("./UsageTestFixture.tsx", {
     platform: "windows",
     width: 1280,
@@ -189,6 +200,8 @@ test("Desktop (windows): Check usage toggle off hides sidebar item & stops polli
     storage: { [USAGE_FIXTURE_MODE_KEY]: "legacy_host" },
   });
 
+  await legacyApp.waitFor("id:usage-options-btn");
+  await legacyApp.press("id:usage-options-btn");
   await legacyApp.waitFor("id:usage-settings-unsupported-note");
   expect(textOf(legacyApp, "id:audit-enabled")).toBe("ENABLED=true|SUPPORTED=false");
   expect(legacyApp.shows("id:usage-sidebar-item")).toBe(true);

@@ -31,6 +31,12 @@ export {
   type SecurityRejectionInfo,
 } from "./permissions";
 export {
+  DaemonPasswordDialog,
+  type DaemonPasswordDialogProps,
+} from "./DaemonPasswordDialog";
+export { RelayRow, type RelayRowProps } from "./RelayRow";
+export { TailscaleRow, type TailscaleRowProps } from "./TailscaleRow";
+export {
   SecurityRejectionAlert,
   type SecurityRejectionAlertProps,
 } from "./SecurityRejectionAlert";

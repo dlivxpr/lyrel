@@ -17,10 +17,14 @@ import {
   type AccessSessionScopeInputDto,
   type AccessSessionSetScopeResultDto,
   type AccessStatusDto,
+  type DaemonClientsListResultDto,
+  type DaemonPasswordSetResultDto,
+  type DaemonStatusDto,
   type PairAndConnectResultDto,
   type ParsedPairingLinkDto,
   type RelayConfigInputDto,
   type RelayStatusDto,
+  type TailscaleSetResultDto,
 } from "lyrel-native";
 import { encodeBytesToBase64 } from "./permissions";
 
@@ -51,6 +55,22 @@ export interface DevicesGovernanceClient {
   accessSessionSetScope(
     input: AccessSessionScopeInputDto,
   ): Promise<AccessSessionSetScopeResultDto>;
+  getDaemonStatus?(
+    includeProviders?: boolean | null,
+    forceRefresh?: boolean | null,
+  ): Promise<DaemonStatusDto>;
+  setTailscaleEnabled?(
+    enabled: boolean,
+    confirmed?: boolean | null,
+  ): Promise<TailscaleSetResultDto>;
+  listDaemonClients?(
+    observe?: boolean | null,
+    includeInternal?: boolean | null,
+  ): Promise<DaemonClientsListResultDto>;
+  setDaemonPassword?(
+    password: string | null,
+    currentPassword?: string | null,
+  ): Promise<DaemonPasswordSetResultDto>;
 }
 
 /** Narrow, typed adapter for cross-platform pairing, QR image decoding, and camera scanning. */
@@ -88,6 +108,14 @@ export function createHostDevicesClient(hostId: string): {
       accessInvitationRevoke: (invitationId) => api.accessInvitationRevoke(invitationId),
       accessSessionEvict: (input) => api.accessSessionEvict(input),
       accessSessionSetScope: (input) => api.accessSessionSetScope(input),
+      getDaemonStatus: (includeProviders, forceRefresh) =>
+        api.getDaemonStatus(includeProviders, forceRefresh),
+      setTailscaleEnabled: (enabled, confirmed) =>
+        api.setTailscaleEnabled(enabled, confirmed),
+      listDaemonClients: (observe, includeInternal) =>
+        api.listDaemonClients(observe, includeInternal),
+      setDaemonPassword: (password, currentPassword) =>
+        api.setDaemonPassword(password, currentPassword),
     },
     dispose: () => api.dispose(),
   };
