@@ -91,6 +91,9 @@ import {
   ComposerPluginSlotsBar,
   createControlledComposerDraftHandle,
   listPluginAttachmentSources,
+  listPluginComposerHeaderButtons,
+  listPluginComposerItems,
+  listPluginComposerPills,
   listPluginMarkdownMatchers,
   listPluginSlashCommands,
   matchPluginMarkdownText,
@@ -212,8 +215,12 @@ export interface RichComposerProps {
   initialProvider?: string;
   /** Active model id hint (e.g. `"k3.2-flash"`) hydrated from the agent record. */
   initialModel?: string;
+  /** Active mode id hint (e.g. `"full"`, `"write"`, `"ask"`) hydrated from the agent record. */
+  initialMode?: string;
   /** Active thinking id hint (e.g. `"max"` / `"high"`) hydrated from the agent record. */
   initialThinking?: string;
+  /** Active provider-native options (e.g. `{ fast_mode: true }`) hydrated from the agent record. */
+  initialOptions?: Record<string, unknown>;
   /** Latest session input token count for compact context display. */
   contextInputTokens?: number | null;
   /** Latest session output token count for compact context display. */
@@ -447,9 +454,9 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   const options = signal<DraftOptionSelection>({
     provider: props.initialProvider ?? "",
     model: props.initialModel ?? null,
-    mode: null,
+    mode: props.initialMode ?? null,
     thinking: props.initialThinking ?? null,
-    options: {},
+    options: props.initialOptions ? { ...props.initialOptions } : {},
   });
   const activeIdempotencyKey = signal("");
   const lastSendFailed = signal(false);
@@ -704,21 +711,31 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         ? normalizeDraftOptions(cats, {
           ...draft.options,
           model: draft.options.model ?? props.initialModel ?? null,
+          mode: draft.options.mode ?? props.initialMode ?? null,
           thinking: draft.options.thinking ?? props.initialThinking ?? null,
+          options:
+            Object.keys(draft.options.options).length > 0
+              ? draft.options.options
+              : props.initialOptions ?? {},
         })
         : cats.length > 0
           ? normalizeDraftOptions(cats, {
             provider: props.initialProvider || cats[0].provider,
             model: props.initialModel ?? null,
-            mode: null,
+            mode: props.initialMode ?? null,
             thinking: props.initialThinking ?? null,
-            options: {},
+            options: props.initialOptions ?? {},
           })
           : {
             ...draft.options,
             provider: props.initialProvider ?? draft.options.provider,
             model: props.initialModel ?? draft.options.model,
+            mode: props.initialMode ?? draft.options.mode,
             thinking: props.initialThinking ?? draft.options.thinking,
+            options:
+              Object.keys(draft.options.options).length > 0
+                ? draft.options.options
+                : props.initialOptions ?? {},
           };
     options.set(nextOpts);
 
@@ -751,7 +768,12 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         ...current,
         provider: providerId,
         model: current.model ?? props.initialModel ?? null,
+        mode: current.mode ?? props.initialMode ?? null,
         thinking: current.thinking ?? props.initialThinking ?? null,
+        options:
+          Object.keys(current.options).length > 0
+            ? current.options
+            : props.initialOptions ?? {},
       });
       options.set(normalized);
       draftStore.setOptions(currentDraftKey, normalized);
@@ -1175,11 +1197,17 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     }
 
     let text = "";
+    let rawPrevText = "";
+    let prevDoc: RichNodeJSON = docFromPlainText("");
     try {
       const doc = activeRef ? await activeRef.docJson() : session.getJSON();
-      text = extractPlainTextFromRichDoc(doc).trim();
+      prevDoc = doc as RichNodeJSON;
+      rawPrevText = extractPlainTextFromRichDoc(doc);
+      text = rawPrevText.trim();
     } catch {
-      text = session.getText().trim();
+      rawPrevText = session.getText();
+      text = rawPrevText.trim();
+      prevDoc = docFromPlainText(rawPrevText) as RichNodeJSON;
     }
 
     const activeAttachments = attachments();
@@ -1238,8 +1266,19 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     const idempotencyKey = draftStore.beginSend(currentDraftKey);
     activeIdempotencyKey.set(idempotencyKey);
 
+    const prevAttachments = [...activeAttachments];
+    // Clear editor immediately on submit to match Paseo's snappy send UX.
+    // On failure we restore `prevDoc` / `prevAttachments` while keeping the same `idempotencyKey`.
+    attachments.set([]);
+    draftTextMirror.set("");
+    if (activeRef) {
+      await activeRef.setDocJson(EMPTY_RICH_DOC);
+    } else {
+      session.setContent(EMPTY_RICH_DOC, "json");
+    }
+
     try {
-      const serializedAttachments = toDaemonAttachments(activeAttachments);
+      const serializedAttachments = toDaemonAttachments(prevAttachments);
       const res = (await props.onSend(
         text,
         idempotencyKey,
@@ -1252,15 +1291,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       const rotated = draftStore.confirmSent(currentDraftKey);
       activeIdempotencyKey.set(rotated.idempotencyKey);
       lastSendFailed.set(false);
-      attachments.set([]);
-      draftTextMirror.set("");
       void draftStore.persistToStorage();
-
-      if (activeRef) {
-        await activeRef.setDocJson(EMPTY_RICH_DOC);
-      } else {
-        session.setContent(EMPTY_RICH_DOC, "json");
-      }
 
       if (res?.payload?.status === "out_of_band") {
         const cmdLabel = res.payload.result?.outOfBand?.command ?? text;
@@ -1272,8 +1303,27 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       }
     } catch (err) {
       const msg = String(err);
+      draftStore.updateDraft(currentDraftKey, { text: rawPrevText, doc: prevDoc });
+      draftStore.setAttachments(currentDraftKey, prevAttachments);
       draftStore.failSend(currentDraftKey, msg);
       lastSendFailed.set(true);
+      attachments.set(prevAttachments);
+      draftTextMirror.set(rawPrevText);
+      try {
+        if (activeRef) {
+          await activeRef.setDocJson(prevDoc);
+        } else {
+          session.setContent(prevDoc, "json");
+        }
+      } catch {
+        // Fallback to plain-text doc restore if schema changed.
+        const fallback = docFromPlainText(rawPrevText) as RichNodeJSON;
+        if (activeRef) {
+          await activeRef.setDocJson(fallback);
+        } else {
+          session.setContent(fallback, "json");
+        }
+      }
       void draftStore.persistToStorage();
       errorMessage.set(t("composer.sendFailed", { error: msg }));
     } finally {
@@ -1355,11 +1405,17 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     }
 
     let text = "";
+    let rawPrevText = "";
+    let prevDoc: RichNodeJSON = docFromPlainText("");
     try {
       const doc = activeRef ? await activeRef.docJson() : session.getJSON();
-      text = extractPlainTextFromRichDoc(doc).trim();
+      prevDoc = doc as RichNodeJSON;
+      rawPrevText = extractPlainTextFromRichDoc(doc);
+      text = rawPrevText.trim();
     } catch {
-      text = session.getText().trim();
+      rawPrevText = session.getText();
+      text = rawPrevText.trim();
+      prevDoc = docFromPlainText(rawPrevText) as RichNodeJSON;
     }
 
     const activeAttachments = attachments();
@@ -1622,23 +1678,33 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   effect(() => {
     const incomingProvider = props.initialProvider;
     const incomingModel = props.initialModel;
+    const incomingMode = props.initialMode;
     const incomingThinking = props.initialThinking;
-    if (!incomingProvider && !incomingModel && !incomingThinking) return;
+    const incomingOptions = props.initialOptions;
+    if (!incomingProvider && !incomingModel && !incomingMode && !incomingThinking && !incomingOptions) return;
     queueMicrotask(() => {
       if (disposed) return;
       const cats = catalogs();
       const cur = options();
+      const mergedOpts = incomingOptions
+        ? { ...incomingOptions, ...cur.options }
+        : cur.options;
       const nextRaw: DraftOptionSelection = {
         ...cur,
         provider: incomingProvider || cur.provider,
         model: incomingModel ?? cur.model,
+        mode: incomingMode ?? cur.mode,
         thinking: incomingThinking ?? cur.thinking,
+        options: mergedOpts,
       };
       const next = cats.length > 0 ? normalizeDraftOptions(cats, nextRaw) : nextRaw;
+      const optsChanged = JSON.stringify(next.options) !== JSON.stringify(cur.options);
       if (
         next.provider !== cur.provider ||
         next.model !== cur.model ||
-        next.thinking !== cur.thinking
+        next.mode !== cur.mode ||
+        next.thinking !== cur.thinking ||
+        optsChanged
       ) {
         options.set(next);
         draftStore.setOptions(currentDraftKey, next);
@@ -1722,72 +1788,201 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       onDrop={handleDrop}
       class={props.flush ? "w-full" : "w-full items-center bg-background px-5 pt-1 pb-4"}
     >
+      {/* Floating anchored `@` mention / `/` slash command popover (outside gap-2.5 column so closed state takes 0px) */}
+      <Popover
+        open={mentionOpen() || slashOpen()}
+        anchor={composerCardAnchor()}
+        placement="top"
+        align="start"
+        offset={6}
+        closeOnEscape={false}
+        closeOnPressOutside={false}
+        popupClass="p-0"
+      >
+        {() => {
+          if (mentionOpen()) {
+            const items = mentionItems();
+            const idx = mentionIndex();
+            return (
+              <View style={{ width: composerCardWidth() }}>
+                <Surface
+                  testID="composer-mention-popup"
+                  variant="card"
+                  class="max-h-52 gap-0.5 rounded-lg border border-border-accent bg-popover p-1 shadow-lg"
+                >
+                  {mentionLoading() ? (
+                    <Text class="px-2.5 py-2 text-xs text-muted-foreground">
+                      {t("composerDeep.mentionLoading")}
+                    </Text>
+                  ) : items.length === 0 ? (
+                    <Text class="px-2.5 py-2 text-xs text-muted-foreground">
+                      {t("composerDeep.mentionEmpty")}
+                    </Text>
+                  ) : (
+                    <Scroll class="max-h-48">
+                      <View class="gap-0.5">
+                        {items.map((entry, i) => (
+                          <Button
+                            testID={`mention-item-${i}`}
+                            variant="ghost"
+                            size="sm"
+                            class={`justify-start rounded-md px-2.5 py-1.5 ${
+                              i === idx ? "bg-surface-selected" : ""
+                            }`}
+                            onPress={() => selectMentionItem(entry)}
+                          >
+                            <View class="flex-row items-center gap-2">
+                              <Icon
+                                name={entry.kind === "directory" ? "folder" : "file"}
+                                size="sm"
+                                tone="muted-foreground"
+                              />
+                              <Text class="font-mono text-xs text-foreground">
+                                {entry.path}
+                              </Text>
+                            </View>
+                          </Button>
+                        ))}
+                      </View>
+                    </Scroll>
+                  )}
+                </Surface>
+              </View>
+            );
+          }
+
+          if (slashOpen()) {
+            const items = slashItems();
+            const idx = slashIndex();
+            return (
+              <View style={{ width: composerCardWidth() }}>
+                <Surface
+                  testID="composer-slash-popup"
+                  variant="card"
+                  class="max-h-52 gap-0.5 rounded-lg border border-border-accent bg-popover p-1 shadow-lg"
+                >
+                  {items.length === 0 ? (
+                    <Text class="px-2.5 py-2 text-xs text-muted-foreground">
+                      {t("composerDeep.slashEmpty")}
+                    </Text>
+                  ) : (
+                    <Scroll class="max-h-48">
+                      <View class="gap-0.5">
+                        {items.map((cmd, i) => (
+                          <Button
+                            testID={`slash-item-${i}`}
+                            variant="ghost"
+                            size="sm"
+                            class={`justify-start rounded-md px-2.5 py-1.5 ${
+                              i === idx ? "bg-surface-selected" : ""
+                            }`}
+                            onPress={() => void selectSlashItem(cmd)}
+                          >
+                            <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                              <Icon
+                                name="square-slash"
+                                size="sm"
+                                tone="muted-foreground"
+                              />
+                              <Text class="shrink-0 font-mono text-xs font-semibold text-foreground">
+                                {cmd.label}
+                              </Text>
+                              <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                                {cmd.description}
+                              </Text>
+                            </View>
+                          </Button>
+                        ))}
+                      </View>
+                    </Scroll>
+                  )}
+                </Surface>
+              </View>
+            );
+          }
+
+          return null;
+        }}
+      </Popover>
+
       <View
         class="w-full gap-2.5"
         style={!props.flush && colMax() ? { maxWidth: colMax() } : undefined}
       >
-        {/* EXTERIOR ABOVE-COMPOSER ZONE: tracks, diff stat, banners, autocomplete, queue (strictly outside bordered input box!) */}
-        <ComposerPluginSlotsBar
-          draft={pluginDraftHandle}
-          disabled={!props.connected || sending()}
-        />
+        {/* EXTERIOR ABOVE-COMPOSER ZONE: tracks, diff stat, banners, queue (strictly outside bordered input box; returns null when empty so gap-2.5 never adds empty space!) */}
+        {() =>
+          listPluginComposerHeaderButtons().length > 0 ||
+          listPluginComposerPills().length > 0 ||
+          listPluginComposerItems().length > 0 ? (
+            <ComposerPluginSlotsBar
+              draft={pluginDraftHandle}
+              disabled={!props.connected || sending()}
+            />
+          ) : null
+        }
         {props.backgroundWorkUnsupported ? (
           <BackgroundWorkTrack supported={false} />
         ) : props.backgroundWorkItems && props.backgroundWorkItems.length > 0 ? (
           <BackgroundWorkTrack supported items={props.backgroundWorkItems} />
         ) : null}
-        <View
-          testID="composer-tracks-pills-row"
-          class="flex-row flex-wrap items-center gap-2"
-        >
-          <SubagentsTrack
-            items={props.subagents ?? []}
-            forceDesktop={props.forceDesktop}
-            onOpenSubagentDesktop={props.onOpenSubagentDesktop}
-            onOpenSubagentMobile={props.onOpenSubagentMobile}
-          />
-          <TasksTrack
-            items={props.tasks ?? []}
-            forceDesktop={props.forceDesktop}
-          />
-          {props.onCreateHeartbeat && props.onUpdateHeartbeat && props.onDeleteHeartbeat ? (
-            <HeartbeatPill
-              heartbeats={props.heartbeats ?? []}
-              hideWhenEmpty={props.paseoCompact}
-              disabled={!props.connected}
-              onCreate={props.onCreateHeartbeat}
-              onUpdate={props.onUpdateHeartbeat}
-              onDelete={props.onDeleteHeartbeat}
-              onTrigger={props.onTriggerHeartbeat}
-              onRefresh={props.onRefreshHeartbeats}
-            />
-          ) : null}
-          {() => {
-            const ds = props.diffStats;
-            if (!props.paseoCompact || !ds || (ds.additions === 0 && ds.deletions === 0)) {
-              return null;
-            }
-            return (
-              <Button
-                testID="composer-diff-stat-pill"
-                variant="outline"
-                size="sm"
-                class="h-8 rounded-full border-border-accent bg-surface-1 px-3 hover:bg-surface-2"
-                accessibilityLabel={`Changes: +${ds.additions} -${ds.deletions}`}
-                onPress={() => props.onOpenChanges?.()}
-              >
-                <View class="flex-row items-center gap-1.5">
-                  <Text class="font-mono text-xs font-medium text-success tabular-nums">
-                    {`+${ds.additions}`}
-                  </Text>
-                  <Text class="font-mono text-xs font-medium text-status-danger tabular-nums">
-                    {`-${ds.deletions}`}
-                  </Text>
-                </View>
-              </Button>
-            );
-          }}
-        </View>
+        {() => {
+          const hasSubagents = (props.subagents?.length ?? 0) > 0;
+          const hasTasks = (props.tasks?.length ?? 0) > 0;
+          const hasHeartbeats =
+            Boolean(props.onCreateHeartbeat && props.onUpdateHeartbeat && props.onDeleteHeartbeat) &&
+            (!props.paseoCompact || (props.heartbeats?.length ?? 0) > 0);
+          const ds = props.diffStats;
+          const hasDiff = Boolean(props.paseoCompact && ds && (ds.additions !== 0 || ds.deletions !== 0));
+          if (!hasSubagents && !hasTasks && !hasHeartbeats && !hasDiff) return null;
+          return (
+            <View
+              testID="composer-tracks-pills-row"
+              class="flex-row flex-wrap items-center gap-2"
+            >
+              <SubagentsTrack
+                items={props.subagents ?? []}
+                forceDesktop={props.forceDesktop}
+                onOpenSubagentDesktop={props.onOpenSubagentDesktop}
+                onOpenSubagentMobile={props.onOpenSubagentMobile}
+              />
+              <TasksTrack
+                items={props.tasks ?? []}
+                forceDesktop={props.forceDesktop}
+              />
+              {props.onCreateHeartbeat && props.onUpdateHeartbeat && props.onDeleteHeartbeat ? (
+                <HeartbeatPill
+                  heartbeats={props.heartbeats ?? []}
+                  hideWhenEmpty={props.paseoCompact}
+                  disabled={!props.connected}
+                  onCreate={props.onCreateHeartbeat}
+                  onUpdate={props.onUpdateHeartbeat}
+                  onDelete={props.onDeleteHeartbeat}
+                  onTrigger={props.onTriggerHeartbeat}
+                  onRefresh={props.onRefreshHeartbeats}
+                />
+              ) : null}
+              {hasDiff && ds ? (
+                <Button
+                  testID="composer-diff-stat-pill"
+                  variant="outline"
+                  size="sm"
+                  class="h-8 rounded-full border-border-accent bg-surface-1 px-3 hover:bg-surface-2"
+                  accessibilityLabel={`Changes: +${ds.additions} -${ds.deletions}`}
+                  onPress={() => props.onOpenChanges?.()}
+                >
+                  <View class="flex-row items-center gap-1.5">
+                    <Text class="font-mono text-xs font-medium text-success tabular-nums">
+                      {`+${ds.additions}`}
+                    </Text>
+                    <Text class="font-mono text-xs font-medium text-status-danger tabular-nums">
+                      {`-${ds.deletions}`}
+                    </Text>
+                  </View>
+                </Button>
+              ) : null}
+            </View>
+          );
+        }}
 
           {/* One-click refill banner for retracted unread steers after Stop / Escape */}
           {() => {
@@ -1927,123 +2122,6 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
               </View>
             );
           }}
-
-          {/* Floating anchored `@` mention / `/` slash command popover above Composer with 0px layout shift */}
-          <Popover
-            open={mentionOpen() || slashOpen()}
-            anchor={composerCardAnchor()}
-            placement="top"
-            align="start"
-            offset={6}
-            closeOnEscape={false}
-            closeOnPressOutside={false}
-            popupClass="p-0"
-          >
-            {() => {
-              if (mentionOpen()) {
-                const items = mentionItems();
-                const idx = mentionIndex();
-                return (
-                  <View style={{ width: composerCardWidth() }}>
-                    <Surface
-                      testID="composer-mention-popup"
-                      variant="card"
-                      class="max-h-52 gap-0.5 rounded-lg border border-border-accent bg-popover p-1 shadow-lg"
-                    >
-                      {mentionLoading() ? (
-                        <Text class="px-2.5 py-2 text-xs text-muted-foreground">
-                          {t("composerDeep.mentionLoading")}
-                        </Text>
-                      ) : items.length === 0 ? (
-                        <Text class="px-2.5 py-2 text-xs text-muted-foreground">
-                          {t("composerDeep.mentionEmpty")}
-                        </Text>
-                      ) : (
-                        <Scroll class="max-h-48">
-                          <View class="gap-0.5">
-                            {items.map((entry, i) => (
-                              <Button
-                                testID={`mention-item-${i}`}
-                                variant="ghost"
-                                size="sm"
-                                class={`justify-start rounded-md px-2.5 py-1.5 ${
-                                  i === idx ? "bg-surface-selected" : ""
-                                }`}
-                                onPress={() => selectMentionItem(entry)}
-                              >
-                                <View class="flex-row items-center gap-2">
-                                  <Icon
-                                    name={entry.kind === "directory" ? "folder" : "file"}
-                                    size="sm"
-                                    tone="muted-foreground"
-                                  />
-                                  <Text class="font-mono text-xs text-foreground">
-                                    {entry.path}
-                                  </Text>
-                                </View>
-                              </Button>
-                            ))}
-                          </View>
-                        </Scroll>
-                      )}
-                    </Surface>
-                  </View>
-                );
-              }
-
-              if (slashOpen()) {
-                const items = slashItems();
-                const idx = slashIndex();
-                return (
-                  <View style={{ width: composerCardWidth() }}>
-                    <Surface
-                      testID="composer-slash-popup"
-                      variant="card"
-                      class="max-h-52 gap-0.5 rounded-lg border border-border-accent bg-popover p-1 shadow-lg"
-                    >
-                      {items.length === 0 ? (
-                        <Text class="px-2.5 py-2 text-xs text-muted-foreground">
-                          {t("composerDeep.slashEmpty")}
-                        </Text>
-                      ) : (
-                        <Scroll class="max-h-48">
-                          <View class="gap-0.5">
-                            {items.map((cmd, i) => (
-                              <Button
-                                testID={`slash-item-${i}`}
-                                variant="ghost"
-                                size="sm"
-                                class={`justify-start rounded-md px-2.5 py-1.5 ${
-                                  i === idx ? "bg-surface-selected" : ""
-                                }`}
-                                onPress={() => void selectSlashItem(cmd)}
-                              >
-                                <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                                  <Icon
-                                    name="square-slash"
-                                    size="sm"
-                                    tone="muted-foreground"
-                                  />
-                                  <Text class="shrink-0 font-mono text-xs font-semibold text-foreground">
-                                    {cmd.label}
-                                  </Text>
-                                  <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-                                    {cmd.description}
-                                  </Text>
-                                </View>
-                              </Button>
-                            ))}
-                          </View>
-                        </Scroll>
-                      )}
-                    </Surface>
-                  </View>
-                );
-              }
-
-              return null;
-            }}
-          </Popover>
 
           {/* Embedded Queue track directly above AttachmentTray & RichEditor */}
           {() => {
@@ -2227,8 +2305,11 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                 autoCapitalize="sentences"
                 onPasteFiles={handlePasteFiles}
                 onChange={() => {
+                  const prevMirror = draftTextMirror();
+                  let textChanged = false;
                   try {
                     const nextText = session.getText();
+                    textChanged = nextText !== prevMirror;
                     draftTextMirror.set(nextText);
                     syncEnterCapturing();
                     if (draftPersistTimer !== null) clearTimeout(draftPersistTimer);
@@ -2239,7 +2320,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                   } catch {
                     // Keep existing mirror if editor state is mid-transition.
                   }
-                  if (errorMessage()) {
+                  if (textChanged && errorMessage()) {
                     errorMessage.set(null);
                   }
                 }}

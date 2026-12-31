@@ -65,6 +65,11 @@ test("Bug 2: NewWorkspaceScreen puts project/host/isolation on one row, aligns c
   // Composer card left edge must align flush with the title/selector column (no 20px px-5 indent)
   expect(Math.abs(composer!.frame.x - projectSel!.frame.x)).toBeLessThanOrEqual(8);
 
+  // Selector row -> composer gap must match Paseo (theme.spacing[4] = 16px), not ~46px from empty flex slots
+  const selectorBottom = projectSel!.frame.y + projectSel!.frame.height;
+  const selectorToComposerGap = composer!.frame.y - selectorBottom;
+  expect(selectorToComposerGap).toBeLessThanOrEqual(20);
+
   // Paseo does not show "⌘L 聚焦" inside the composer box
   expect(focusHint).toBeNull();
 });

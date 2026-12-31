@@ -1307,6 +1307,7 @@ impl AcpProvider {
                 models: Vec::new(),
                 modes: Vec::new(),
                 slash_commands: Vec::new(),
+                controls: Vec::new(),
             });
         }
 
@@ -1320,6 +1321,7 @@ impl AcpProvider {
                 models: Vec::new(),
                 modes: Vec::new(),
                 slash_commands: Vec::new(),
+                controls: Vec::new(),
             });
         }
 
@@ -1331,6 +1333,7 @@ impl AcpProvider {
                 models: Vec::new(),
                 modes: Vec::new(),
                 slash_commands: Vec::new(),
+                controls: Vec::new(),
             });
         }
 
@@ -1475,6 +1478,7 @@ impl AcpProvider {
                 models,
                 modes,
                 slash_commands,
+                controls: Vec::new(),
             });
         }
 
@@ -1588,6 +1592,7 @@ impl AcpProvider {
             models,
             modes,
             slash_commands,
+            controls: Vec::new(),
         })
     }
 

@@ -341,6 +341,7 @@ impl ProviderClient for ConfigurableProvider {
                     description: None,
                 }],
                 slash_commands: Vec::new(),
+                controls: Vec::new(),
             })
         })
     }
@@ -1295,6 +1296,7 @@ async fn snapshot_manager_stat_invalidation_concurrency_epoch_and_tiered_refresh
                     }],
                     modes: Vec::new(),
                     slash_commands: Vec::new(),
+                    controls: Vec::new(),
                 })
             })
         }

@@ -319,6 +319,7 @@ impl ProviderClient for MockProviderClient {
                 models: mock_models(),
                 modes: mock_modes(),
                 slash_commands: mock_slash_commands(),
+                controls: Vec::new(),
             })
         })
     }

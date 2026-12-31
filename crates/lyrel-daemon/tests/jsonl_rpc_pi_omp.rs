@@ -410,10 +410,10 @@ fn main() {
             }
             "get_state" => {
                 let sf = session_file.replace('\\', "\\\\").replace('"', "\\\"");
-                let _ = writeln!(out, "{{\"type\":\"response\",\"id\":\"{id}\",\"success\":true,\"data\":{{\"sessionId\":\"omp-sess-001\",\"sessionFile\":\"{sf}\"}}}}");
+                let _ = writeln!(out, "{{\"type\":\"response\",\"id\":\"{id}\",\"success\":true,\"data\":{{\"sessionId\":\"omp-sess-001\",\"sessionFile\":\"{sf}\",\"fastModeEnabled\":false,\"fastModeActive\":false,\"thinkingLevel\":\"high\"}}}}");
             }
             "get_available_models" => {
-                let _ = writeln!(out, "{{\"type\":\"response\",\"id\":\"{id}\",\"success\":true,\"data\":{{\"models\":[{{\"id\":\"omp-default\",\"label\":\"OMP Default\"}}]}}}}");
+                let _ = writeln!(out, "{{\"type\":\"response\",\"id\":\"{id}\",\"success\":true,\"data\":{{\"models\":[{{\"id\":\"k3.1-pro\",\"provider\":\"kimi-code\",\"name\":\"K3.1 Pro\",\"reasoning\":true,\"thinking\":{{\"efforts\":[\"low\",\"high\",\"max\"],\"defaultLevel\":\"high\"}}}}]}}}}");
             }
             "get_commands" => {
                 let _ = writeln!(out, "{{\"type\":\"response\",\"id\":\"{id}\",\"success\":true,\"data\":{{\"commands\":[{{\"name\":\"status\",\"description\":\"Status\"}}]}}}}");
@@ -438,6 +438,7 @@ fn main() {
                     let _ = writeln!(out, "{{\"type\":\"settled\"}}");
                     let _ = writeln!(out, "{{\"type\":\"agent_end\",\"interrupted\":false,\"isSettled\":true}}");
                 } else {
+                    let _ = writeln!(out, "{{\"type\":\"message_update\",\"assistantMessageEvent\":{{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"omp-ok\"}}}}");
                     let _ = writeln!(out, "{{\"type\":\"agent_end\",\"interrupted\":false,\"isSettled\":true}}");
                 }
             }
@@ -1337,4 +1338,233 @@ async fn daemon_registers_pi_and_default_disabled_omp() {
         omp2.is_enabled(),
         "OMP opt-in enablement must persist across daemon restart"
     );
+}
+
+#[tokio::test]
+async fn pi_turn_ids_do_not_collide_after_session_reopen() {
+    let bins = fake_bins();
+    let temp = TempDir::new().expect("temp dir");
+    let source_session = temp.path().join("pi-sess.jsonl");
+    fs::write(&source_session, "").expect("write session");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_PI_SESSION_FILE".to_owned(),
+        source_session.to_string_lossy().into_owned(),
+    );
+
+    let provider = PiProvider::new(PiConfig {
+        command: bins.fake_pi.to_string_lossy().into_owned(),
+        env,
+        ..PiConfig::default()
+    });
+
+    // Session 1 runs Turn 1
+    let s1 = provider
+        .create_session(base_session_config(
+            PI_PROVIDER_ID,
+            temp.path(),
+            "pi-reopen-1",
+        ))
+        .await
+        .expect("create session 1");
+    let mut rx1 = s1.events();
+    let r1 = s1
+        .send_prompt(AgentPromptInput {
+            text: "First message".to_owned(),
+            client_message_id: Some("cmsg-1".to_owned()),
+            attachments: Vec::new(),
+            source_agent_id: None,
+            author: None,
+        })
+        .await
+        .expect("turn 1");
+    let u1 = wait_for_event(&mut rx1, Duration::from_secs(3), |e| {
+        matches!(e, AgentStreamEvent::TimelineItem { item, .. } if item["type"] == "user_message")
+    })
+    .await;
+    let id1 = match u1 {
+        AgentStreamEvent::TimelineItem { identity, .. } => identity.unwrap_or_default(),
+        _ => unreachable!(),
+    };
+    s1.close().await;
+
+    // Session 2 (simulating daemon restart / session reopen) runs Turn 2
+    let s2 = provider
+        .resume_session(
+            AgentPersistenceHandle {
+                provider: PI_PROVIDER_ID.to_owned(),
+                session_id: "pi-sess-001".to_owned(),
+                is_session_id: true,
+                metadata: BTreeMap::from([(
+                    "sessionFile".to_owned(),
+                    Value::String(source_session.to_string_lossy().into_owned()),
+                )]),
+            },
+            base_session_config(PI_PROVIDER_ID, temp.path(), "pi-reopen-1"),
+        )
+        .await
+        .expect("resume session 2");
+    let mut rx2 = s2.events();
+    let r2 = s2
+        .send_prompt(AgentPromptInput {
+            text: "Second message after restart".to_owned(),
+            client_message_id: Some("cmsg-2".to_owned()),
+            attachments: Vec::new(),
+            source_agent_id: None,
+            author: None,
+        })
+        .await
+        .expect("turn 2");
+    let u2 = wait_for_event(&mut rx2, Duration::from_secs(3), |e| {
+        matches!(e, AgentStreamEvent::TimelineItem { item, .. } if item["type"] == "user_message")
+    })
+    .await;
+    let id2 = match u2 {
+        AgentStreamEvent::TimelineItem { identity, .. } => identity.unwrap_or_default(),
+        _ => unreachable!(),
+    };
+    s2.close().await;
+
+    assert_ne!(
+        r1.turn_id, r2.turn_id,
+        "Turn IDs MUST NOT collide across session reopen/restart"
+    );
+    assert_ne!(
+        id1, id2,
+        "user_message identities MUST NOT collide across session reopen/restart (would overwrite Turn 1!)"
+    );
+}
+
+#[tokio::test]
+async fn omp_catalog_exposes_thinking_modes_fast_and_emits_user_and_assistant_items() {
+    let bins = fake_bins();
+    let temp = TempDir::new().expect("temp dir");
+    let source_session = temp.path().join("omp-sess.jsonl");
+    fs::write(&source_session, "").expect("write session");
+    let cmd_log = temp.path().join("omp-parity-cmds.jsonl");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_OMP_CMD_LOG".to_owned(),
+        cmd_log.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "FAKE_OMP_SESSION_FILE".to_owned(),
+        source_session.to_string_lossy().into_owned(),
+    );
+
+    let provider = OmpProvider::new(OmpConfig {
+        enabled: true,
+        command: bins.fake_omp.to_string_lossy().into_owned(),
+        env,
+        sessions_dir: Some(temp.path().join("sessions")),
+        ..OmpConfig::default()
+    });
+
+    let catalog = provider
+        .fetch_catalog(
+            Some(&temp.path().to_string_lossy()),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("fetch omp catalog");
+
+    let mode_ids: Vec<&str> = catalog.modes.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        mode_ids,
+        vec!["full", "write", "ask"],
+        "OMP modes must match Paseo OMP_MODES"
+    );
+    let model = catalog.models.first().expect("at least one omp model");
+    let thinking_ids: Vec<&str> = model
+        .thinking_options
+        .iter()
+        .map(|t| t.id.as_str())
+        .collect();
+    assert_eq!(
+        thinking_ids,
+        vec!["auto", "low", "high", "max"],
+        "OMP reasoning model must expose auto + efforts"
+    );
+    assert_eq!(model.default_thinking_option_id.as_deref(), Some("high"));
+
+    // Verify fast_mode control is serialized as JSON control with key="fast_mode", type="toggle", icon="zap"
+    let cat_json = serde_json::to_value(&catalog).expect("serialize catalog");
+    let controls = cat_json["controls"]
+        .as_array()
+        .expect("catalog controls array");
+    let fast = controls
+        .iter()
+        .find(|c| c["key"] == "fast_mode")
+        .expect("fast_mode control present");
+    assert_eq!(fast["type"], "toggle");
+    assert_eq!(fast["icon"], "zap");
+
+    // Verify live apply_options sends set_fast_mode AND send_prompt emits user_message + projected assistant_message
+    let session = provider
+        .create_session(base_session_config(
+            OMP_PROVIDER_ID,
+            temp.path(),
+            "omp-parity-1",
+        ))
+        .await
+        .expect("create omp session");
+    let mut rx = session.events();
+
+    let mut opts = BTreeMap::new();
+    opts.insert("fast_mode".to_owned(), json!(true));
+    session.apply_options(opts).await.expect("apply fast_mode");
+    let cmds = read_json_lines(&cmd_log);
+    assert!(
+        cmds.iter()
+            .any(|c| c["type"] == "set_fast_mode" && c["enabled"] == true),
+        "apply_options(fast_mode=true) must send set_fast_mode RPC"
+    );
+
+    let r1 = session
+        .send_prompt(AgentPromptInput {
+            text: "Hello OMP".to_owned(),
+            client_message_id: Some("omp-cmsg-1".to_owned()),
+            attachments: Vec::new(),
+            source_agent_id: None,
+            author: None,
+        })
+        .await
+        .expect("send omp prompt");
+    let mut saw_user = false;
+    let mut saw_assistant = false;
+    for _ in 0..20 {
+        let evt = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+        match evt {
+            Ok(Ok(AgentStreamEvent::TimelineItem {
+                item,
+                client_message_id,
+                ..
+            })) => {
+                if item["type"] == "user_message"
+                    && item["text"] == "Hello OMP"
+                    && client_message_id.as_deref() == Some("omp-cmsg-1")
+                {
+                    saw_user = true;
+                }
+                if item["type"] == "assistant_message" && item["text"] == "omp-ok" {
+                    saw_assistant = true;
+                }
+                if saw_user && saw_assistant {
+                    break;
+                }
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_user,
+        "OMP send_prompt must emit user_message TimelineItem"
+    );
+    assert!(
+        saw_assistant,
+        "OMP must project message_update text_delta into assistant_message"
+    );
+    let _ = r1;
+    session.close().await;
 }

@@ -214,3 +214,42 @@ test("Compact CombinedModelSelector (<600pt) renders AdaptiveModalSheet drill-do
 
   app.quit();
 });
+
+test("OMP AgentControls renders thinking, mode (Full Access / Write Approval / Always Ask), and Fast toggle", async () => {
+  const app = await open("./SkillsAndModelFixture.tsx", {
+    platform: "macos",
+    width: 1280,
+    height: 800,
+    locale: "en",
+    storage: {
+      [SKILLS_MODEL_FIXTURE_KEY]: JSON.stringify({
+        density: "full",
+        alignBottom: true,
+        initialProvider: "omp",
+        initialModel: "kimi-code/k3.1-pro",
+        initialMode: "full",
+        initialThinking: "high",
+      }),
+    },
+  });
+
+  await app.waitFor("id:controls-thinking-select");
+  await app.waitFor("id:controls-mode-select");
+  await app.waitFor("id:controls-toggle-fast_mode");
+
+  // Toggle Fast mode on and verify selection state updates.
+  await app.press("id:controls-toggle-fast_mode");
+  await app.waitUntil(() =>
+    app.texts("id:selected-model-readout").join("").includes("fast=true"),
+  );
+
+  // Open mode selector and switch to Write Approval.
+  await app.press("id:controls-mode-select");
+  await app.waitFor("Write Approval");
+  await app.press("Write Approval");
+  await app.waitUntil(() =>
+    app.texts("id:selected-model-readout").join("").includes("mode=write"),
+  );
+
+  app.quit();
+});

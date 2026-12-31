@@ -49,15 +49,18 @@ function formatThinkingOptionLabel(raw: string): string {
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
 }
 
-function resolveModeIcon(modeId: string): "bot" | "shield" | "shield-check" | "shield-alert" {
+function resolveModeIcon(modeId: string): "bot" | "shield" | "shield-check" | "shield-alert" | "shield-off" {
   const lower = modeId.toLowerCase();
-  if (lower.includes("unattended") || lower.includes("bypass") || lower.includes("yolo") || lower.includes("auto")) {
+  if (lower === "full" || lower.includes("unattended") || lower.includes("bypass") || lower.includes("yolo")) {
+    return "shield-off";
+  }
+  if (lower === "write" || lower.includes("auto")) {
     return "shield-alert";
   }
-  if (lower.includes("accept") || lower.includes("allow")) {
+  if (lower.includes("accept") || lower.includes("allow") || lower === "ask" || lower.includes("safe")) {
     return "shield-check";
   }
-  if (lower.includes("plan") || lower.includes("ask") || lower.includes("safe")) {
+  if (lower.includes("plan")) {
     return "shield";
   }
   return "bot";
@@ -65,7 +68,7 @@ function resolveModeIcon(modeId: string): "bot" | "shield" | "shield-check" | "s
 
 function isUnattendedMode(modeId: string): boolean {
   const lower = modeId.toLowerCase();
-  return lower.includes("unattended") || lower.includes("bypass") || lower.includes("yolo");
+  return lower === "full" || lower.includes("unattended") || lower.includes("bypass") || lower.includes("yolo");
 }
 
 export interface AgentControlsProps {
@@ -371,14 +374,17 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                           ? ("shield-check" as const)
                           : ("settings" as const);
                   return (
-                    <IconButton
+                    <Button
                       testID={`controls-toggle-${ctrl.key}`}
-                      icon={iconName}
-                      size="sm"
                       variant="ghost"
-                      selected={active}
+                      size="sm"
                       disabled={props.disabled}
                       accessibilityLabel={ctrl.label}
+                      class={`size-7 rounded-full px-0 ${
+                        active
+                          ? "bg-warning/15 hover:bg-warning/20"
+                          : "hover:bg-surface-2"
+                      }`}
                       onPress={() =>
                         props.onChangeSelection({
                           ...sel,
@@ -388,7 +394,13 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                           },
                         })
                       }
-                    />
+                    >
+                      <Icon
+                        name={iconName}
+                        size="sm"
+                        tone={active ? "warning" : "muted-foreground"}
+                      />
+                    </Button>
                   );
                 }
                 if (ctrl.options && ctrl.options.length > 0) {

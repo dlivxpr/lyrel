@@ -1020,6 +1020,7 @@ impl ProviderClient for PiProvider {
                     description: Some("Standard Pi RPC execution mode.".to_owned()),
                 }],
                 slash_commands,
+                controls: Vec::new(),
             })
         })
     }
@@ -1088,6 +1089,7 @@ struct PiSessionState {
 /// Live Pi agent session backed by [`JsonlRpcProcess`].
 pub struct PiAgentSession {
     session_id: String,
+    session_nonce: String,
     launch_wrap: Option<LaunchWrap>,
     proc: Arc<JsonlRpcProcess>,
     events: broadcast::Sender<AgentStreamEvent>,
@@ -1166,8 +1168,10 @@ impl PiAgentSession {
             }
         });
 
+        let session_nonce = Uuid::new_v4().simple().to_string()[..8].to_owned();
         Self {
             session_id,
+            session_nonce,
             launch_wrap,
             proc,
             events,
@@ -1247,7 +1251,11 @@ impl AgentSession for PiAgentSession {
                 &self.images_dir,
             )?;
 
-            let turn_id = format!("pi-turn-{}", self.turn_seq.fetch_add(1, Ordering::Relaxed));
+            let turn_id = format!(
+                "pi-turn-{}-{}",
+                self.session_nonce,
+                self.turn_seq.fetch_add(1, Ordering::Relaxed)
+            );
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.status = AgentStatus::Running;

@@ -358,6 +358,7 @@ impl ProviderClient for OpenCodeProviderClient {
                 models,
                 modes,
                 slash_commands: Vec::new(),
+                controls: Vec::new(),
             })
         })
     }

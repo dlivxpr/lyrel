@@ -686,13 +686,13 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
       {/* Centered Paseo New Workspace canvas */}
       <Scroll class="min-h-0 flex-1">
         <View class="flex-1 items-center justify-center px-6 pt-24 pb-16">
-          <View class="w-full max-w-[700px] gap-4">
-            <Text role="header" class="text-xl font-normal tracking-tight text-foreground">
+          <View class="w-full max-w-[700px]">
+            <Text role="header" class="mb-8 text-xl font-normal tracking-tight text-foreground">
               {t("newWorkspace.title")}
             </Text>
 
             {/* Selector row: Project + Host + Isolation on left, Launch mode on right (matches Paseo) */}
-            <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <View class="mb-4 flex-row flex-wrap items-center justify-between gap-2">
               <View class="flex-row flex-wrap items-center gap-2">
                 {() => {
                   const host = activeHost();
@@ -879,7 +879,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                 launchMode() === "terminal";
               if (!showExtraRow) return null;
               return (
-                <View testID="new-workspace-inline-options" class="gap-1.5">
+                <View testID="new-workspace-inline-options" class="mb-3 gap-1.5">
                   <View class="flex-row flex-wrap items-center gap-1.5">
                     {isolation() !== "project_directory" && branchOptions().length > 0 ? (
                       <Select
@@ -1028,7 +1028,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
               const err = errorText() ?? localDaemonBootstrapError();
               if (!err) return null;
               return (
-                <View class="flex-row items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2">
+                <View class="mt-3 flex-row items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2">
                   <Text class="min-w-0 flex-1 text-xs text-destructive">{err}</Text>
                   <Button
                     variant="outline"
@@ -1042,7 +1042,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
             }}
 
             {/* Bottom pill: Import session (matching Paseo 03-new-workspace.png) */}
-            <View class="flex-row items-center gap-2 pt-1">
+            <View class="mt-4 flex-row items-center gap-2">
               <Button
                 testID="new-workspace-import-session-btn"
                 variant="outline"

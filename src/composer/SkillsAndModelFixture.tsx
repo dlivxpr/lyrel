@@ -21,6 +21,8 @@ export interface SkillsModelFixtureConfig {
   readonly requireRemovalConfirmation?: boolean;
   readonly initialProvider?: string;
   readonly initialModel?: string | null;
+  readonly initialMode?: string | null;
+  readonly initialThinking?: string | null;
 }
 
 const SAMPLE_CATALOGS: readonly ProviderCatalogSnapshot[] = [
@@ -138,6 +140,50 @@ const SAMPLE_CATALOGS: readonly ProviderCatalogSnapshot[] = [
     slashCommands: [],
     controls: [],
   },
+  {
+    provider: "omp",
+    displayName: "OMP",
+    available: true,
+    models: [
+      {
+        id: "kimi-code/k3.1-pro",
+        provider: "omp",
+        label: "K3.1 Pro",
+        isSelectable: true,
+        isDefault: true,
+        defaultThinkingOptionId: "high",
+        thinkingOptions: [
+          { id: "auto", label: "Auto", isDefault: false },
+          { id: "low", label: "Low", isDefault: false },
+          { id: "high", label: "High", isDefault: true },
+          { id: "max", label: "Max", isDefault: false },
+        ],
+      },
+    ],
+    modes: [
+      { id: "full", label: "Full Access" },
+      { id: "write", label: "Write Approval" },
+      { id: "ask", label: "Always Ask" },
+    ],
+    capabilities: {
+      supportsStreaming: true,
+      supportsReasoningStream: true,
+      supportsToolInvocations: true,
+      supportsRewindConversation: true,
+      supportsSteer: true,
+    },
+    slashCommands: [],
+    controls: [
+      {
+        key: "fast_mode",
+        label: "Fast",
+        kind: "boolean",
+        defaultValue: false,
+        icon: "zap",
+        desktopTrigger: "icon",
+      },
+    ],
+  },
 ];
 
 function FixtureRoot(): JSX.Element {
@@ -165,8 +211,8 @@ function FixtureRoot(): JSX.Element {
           currentSelection.set({
             provider: parsed.initialProvider,
             model: parsed.initialModel ?? null,
-            mode: null,
-            thinking: null,
+            mode: parsed.initialMode ?? null,
+            thinking: parsed.initialThinking ?? null,
             options: {},
           });
         }
@@ -195,7 +241,7 @@ function FixtureRoot(): JSX.Element {
                 Open skills
               </Button>
               <Text testID="selected-model-readout" class="font-mono text-xs text-foreground">
-                {`${currentSelection().provider}:${currentSelection().model ?? ""}`}
+                {`${currentSelection().provider}:${currentSelection().model ?? ""}:mode=${currentSelection().mode ?? ""}:thinking=${currentSelection().thinking ?? ""}:fast=${String(Boolean(currentSelection().options.fast_mode))}`}
               </Text>
               <Text testID="saved-skills-readout" class="font-mono text-xs text-muted-foreground">
                 {savedLog()}

@@ -1,4 +1,4 @@
-import { batch, cleanup, effect, platform, signal, Text, View, type JSX, type ListRef } from "nsh";
+import { batch, cleanup, computed, effect, platform, signal, Text, View, type JSX, type ListRef } from "nsh";
 import { t } from "nsh/i18n";
 import {
   HostRuntime,
@@ -154,12 +154,47 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   const contextMaxTokens = signal<number | null>(null);
   const hydratedProvider = signal<string | undefined>(props.initialProvider);
   const hydratedModel = signal<string | undefined>(props.initialModel);
+  const hydratedMode = signal<string | undefined>(undefined);
   const hydratedThinking = signal<string | undefined>(props.initialThinking);
+  const hydratedOptions = signal<Record<string, unknown> | undefined>(undefined);
   const stagedSwitch = signal<DraftOptionSelection | null>(null);
   const archivedAt = signal<string | null>(null);
   const parentAgentId = signal<string | null>(null);
   const parentAgentTitle = signal<string | null>(null);
   const parentAgentRunning = signal(false);
+  const pendingOptimisticMessages = signal<TimelineItemDto[]>([]);
+  let optimisticSeq = 0;
+
+  const isOptimisticReconciled = (
+    opt: TimelineItemDto,
+    canonical: readonly TimelineItemDto[],
+  ): boolean => {
+    const optCid =
+      (opt.item && typeof opt.item === "object"
+        ? (opt.item as Record<string, unknown>).clientMessageId
+        : undefined) ?? null;
+    if (typeof optCid !== "string" || !optCid) return false;
+    return canonical.some((row) => {
+      if (row.itemType !== "user_message") return false;
+      const itemObj =
+        row.item && typeof row.item === "object"
+          ? (row.item as Record<string, unknown>)
+          : null;
+      return (
+        itemObj?.clientMessageId === optCid ||
+        (row as { clientMessageId?: string }).clientMessageId === optCid ||
+        row.id === optCid
+      );
+    });
+  };
+
+  const renderedTimelineItems = computed<TimelineItemDto[]>(() => {
+    const canonical = items();
+    const opts = pendingOptimisticMessages();
+    if (opts.length === 0) return canonical;
+    const unreconciled = opts.filter((o) => !isOptimisticReconciled(o, canonical));
+    return unreconciled.length === 0 ? canonical : [...canonical, ...unreconciled];
+  });
   let useScheduleBackedHeartbeats = false;
 
   const sentMessages = (): string[] => {
@@ -296,6 +331,13 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
       if (tb.outputTokens !== undefined && tb.outputTokens !== null) {
         outputTokens.set(tb.outputTokens);
       }
+      const opts = pendingOptimisticMessages();
+      if (opts.length > 0) {
+        const remaining = opts.filter((o) => !isOptimisticReconciled(o, tb.items));
+        if (remaining.length !== opts.length) {
+          pendingOptimisticMessages.set(remaining);
+        }
+      }
     });
     if (tasks().length === 0) {
       hydrateTracksFromTimeline(tb.items);
@@ -322,13 +364,16 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
             title?: string | null;
             provider?: string;
             model?: string | null;
+            mode?: string | null;
             thinking?: string | null;
             thinkingOptionId?: string | null;
             currentModeId?: string | null;
+            providerOptions?: Record<string, unknown> | null;
             archivedAt?: string | null;
             parentAgentId?: string | null;
             runtimeInfo?: {
               model?: string | null;
+              modeId?: string | null;
               thinkingOptionId?: string | null;
             } | null;
             lastUsage?: {
@@ -377,10 +422,17 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           if (typeof modelVal === "string" && modelVal) {
             hydratedModel.set(modelVal);
           }
+          const modeVal = rec.runtimeInfo?.modeId ?? rec.currentModeId ?? rec.mode;
+          if (typeof modeVal === "string" && modeVal) {
+            hydratedMode.set(modeVal);
+          }
           const thinkingVal =
             rec.runtimeInfo?.thinkingOptionId ?? rec.thinkingOptionId ?? rec.thinking;
           if (typeof thinkingVal === "string" && thinkingVal) {
             hydratedThinking.set(thinkingVal);
+          }
+          if (rec.providerOptions && typeof rec.providerOptions === "object") {
+            hydratedOptions.set({ ...rec.providerOptions });
           }
           const usage = rec.lastUsage;
           if (usage) {
@@ -769,16 +821,63 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     if (!activeApi) {
       throw new Error(t("composer.disconnected"));
     }
-    await applyStagedProviderSwitchIfNeeded();
-    const res = await activeApi.sendPrompt(props.agentId, {
-      text,
-      clientMessageId,
-      attachments,
-    });
-    await refreshQueue();
-    // Standard chat behavior: submitting a new prompt returns the viewport to the latest turn.
-    listRef?.scrollToEnd({ animated: false });
-    return res;
+    const optimisticId = `optimistic:${clientMessageId}`;
+    const shouldInsertOptimistic = text.trim().length > 0;
+    if (shouldInsertOptimistic) {
+      optimisticSeq += 1;
+      const optItem: TimelineItemDto = {
+        id: optimisticId,
+        seqStart: 900_000_000 + optimisticSeq,
+        seqEnd: 900_000_000 + optimisticSeq,
+        provider: hydratedProvider() ?? props.initialProvider ?? "",
+        itemType: "user_message",
+        item: {
+          type: "user_message",
+          text,
+          clientMessageId,
+          optimistic: true,
+        },
+        turnId: undefined,
+        turnTrigger: true,
+        timestamp: new Date().toISOString(),
+        streaming: false,
+      };
+      pendingOptimisticMessages.update((prev) => [
+        ...prev.filter((row) => row.id !== optimisticId),
+        optItem,
+      ]);
+      // Immediately scroll to bottom on submit (matching Paseo).
+      listRef?.scrollToEnd({ animated: false });
+      queueMicrotask(() => {
+        if (!disposed) listRef?.scrollToEnd({ animated: false });
+      });
+    }
+    const removeOptimistic = () => {
+      if (!shouldInsertOptimistic) return;
+      pendingOptimisticMessages.update((prev) =>
+        prev.filter((row) => row.id !== optimisticId),
+      );
+    };
+    try {
+      await applyStagedProviderSwitchIfNeeded();
+      const res = (await activeApi.sendPrompt(props.agentId, {
+        text,
+        clientMessageId,
+        attachments,
+      })) as { payload?: { status?: string } } | null;
+      if (
+        res?.payload?.status === "queued" ||
+        res?.payload?.status === "out_of_band"
+      ) {
+        removeOptimistic();
+      }
+      await refreshQueue();
+      listRef?.scrollToEnd({ animated: false });
+      return res;
+    } catch (err) {
+      removeOptimistic();
+      throw err;
+    }
   };
 
   const handleSteer = async (
@@ -1500,7 +1599,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
       }}
 
       <AgentTimeline
-        items={items()}
+        items={renderedTimelineItems()}
         isRunning={isRunning()}
         activeTurnId={activeTurnId()}
         hasOlder={hasOlder()}
@@ -1593,7 +1692,9 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
               apiReady={apiReady()}
               initialProvider={hydratedProvider()}
               initialModel={hydratedModel()}
+              initialMode={hydratedMode()}
               initialThinking={hydratedThinking()}
+              initialOptions={hydratedOptions()}
               contextInputTokens={inputTokens()}
               contextOutputTokens={outputTokens()}
               contextMaxTokens={contextMaxTokens()}

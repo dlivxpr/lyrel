@@ -1793,7 +1793,7 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                   {props.isRunning ? (
                     <View
                       testID="timeline-running-indicator"
-                      class="mt-5 flex-row items-center gap-3 pb-8"
+                      class="mt-2 flex-row items-center gap-3 pb-8"
                       style={{ minHeight: 24 }}
                     >
                       <SyncedLoader reducedMotion={props.reducedMotion} />

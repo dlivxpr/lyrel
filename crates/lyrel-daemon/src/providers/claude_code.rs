@@ -715,6 +715,7 @@ fn parse_discovery_catalog(response: &Value) -> ProviderCatalog {
         models,
         modes,
         slash_commands,
+        controls: Vec::new(),
     }
 }
 
@@ -870,6 +871,7 @@ pub struct ClaudeCodeSession {
     exit_wait: Duration,
     closed: AtomicBool,
     next_turn_seq: AtomicU64,
+    session_nonce: String,
     closed_notify: Arc<Notify>,
     _reader_task: tokio::task::JoinHandle<()>,
 }
@@ -965,6 +967,7 @@ impl ClaudeCodeSession {
             exit_wait,
             closed: AtomicBool::new(false),
             next_turn_seq: AtomicU64::new(1),
+            session_nonce: Uuid::new_v4().simple().to_string()[..8].to_owned(),
             closed_notify,
             _reader_task: reader_task,
         });
@@ -1655,7 +1658,7 @@ impl AgentSession for ClaudeCodeSession {
     ) -> BoxFuture<'_, Result<AgentRunResult, AgentProviderError>> {
         Box::pin(async move {
             let turn_seq = self.next_turn_seq.fetch_add(1, Ordering::Relaxed);
-            let pending_turn_id = format!("turn-{turn_seq}");
+            let pending_turn_id = format!("turn-{}-{turn_seq}", self.session_nonce);
             let (tx, rx) = oneshot::channel();
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());

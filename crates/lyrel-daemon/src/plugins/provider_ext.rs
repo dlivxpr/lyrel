@@ -834,6 +834,16 @@ impl ProviderClient for PluginProviderAdapter {
                     message: format!("invalid slashCommands in catalog: {e}"),
                 })?
                 .unwrap_or_default();
+            let controls: Vec<crate::agent_types::ProviderControlDefinition> = val
+                .get("controls")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| AgentProviderError::Other {
+                    code: "invalid_provider_catalog",
+                    message: format!("invalid controls in catalog: {e}"),
+                })?
+                .unwrap_or_default();
 
             Ok(ProviderCatalog {
                 provider: descriptor.id,
@@ -842,6 +852,7 @@ impl ProviderClient for PluginProviderAdapter {
                 models,
                 modes,
                 slash_commands,
+                controls,
             })
         })
     }

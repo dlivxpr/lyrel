@@ -475,6 +475,7 @@ impl ProviderClient for CodexProvider {
                 models,
                 modes: default_codex_modes(),
                 slash_commands: Vec::new(),
+                controls: Vec::new(),
             })
         })
     }

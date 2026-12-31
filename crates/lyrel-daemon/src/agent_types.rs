@@ -158,6 +158,34 @@ pub struct AgentSlashCommand {
     pub kind: String,
 }
 
+/// Selectable choice for a provider-native `"select"` control descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderControlOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// Provider-native composer control descriptor (e.g. OMP `"fast_mode"` toggle).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderControlDefinition {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub control_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<ProviderControlOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_trigger: Option<String>,
+}
+
 /// Catalog payload returned by `ProviderClient::fetch_catalog`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +196,8 @@ pub struct ProviderCatalog {
     pub models: Vec<AgentModelDefinition>,
     pub modes: Vec<AgentModeDefinition>,
     pub slash_commands: Vec<AgentSlashCommand>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<ProviderControlDefinition>,
 }
 
 /// Provider session persistence handle stored in `agent_provider_sessions`.

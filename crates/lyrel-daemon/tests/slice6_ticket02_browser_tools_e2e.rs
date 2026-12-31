@@ -213,6 +213,7 @@ impl ProviderClient for CaptureMcpProvider {
                 models: Vec::new(),
                 modes: Vec::new(),
                 slash_commands: Vec::new(),
+                controls: Vec::new(),
             })
         })
     }

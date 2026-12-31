@@ -32,11 +32,11 @@ use uuid::Uuid;
 use crate::agent_types::{
     AgentCapabilityFlags, AgentModeDefinition, AgentModelDefinition, AgentPersistenceHandle,
     AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession, AgentSessionConfig,
-    AgentSlashCommand, AgentStatus, AgentStreamEvent, BinaryFingerprint, BoxFuture,
-    CatalogRefreshPolicy, LaunchWrap, OutOfBandCommandResult, PermissionOption,
+    AgentSlashCommand, AgentStatus, AgentStreamEvent, AgentThinkingOption, BinaryFingerprint,
+    BoxFuture, CatalogRefreshPolicy, LaunchWrap, OutOfBandCommandResult, PermissionOption,
     PermissionOptionKind, PermissionRequest, PermissionResponse, ProviderCatalog, ProviderClient,
-    RewindResult, RewindScope, SteerOptions, SteerResult, resolve_binary_on_path,
-    stat_binary_fingerprint,
+    ProviderControlDefinition, RewindResult, RewindScope, SteerOptions, SteerResult,
+    resolve_binary_on_path, stat_binary_fingerprint,
 };
 use crate::atomic_fs::{ensure_private_dir, write_file_atomic};
 use crate::managed_processes::ManagedProcessLedger;
@@ -420,24 +420,31 @@ impl OmpProvider {
 
     async fn spawn_rpc(
         &self,
-        cwd: Option<&str>,
-        session_file: Option<&str>,
-        model: Option<&str>,
-        launch_wrap: Option<LaunchWrap>,
-        agent_id: Option<&str>,
+        args: OmpSpawnArgs<'_>,
     ) -> Result<(Arc<JsonlRpcProcess>, GracefulSignalScope), AgentProviderError> {
-        let mut args = vec!["--mode".to_owned(), "rpc-ui".to_owned()];
-        if let Some(file) = session_file {
-            args.push("--session".to_owned());
-            args.push(file.to_owned());
+        let (_, approval_mode) = resolve_omp_approval_mode(args.mode);
+        let mut argv = vec![
+            "--mode".to_owned(),
+            "rpc-ui".to_owned(),
+            "--approval-mode".to_owned(),
+            approval_mode.to_owned(),
+        ];
+        if let Some(file) = args.session_file {
+            argv.push("--session".to_owned());
+            argv.push(file.to_owned());
         }
-        if let Some(m) = model {
-            args.push("--model".to_owned());
-            args.push(m.to_owned());
+        if let Some(m) = args.model {
+            argv.push("--model".to_owned());
+            argv.push(m.to_owned());
         }
-        args.extend(self.config.extra_args.iter().cloned());
+        if args.catalog_mode {
+            argv.push("--no-skills".to_owned());
+            argv.push("--no-session".to_owned());
+            argv.push("--no-title".to_owned());
+        }
+        argv.extend(self.config.extra_args.iter().cloned());
 
-        let effective_wrap = launch_wrap.or_else(|| self.config.launch_wrap.clone());
+        let effective_wrap = args.launch_wrap.or_else(|| self.config.launch_wrap.clone());
         let signal_scope =
             effective_signal_scope(effective_wrap.as_ref(), self.config.wrapped_signal_scope);
 
@@ -448,15 +455,16 @@ impl OmpProvider {
             .map(|ledger| LedgerRegistration {
                 ledger: Arc::clone(ledger),
                 provider: OMP_PROVIDER_ID.to_owned(),
-                kind: agent_id
+                kind: args
+                    .agent_id
                     .map(|id| format!("omp-rpc-ui:{id}"))
                     .unwrap_or_else(|| "omp-rpc-ui".to_owned()),
             });
 
         let rpc_config = JsonlRpcConfig {
             program: self.config.command.clone(),
-            args,
-            cwd: cwd.map(PathBuf::from),
+            args: argv,
+            cwd: args.cwd.map(PathBuf::from),
             env: self.config.env.clone(),
             remove_env: Vec::new(),
             launch_wrap: effective_wrap,
@@ -492,14 +500,17 @@ impl OmpProvider {
                 .map(ToOwned::to_owned)
         });
 
+        let (resolved_mode, _) = resolve_omp_approval_mode(config.mode.as_deref());
         let (proc, signal_scope) = self
-            .spawn_rpc(
-                Some(&config.cwd),
-                session_file_arg.as_deref(),
-                config.model.as_deref(),
-                config.launch_wrap.clone(),
-                Some(&config.agent_id),
-            )
+            .spawn_rpc(OmpSpawnArgs {
+                cwd: Some(&config.cwd),
+                session_file: session_file_arg.as_deref(),
+                model: config.model.as_deref(),
+                mode: Some(resolved_mode),
+                catalog_mode: false,
+                launch_wrap: config.launch_wrap.clone(),
+                agent_id: Some(&config.agent_id),
+            })
             .await?;
 
         let paseo_tools = config
@@ -538,6 +549,10 @@ impl OmpProvider {
             .and_then(|h| h.metadata.get("parentSession").and_then(Value::as_str))
             .map(ToOwned::to_owned);
 
+        let mut fast_mode_enabled: Option<bool> = None;
+        let mut fast_mode_supported = false;
+        let mut current_thinking_level: Option<String> = None;
+
         if let Ok(state_resp) = proc.request(json!({ "type": "get_state" })).await {
             let data = state_resp.get("data").unwrap_or(&state_resp);
             if let Some(id) = data
@@ -564,6 +579,37 @@ impl OmpProvider {
             {
                 parent_session = Some(p.to_owned());
             }
+            if let Some(level) = data.get("thinkingLevel").and_then(Value::as_str) {
+                current_thinking_level = Some(level.to_owned());
+            }
+            let enabled_opt = data.get("fastModeEnabled").and_then(Value::as_bool);
+            let active_opt = data.get("fastModeActive").and_then(Value::as_bool);
+            if let (Some(enabled), Some(_active)) = (enabled_opt, active_opt) {
+                fast_mode_supported = true;
+                fast_mode_enabled = Some(enabled);
+            }
+        }
+
+        if let Some(ref requested_thinking) = config.thinking
+            && current_thinking_level.as_deref() != Some(requested_thinking.as_str())
+        {
+            let _ = proc
+                .request(json!({ "type": "set_thinking_level", "level": requested_thinking }))
+                .await;
+            current_thinking_level = Some(requested_thinking.clone());
+        }
+
+        if let Some(requested_fast) = config
+            .provider_options
+            .get("fast_mode")
+            .and_then(Value::as_bool)
+            && fast_mode_supported
+            && fast_mode_enabled != Some(requested_fast)
+        {
+            let _ = proc
+                .request(json!({ "type": "set_fast_mode", "enabled": requested_fast }))
+                .await;
+            fast_mode_enabled = Some(requested_fast);
         }
 
         let sessions_dir = self
@@ -578,8 +624,10 @@ impl OmpProvider {
             session_file,
             parent_session,
             config.model,
-            config.mode,
-            config.thinking,
+            Some(resolved_mode.to_owned()),
+            current_thinking_level.or(config.thinking),
+            fast_mode_enabled,
+            fast_mode_supported,
             config.launch_wrap,
             signal_scope,
             proc,
@@ -664,6 +712,7 @@ impl ProviderClient for OmpProvider {
                     models: Vec::new(),
                     modes: Vec::new(),
                     slash_commands: Vec::new(),
+                    controls: Vec::new(),
                 });
             }
             if cancel.is_cancelled() {
@@ -671,35 +720,38 @@ impl ProviderClient for OmpProvider {
             }
             let (proc, _) = tokio::select! {
                 _ = cancel.cancelled() => return Err(AgentProviderError::Cancelled),
-                res = self.spawn_rpc(cwd_owned.as_deref(), None, None, None, Some("catalog")) => res?,
+                res = self.spawn_rpc(OmpSpawnArgs {
+                    cwd: cwd_owned.as_deref(),
+                    session_file: None,
+                    model: None,
+                    mode: Some("full"),
+                    catalog_mode: true,
+                    launch_wrap: None,
+                    agent_id: Some("catalog"),
+                }) => res?,
             };
             let models_res = proc
                 .request(json!({ "type": "get_available_models" }))
                 .await;
             let cmds_res = proc.request(json!({ "type": "get_commands" })).await;
+            let state_res = proc.request(json!({ "type": "get_state" })).await;
             proc.shutdown().await;
 
             let models = models_res.map(|r| parse_omp_models(&r)).unwrap_or_default();
             let slash_commands = cmds_res.map(|r| parse_omp_commands(&r)).unwrap_or_default();
+            let controls = state_res
+                .ok()
+                .map(|r| parse_omp_controls(&r))
+                .unwrap_or_default();
 
             Ok(ProviderCatalog {
                 provider: OMP_PROVIDER_ID.to_owned(),
                 available: true,
                 capabilities: Self::omp_capabilities(),
                 models,
-                modes: vec![
-                    AgentModeDefinition {
-                        id: "default".to_owned(),
-                        label: "Default".to_owned(),
-                        description: Some("Standard OMP rpc-ui execution mode.".to_owned()),
-                    },
-                    AgentModeDefinition {
-                        id: "plan".to_owned(),
-                        label: "Plan".to_owned(),
-                        description: Some("Read-only planning mode.".to_owned()),
-                    },
-                ],
+                modes: omp_modes(),
                 slash_commands,
+                controls,
             })
         })
     }
@@ -739,6 +791,22 @@ impl ProviderClient for OmpProvider {
     }
 }
 
+struct OmpSpawnArgs<'a> {
+    cwd: Option<&'a str>,
+    session_file: Option<&'a str>,
+    model: Option<&'a str>,
+    mode: Option<&'a str>,
+    catalog_mode: bool,
+    launch_wrap: Option<LaunchWrap>,
+    agent_id: Option<&'a str>,
+}
+
+struct ActiveOmpTool {
+    name: String,
+    title: String,
+    args: Value,
+}
+
 struct OmpSessionState {
     session_id: String,
     session_file: Option<String>,
@@ -748,15 +816,21 @@ struct OmpSessionState {
     model: Option<String>,
     mode: Option<String>,
     thinking: Option<String>,
+    fast_mode_enabled: Option<bool>,
+    fast_mode_supported: bool,
     is_settled: bool,
     pending_jobs: HashSet<String>,
     child_sessions: HashMap<String, Option<String>>,
     pending_permissions: HashSet<String>,
+    streaming_thinking: HashMap<u64, String>,
+    streaming_text: HashMap<u64, String>,
+    active_tools: HashMap<String, ActiveOmpTool>,
 }
 
 /// Live OMP agent session backed by [`JsonlRpcProcess`].
 pub struct OmpAgentSession {
     initial_session_id: String,
+    session_nonce: String,
     cwd: String,
     launch_wrap: Option<LaunchWrap>,
     signal_scope: GracefulSignalScope,
@@ -780,6 +854,8 @@ impl OmpAgentSession {
         model: Option<String>,
         mode: Option<String>,
         thinking: Option<String>,
+        fast_mode_enabled: Option<bool>,
+        fast_mode_supported: bool,
         launch_wrap: Option<LaunchWrap>,
         signal_scope: GracefulSignalScope,
         proc: Arc<JsonlRpcProcess>,
@@ -797,10 +873,15 @@ impl OmpAgentSession {
             model,
             mode,
             thinking,
+            fast_mode_enabled,
+            fast_mode_supported,
             is_settled: true,
             pending_jobs: HashSet::new(),
             child_sessions: HashMap::new(),
             pending_permissions: HashSet::new(),
+            streaming_thinking: HashMap::new(),
+            streaming_text: HashMap::new(),
+            active_tools: HashMap::new(),
         }));
 
         let mut rx = proc.subscribe();
@@ -839,8 +920,10 @@ impl OmpAgentSession {
             }
         });
 
+        let session_nonce = Uuid::new_v4().simple().to_string()[..8].to_owned();
         Self {
             initial_session_id: session_id,
+            session_nonce,
             cwd,
             launch_wrap,
             signal_scope,
@@ -921,18 +1004,36 @@ impl AgentSession for OmpAgentSession {
                 });
             }
 
-            let turn_id = format!("omp-turn-{}", self.turn_seq.fetch_add(1, Ordering::Relaxed));
+            let turn_id = format!(
+                "omp-turn-{}-{}",
+                self.session_nonce,
+                self.turn_seq.fetch_add(1, Ordering::Relaxed)
+            );
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.status = AgentStatus::Running;
                 st.active_turn_id = Some(turn_id.clone());
                 st.is_settled = false;
+                st.streaming_thinking.clear();
+                st.streaming_text.clear();
+                st.active_tools.clear();
             }
             let _ = self.events.send(AgentStreamEvent::StatusChanged {
                 status: AgentStatus::Running,
             });
             let _ = self.events.send(AgentStreamEvent::TurnStarted {
                 turn_id: turn_id.clone(),
+            });
+            let _ = self.events.send(AgentStreamEvent::TimelineItem {
+                item: json!({
+                    "type": "user_message",
+                    "text": prompt.text,
+                    "messageId": format!("umsg_{turn_id}"),
+                }),
+                turn_id: Some(turn_id.clone()),
+                turn_trigger: true,
+                client_message_id: prompt.client_message_id.clone(),
+                identity: Some(format!("omp-user:{turn_id}")),
             });
 
             let mut rx = self.proc.subscribe();
@@ -1114,17 +1215,39 @@ impl AgentSession for OmpAgentSession {
 
     fn apply_options(
         &self,
-        _options: BTreeMap<String, Value>,
+        options: BTreeMap<String, Value>,
     ) -> BoxFuture<'_, Result<(), AgentProviderError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if let Some(raw_fast) = options.get("fast_mode") {
+                if raw_fast.is_null() {
+                    return Ok(());
+                }
+                let enabled = raw_fast
+                    .as_bool()
+                    .ok_or_else(|| AgentProviderError::Other {
+                        code: "provider_options_invalid",
+                        message: "OMP option 'fast_mode' must be a boolean".to_owned(),
+                    })?;
+                self.proc
+                    .request(json!({ "type": "set_fast_mode", "enabled": enabled }))
+                    .await
+                    .map_err(map_rpc_error)?;
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.fast_mode_enabled = Some(enabled);
+                st.fast_mode_supported = true;
+            }
+            Ok(())
+        })
     }
 
     fn set_model(&self, model: String) -> BoxFuture<'_, Result<(), AgentProviderError>> {
         Box::pin(async move {
-            self.proc
-                .request(json!({ "type": "set_model", "modelId": model }))
-                .await
-                .map_err(map_rpc_error)?;
+            let payload = if let Some((provider, model_id)) = model.split_once('/') {
+                json!({ "type": "set_model", "provider": provider, "modelId": model_id })
+            } else {
+                json!({ "type": "set_model", "modelId": model })
+            };
+            self.proc.request(payload).await.map_err(map_rpc_error)?;
             self.state.lock().unwrap_or_else(|e| e.into_inner()).model = Some(model);
             Ok(())
         })
@@ -1132,11 +1255,29 @@ impl AgentSession for OmpAgentSession {
 
     fn set_mode(&self, mode: String) -> BoxFuture<'_, Result<(), AgentProviderError>> {
         Box::pin(async move {
-            self.proc
-                .request(json!({ "type": "set_mode", "mode": mode }))
-                .await
-                .map_err(map_rpc_error)?;
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).mode = Some(mode);
+            let (canonical_mode, approval_mode) = match mode.as_str() {
+                "full" | "default" => ("full", "yolo"),
+                "write" => ("write", "write"),
+                "ask" | "plan" => ("ask", "always-ask"),
+                other => {
+                    return Err(AgentProviderError::Other {
+                        code: "invalid_mode",
+                        message: format!("Unsupported OMP mode '{other}'"),
+                    });
+                }
+            };
+            // Best-effort RPC for live approval mode change; update session state either way so
+            // subsequent launches and reads stay aligned with the selected Paseo OMP mode.
+            let _ = self
+                .proc
+                .request(json!({
+                    "type": "set_mode",
+                    "mode": canonical_mode,
+                    "approvalMode": approval_mode,
+                }))
+                .await;
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).mode =
+                Some(canonical_mode.to_owned());
             Ok(())
         })
     }
@@ -1463,22 +1604,316 @@ async fn handle_omp_event(
                 },
             });
         }
-        "message_update" | "tool_execution_start" | "tool_execution_end" => {
-            let turn_id = state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_turn_id
-                .clone();
+        "message_update" => {
+            let Some(ev) = msg
+                .get("assistantMessageEvent")
+                .or_else(|| msg.get("event"))
+            else {
+                return;
+            };
+            let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or_default();
+            let content_idx = ev.get("contentIndex").and_then(Value::as_u64).unwrap_or(0);
+            match ev_type {
+                "thinking_start" | "thinking_delta" | "thinking_end" => {
+                    let (turn_id, full_text) = {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let tid = st.active_turn_id.clone();
+                        let entry = st.streaming_thinking.entry(content_idx).or_default();
+                        if ev_type == "thinking_delta" {
+                            if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
+                                entry.push_str(delta);
+                            }
+                        } else if ev_type == "thinking_end"
+                            && let Some(content) = ev.get("content").and_then(Value::as_str)
+                        {
+                            *entry = content.to_owned();
+                        }
+                        (tid, entry.clone())
+                    };
+                    if full_text.is_empty() {
+                        return;
+                    }
+                    let turn_key = turn_id.as_deref().unwrap_or("turn");
+                    let identity = Some(format!("omp-thinking:{turn_key}:{content_idx}"));
+                    let _ = events.send(AgentStreamEvent::TimelineItem {
+                        item: json!({
+                            "type": "reasoning",
+                            "text": full_text,
+                            "contentIndex": content_idx,
+                        }),
+                        turn_id,
+                        turn_trigger: false,
+                        client_message_id: None,
+                        identity,
+                    });
+                }
+                "text_start" | "text_delta" | "text_end" => {
+                    let (turn_id, full_text) = {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let tid = st.active_turn_id.clone();
+                        let entry = st.streaming_text.entry(content_idx).or_default();
+                        if ev_type == "text_delta" {
+                            if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
+                                entry.push_str(delta);
+                            }
+                        } else if ev_type == "text_end"
+                            && let Some(content) = ev.get("content").and_then(Value::as_str)
+                        {
+                            *entry = content.to_owned();
+                        }
+                        (tid, entry.clone())
+                    };
+                    if full_text.is_empty() {
+                        return;
+                    }
+                    let turn_key = turn_id.as_deref().unwrap_or("turn");
+                    let msg_id = msg
+                        .get("message")
+                        .and_then(|m| m.get("responseId"))
+                        .and_then(Value::as_str)
+                        .map(|r| format!("{r}:{content_idx}"))
+                        .unwrap_or_else(|| format!("omp-msg:{turn_key}:{content_idx}"));
+                    let identity = Some(format!("omp-text:{turn_key}:{content_idx}"));
+                    let _ = events.send(AgentStreamEvent::TimelineItem {
+                        item: json!({
+                            "type": "assistant_message",
+                            "text": full_text,
+                            "messageId": msg_id,
+                        }),
+                        turn_id,
+                        turn_trigger: false,
+                        client_message_id: None,
+                        identity,
+                    });
+                }
+                _ => {}
+            }
+        }
+        "tool_execution_start" => {
+            let tool_name = msg
+                .get("toolName")
+                .or_else(|| msg.get("tool_name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let tool_call_id = msg
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or(tool_name)
+                .to_owned();
+            let args = msg.get("args").cloned().unwrap_or(Value::Null);
+            let title = tool_name.to_owned();
+            let turn_id = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_tools.insert(
+                    tool_call_id.clone(),
+                    ActiveOmpTool {
+                        name: tool_name.to_owned(),
+                        title: title.clone(),
+                        args: args.clone(),
+                    },
+                );
+                st.active_turn_id.clone()
+            };
             let _ = events.send(AgentStreamEvent::TimelineItem {
-                item: msg.clone(),
+                item: json!({
+                    "type": "tool_call",
+                    "callId": tool_call_id,
+                    "toolCallId": tool_call_id,
+                    "name": tool_name,
+                    "toolName": tool_name,
+                    "title": title,
+                    "status": "running",
+                    "input": args,
+                }),
                 turn_id,
                 turn_trigger: false,
                 client_message_id: None,
-                identity: None,
+                identity: Some(format!("omp-tool:{tool_call_id}")),
+            });
+        }
+        "tool_execution_end" => {
+            let tool_call_id = msg
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_owned();
+            let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
+            let result_val = msg.get("result").cloned().unwrap_or(Value::Null);
+            let (turn_id, prior) = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = st.active_tools.remove(&tool_call_id);
+                (st.active_turn_id.clone(), prev)
+            };
+            let tool_name = prior
+                .as_ref()
+                .map(|p| p.name.clone())
+                .or_else(|| {
+                    msg.get("toolName")
+                        .or_else(|| msg.get("tool_name"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "tool".to_owned());
+            let title = prior
+                .as_ref()
+                .map(|p| p.title.clone())
+                .unwrap_or_else(|| tool_name.clone());
+            let args = prior
+                .as_ref()
+                .map(|p| p.args.clone())
+                .unwrap_or(Value::Null);
+            let status = if is_error { "failed" } else { "completed" };
+            let _ = events.send(AgentStreamEvent::TimelineItem {
+                item: json!({
+                    "type": "tool_call",
+                    "callId": tool_call_id,
+                    "toolCallId": tool_call_id,
+                    "name": tool_name,
+                    "toolName": tool_name,
+                    "title": title,
+                    "status": status,
+                    "input": args,
+                    "output": result_val,
+                }),
+                turn_id,
+                turn_trigger: false,
+                client_message_id: None,
+                identity: Some(format!("omp-tool:{tool_call_id}")),
             });
         }
         _ => {}
     }
+}
+
+/// Canonical OMP permission modes matching Paseo `OMP_MODES`.
+fn omp_modes() -> Vec<AgentModeDefinition> {
+    vec![
+        AgentModeDefinition {
+            id: "full".to_owned(),
+            label: "Full Access".to_owned(),
+            description: Some(
+                "Launches OMP with yolo approval mode so tools run without prompts.".to_owned(),
+            ),
+        },
+        AgentModeDefinition {
+            id: "write".to_owned(),
+            label: "Write Approval".to_owned(),
+            description: Some(
+                "Launches OMP with write approval mode — reads are free, writes require approval."
+                    .to_owned(),
+            ),
+        },
+        AgentModeDefinition {
+            id: "ask".to_owned(),
+            label: "Always Ask".to_owned(),
+            description: Some(
+                "Launches OMP with always-ask approval mode for write and exec tools.".to_owned(),
+            ),
+        },
+    ]
+}
+
+fn resolve_omp_approval_mode(mode: Option<&str>) -> (&'static str, &'static str) {
+    match mode {
+        Some("write") => ("write", "write"),
+        Some("ask") | Some("plan") => ("ask", "always-ask"),
+        _ => ("full", "yolo"),
+    }
+}
+
+const OMP_THINKING_OPTIONS: [(&str, &str, bool); 9] = [
+    ("auto", "Auto", false),
+    ("off", "Off", false),
+    ("minimal", "Minimal", false),
+    ("low", "Low", false),
+    ("medium", "Medium", true),
+    ("high", "High", false),
+    ("xhigh", "XHigh", false),
+    ("max", "Max", false),
+    ("persistent", "Persistent", false),
+];
+
+fn resolve_omp_thinking_options(item: &Value) -> (Vec<AgentThinkingOption>, Option<String>) {
+    let reasoning = item
+        .get("reasoning")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !reasoning {
+        return (Vec::new(), None);
+    }
+    let efforts: HashSet<String> = item
+        .get("thinking")
+        .and_then(|t| t.get("efforts"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let filtered: Vec<(&str, &str, bool)> = OMP_THINKING_OPTIONS
+        .iter()
+        .copied()
+        .filter(|(id, _, _)| efforts.contains(*id))
+        .collect();
+    if filtered.is_empty() {
+        let fallback = OMP_THINKING_OPTIONS
+            .iter()
+            .filter(|(id, _, _)| *id != "persistent")
+            .map(|(id, label, is_def)| AgentThinkingOption {
+                id: (*id).to_owned(),
+                label: (*label).to_owned(),
+                is_default: is_def.then_some(true),
+            })
+            .collect();
+        return (fallback, Some("medium".to_owned()));
+    }
+    let reported_default = item
+        .get("thinking")
+        .and_then(|t| t.get("defaultLevel"))
+        .and_then(Value::as_str);
+    let default_id = reported_default
+        .filter(|d| filtered.iter().any(|(id, _, _)| id == d))
+        .unwrap_or(filtered[0].0)
+        .to_owned();
+    let mut options = Vec::with_capacity(filtered.len() + 1);
+    let (auto_id, auto_label, _) = OMP_THINKING_OPTIONS[0];
+    options.push(AgentThinkingOption {
+        id: auto_id.to_owned(),
+        label: auto_label.to_owned(),
+        is_default: (default_id == auto_id).then_some(true),
+    });
+    for (id, label, _) in filtered {
+        if id == "auto" {
+            continue;
+        }
+        options.push(AgentThinkingOption {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            is_default: (default_id == id).then_some(true),
+        });
+    }
+    (options, Some(default_id))
+}
+
+fn parse_omp_controls(resp: &Value) -> Vec<ProviderControlDefinition> {
+    let data = resp.get("data").unwrap_or(resp);
+    let enabled = data.get("fastModeEnabled").and_then(Value::as_bool);
+    let active = data.get("fastModeActive").and_then(Value::as_bool);
+    let (Some(enabled), Some(_active)) = (enabled, active) else {
+        return Vec::new();
+    };
+    vec![ProviderControlDefinition {
+        key: "fast_mode".to_owned(),
+        label: "Fast".to_owned(),
+        control_type: "toggle".to_owned(),
+        default_value: Some(Value::Bool(enabled)),
+        choices: Vec::new(),
+        icon: Some("zap".to_owned()),
+        tooltip: None,
+        desktop_trigger: Some("icon".to_owned()),
+    }]
 }
 
 fn parse_omp_models(resp: &Value) -> Vec<AgentModelDefinition> {
@@ -1492,26 +1927,51 @@ fn parse_omp_models(resp: &Value) -> Vec<AgentModelDefinition> {
     };
     arr.iter()
         .filter_map(|item| {
-            let id = item.get("id").and_then(Value::as_str)?;
-            let label = item
-                .get("label")
-                .or_else(|| item.get("name"))
+            let raw_id = item.get("id").and_then(Value::as_str)?;
+            let upstream = item
+                .get("provider")
                 .and_then(Value::as_str)
-                .unwrap_or(id);
+                .filter(|s| !s.is_empty());
+            let full_id = match upstream {
+                Some(p) if !raw_id.contains('/') => format!("{p}/{raw_id}"),
+                _ => raw_id.to_owned(),
+            };
+            let label = item
+                .get("name")
+                .or_else(|| item.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or(raw_id);
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| upstream.map(|_| full_id.clone()));
+            let mut metadata = BTreeMap::new();
+            if let Some(p) = upstream {
+                metadata.insert("provider".to_owned(), Value::String(p.to_owned()));
+                metadata.insert("modelId".to_owned(), Value::String(raw_id.to_owned()));
+            }
+            if let Some(ctx) = item
+                .get("contextWindow")
+                .or_else(|| item.get("context_window"))
+            {
+                metadata.insert("contextWindow".to_owned(), ctx.clone());
+            }
+            if let Some(max_tok) = item.get("maxTokens").or_else(|| item.get("max_tokens")) {
+                metadata.insert("maxTokens".to_owned(), max_tok.clone());
+            }
+            let (thinking_options, default_thinking_option_id) = resolve_omp_thinking_options(item);
             Some(AgentModelDefinition {
                 provider: OMP_PROVIDER_ID.to_owned(),
-                id: id.to_owned(),
+                id: full_id,
                 aliases: Vec::new(),
                 label: label.to_owned(),
-                description: item
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
+                description,
                 is_default: item.get("isDefault").and_then(Value::as_bool),
                 is_selectable: Some(true),
-                thinking_options: Vec::new(),
-                default_thinking_option_id: None,
-                metadata: BTreeMap::new(),
+                thinking_options,
+                default_thinking_option_id,
+                metadata,
             })
         })
         .collect()
