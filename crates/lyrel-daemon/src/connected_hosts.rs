@@ -654,12 +654,6 @@ impl ConnectedHostsService {
         });
     }
 
-    /// Removes all observers owned by `source_id`.
-    pub fn remove_observers_for_source(&self, source_id: SourceId) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.observers.retain(|o| o.source_id != source_id);
-    }
-
     /// Adds a new **Connected host** registration, persists `hosts.json`, and spawns its link.
     pub fn add(
         self: &Arc<Self>,
@@ -2778,14 +2772,6 @@ impl HostLinkEndpoint {
             channels: Arc::new(Mutex::new(HashMap::new())),
             closed: AtomicBool::new(false),
         }
-    }
-
-    /// Returns `true` if `route_id` belongs to a virtual channel on this endpoint.
-    pub fn has_channel(&self, route_id: &str) -> bool {
-        self.channels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(route_id)
     }
 
     /// Opens a new virtual channel hosted on this physical link (`hosts.link.open.request`).

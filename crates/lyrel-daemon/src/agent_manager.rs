@@ -2947,11 +2947,6 @@ impl AgentManager {
         });
     }
 
-    /// Reconciles post-restart unsettled deliveries (`dispatching` queue items -> `unknown`).
-    pub fn reconcile_after_restart(&self) -> Result<Vec<QueuedMessage>, AgentManagerError> {
-        Ok(self.queues.reconcile_unsettled_after_restart()?)
-    }
-
     /// Helper for tests to age an idle runtime's last_activity timestamp.
     pub fn set_runtime_last_activity_for_test(&self, agent_id: &str, when: Instant) {
         if let Some(rt) = self

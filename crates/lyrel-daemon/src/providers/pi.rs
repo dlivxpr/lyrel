@@ -1322,11 +1322,6 @@ impl PiAgentSession {
             .clone()
     }
 
-    /// Returns the generated `before_agent_start` extension file path, if any.
-    pub fn generated_extension_path(&self) -> Option<&Path> {
-        self.generated_extension.as_deref()
-    }
-
     fn current_model_supports_images(&self) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard

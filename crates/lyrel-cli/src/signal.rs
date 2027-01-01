@@ -9,11 +9,6 @@ pub fn is_interrupted() -> bool {
     INTERRUPTED.load(Ordering::Acquire)
 }
 
-/// Resets the interruption flag (useful in tests or fresh runs).
-pub fn reset_interrupted() {
-    INTERRUPTED.store(false, Ordering::Release);
-}
-
 /// Installs a best-effort process-wide SIGINT / Ctrl+C handler.
 pub fn install_sigint_handler() {
     #[cfg(unix)]

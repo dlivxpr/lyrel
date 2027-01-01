@@ -64,7 +64,6 @@ export function Switch(props: SwitchProps): JSX.Element {
   });
 
   const thumbSize = () => (isMobile() ? 22 : 16);
-  const thumbTravel = () => (isMobile() ? 18 : 14);
   const thumbClass = () =>
     isMobile()
       ? "rounded-full bg-white shadow-sm translate-x-0 checked:translate-x-[18px]"

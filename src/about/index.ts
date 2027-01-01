@@ -13,10 +13,6 @@ export {
   type DiagnosticsSnapshot,
 } from "./diagnostics";
 export {
-  DiagnosticsCenterSection,
-  type DiagnosticsCenterSectionProps,
-} from "./DiagnosticsCenterSection";
-export {
   AUTO_UPDATE_MODE_STORAGE_KEY,
   computeDownloadPercent,
   createDefaultAboutUpdaterAdapter,

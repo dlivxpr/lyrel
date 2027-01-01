@@ -8,7 +8,6 @@ import {
   Button,
   Field,
   Icon,
-  IconButton,
   IDENTITY_COLOR_IDS,
   identityColor,
   identityColorLabel,

@@ -177,18 +177,6 @@ impl OpenCodeLoopbackBridge {
             );
     }
 
-    /// Updates the [`ToolPolicy`] for an active registered OpenCode session.
-    pub fn update_session_policy(&self, session_id: &str, tool_policy: ToolPolicy) {
-        if let Some(binding) = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(session_id)
-        {
-            binding.tool_policy = tool_policy;
-        }
-    }
-
     /// Removes a session's bridge binding.
     pub fn revoke_session(&self, session_id: &str) -> bool {
         self.sessions

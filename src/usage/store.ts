@@ -11,7 +11,6 @@ import {
   type UsageClient,
 } from "./api";
 import {
-  isUsageCardVisible,
   isUsagePinSelected,
   toggleUsagePinSelection,
   type UsagePin,
@@ -19,8 +18,6 @@ import {
 
 /** Storage key matching Paseo `v0.22.4` for memorized sidebar summary line count (`1 | 2`). */
 export const USAGE_SUMMARY_LINES_KEY = "usage-summary-lines";
-/** Storage key for legacy whole-report pinned **Report IDs**. */
-export const USAGE_PINNED_REPORTS_KEY = "usage-pinned-reports";
 /** Storage key for Paseo-aligned per-window/balance pins (`null` = source defaults). */
 export const USAGE_PINS_KEY = "usage-pins";
 /** Storage key for per-report card visibility overrides (`Record<reportId, boolean>`). */
@@ -36,7 +33,6 @@ export type UsageDisplayMode = "used" | "remaining";
 // Rust (`HostApi`) remains the single write owner of live reports & daemon config.
 // -----------------------------------------------------------------------------
 
-const pinnedReportIdsSignal = signal<string[]>([]);
 const usagePinsSignal = signal<UsagePin[] | null>(null);
 const usageCardVisibilitySignal = signal<Record<string, boolean>>({});
 const usageReportsSettledSignal = signal(false);
@@ -53,7 +49,6 @@ const usageReportsSignal = signal<UsageReportEntryDto[]>([]);
 const usageLoadingSignal = signal(false);
 const usageErrorSignal = signal<string | null>(null);
 const usageLastFetchedAtSignal = signal<string | null>(null);
-const usagePrefsHydratedSignal = signal(false);
 
 let syncSeq = 0;
 let activeSyncHostId: string | null = null;
@@ -78,34 +73,6 @@ async function safeStorageSet(key: string, value: string): Promise<void> {
   } catch {
     // Keep in-memory copy when persistent storage is unavailable.
   }
-}
-
-export function pinnedReportIds(): string[] {
-  return pinnedReportIdsSignal();
-}
-
-export function isReportPinned(reportId: string): boolean {
-  return pinnedReportIdsSignal().includes(reportId);
-}
-
-export function setPinnedReportIds(ids: readonly string[]): void {
-  const unique: string[] = [];
-  for (const raw of ids) {
-    const id = raw.trim();
-    if (id && !unique.includes(id)) {
-      unique.push(id);
-    }
-  }
-  pinnedReportIdsSignal.set(unique);
-  void safeStorageSet(USAGE_PINNED_REPORTS_KEY, JSON.stringify(unique));
-}
-
-export function togglePinnedReportId(reportId: string): boolean {
-  const current = pinnedReportIdsSignal();
-  const exists = current.includes(reportId);
-  const next = exists ? current.filter((id) => id !== reportId) : [...current, reportId];
-  setPinnedReportIds(next);
-  return !exists;
 }
 
 export function summaryLines(): UsageSummaryLines {
@@ -152,10 +119,6 @@ export function usageCardVisibility(): Record<string, boolean> {
   return usageCardVisibilitySignal();
 }
 
-export function isUsageCardOn(report: Pick<UsageReportEntryDto, "id" | "defaultEnabled">): boolean {
-  return isUsageCardVisible(usageCardVisibilitySignal(), report);
-}
-
 export function setUsageCardOn(reportId: string, on: boolean): void {
   const next = { ...usageCardVisibilitySignal(), [reportId]: on };
   usageCardVisibilitySignal.set(next);
@@ -164,10 +127,6 @@ export function setUsageCardOn(reportId: string, on: boolean): void {
 
 export function usageReportsSettled(): boolean {
   return usageReportsSettledSignal();
-}
-
-export function setUsageReportsSettled(settled: boolean): void {
-  usageReportsSettledSignal.set(settled);
 }
 
 export function usageSidebarVisible(): boolean {
@@ -241,16 +200,8 @@ export function usageError(): string | null {
   return usageErrorSignal();
 }
 
-export function setUsageError(error: string | null): void {
-  usageErrorSignal.set(error);
-}
-
 export function usageLastFetchedAt(): string | null {
   return usageLastFetchedAtSignal();
-}
-
-export function usagePrefsHydrated(): boolean {
-  return usagePrefsHydratedSignal();
 }
 
 /** Deterministic comparator for **Usage reports** (`sourceLabel`, `accountLabel`, `id`). */
@@ -327,36 +278,10 @@ export function applyUsageStreamEvent(kind: string, detail: string): boolean {
 /**
  * Selects reports shown in the sidebar summary:
  * - When the device has pinned report IDs matching live reports, returns them in pin order.
- * - Otherwise returns `[]` so the sidebar falls back to the concise **Usage** row
- *   (or caller may pass `fallbackToDefaultEnabled: true` if desired).
- */
-export function selectPinnedSidebarReports(
-  reports: readonly UsageReportEntryDto[],
-  pinnedIds: readonly string[],
-  fallbackToDefaultEnabled = false,
-): UsageReportEntryDto[] {
-  if (reports.length === 0) return [];
-  if (pinnedIds.length > 0) {
-    const byId = new Map<string, UsageReportEntryDto>();
-    for (const r of reports) byId.set(r.id, r);
-    const picked: UsageReportEntryDto[] = [];
-    for (const id of pinnedIds) {
-      const hit = byId.get(id);
-      if (hit) picked.push(hit);
-    }
-    if (picked.length > 0) return picked;
-  }
-  if (fallbackToDefaultEnabled) {
-    return reports.filter((r) => r.defaultEnabled !== false).slice(0, 2);
-  }
-  return [];
-}
-
 /** Hydrates device-local Usage prefs (`usage-summary-lines`, `usage-pins`, `usage-card-visibility`, etc.). */
 export async function hydrateUsagePrefs(): Promise<void> {
-  const [rawLines, rawPinned, rawPins, rawVisibility, rawSidebarVisible, rawDisplayMode] = await Promise.all([
+  const [rawLines, rawPins, rawVisibility, rawSidebarVisible, rawDisplayMode] = await Promise.all([
     safeStorageGet(USAGE_SUMMARY_LINES_KEY),
-    safeStorageGet(USAGE_PINNED_REPORTS_KEY),
     safeStorageGet(USAGE_PINS_KEY),
     safeStorageGet(USAGE_CARD_VISIBILITY_KEY),
     safeStorageGet(USAGE_SIDEBAR_VISIBLE_KEY),
@@ -367,18 +292,6 @@ export async function hydrateUsagePrefs(): Promise<void> {
       summaryLinesSignal.set(2);
     } else if (rawLines === "1") {
       summaryLinesSignal.set(1);
-    }
-    if (rawPinned) {
-      try {
-        const parsed = JSON.parse(rawPinned);
-        if (Array.isArray(parsed)) {
-          pinnedReportIdsSignal.set(
-            parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0),
-          );
-        }
-      } catch {
-        // Corrupt pinned list falls back to empty.
-      }
     }
     if (rawPins === "null") {
       usagePinsSignal.set(null);
@@ -424,7 +337,6 @@ export async function hydrateUsagePrefs(): Promise<void> {
     if (rawDisplayMode === "used" || rawDisplayMode === "remaining") {
       usageDisplayModeSignal.set(rawDisplayMode);
     }
-    usagePrefsHydratedSignal.set(true);
   });
 }
 
@@ -540,7 +452,6 @@ export function resetUsageStore(): void {
   syncSeq += 1;
   activeSyncHostId = null;
   batch(() => {
-    pinnedReportIdsSignal.set([]);
     usagePinsSignal.set(null);
     usageCardVisibilitySignal.set({});
     usageReportsSettledSignal.set(false);
@@ -554,7 +465,6 @@ export function resetUsageStore(): void {
     usageLoadingSignal.set(false);
     usageErrorSignal.set(null);
     usageLastFetchedAtSignal.set(null);
-    usagePrefsHydratedSignal.set(false);
   });
   memoryStorage.clear();
 }

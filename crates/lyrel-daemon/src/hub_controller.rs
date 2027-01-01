@@ -68,11 +68,6 @@ pub fn is_hub_principal(principal_id: &str) -> bool {
     principal_id.starts_with(HUB_PRINCIPAL_PREFIX)
 }
 
-/// Formats the stable principal identifier for a **Hub** relationship.
-pub fn hub_principal_id(daemon_id: &str) -> String {
-    format!("{HUB_PRINCIPAL_PREFIX}{daemon_id}")
-}
-
 /// Errors returned by **Hub** URL validation, credential storage, or relationship management.
 #[derive(Debug, Error)]
 pub enum HubError {

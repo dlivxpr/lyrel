@@ -24,8 +24,6 @@ pub const AGENT_BATCH_QUIET_WINDOW: Duration = Duration::from_secs(2);
 /// Maximum coalescing window for batching agent-originated messages (`10s`).
 pub const AGENT_BATCH_MAX_WINDOW: Duration = Duration::from_secs(10);
 
-/// Stable error code for post-restart unsettled deliveries.
-pub const CODE_OUTCOME_UNKNOWN: &str = "agent_request_outcome_unknown";
 
 /// Errors returned by [`AgentMessageQueueStore`].
 #[derive(Debug, Error)]
@@ -680,20 +678,6 @@ impl AgentMessageQueueStore {
                 m
             })
             .collect())
-    }
-
-    /// Checks whether the agent-message debounce batch window (`2s` quiet / `10s` max) is ready.
-    pub fn is_agent_batch_ready(&self, recipient_id: &str, now: Instant) -> bool {
-        let guard = self.batches.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(recipient_id)
-            .is_none_or(|window| window.is_ready(now))
-    }
-
-    /// Clears the batch timer after flushing queued agent messages.
-    pub fn clear_agent_batch(&self, recipient_id: &str) {
-        let mut guard = self.batches.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(recipient_id);
     }
 
     /// Converts a queued item into a JSON value compatible with `agent_queue_sync`.

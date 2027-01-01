@@ -51,7 +51,6 @@ export {
   pickNextBrowserProfileColor,
   refreshBrowserProfiles,
   refreshBrowserProxyStatus,
-  removeBrowserTab,
   requestBrowserProfileClear,
   resetBrowserStore,
   setBrowserProfileColor,

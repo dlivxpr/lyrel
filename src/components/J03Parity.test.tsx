@@ -1,6 +1,5 @@
 import { expect, open, test } from "nsh/test";
 import { ONBOARDING_STORAGE_KEY } from "../onboarding";
-import { accountInitials } from "./accounts";
 
 const DESKTOP_OPTIONS = {
   platform: "windows" as const,
@@ -54,12 +53,6 @@ test("J03-F04: WelcomeScreen 3-tab install guide switches npm/Docker/Desktop ste
   await app.waitFor("id:welcome-install-steps-desktop");
   await app.press("npm");
   await app.waitFor("id:welcome-install-steps-npm");
-});
-
-test("J03-F05: HostAccountAvatar accountInitials formats single, multi-word, and empty names", () => {
-  expect(accountInitials("Ada Lovelace")).toBe("AL");
-  expect(accountInitials("lyrel")).toBe("LY");
-  expect(accountInitials("   ")).toBe("?");
 });
 
 test("J03-F06: AddProjectDialog disables submit when empty, exposes close button, and shows Move/Switch hints", async () => {

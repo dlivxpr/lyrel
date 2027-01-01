@@ -553,11 +553,6 @@ impl ProviderSnapshotManager {
         self
     }
 
-    pub fn with_total_timeout(mut self, timeout: Duration) -> Self {
-        self.total_refresh_timeout = timeout;
-        self
-    }
-
     pub fn with_background_schedule(mut self, interval: Duration, stagger_step: Duration) -> Self {
         self.background_interval = interval;
         self.stagger_step = stagger_step;

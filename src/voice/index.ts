@@ -37,7 +37,6 @@ export {
 } from "./outputMute";
 export {
   buildThinkingCueWav,
-  disposeThinkingCue,
   playThinkingCue,
   type ThinkingCueOptions,
 } from "./thinkingCue";

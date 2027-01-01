@@ -1,6 +1,6 @@
 //! Atomic private file persistence with Windows transient-lock retry (`250ms` / `10ms`).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -311,21 +311,6 @@ where
 /// behave identically across platforms.
 pub fn is_retryable_windows_error(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
-}
-
-/// Opens a file with `O_CREAT | O_EXCL` and private permissions for callers writing locks.
-pub fn open_exclusive_private_file(path: &Path) -> io::Result<File> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        ensure_private_dir(parent)?;
-    }
-    let mut opts = OpenOptions::new();
-    opts.write(true).read(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(PRIVATE_FILE_MODE);
-    }
-    opts.open(path)
 }
 
 fn reject_symlink_target_io(path: &Path) -> io::Result<()> {

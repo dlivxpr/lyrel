@@ -1718,16 +1718,13 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
 
     let text = "";
     let rawPrevText = "";
-    let prevDoc: RichNodeJSON = docFromPlainText("");
     try {
       const doc = activeRef ? await activeRef.docJson() : session.getJSON();
-      prevDoc = doc as RichNodeJSON;
       rawPrevText = extractPlainTextFromRichDoc(doc);
       text = rawPrevText.trim();
     } catch {
       rawPrevText = session.getText();
       text = rawPrevText.trim();
-      prevDoc = docFromPlainText(rawPrevText) as RichNodeJSON;
     }
 
     const activeAttachments = attachments();

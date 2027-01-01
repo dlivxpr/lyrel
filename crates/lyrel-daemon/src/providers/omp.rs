@@ -1099,23 +1099,6 @@ impl OmpAgentSession {
             .is_settled
     }
 
-    /// Returns the count of currently running background async jobs.
-    pub fn pending_job_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_jobs
-            .len()
-    }
-
-    /// Returns the active session ID (updated after `parentSession` branching rewind).
-    pub fn current_session_id(&self) -> String {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .session_id
-            .clone()
-    }
 }
 
 impl AgentSession for OmpAgentSession {

@@ -107,10 +107,6 @@ export function themePreset(): PaseoThemeId {
   return isPaseoThemeId(id) ? id : "dark";
 }
 
-export function rawThemePreset(): string {
-  return themePresetSignal();
-}
-
 export function uiFontSize(): number {
   return uiFontSizeSignal();
 }
@@ -177,26 +173,6 @@ export function contentColumnMaxWidth(): number | undefined {
     case "full":
       return undefined;
   }
-}
-
-/** Optional UI font style override applied to root shells, headers, and controls. */
-export function uiFontStyle(): { fontSize?: number; fontFamily?: string } {
-  const family = uiFontFamilySignal();
-  const size = uiFontSizeSignal();
-  return {
-    fontSize: size,
-    ...(family ? { fontFamily: family } : {}),
-  };
-}
-
-/** Optional code font style override applied to code blocks, diffs, and editors. */
-export function codeFontStyle(): { fontSize?: number; fontFamily?: string } {
-  const family = codeFontFamilySignal();
-  const size = codeFontSizeSignal();
-  return {
-    fontSize: size,
-    ...(family ? { fontFamily: family } : {}),
-  };
 }
 
 function clampFontSize(val: number, min: number, max: number, fallback: number): number {

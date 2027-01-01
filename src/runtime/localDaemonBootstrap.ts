@@ -66,7 +66,6 @@ export type LocalDaemonBootstrapPhase =
 const bootstrapPhaseSignal = signal<LocalDaemonBootstrapPhase>("idle");
 const bootstrapErrorSignal = signal<string | null>(null);
 const bootstrapHomeSignal = signal<string | null>(null);
-const bootstrapWarningSignal = signal<string | null>(null);
 
 let bootstrapInFlight: Promise<boolean> | null = null;
 
@@ -76,10 +75,6 @@ export function localDaemonBootstrapPhase(): LocalDaemonBootstrapPhase {
 
 export function localDaemonBootstrapError(): string | null {
   return bootstrapErrorSignal();
-}
-
-export function localDaemonBootstrapWarning(): string | null {
-  return bootstrapWarningSignal();
 }
 
 export function localDaemonHome(): string | null {
@@ -231,7 +226,6 @@ export async function ensureLocalDesktopDaemon(): Promise<boolean> {
   bootstrapInFlight = (async () => {
     bootstrapPhaseSignal.set("starting");
     bootstrapErrorSignal.set(null);
-    bootstrapWarningSignal.set(null);
     try {
       const info = appInfo();
       const res = await reconcileAndConnectLocalDaemon({
@@ -257,7 +251,6 @@ export async function ensureLocalDesktopDaemon(): Promise<boolean> {
         },
       });
       bootstrapHomeSignal.set(res.home);
-      bootstrapWarningSignal.set(res.warning);
       if (!res.ok) {
         bootstrapPhaseSignal.set(res.error?.includes("not found") ? "unavailable" : "error");
         bootstrapErrorSignal.set(res.error ?? "Local daemon startup failed");

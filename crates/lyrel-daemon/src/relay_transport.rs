@@ -400,18 +400,6 @@ impl RelayController {
         self
     }
 
-    /// Injects an explicit outbound [`ProxyConfig`].
-    pub fn with_proxy_config(mut self, proxy: ProxyConfig) -> Self {
-        self.proxy = proxy;
-        self
-    }
-
-    /// Overrides the WebSocket timing/watermark configuration passed to `run_session_loop`.
-    pub fn with_timing_config(mut self, timing: ServerTimingConfig) -> Self {
-        self.timing = timing;
-        self
-    }
-
     /// Overrides the maximum reassembled protected frame size (default `32 MiB`).
     pub fn with_max_frame_bytes(mut self, max_frame_bytes: usize) -> Self {
         self.max_frame_bytes = max_frame_bytes;
@@ -451,12 +439,6 @@ impl RelayController {
             &self.noise_public_key_b64(),
         )
         .ok()
-    }
-
-    /// Builds the outbound relay WebSocket URL using `use_tls` (independent of `public_use_tls`).
-    pub fn build_server_ws_url(&self) -> Result<String, RelayError> {
-        let cfg = self.config();
-        Ok(plan_relay_connect(&cfg, self.state.access.server_id(), None, &self.proxy)?.ws_url)
     }
 
     /// Returns a secret-free status snapshot.

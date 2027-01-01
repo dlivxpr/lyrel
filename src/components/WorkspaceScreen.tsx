@@ -5227,12 +5227,6 @@ function WorkspaceWorkflowsHost(props: {
   return <WorkflowsPanel store={store} />;
 }
 
-export function resolvePluginPanelTitle(pluginId: string, subId: string): string {
-  const found = findPluginPanel(pluginId, subId);
-  if (found && typeof found.title === "string") return found.title;
-  return subId || pluginId;
-}
-
 function WorkspaceNewTabMenu(props: {
   pos: { left: number; top: number };
   archivedPage: boolean;

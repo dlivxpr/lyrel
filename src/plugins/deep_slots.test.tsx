@@ -15,7 +15,6 @@ import {
   PluginSlotError,
   registerPluginAttachmentSource,
   registerPluginCodeBlockRenderer,
-  registerPluginCommand,
   registerPluginKeybinding,
   registerPluginMarkdownMatcher,
   registerPluginSlashCommand,

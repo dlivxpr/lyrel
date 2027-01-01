@@ -121,11 +121,6 @@ pub fn provider_instances_dir(home: &Path) -> PathBuf {
     home.join("provider-instances")
 }
 
-/// Default directory for bundled orchestration skills (`$LYREL_HOME/skills`).
-pub fn orchestration_skills_dir(home: &Path) -> PathBuf {
-    home.join("skills")
-}
-
 /// Directory storing local `sherpa-onnx` speech models (`$LYREL_HOME/speech/models`).
 pub fn speech_models_dir(home: &Path) -> PathBuf {
     home.join("speech").join("models")

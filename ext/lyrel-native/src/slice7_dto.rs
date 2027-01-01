@@ -562,22 +562,6 @@ pub struct DictationStartInputDto {
     pub simulate_permission_denied: Option<bool>,
 }
 
-/// Outcome returned by `HostApi.sendDictationPcmBase64`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsObject)]
-#[serde(rename_all = "camelCase")]
-pub struct DictationChunkResultDto {
-    /// Active dictation stream identifier.
-    pub dictation_id: String,
-    /// Zero-based chunk sequence number transmitted to the daemon.
-    pub seq: u64,
-    /// Number of normalized 16 kHz PCM16LE mono bytes transmitted.
-    pub bytes_sent: u32,
-    /// Canonical wire audio format MIME descriptor.
-    pub format: String,
-    /// Normalized RMS energy (`0.0..=1.0`) measured on the chunk.
-    pub level_rms: f64,
-}
-
 /// Read-only snapshot of Rust-owned dictation stream state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsObject)]
 #[serde(rename_all = "camelCase")]

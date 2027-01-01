@@ -548,7 +548,6 @@ struct SharedPipeline {
     processor: Box<dyn AudioProcessor>,
     aec_enabled: bool,
     ns_enabled: bool,
-    noise_gate_threshold: f32,
 }
 
 impl Default for SharedPipeline {
@@ -560,7 +559,6 @@ impl Default for SharedPipeline {
             processor: Box::new(SoftwareDspProcessor::default()),
             aec_enabled: true,
             ns_enabled: true,
-            noise_gate_threshold: 0.008,
         }
     }
 }
@@ -1265,11 +1263,6 @@ export function lyrel_web_audio_constraints_json() {
             }
         }
 
-        /// Returns the exact Web `getUserMedia` constraint contract for browser AEC/NS.
-        #[allow(dead_code)]
-        pub(super) fn constraints_json() -> String {
-            lyrel_web_audio_constraints_json()
-        }
     }
 
     impl PlatformAudioBackend for WebAudioWorkletBackend {
@@ -1706,27 +1699,6 @@ impl AudioEngine {
     pub fn level(&self) -> Result<AudioLevelDto, String> {
         self.ensure_alive()?;
         Ok(self.meter.snapshot())
-    }
-
-    /// Updates AEC/NS DSP settings applied to captured PCM frames.
-    pub fn set_processing(&mut self, config: AudioProcessingConfigDto) -> Result<(), String> {
-        self.ensure_alive()?;
-        if let Ok(mut guard) = self.pipeline.lock() {
-            let threshold = config
-                .noise_gate_threshold
-                .map(|v| v as f32)
-                .unwrap_or(guard.noise_gate_threshold)
-                .clamp(0.0, 1.0);
-            guard.aec_enabled = config.echo_cancellation;
-            guard.ns_enabled = config.noise_suppression;
-            guard.noise_gate_threshold = threshold;
-            guard.processor.configure(
-                config.echo_cancellation,
-                config.noise_suppression,
-                threshold,
-            );
-        }
-        Ok(())
     }
 
     /// Enumerates currently available input and output audio devices.

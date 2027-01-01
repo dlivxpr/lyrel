@@ -1756,7 +1756,6 @@ dependencies = [
  "web-sys",
  "webview2-com",
  "windows",
- "windows-core",
 ]
 
 [[package]]

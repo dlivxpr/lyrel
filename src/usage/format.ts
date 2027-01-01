@@ -4,7 +4,6 @@ import type {
   UsageReportEntryDto,
   UsageWindowDto,
 } from "lyrel-native";
-import type { UsageDisplayMode } from "./options";
 
 /** Effective display metrics extracted from a report (or its preserved `lastSuccessful`). */
 export interface ExtractedReportMetrics {
@@ -336,51 +335,6 @@ export function extractReportMetrics(report: UsageReportEntryDto): ExtractedRepo
     balances: report.balances,
     details: report.details,
   };
-}
-
-/** Picks the primary summary metric text (window pct or compact balance) for sidebar/cards. */
-export function pickPrimarySummaryMetric(
-  report: UsageReportEntryDto,
-  mode: UsageDisplayMode = "used",
-): { label: string; valueText: string; usedPct: number | null; tone: string } | null {
-  const metrics = extractReportMetrics(report);
-  const summaryWindow =
-    metrics.windows.find((w) => w.summary) ?? metrics.windows[0] ?? null;
-  if (summaryWindow) {
-    const pct = resolveUsedPct(summaryWindow);
-    if (pct !== null) {
-      return {
-        label: summaryWindow.shortLabel ?? summaryWindow.label,
-        valueText: formatDisplayPct(summaryWindow, mode) ?? formatPct(pct),
-        usedPct: pct,
-        tone: summaryWindow.tone ?? "default",
-      };
-    }
-  }
-  const balance = metrics.balances[0] ?? null;
-  if (balance) {
-    const raw =
-      typeof balance.remaining === "number" && Number.isFinite(balance.remaining)
-        ? balance.remaining
-        : typeof balance.used === "number" && Number.isFinite(balance.used)
-          ? balance.used
-          : balance.limit ?? null;
-    const pct =
-      typeof balance.used === "number" &&
-      typeof balance.limit === "number" &&
-      balance.limit > 0
-        ? clampPct((balance.used / balance.limit) * 100)
-        : null;
-    if (raw !== null) {
-      return {
-        label: balance.shortLabel ?? balance.label,
-        valueText: formatShortAmount(raw, balance.unit),
-        usedPct: pct,
-        tone: balance.tone ?? "default",
-      };
-    }
-  }
-  return null;
 }
 
 /** Maps a daemon tone or utilization percentage to a `src/ui/` `StatusPill` tone. */

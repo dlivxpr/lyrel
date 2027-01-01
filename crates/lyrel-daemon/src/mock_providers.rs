@@ -1,7 +1,7 @@
 //! Deterministic built-in `mock` and `mock-slow` providers for end-to-end testing,
 //! perf tracing, and UI verification without external models or network access.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -258,11 +258,6 @@ impl MockProviderClient {
     /// Configures whether newly created sessions veto the 1-hour idle runtime reaper.
     pub fn set_veto_stop_runtime(&self, veto: bool) {
         self.veto_stop_runtime.store(veto, Ordering::Release);
-    }
-
-    /// Injects transient failures for the next `count` steer calls.
-    pub fn set_remaining_steer_failures(&self, count: u64) {
-        self.inject_steer_failures.store(count, Ordering::Release);
     }
 
     /// Configures an artificial delay before `TurnStarted` (for dual-lane Stop preemption tests).
@@ -1432,10 +1427,6 @@ pub fn default_mock_providers(include_mock_slow: bool) -> Vec<Arc<dyn ProviderCl
     }
     providers
 }
-
-/// Placeholder helper preventing unused warnings for `HashMap` in future extensions.
-#[allow(dead_code)]
-fn _unused_check(_: &HashMap<String, Value>) {}
 
 #[cfg(test)]
 mod tests {

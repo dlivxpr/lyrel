@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use lyrel_protocol::session::providers_usage::{
-    AvailableUsageReport, ProviderUsage, UsageAccount, UsageEntryReport, UsageLastSuccessful,
+    ProviderUsage, UsageAccount, UsageEntryReport, UsageLastSuccessful,
     UsageLoginError, UsageProviderInstanceRef, UsageRefresh, UsageRefreshDeferred, UsageReport,
     UsageReportEntry,
 };
@@ -156,35 +156,6 @@ impl UsageService {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.clear();
         }
-    }
-
-    /// Publishes an updated report entry directly into the cache and broadcast channel.
-    pub fn publish_entry(&self, entry: UsageReportEntry) {
-        let now_ms = parse_iso_ms(&entry.fetched_at).unwrap_or_else(crate::usage::now_epoch_ms);
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let (last_successful_ms, last_successful) = match &entry.report {
-            UsageEntryReport::Available(avail) => (
-                Some(now_ms),
-                Some(UsageLastSuccessful {
-                    fetched_at: entry.fetched_at.clone(),
-                    report: avail.clone(),
-                }),
-            ),
-            _ => cache
-                .get(&entry.id)
-                .map(|c| (c.last_successful_ms, c.last_successful.clone()))
-                .unwrap_or((None, None)),
-        };
-        cache.insert(
-            entry.id.clone(),
-            CachedReport {
-                entry: entry.clone(),
-                last_successful_ms,
-                last_successful,
-            },
-        );
-        drop(cache);
-        let _ = self.updates_tx.send(entry);
     }
 
     /// Discovers accounts across enabled sources and runs fetches concurrently, invoking `on_update`
@@ -855,15 +826,4 @@ fn find_linked_instances(
             label: inst.display_name.clone(),
         })
         .collect()
-}
-
-/// Helper to build a default empty [`AvailableUsageReport`] for tests.
-pub fn empty_available_report() -> AvailableUsageReport {
-    AvailableUsageReport {
-        plan_label: None,
-        observed_at: None,
-        windows: Vec::new(),
-        balances: None,
-        details: None,
-    }
 }

@@ -1,6 +1,5 @@
 import { expect, open, test } from "nsh/test";
 import os from "os";
-import process from "process";
 import { DesktopDaemon, HostRuntime, TestGitFixture } from "lyrel-native";
 
 function collectTerminalDockTabIds(app: Awaited<ReturnType<typeof open>>): string[] {

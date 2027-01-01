@@ -255,21 +255,6 @@ impl FileTransferStore {
         }
     }
 
-    /// Creates a new store with an explicit upload byte limit applied to all MIME types.
-    pub fn with_max_bytes(
-        lyrel_home: PathBuf,
-        guard: DaemonStateGuard,
-        max_upload_bytes: usize,
-    ) -> Self {
-        Self {
-            uploads_dir: lyrel_home.join("uploads"),
-            guard,
-            tokens: Mutex::new(HashMap::new()),
-            max_upload_bytes,
-            max_image_upload_bytes: max_upload_bytes,
-        }
-    }
-
     /// Returns the configured default maximum upload size in bytes.
     pub fn max_upload_bytes(&self) -> usize {
         self.max_upload_bytes
@@ -352,19 +337,6 @@ impl FileTransferStore {
             expected_size,
             finalized: false,
         })
-    }
-
-    /// Persists a validated file under `$LYREL_HOME/uploads` via the single-handle streaming path.
-    pub fn save_upload(
-        &self,
-        raw_file_name: &str,
-        mime_type: &str,
-        bytes: &[u8],
-    ) -> Result<UploadedFileRecord, FileTransferError> {
-        let mut handle =
-            self.begin_stream_upload(raw_file_name, mime_type, Some(bytes.len() as u64))?;
-        handle.write_chunk(bytes)?;
-        handle.finish(&self.guard)
     }
 
     /// Validates `target_path` against [`DaemonStateGuard`] and symlink rules, then issues a
@@ -480,15 +452,6 @@ impl FileTransferSession {
         } else {
             max_upload_bytes
         };
-        Self {
-            active: HashMap::new(),
-            max_upload_bytes,
-            max_image_upload_bytes,
-        }
-    }
-
-    /// Creates an empty per-connection assembler with explicit non-image and image caps.
-    pub fn with_caps(max_upload_bytes: usize, max_image_upload_bytes: usize) -> Self {
         Self {
             active: HashMap::new(),
             max_upload_bytes,

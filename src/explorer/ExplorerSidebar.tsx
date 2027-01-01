@@ -27,7 +27,6 @@ import {
   MenuSeparator,
   Spinner,
   Surface,
-  Switch,
   Select,
   Tab,
   Tabs,

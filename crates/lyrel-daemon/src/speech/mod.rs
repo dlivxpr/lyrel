@@ -111,11 +111,6 @@ impl SpeechService {
         self.config.resolve().capabilities()
     }
 
-    /// Resolves the active dictation/STT provider without recreating any manager.
-    pub fn active_dictation_provider(&self) -> Arc<dyn SpeechProvider> {
-        self.provider_for_kind(self.config.resolve().dictation_provider)
-    }
-
     /// Resolves the active realtime voice STT provider without recreating any manager.
     pub fn active_voice_stt_provider(&self) -> Arc<dyn SpeechProvider> {
         self.provider_for_kind(self.config.resolve().voice_stt)

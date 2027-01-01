@@ -546,12 +546,6 @@ impl DaemonKeyPair {
     pub fn public_key_b64(&self) -> &str {
         &self.public_key_b64
     }
-
-    /// Returns the raw seed bytes (kept crate-private).
-    #[allow(dead_code)]
-    pub(crate) fn seed(&self) -> &[u8; 32] {
-        &self.seed
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -714,11 +708,6 @@ impl ActiveSessionToken {
     pub fn is_unprotected_relay(&self) -> bool {
         self.transport == AccessTransport::Relay
             && matches!(self.kind, AdmissionSessionKind::OpenMode)
-    }
-
-    /// Reads a snapshot of the session's current scope.
-    pub fn current_scope(&self) -> Option<SessionScope> {
-        self.scope.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -944,18 +933,6 @@ impl ActiveSessionRegistry {
             .map(|s| s.account_id.clone())
     }
 
-    /// Returns the current scope of `session_id`, if active and scoped.
-    pub fn get_session_scope(&self, session_id: &str) -> Option<SessionScope> {
-        let slot = {
-            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .values()
-                .find(|s| s.public_session_id == session_id)
-                .map(|s| Arc::clone(&s.scope))
-        }?;
-        slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
     /// Cancels and removes every registered session (used during graceful daemon shutdown).
     pub fn evict_all(&self) -> usize {
         let evicted: Vec<ActiveSessionToken> = {
@@ -1096,7 +1073,7 @@ impl AccessService {
 
     /// Returns a copy of the daemon's Ed25519 seed bytes for outbound host-link auth proofs.
     pub(crate) fn daemon_key_seed(&self) -> [u8; 32] {
-        *self.keypair.seed()
+        self.keypair.seed
     }
 
     /// Returns the shared global password attempt limiter.

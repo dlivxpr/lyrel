@@ -22,7 +22,6 @@ import {
   type ToastVariant,
   type TreeItem,
 } from "../data";
-import { currentDensity } from "../density";
 import { Icon } from "../icons";
 
 interface GalleryWorkspaceRow {

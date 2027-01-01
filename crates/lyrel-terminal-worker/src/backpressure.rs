@@ -159,11 +159,6 @@ impl SlowClientTracker {
         self.total_queued_bytes = self.total_queued_bytes.saturating_add(bytes);
     }
 
-    /// Records drained non-output bytes.
-    pub fn drain_queued(&mut self, bytes: usize) {
-        self.total_queued_bytes = self.total_queued_bytes.saturating_sub(bytes);
-    }
-
     /// Records drained PTY output bytes.
     pub fn drain_output(&mut self, bytes: usize) {
         self.pending_output_bytes = self.pending_output_bytes.saturating_sub(bytes);

@@ -328,16 +328,6 @@ impl AutoArchiveCoordinator {
         })
     }
 
-    /// Returns `true` if `workspace_id` has already been auto-archived for `pr_url`.
-    pub fn has_auto_archived(&self, workspace_id: &str, pr_url: &str) -> bool {
-        let Some(norm_url) = normalize_pr_url(Some(pr_url)) else {
-            return false;
-        };
-        let key = history_key(workspace_id, &norm_url);
-        let guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        guard.index.contains(&key)
-    }
-
     fn record_archived(
         &self,
         workspace_id: &str,

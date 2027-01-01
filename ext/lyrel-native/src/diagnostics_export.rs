@@ -66,15 +66,6 @@ pub struct DiagnosticsExportResultDto {
     pub local_home_included: bool,
 }
 
-/// Output of [`DiagnosticsExporter::scrub_text`].
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-pub struct DiagnosticsScrubResultDto {
-    /// Scrubbed output string.
-    pub text: String,
-    /// Number of sensitive substrings replaced.
-    pub match_count: u32,
-}
-
 /// Output of [`DiagnosticsExporter::export_to_file`].
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct DiagnosticsFileExportResultDto {
@@ -103,15 +94,6 @@ impl DiagnosticsExporter {
         input: DiagnosticsExportInputDto,
     ) -> Result<DiagnosticsExportResultDto, String> {
         build_redacted_report(&input)
-    }
-
-    /// Runs Layer 2 secret pattern scrubbing on an arbitrary text string.
-    pub fn scrub_text(text: String) -> DiagnosticsScrubResultDto {
-        let (scrubbed, count) = scrub_string(&text);
-        DiagnosticsScrubResultDto {
-            text: scrubbed,
-            match_count: count,
-        }
     }
 
     /// Builds a two-layer redacted diagnostics report and writes it atomically to `outputPath`.

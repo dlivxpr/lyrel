@@ -29,16 +29,8 @@ const PARAM_FLAGS_KNOWN: u8 = PARAM_FLAG_BINARY_CIPHERTEXT;
 
 /// Default anti-OOM limit for reassembled protected frames (32 MiB, matching Paseo relay limit).
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-/// Close code when protected mode is required or a re-handshake transcript mismatches.
-pub const PROTECTED_MODE_REQUIRED_CLOSE_CODE: u16 = 1008;
 /// Close code for mismatched re-handshake `hello` frames.
 pub const REHANDSHAKE_REJECTION_CODE: u16 = 1008;
-/// Browser-safe close code for client-side protected handshake failures.
-pub const PROTECTED_HANDSHAKE_FAILED_CLOSE_CODE: u16 = 4002;
-/// Browser-safe close code for client-side protected record failures.
-pub const PROTECTED_RECORD_FAILED_CLOSE_CODE: u16 = 4003;
-/// Daemon-side close code for protected record failures.
-pub const DAEMON_RECORD_FAILURE_CLOSE_CODE: u16 = 1011;
 /// Canonical close reason for mismatched re-handshake `hello` transcripts.
 pub const REHANDSHAKE_MISMATCH_CLOSE_REASON: &str = "E2EE re-handshake transcript mismatch";
 
@@ -419,9 +411,6 @@ impl ProtectedChannel {
         self.close();
         Err(CryptoError::rehandshake_mismatch())
     }
-
-    /// Ignores a duplicate `e2ee_ready` received after the channel is open.
-    pub fn handle_duplicate_ready(&self) {}
 
     /// Zeroizes all transport keys, clears cached transcripts, and marks the channel closed.
     pub fn close(&mut self) {

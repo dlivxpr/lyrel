@@ -15,7 +15,7 @@
  *     validated structured `postMessage`)
  * - Multi-host same-`pluginId` Sidebar deduplication + **Host Switcher**
  */
-import { signal, Text, View, type JSX } from "nsh";
+import { signal, Text, View } from "nsh";
 import {
   activateInProcessPlugin,
   type LyrelPluginClientApi,

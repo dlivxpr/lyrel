@@ -170,7 +170,7 @@ export function projectSidebarGroups(
     const visible = rows.length <= maxRows || options.groupMode === "none"
       ? rows
       : rows.filter((row, index) => index < maxRows || row.workspaceId === options.activeWorkspaceId || row.kind !== "done");
-    const [hostId, projectId] = key.split(":");
+    const [, projectId] = key.split(":");
     return {
       key,
       title: options.groupMode === "project"

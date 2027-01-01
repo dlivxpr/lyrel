@@ -400,48 +400,6 @@ impl DesktopDaemon {
         }
     }
 
-    /// Safely replaces a `desktopManaged: true` daemon on version mismatch; refuses external daemons.
-    pub fn check_version_and_replace(
-        home: String,
-        running_version: String,
-        expected_version: String,
-        force: Option<bool>,
-    ) -> Result<VersionReplaceResultDto, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (home, running_version, expected_version, force);
-            Err(feature_unavailable_error(
-                "DesktopDaemon.checkVersionAndReplace",
-                "daemon replacement is unavailable on web",
-            ))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            replace_on_version_mismatch(
-                std::path::Path::new(&home),
-                &running_version,
-                &expected_version,
-                force.unwrap_or(false),
-            )
-        }
-    }
-
-    /// Applies the desktop exit policy, strictly skipping external attach-only daemons.
-    pub fn apply_exit_policy(home: String, policy: DaemonExitPolicy) -> Result<String, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (home, policy);
-            Err(feature_unavailable_error(
-                "DesktopDaemon.applyExitPolicy",
-                "exit policy is unavailable on web",
-            ))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            apply_daemon_exit_policy(std::path::Path::new(&home), policy)
-        }
-    }
-
     /// Reads the trailing lines of `$LYREL_HOME/daemon.log`.
     pub fn read_logs(home: String, max_lines: Option<u32>) -> Result<Vec<String>, String> {
         #[cfg(target_arch = "wasm32")]
@@ -458,29 +416,6 @@ impl DesktopDaemon {
                 std::path::Path::new(&home),
                 max_lines.unwrap_or(200).min(2_000) as usize,
             )
-        }
-    }
-
-    /// Resolves the bundled same-version single `lyrel` sidecar binary and checks version parity.
-    pub fn resolve_sidecar(
-        expected_version: String,
-        explicit_path: Option<String>,
-    ) -> Result<SidecarResolutionDto, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (expected_version, explicit_path);
-            Err(feature_unavailable_error(
-                "DesktopDaemon.resolveSidecar",
-                "sidecar binary resolution is unavailable on web",
-            ))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            Ok(resolve_sidecar_binary(
-                &expected_version,
-                explicit_path.as_deref().map(std::path::Path::new),
-                None,
-            ))
         }
     }
 
@@ -1179,7 +1114,7 @@ pub(crate) fn replace_on_version_mismatch(
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), test))]
 pub(crate) fn apply_daemon_exit_policy(
     home: &std::path::Path,
     policy: DaemonExitPolicy,

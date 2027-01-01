@@ -1,4 +1,4 @@
-import { effect, signal, Text, View, type JSX } from "nsh";
+import { effect, signal, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { AdaptiveModalSheet, Button, Field, Input } from "../ui";
 

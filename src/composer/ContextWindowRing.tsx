@@ -55,12 +55,6 @@ export function contextArcPath(ratio: number, radius = 7, center = 8): string {
   return `M ${x1} ${y1} A ${radius} ${radius} 0 ${largeArc} 1 ${x2} ${y2}`;
 }
 
-function formatTokens(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}m`;
-  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
-  return `${value}`;
-}
-
 export interface ContextWindowRingProps {
   inputTokens?: number | null;
   outputTokens?: number | null;

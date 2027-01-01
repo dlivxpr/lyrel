@@ -24,7 +24,6 @@ import {
   parseCustomEnvText,
   parseProviderPreferencesDto,
   resolveProviderStatus,
-  validateCustomAcpCommand,
   withCustomModelsInProviderOptions,
   type CustomCommandProblem,
   type CustomModelEntry,

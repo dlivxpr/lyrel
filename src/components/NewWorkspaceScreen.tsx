@@ -3,7 +3,6 @@ import {
   colorScheme,
   computed,
   effect,
-  platform,
   Scroll,
   signal,
   Text,
@@ -20,11 +19,9 @@ import {
 } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
 import {
-  ModelBrowserPopover,
   RichComposer,
   normalizeDraftOptions,
   parseProviderSnapshots,
-  registerActiveComposerFocus,
   resolveAvailableModels,
   resolveAvailableThinkingOptions,
   type ProviderCatalogSnapshot,
@@ -47,10 +44,6 @@ import {
   identityForeground,
   identityTint,
   Input,
-  Menu,
-  MenuItem,
-  MenuSeparator,
-  ProviderIcon,
   Select,
   Spinner,
   Textarea,
@@ -377,12 +370,6 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     );
   };
 
-  const activeThinkingOptions = () => {
-    const m = activeModelOption();
-    if (!m) return [];
-    return resolveAvailableThinkingOptions(catalogs(), m.provider, m.modelId);
-  };
-
   const selectedProjectRecord = computed(() => {
     const host = activeHost();
     const pid = selectedProjectId();
@@ -432,24 +419,6 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
   const hasBranchOptions = computed(
     () => isolation() !== "project_directory" && branchOptions().length > 0,
   );
-
-  const handleSelectModel = (key: string | null) => {
-    if (!key) return;
-    selectedModelKey.set(key);
-    const chosen = flatModels().find((o) => o.key === key);
-    if (!chosen) return;
-    const tOpts = resolveAvailableThinkingOptions(
-      catalogs(),
-      chosen.provider,
-      chosen.modelId,
-    );
-    const curValid = tOpts.some((o) => o.id === selectedThinking());
-    if (!curValid) {
-      selectedThinking.set(
-        resolveDefaultThinkingId(catalogs(), chosen.provider, chosen.modelId),
-      );
-    }
-  };
 
   const loadIsolationOptions = async () => {
     const host = activeHost();

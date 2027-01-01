@@ -15,7 +15,7 @@ use lyrel_protocol::session::authentication::{
     AuthenticationCancelResponsePayload, AuthenticationDisconnectResponsePayload,
     AuthenticationInputResponsePayload, AuthenticationListSourcesResponsePayload,
     AuthenticationMethod, AuthenticationMethodKind, AuthenticationObserveAttemptResponsePayload,
-    AuthenticationPrompt, AuthenticationPromptKind, AuthenticationRevokeResponsePayload,
+    AuthenticationPrompt, AuthenticationPromptKind,
     AuthenticationSource, AuthenticationSourceStatus, AuthenticationSourcesUpdatePayload,
     AuthenticationStartResponsePayload, AuthenticationWireError,
 };
@@ -31,7 +31,7 @@ use lyrel_protocol::session::plugins::{
     PluginRpcEventPayload, PluginRpcInvokeResponsePayload, PluginRpcSubscribeResponsePayload,
     PluginSetRequiredResponsePayload, PluginSourceInstallResponsePayload, PluginSourceKind,
     PluginSourceStatus, PluginSourceStatusResponsePayload, PluginSourceUpdateApplyResponsePayload,
-    PluginSourceUpdatePreviewResponsePayload, PluginSourceUpdateResponsePayload, PluginSummary,
+    PluginSourceUpdatePreviewResponsePayload, PluginSummary,
     PluginUpdateOutcome, PluginUpdateProposal, PluginWireError,
 };
 use nsh_core::prelude::*;
@@ -515,18 +515,6 @@ pub struct PluginRegistryGetResultDto {
     pub error: Option<PluginWireErrorDto>,
 }
 
-/// Result for `plugin.source.update.response`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginSourceUpdateResultDto {
-    /// Correlating request identifier.
-    pub request_id: String,
-    /// Per-plugin update outcomes.
-    pub updated: Vec<PluginUpdateOutcomeDto>,
-    /// Optional structured error.
-    pub error: Option<PluginWireErrorDto>,
-}
-
 /// Result for `plugin.source.update.preview.response`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
 #[serde(rename_all = "camelCase")]
@@ -891,20 +879,6 @@ pub struct AuthenticationDisconnectResultDto {
     pub source_id: String,
     /// Whether disconnection succeeded.
     pub disconnected: bool,
-    /// Optional structured error.
-    pub error: Option<AuthenticationWireErrorDto>,
-}
-
-/// Result for `authentication.revoke.response`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
-#[serde(rename_all = "camelCase")]
-pub struct AuthenticationRevokeResultDto {
-    /// Correlating request identifier.
-    pub request_id: String,
-    /// Target source identifier.
-    pub source_id: String,
-    /// Whether revocation succeeded.
-    pub revoked: bool,
     /// Optional structured error.
     pub error: Option<AuthenticationWireErrorDto>,
 }
@@ -1437,19 +1411,6 @@ pub fn parse_plugin_registry_get_response(
     })
 }
 
-/// Parses `plugin.source.update.response`.
-pub fn parse_plugin_source_update_response(
-    resp: &Value,
-) -> Result<PluginSourceUpdateResultDto, String> {
-    let p: PluginSourceUpdateResponsePayload =
-        extract_payload(resp, "plugin.source.update.response")?;
-    Ok(PluginSourceUpdateResultDto {
-        request_id: p.request_id,
-        updated: p.updated.into_iter().map(map_update_outcome).collect(),
-        error: p.error.map(map_plugin_error),
-    })
-}
-
 /// Parses `plugin.source.update.preview.response`.
 pub fn parse_plugin_source_update_preview_response(
     resp: &Value,
@@ -1691,18 +1652,6 @@ pub fn parse_auth_disconnect_response(
         request_id: p.request_id,
         source_id: p.source_id,
         disconnected: p.disconnected,
-        error: p.error.map(map_auth_error),
-    })
-}
-
-/// Parses `authentication.revoke.response`.
-pub fn parse_auth_revoke_response(resp: &Value) -> Result<AuthenticationRevokeResultDto, String> {
-    let p: AuthenticationRevokeResponsePayload =
-        extract_payload(resp, "authentication.revoke.response")?;
-    Ok(AuthenticationRevokeResultDto {
-        request_id: p.request_id,
-        source_id: p.source_id,
-        revoked: p.revoked,
         error: p.error.map(map_auth_error),
     })
 }

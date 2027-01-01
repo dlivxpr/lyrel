@@ -28,8 +28,6 @@ pub const MAX_DEPTH: usize = 64;
 pub const DEFAULT_TIMELINE_FETCH_LIMIT: usize = 200;
 /// Soft target count of complete turns when `wholeTurns` backward pagination is requested.
 pub const WHOLE_TURNS_SOFT_TARGET: usize = 40;
-/// Sentinel byte count indicating a streamed text row has already been truncated.
-pub const STREAMED_TEXT_TRUNCATED: i64 = -1;
 /// Marker appended to truncated streamed text or depth-capped nodes.
 pub const STREAMED_TEXT_TRUNCATED_MARKER: &str = "…[truncated]";
 
@@ -427,11 +425,6 @@ pub fn limit_timeline_item_content(item: &Value) -> Value {
         return item.clone();
     }
     fit_value(item, budget, 0)
-}
-
-/// Bounds standalone timeline text (such as prompt text) to `ITEM_BUDGET` (`256 KiB`).
-pub fn limit_timeline_text(text: &str) -> String {
-    cut_string_to_bytes(text, ITEM_BUDGET)
 }
 
 /// Derives the wire epoch exposed to legacy clients without `timeline_rewind_operations`.

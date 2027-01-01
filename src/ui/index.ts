@@ -12,7 +12,6 @@ export {
   deriveSidebarStateText,
   deriveSurfaceStates,
   deriveTertiaryText,
-  resolveThemeCatalog,
   setRegisteredPluginThemes,
   type BorderLadder,
   type PluginThemeEntry,

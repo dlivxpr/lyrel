@@ -5,7 +5,6 @@ import { extractPlainTextFromRichDoc } from "../components/timeline_utils";
 import { registerPluginSlashCommand } from "../plugins";
 import { Button, type RichEditorRef } from "../ui";
 import {
-  createDictationController,
   type DictationAdapter,
   type DictationEmptyReason,
   type DictationMode,

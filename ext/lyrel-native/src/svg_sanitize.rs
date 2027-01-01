@@ -157,11 +157,6 @@ impl PluginSvgCache {
             .validate_and_sanitize(&raw)
     }
 
-    /// Returns the safe generic placeholder SVG markup used on fallback.
-    pub fn fallback_icon() -> String {
-        PLUGIN_SVG_FALLBACK_ICON.to_owned()
-    }
-
     /// Returns the current number of entries held in the bounded SVG validation cache.
     pub fn size() -> u32 {
         shared_svg_cache()

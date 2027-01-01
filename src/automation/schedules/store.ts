@@ -11,9 +11,6 @@ import type {
 } from "lyrel-native";
 import { redactSecretsInMessage } from "../../runtime/errors";
 
-/** Filter tabs supported on the **Schedules** surface. */
-export type ScheduleStatusFilter = "all" | "active" | "paused" | "completed";
-
 /** Read-only host-scoped schedule projection used by multi-Host surfaces. */
 export interface ScheduleHostProjection {
   readonly hostId: string;
@@ -257,7 +254,6 @@ function formatError(err: unknown): string {
 // -----------------------------------------------------------------------------
 
 const schedulesSignal = signal<ScheduleRecordDto[]>([]);
-const filterSignal = signal<ScheduleStatusFilter>("all");
 const loadingSignal = signal(false);
 const errorSignal = signal<string | null>(null);
 const noticeSignal = signal<string | null>(null);
@@ -273,39 +269,6 @@ let logsSeq = 0;
 
 export function schedules(): ScheduleRecordDto[] {
   return schedulesSignal();
-}
-
-export function scheduleFilter(): ScheduleStatusFilter {
-  return filterSignal();
-}
-
-export function setScheduleFilter(filter: ScheduleStatusFilter): void {
-  filterSignal.set(filter);
-}
-
-export function filterSchedules(
-  items: readonly ScheduleRecordDto[],
-  filter: ScheduleStatusFilter,
-): ScheduleRecordDto[] {
-  if (filter === "all") return [...items];
-  return items.filter((item) => item.status === filter);
-}
-
-export function filteredSchedules(): ScheduleRecordDto[] {
-  return filterSchedules(schedulesSignal(), filterSignal());
-}
-
-export function scheduleCounts(): Record<ScheduleStatusFilter, number> {
-  const items = schedulesSignal();
-  let active = 0;
-  let paused = 0;
-  let completed = 0;
-  for (const item of items) {
-    if (item.status === "active") active += 1;
-    else if (item.status === "paused") paused += 1;
-    else if (item.status === "completed") completed += 1;
-  }
-  return { all: items.length, active, paused, completed };
 }
 
 export function schedulesLoading(): boolean {
@@ -635,7 +598,6 @@ export function resetSchedulesStore(): void {
   logsSeq += 1;
   batch(() => {
     schedulesSignal.set([]);
-    filterSignal.set("all");
     loadingSignal.set(false);
     errorSignal.set(null);
     noticeSignal.set(null);

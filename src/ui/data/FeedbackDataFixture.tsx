@@ -2,7 +2,6 @@ import { mount, Scroll, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { Button, IconButton } from "../controls";
 import { MotionPreferenceContext } from "../controls/styles";
-import { currentDensity } from "../density";
 import { Avatar } from "./Avatar";
 import { Badge } from "./Badge";
 import {

@@ -21,7 +21,6 @@ import {
   Button,
   deriveIdentityColorId,
   Field,
-  Icon,
   IconButton,
   identityColor,
   Input,

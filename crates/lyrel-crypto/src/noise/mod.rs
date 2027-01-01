@@ -69,11 +69,6 @@ impl NoiseKeyPair {
     pub fn public_key(&self) -> &[u8; DH_BYTES] {
         &self.public_key
     }
-
-    /// Returns the 32-byte secret key explicitly for controlled persistence or testing.
-    pub fn secret_key_bytes(&self) -> &[u8; DH_BYTES] {
-        &self.secret_key
-    }
 }
 
 /// Transport cipher states derived by [`NoiseHandshake::split`].

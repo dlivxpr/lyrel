@@ -397,18 +397,6 @@ impl CreationReceiptStore {
         }))
     }
 
-    /// Returns the number of `in_flight` creation receipts surviving from before restart.
-    pub fn count_in_flight(&self) -> Result<usize, ReceiptError> {
-        let count: i64 = self.database.read(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM creation_receipts WHERE in_flight IS NOT NULL",
-                [],
-                |r| r.get(0),
-            )?)
-        })?;
-        Ok(count.max(0) as usize)
-    }
-
     /// Deletes expired settled receipts (`in_flight IS NULL AND phase IN ('completed', 'failed')`)
     /// older than `14` days in batches of `2000`. NEVER deletes `in_flight IS NOT NULL`.
     pub fn prune_expired(&self, now_ms: i64) -> usize {

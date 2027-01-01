@@ -203,11 +203,6 @@ impl SessionAuthorization {
         Self { grants }
     }
 
-    /// Expands a UI [`PermissionPreset`] into global grants.
-    pub fn from_preset(preset: PermissionPreset) -> Self {
-        Self::from_permissions(preset.expand())
-    }
-
     /// Returns the deduplicated list of permissions present in this session (across all scopes).
     pub fn list_permissions(&self) -> Vec<DaemonPermission> {
         let mut seen = HashSet::new();
@@ -223,11 +218,6 @@ impl SessionAuthorization {
     /// Returns the underlying resource-scoped grants.
     pub fn grants(&self) -> &[Grant] {
         &self.grants
-    }
-
-    /// Replaces the session's grants with global grants for `permissions`.
-    pub fn replace_permissions(&mut self, permissions: impl IntoIterator<Item = DaemonPermission>) {
-        *self = Self::from_permissions(permissions);
     }
 
     /// Returns whether this session holds `permission` globally or for `target`.

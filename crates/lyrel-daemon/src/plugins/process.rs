@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use lyrel_plugin_sdk::extensions::{PluginNotificationInput, PluginRegistration};
+use lyrel_plugin_sdk::extensions::PluginRegistration;
 use lyrel_plugin_sdk::frame::{
     IPC_KIND_BINARY, IPC_KIND_CONTROL_JSON, IpcFrame, IpcFrameError, MAX_IPC_FRAME_BYTES,
 };
@@ -179,14 +179,6 @@ impl PluginProcessHandle {
         let _ = ledger.remove(&self.ledger_record_id);
     }
 
-    /// Convenience helper for forwarding a notification payload type check from IPC tests.
-    pub fn parse_notification(
-        &self,
-        input: PluginNotificationInput,
-    ) -> Result<PluginNotificationInput, String> {
-        input.validate(&self.plugin_id).map_err(|e| e.to_string())?;
-        Ok(input)
-    }
 }
 
 /// Errors produced while spawning or handshaking a plugin subprocess.

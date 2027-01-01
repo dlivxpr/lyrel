@@ -626,14 +626,6 @@ impl NotificationService {
             .unwrap_or_else(|e| e.into_inner()) = url;
     }
 
-    /// Overrides the optional Bearer access token sent to the push gateway.
-    pub fn set_access_token_override(&self, token: Option<String>) {
-        *self
-            .access_token_override
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = token;
-    }
-
     /// Resolves the effective push gateway URL:
     /// 1. programmatic override
     /// 2. `daemon_config` (`push.gatewayUrl` or `daemon.push.gatewayUrl`)
@@ -780,16 +772,6 @@ impl NotificationService {
         };
         entry.presence = Some(snapshot.clone());
         Ok(snapshot)
-    }
-
-    /// Returns a snapshot of all presence-tracked connected clients.
-    pub fn list_presence(&self) -> Vec<ClientPresenceSnapshot> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .clients
-            .values()
-            .filter_map(|c| c.presence.clone())
-            .collect()
     }
 
     /// Registers or updates a push token and persists the token store atomically.

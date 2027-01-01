@@ -130,14 +130,6 @@ export function updateBrowserTab(
   });
 }
 
-export function removeBrowserTab(tabId: string): void {
-  const current = tabsSignal();
-  if (!(tabId in current)) return;
-  const next = { ...current };
-  delete next[tabId];
-  tabsSignal.set(next);
-}
-
 export function setBrowserUrlDraft(tabId: string, urlDraft: string): void {
   updateBrowserTab(tabId, { urlDraft });
 }

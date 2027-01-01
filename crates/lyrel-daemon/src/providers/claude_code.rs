@@ -448,25 +448,6 @@ impl ClaudeCodeProvider {
         Ok((catalog, version))
     }
 
-    /// Imports history from all JSONL files under `projects_dir` (defaults to
-    /// `$HOME/.claude/projects/`) using strict `1 MiB` chunked reads.
-    pub fn import_history(
-        &self,
-        projects_dir_override: Option<&Path>,
-    ) -> io::Result<Vec<ImportedClaudeSession>> {
-        let dir = projects_dir_override
-            .map(PathBuf::from)
-            .or_else(|| self.config.projects_dir.clone())
-            .or_else(default_claude_projects_dir)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "cannot determine ~/.claude/projects directory",
-                )
-            })?;
-        import_claude_projects_dir(&dir)
-    }
-
     async fn spawn_session(
         &self,
         config: AgentSessionConfig,
@@ -547,7 +528,6 @@ impl ClaudeCodeProvider {
             config,
             resume_handle,
             mcp_mode,
-            version,
             self.config.session_exit_wait,
             child,
             stdin,
@@ -995,8 +975,6 @@ pub struct ClaudeCodeSession {
     state: Arc<Mutex<ClaudeSessionState>>,
     events_tx: broadcast::Sender<AgentStreamEvent>,
     launch_wrap: Option<LaunchWrap>,
-    mcp_mode: ClaudeMcpInjectionMode,
-    version: Option<ClaudeVersion>,
     exit_wait: Duration,
     closed: AtomicBool,
     next_turn_seq: AtomicU64,
@@ -1011,7 +989,6 @@ impl ClaudeCodeSession {
         config: AgentSessionConfig,
         resume_handle: Option<AgentPersistenceHandle>,
         mcp_mode: ClaudeMcpInjectionMode,
-        version: Option<ClaudeVersion>,
         exit_wait: Duration,
         child: Child,
         stdin: ChildStdin,
@@ -1091,8 +1068,6 @@ impl ClaudeCodeSession {
             state,
             events_tx,
             launch_wrap: config.launch_wrap.clone(),
-            mcp_mode,
-            version,
             exit_wait,
             closed: AtomicBool::new(false),
             next_turn_seq: AtomicU64::new(1),
@@ -1115,16 +1090,6 @@ impl ClaudeCodeSession {
         Ok(session)
     }
 
-    /// Returns the detected CLI version, if any.
-    pub fn cli_version(&self) -> Option<ClaudeVersion> {
-        self.version
-    }
-
-    /// Returns the chosen MCP injection transport.
-    pub fn mcp_injection_mode(&self) -> ClaudeMcpInjectionMode {
-        self.mcp_mode
-    }
-
     /// Returns the latest auto-generated `ai-title`, if emitted.
     pub fn ai_title(&self) -> Option<String> {
         self.state
@@ -1141,23 +1106,6 @@ impl ClaudeCodeSession {
             .unwrap_or_else(|e| e.into_inner())
             .options
             .clone()
-    }
-
-    /// Returns true strictly while inside a main turn (`system/init` ↔ `result`).
-    pub fn is_in_main_turn(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .in_main_turn
-    }
-
-    /// Returns active background task count observed via `command_lifecycle`.
-    pub fn active_background_task_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_background_tasks
-            .len()
     }
 
     async fn write_json_line(&self, value: &Value) -> Result<(), AgentProviderError> {

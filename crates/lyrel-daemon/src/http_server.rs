@@ -419,12 +419,6 @@ impl SharedDaemonState {
         self
     }
 
-    /// Replaces the default [`McpServerService`] (e.g. for isolated tests).
-    pub fn with_mcp_server(mut self, mcp_server: Arc<McpServerService>) -> Self {
-        self.mcp_server = mcp_server;
-        self
-    }
-
     /// Replaces the default [`HubRelationshipController`] (e.g. with a custom retry policy in tests).
     pub fn with_hub_controller(mut self, hub: Arc<HubRelationshipController>) -> Self {
         self.hub = hub;
@@ -468,12 +462,6 @@ impl SharedDaemonState {
     /// Replaces the default [`WorkflowRuntime`] (e.g. to inject a manual clock or fake executor in tests).
     pub fn with_workflows(mut self, workflows: Arc<WorkflowRuntime>) -> Self {
         self.workflows = workflows;
-        self
-    }
-
-    /// Injects an explicit [`RelayController`] (e.g. with a deterministic Noise keypair in tests).
-    pub fn with_relay_controller(self, relay: Arc<RelayController>) -> Self {
-        *self.relay.lock().unwrap_or_else(|e| e.into_inner()) = Some(relay);
         self
     }
 

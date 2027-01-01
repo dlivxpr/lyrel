@@ -783,34 +783,6 @@ export function setRegisteredPluginThemes(themes: readonly PluginThemeEntry[]): 
   registeredPluginThemes = themes;
 }
 
-/** Merges the 9 built-in Paseo themes with any active plugin-contributed themes. */
-export function resolveThemeCatalog(
-  pluginThemes: readonly PluginThemeEntry[] = registeredPluginThemes,
-): PaseoThemeOption[] {
-  const builtins = [...PASEO_THEME_OPTIONS];
-  const extras: PaseoThemeOption[] = pluginThemes.map((pt) => {
-    const bg = String(pt.vars.background ?? (pt.scheme === "dark" ? "#181b1a" : "#ffffff"));
-    const sb = String(pt.vars.sidebar ?? bg);
-    const fg = String(pt.vars.foreground ?? (pt.scheme === "dark" ? "#fafafa" : "#1a1a1e"));
-    const muted = String(pt.vars["muted-foreground"] ?? "#71717a");
-    const accent = String(pt.vars["brand-accent"] ?? pt.vars.primary ?? "#20744a");
-    return {
-      id: pt.id,
-      label: pt.label,
-      scheme: pt.scheme,
-      pluginId: pt.pluginId,
-      preview: {
-        sidebar: pt.preview?.sidebar ?? sb,
-        canvas: pt.preview?.canvas ?? bg,
-        line1: pt.preview?.line1 ?? fg,
-        line2: pt.preview?.line2 ?? muted,
-        accent: pt.preview?.accent ?? accent,
-      },
-    };
-  });
-  return [...builtins, ...extras];
-}
-
 export function buildNshThemeForPreset(id: PaseoThemeId | string): Theme {
   if (!isPaseoThemeId(id)) {
     const plugin = registeredPluginThemes.find((p) => p.id === id);

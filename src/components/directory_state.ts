@@ -72,7 +72,6 @@ const loadingSignal = signal(false);
 const initialSyncSettledSignal = signal(false);
 const hydratedWorkspaceHostsSignal = signal<ReadonlySet<string>>(new Set());
 let directoryRefreshId = 0;
-const lastErrorSignal = signal<string | null>(null);
 const selectedWorkspaceKeySignal = signal<string | null>(null);
 const workspaceAttentionReasonSignal = signal<
   ReadonlyMap<string, "permission_request" | "finished" | "error">
@@ -121,10 +120,6 @@ export function hasHydratedWorkspaces(): boolean {
   const hosts = hostsMirror();
   return hosts.some((host) => host.state === "connected") &&
     hosts.every((host) => host.state !== "connected" || hydrated.has(host.hostId));
-}
-
-export function directoryError(): string | null {
-  return lastErrorSignal();
 }
 
 export function selectedWorkspaceKey(): string | null {
@@ -310,7 +305,6 @@ export async function refreshDirectoryMirror(options?: {
   const shouldSubscribe = options?.subscribe !== false;
   const refreshId = ++directoryRefreshId;
   loadingSignal.set(true);
-  lastErrorSignal.set(null);
   try {
     const hosts = HostRuntime.listHosts();
     if (JSON.stringify(hosts) !== JSON.stringify(hostsMirrorSignal())) {
@@ -406,8 +400,8 @@ export async function refreshDirectoryMirror(options?: {
             ),
           });
         }
-      } catch (err) {
-        lastErrorSignal.set(String(err));
+      } catch {
+        // Ignore workspace fetch error if host disconnected without cache.
       }
 
       try {
@@ -715,7 +709,6 @@ export function resetDirectoryMirror(): void {
   directoryChangeListeners.clear();
   loadingSignal.set(false);
   initialSyncSettledSignal.set(false);
-  lastErrorSignal.set(null);
   selectedWorkspaceKeySignal.set(null);
 }
 

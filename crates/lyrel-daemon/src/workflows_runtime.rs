@@ -1013,15 +1013,6 @@ impl WorkflowRuntime {
         self
     }
 
-    /// Overrides the cancellation handler.
-    pub fn with_cancel_handler(self, handler: CancelExecutionHandler) -> Self {
-        {
-            let mut m = self.machine.lock().unwrap_or_else(|e| e.into_inner());
-            m.executor_mut().cancel_handler = Some(handler);
-        }
-        self
-    }
-
     /// Installs or replaces the `integration` step execution handler.
     pub fn set_integration_handler(&self, handler: IntegrationStepHandler) {
         let mut m = self.machine.lock().unwrap_or_else(|e| e.into_inner());

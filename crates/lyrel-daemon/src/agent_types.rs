@@ -45,17 +45,6 @@ impl AgentStatus {
         }
     }
 
-    /// Parses a persisted status string, falling back to `Closed` on unknown values.
-    pub fn parse_lossy(raw: &str) -> Self {
-        match raw {
-            "initializing" => Self::Initializing,
-            "idle" => Self::Idle,
-            "running" => Self::Running,
-            "error" => Self::Error,
-            _ => Self::Closed,
-        }
-    }
-
     /// Validates legal lifecycle transitions: `initializing -> idle <-> running -> error | closed`.
     pub const fn can_transition_to(self, next: Self) -> bool {
         if matches!(next, Self::Closed) {

@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 use crate::owned_subscriptions::{SessionDelivery, SourceId};
 use crate::tool_catalog::{ToolDefinition, ToolGroup};
-use crate::ws_transport::{OutboundSender, send_session_json_pub};
+use crate::ws_transport::OutboundSender;
 
 /// Default timeout for a single `browser.automation.execute.request` reverse RPC.
 pub const DEFAULT_BROWSER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -597,12 +597,6 @@ impl BrowserHostRegistry {
         };
 
         decode_execute_response_payload(command_name, response_payload)
-    }
-
-    /// Sends a serialized envelope through `send_session_json_pub` (used by unit helpers).
-    #[allow(dead_code)]
-    fn _keep_send_helper(sender: &OutboundSender, msg: &BrowserAutomationOutbound) {
-        send_session_json_pub(sender, msg);
     }
 
     fn lookup_agent_context(&self, agent_id: &str) -> Option<AgentBrowserContext> {

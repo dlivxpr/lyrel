@@ -55,7 +55,7 @@ pub use desktop_daemon::{
 };
 pub use diagnostics_export::{
     DiagnosticsExportInputDto, DiagnosticsExportResultDto, DiagnosticsExporter,
-    DiagnosticsFileExportResultDto, DiagnosticsScrubResultDto,
+    DiagnosticsFileExportResultDto,
 };
 pub use editor_targets::{EditorTargetDto, EditorTargets};
 pub use diff_assembler::{
@@ -121,8 +121,8 @@ pub use slice5_dto::{
     McpServerApprovalDecideResultDto, McpServerApprovalDto, McpServerAuthPatchDto,
     McpServerAuthSettingsDto, McpServerConfigureInputDto, McpServerCredentialDto,
     McpServerCredentialRevokeResultDto, McpServerStatusDto, McpServerTokenCreateInputDto,
-    McpServerTokenCreateResultDto, McpServerTunnelStatusDto, TunnelExposureCloseResultDto,
-    TunnelExposureDto, TunnelExposureOpenInputDto, TunnelExposureTargetDto,
+    McpServerTokenCreateResultDto, McpServerTunnelStatusDto,
+    TunnelExposureDto, TunnelExposureTargetDto,
     TunnelProviderAvailabilityDto, TunnelProviderInfoDto, UsageBalanceDto, UsageDetailDto,
     UsageLastSuccessfulDto, UsageListReportsInputDto, UsageListReportsResultDto,
     UsageLoginErrorDto, UsageProblemDto, UsageProviderInstanceRefDto, UsageRefreshDeferredDto,
@@ -141,7 +141,7 @@ pub use slice6_dto::{
     WorkflowTriggerResultDto, WorkflowValidator, WorkflowYamlValidationDto,
 };
 pub use slice7_dto::{
-    DictationChunkResultDto, DictationStartInputDto, DictationStateDto,
+    DictationStartInputDto, DictationStateDto,
     LocalSpeechModelActionResultDto, LocalSpeechModelDto, LocalSpeechModelsListResultDto,
     SpeechConfigDto, SpeechConfigPatchInputDto, VoiceCapabilitiesDto, VoiceModeResultDto,
     VoiceSessionStateDto, VoiceSpeechEventDto,
@@ -150,7 +150,7 @@ pub use slice8_dto::{
     AuthenticationAttemptDto, AuthenticationAttemptUpdateDto, AuthenticationCancelResultDto,
     AuthenticationDisconnectResultDto, AuthenticationInputDto, AuthenticationInputResultDto,
     AuthenticationListSourcesResultDto, AuthenticationMethodDto,
-    AuthenticationObserveAttemptResultDto, AuthenticationPromptDto, AuthenticationRevokeResultDto,
+    AuthenticationObserveAttemptResultDto, AuthenticationPromptDto,
     AuthenticationSourceDto, AuthenticationSourcesUpdateDto, AuthenticationStartInputDto,
     AuthenticationStartResultDto, AuthenticationWireErrorDto, PluginActionResultDto,
     PluginBundleCacheEntryDto, PluginCatalogEntryDto, PluginCatalogGetResultDto,
@@ -163,7 +163,7 @@ pub use slice8_dto::{
     PluginSourceInstallInputDto, PluginSourceStatusDto, PluginSourceStatusResultDto,
     PluginSourceUpdateApplyInputDto, PluginSourceUpdateApplyResultDto,
     PluginSourceUpdatePreviewInputDto, PluginSourceUpdatePreviewResultDto,
-    PluginSourceUpdateResultDto, PluginSummaryDto, PluginSvgValidationResultDto,
+    PluginSummaryDto, PluginSvgValidationResultDto,
     PluginUpdateOutcomeDto, PluginUpdateProposalDto, PluginWireErrorDto,
 };
 pub use svg_sanitize::{PluginSvgCache, SvgIcon};

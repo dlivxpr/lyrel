@@ -6,10 +6,6 @@ import {
   type AgentSkillSelection,
   type AgentSkillsSaveResult,
 } from "../composer";
-import {
-  agentProfileStore,
-  type AgentProfile,
-} from "../composer/profiles";
 import { hostsMirror } from "./directory_state";
 import {
   TerminalProfileEditModal,
@@ -20,11 +16,8 @@ import {
   AlertDialog,
   Badge,
   Button,
-  Field,
   Icon,
   IconButton,
-  Input,
-  Separator,
   SettingsCard,
   SettingsRow,
   SettingsSection,
@@ -32,147 +25,6 @@ import {
   Switch,
   Textarea,
 } from "../ui";
-
-/**
- * Host Settings: Agent Profiles CRUD (`DIV-021`), backed by `agentProfileStore`.
- * Preserved for direct consumers; `SettingsPage` mounts `AgentProfilesListAndItem`.
- */
-export function AgentProfilesSettingsSection(): JSX.Element {
-  const profiles = signal<AgentProfile[]>(agentProfileStore.list());
-  const nameDraft = signal("");
-  const providerDraft = signal("claude");
-  const modelDraft = signal("");
-  const thinkingDraft = signal("");
-  const errorMsg = signal<string | null>(null);
-
-  void agentProfileStore.hydrateFromStorage().then(() => {
-    profiles.set(agentProfileStore.list());
-  });
-
-  const handleAdd = () => {
-    const name = nameDraft().trim();
-    if (!name) {
-      errorMsg.set(t("settingsProfiles.nameRequired"));
-      return;
-    }
-    agentProfileStore.create({
-      name,
-      provider: providerDraft().trim() || "claude",
-      model: modelDraft().trim() || null,
-      mode: null,
-      thinking: thinkingDraft().trim() || null,
-    });
-    profiles.set(agentProfileStore.list());
-    void agentProfileStore.persistToStorage();
-    nameDraft.set("");
-    modelDraft.set("");
-    thinkingDraft.set("");
-    errorMsg.set(null);
-  };
-
-  const handleDelete = (id: string) => {
-    agentProfileStore.remove(id);
-    profiles.set(agentProfileStore.list());
-    void agentProfileStore.persistToStorage();
-  };
-
-  return (
-    <View testID="settings-agent-profiles-section" class="gap-6">
-      <SettingsSection title={t("settingsNav.agentProfiles")}>
-        <SettingsCard>
-          <View class="gap-3 p-4">
-            <Text class="text-xs text-muted-foreground">
-              {t("settingsProfiles.subtitle")}
-            </Text>
-
-            <View class="flex-row flex-wrap items-end gap-2">
-              <View class="min-w-36 flex-1">
-                <Field label={t("settingsProfiles.nameLabel")} error={errorMsg() ?? undefined}>
-                  <Input
-                    testID="settings-profile-name-input"
-                    size="sm"
-                    value={nameDraft()}
-                    placeholder="Fast Reviewer"
-                    onChange={({ value }) => {
-                      nameDraft.set(value);
-                      if (errorMsg()) errorMsg.set(null);
-                    }}
-                  />
-                </Field>
-              </View>
-              <View class="w-28">
-                <Field label={t("settingsProfiles.providerLabel")}>
-                  <Input
-                    testID="settings-profile-provider-input"
-                    size="sm"
-                    value={providerDraft()}
-                    placeholder="pi"
-                    onChange={({ value }) => providerDraft.set(value)}
-                  />
-                </Field>
-              </View>
-              <View class="min-w-36 flex-1">
-                <Field label={t("settingsProfiles.modelIdLabel")}>
-                  <Input
-                    testID="settings-profile-model-input"
-                    size="sm"
-                    value={modelDraft()}
-                    placeholder="kimi-coding/k3.2-flash"
-                    onChange={({ value }) => modelDraft.set(value)}
-                  />
-                </Field>
-              </View>
-              <Button
-                testID="settings-profile-add-btn"
-                variant="primary"
-                size="sm"
-                onPress={handleAdd}
-              >
-                {t("settingsProfiles.addButton")}
-              </Button>
-            </View>
-
-            <Separator />
-
-            <View class="gap-1.5">
-              {() => {
-                const list = profiles();
-                if (list.length === 0) {
-                  return (
-                    <Text class="py-2 text-xs text-muted-foreground">
-                      {t("settingsProfiles.empty")}
-                    </Text>
-                  );
-                }
-                return list.map((p) => (
-                  <View
-                    testID={`settings-profile-row-${p.id}`}
-                    class="flex-row items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/30 px-3 py-2"
-                  >
-                    <View class="min-w-0 flex-1 gap-0.5">
-                      <Text class="text-xs font-medium text-foreground">{p.name}</Text>
-                      <Text class="font-mono text-[11px] text-muted-foreground">
-                        {[p.provider, p.model, p.thinking].filter(Boolean).join(" · ")}
-                      </Text>
-                    </View>
-                    <IconButton
-                      testID={`settings-profile-delete-${p.id}`}
-                      icon="trash"
-                      size="sm"
-                      variant="ghost"
-                      accessibilityLabel={`Delete ${p.name}`}
-                      onPress={() => handleDelete(p.id)}
-                    />
-                  </View>
-                ));
-              }}
-            </View>
-          </View>
-        </SettingsCard>
-      </SettingsSection>
-    </View>
-  );
-}
 
 /**
  * Host Settings: Tools & Daemon Policy (`DIV-021`), aligned with Paseo `HostToolsPage`

@@ -941,21 +941,6 @@ impl SecureStore {
         global_secure_store().sign_challenge(&host_id, &server_id, &daemon_public_key_b64, &nonce)
     }
 
-    /// Deletes local keypair and password only when remote revocation succeeded (or force offline).
-    pub fn revoke_and_delete(
-        host_id: String,
-        remote_revoked: bool,
-        force_offline: Option<bool>,
-    ) -> Result<bool, String> {
-        global_secure_store().remove_host(&host_id, force_offline.unwrap_or(false), |_| {
-            if remote_revoked {
-                Ok(())
-            } else {
-                Err("online remote revocation did not complete".to_owned())
-            }
-        })
-    }
-
     /// Stores or explicitly replaces the controlled password for `host_id`.
     pub fn save_host_password(host_id: String, password: String) -> Result<(), String> {
         global_secure_store().save_host_password(&host_id, &password)

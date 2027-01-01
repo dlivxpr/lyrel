@@ -241,10 +241,6 @@ impl UsageDiscoveryScope {
         self.cli_overrides.get(name).map(PathBuf::as_path)
     }
 
-    /// Looks up an optional base URL override for `source_id`.
-    pub fn endpoint_override(&self, source_id: &str) -> Option<&str> {
-        self.endpoint_overrides.get(source_id).map(String::as_str)
-    }
 }
 
 /// Shared execution context passed to [`UsageSource::fetch`].

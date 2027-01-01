@@ -98,17 +98,6 @@ export function mobilePanelIndex(panel: MobilePanel): number {
   return idx >= 0 ? idx : 1;
 }
 
-/** Shifts the active mobile panel left (`-1`) or right (`+1`), clamped to valid bounds. */
-export function stepMobilePanel(delta: -1 | 1): MobilePanel {
-  const nextIdx = Math.max(
-    0,
-    Math.min(MOBILE_PANELS.length - 1, mobilePanelIndex(mobilePanelSignal()) + delta),
-  );
-  const next = MOBILE_PANELS[nextIdx];
-  setMobilePanel(next);
-  return next;
-}
-
 /**
  * Pure gesture-release snap decision for the 3-panel swipe container.
  * Positive `translationX` moves toward the left panel (`sidebar`);
@@ -260,11 +249,6 @@ export function clearMobileSheets(): void {
     removeSheetInternal(id);
   }
   mobileSheetsSignal.set([]);
-}
-
-/** Reactive navigation history stack tracked for Android system back popping. */
-export function mobileNavHistory(): readonly AppRoute[] {
-  return mobileNavHistorySignal();
 }
 
 /** Reactive depth of the mobile navigation history stack. */

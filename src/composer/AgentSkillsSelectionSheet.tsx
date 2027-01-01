@@ -1,4 +1,4 @@
-import { linkedSignal, signal, Text, untracked, View, type JSX } from "nsh";
+import { linkedSignal, Text, untracked, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import {
   AdaptiveModalSheet,

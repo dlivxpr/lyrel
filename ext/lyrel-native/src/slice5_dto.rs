@@ -382,34 +382,6 @@ pub struct TunnelExposureDto {
     pub updated_at: String,
 }
 
-/// Input payload for `HostApi.tunnelOpenExposure`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelExposureOpenInputDto {
-    /// Tunnel provider identifier (`"cloudflared"` or `"tailscale-funnel"`).
-    pub provider_id: String,
-    /// Local target hostname or IP address.
-    pub host: String,
-    /// Local target TCP port (`1..=65535`).
-    pub port: u16,
-    /// Optional caller-assigned exposure identifier.
-    pub id: Option<String>,
-    /// Optional human-readable exposure label.
-    pub label: Option<String>,
-    /// Optional requested exposure slug.
-    pub slug: Option<String>,
-}
-
-/// Result of `HostApi.tunnelCloseExposure`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelExposureCloseResultDto {
-    /// Exposure identifier targeted by the close request.
-    pub exposure_id: String,
-    /// Whether an active exposure was closed.
-    pub closed: bool,
-}
-
 // -----------------------------------------------------------------------------
 // Usage DTOs
 // -----------------------------------------------------------------------------
@@ -1008,17 +980,6 @@ pub fn parse_tunnel_exposures_list_response(v: &Value) -> Result<Vec<TunnelExpos
         .iter()
         .map(parse_tunnel_exposure)
         .collect()
-}
-
-/// Parses `tunnel.exposure.close.response`.
-pub fn parse_tunnel_exposure_close_response(
-    v: &Value,
-) -> Result<TunnelExposureCloseResultDto, String> {
-    let payload = payload_of(v);
-    Ok(TunnelExposureCloseResultDto {
-        exposure_id: req_str(payload, "exposureId")?,
-        closed: opt_bool(payload, "closed").unwrap_or(false),
-    })
 }
 
 // -----------------------------------------------------------------------------

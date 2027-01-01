@@ -8,7 +8,7 @@
  * Composes strictly from `src/ui/` controls (zero direct `nsh/base` imports,
  * zero raw colors or palette classes). Component body runs once.
  */
-import { cleanup, Clipboard, effect, keymap, linkedSignal, platform, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, Clipboard, effect, keymap, linkedSignal, platform, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type { DiffEntryDto, DiffFileBodyDto, DiffSnapshotDto } from "lyrel-native";
 import {

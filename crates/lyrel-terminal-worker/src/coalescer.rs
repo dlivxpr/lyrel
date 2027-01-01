@@ -131,26 +131,6 @@ impl TerminalOutputCoalescer {
         })
     }
 
-    /// Forces immediate flush of all buffered terminals.
-    pub fn flush_all(&mut self, now: Instant) -> Vec<PtyBinaryFrame> {
-        let mut out = Vec::new();
-        for (&slot, state) in &mut self.slots {
-            if state.pending_data.is_empty() {
-                continue;
-            }
-            let data = std::mem::take(&mut state.pending_data);
-            let revision = state.pending_revision;
-            state.last_flush = Some(now);
-            state.next_flush_at = None;
-            out.push(PtyBinaryFrame {
-                terminal_slot: slot,
-                revision,
-                data,
-            });
-        }
-        out
-    }
-
     /// Removes state for a closed terminal after returning any remaining buffered bytes.
     pub fn remove_terminal(&mut self, terminal_slot: u32, now: Instant) -> Option<PtyBinaryFrame> {
         let flushed = self.flush_terminal(terminal_slot, now);

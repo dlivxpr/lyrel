@@ -254,19 +254,6 @@ impl DaemonListenerManager {
         *self.main_addr.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Returns `true` when `local_endpoint` matches a Tailscale tailnet IPv4 address.
-    pub fn is_tailscale_endpoint(&self, local_endpoint: Option<&str>) -> bool {
-        let Some(ep) = local_endpoint else {
-            return false;
-        };
-        let Ok(addr) = ep.parse::<SocketAddr>() else {
-            return false;
-        };
-        let host = addr.ip().to_string();
-        let network = (self.inspector)();
-        !network.other_addresses.contains(&host) && network.addresses.contains(&host)
-    }
-
     fn describe_inner(&self, local_endpoint: Option<&str>) -> (DaemonListenStatus, Vec<String>) {
         let main = self.main_addr();
         let network = (self.inspector)();

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -293,9 +293,4 @@ fn reject_symlink(path: &Path) -> Result<(), SkillReconcileError> {
         ));
     }
     Ok(())
-}
-
-/// Helper to return a skill directory path under a root directory.
-pub fn skill_dir_path(root: &Path, skill: BuiltinSkill) -> PathBuf {
-    root.join(skill.dir_name())
 }

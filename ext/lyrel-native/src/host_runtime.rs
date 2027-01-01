@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nsh_core::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -97,26 +98,26 @@ use crate::slice5_dto::{
     McpServerApprovalDecideResultDto, McpServerConfigureInputDto,
     McpServerCredentialRevokeResultDto, McpServerStatusDto, McpServerTokenCreateInputDto,
     McpServerTokenCreateResultDto, RestartServerResultDto, TailscaleSetResultDto,
-    TunnelExposureCloseResultDto, TunnelExposureDto, TunnelExposureOpenInputDto,
+    TunnelExposureDto,
     TunnelProviderInfoDto, UsageListReportsInputDto, UsageListReportsResultDto,
     build_mcp_server_approval_decide_request, build_mcp_server_configure_request,
     parse_daemon_clients_list, parse_daemon_password_set, parse_daemon_status,
     parse_daemon_usage_enabled, parse_mcp_server_access_snapshot,
     parse_mcp_server_approval_code_create_response, parse_mcp_server_approval_decide_response,
     parse_mcp_server_credential_revoke_response, parse_mcp_server_status,
-    parse_mcp_server_token_create_response, parse_tailscale_set_response, parse_tunnel_exposure,
-    parse_tunnel_exposure_close_response, parse_tunnel_exposures_list_response,
+    parse_mcp_server_token_create_response, parse_tailscale_set_response,
+    parse_tunnel_exposures_list_response,
     parse_tunnel_providers_list_response,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::slice5_dto::{
     UsageStreamEventDto, parse_daemon_session_summary, parse_server_features,
-    parse_usage_report_entry,
+    parse_tunnel_exposure, parse_usage_report_entry,
 };
 use crate::slice6_dto::{
     BrowserAutomationEventDto, BrowserHostRegistrationDto, BrowserProfileDto,
     BrowserProxyStatusDto, ScheduleActionResultDto, ScheduleCreateInputDto,
-    ScheduleInspectResultDto, ScheduleListResultDto, ScheduleLogsResultDto, ScheduleUpdateInputDto,
+    ScheduleListResultDto, ScheduleLogsResultDto, ScheduleUpdateInputDto,
     ScriptActionResultDto, ScriptOutputDto, ScriptOutputUpdateDto, ScriptStatusEntryDto,
     ScriptStatusUpdateDto, ScriptTunnelResultDto,
     WorkflowDefinitionDto, WorkflowGateResolveInputDto, WorkflowGateResolveResultDto,
@@ -125,7 +126,7 @@ use crate::slice6_dto::{
     build_schedule_update_request, build_workflow_gate_resolve_request,
     build_workflow_trigger_request, parse_browser_host_register_response,
     parse_schedule_action_response, parse_schedule_delete_response,
-    parse_schedule_inspect_response, parse_schedule_list_response, parse_schedule_logs_response,
+    parse_schedule_list_response, parse_schedule_logs_response,
     parse_script_action_response, parse_script_list_response, parse_script_output_response,
     parse_script_tunnel_response,
     parse_workflow_definitions_list_response, parse_workflow_gate_resolve_response,
@@ -139,7 +140,7 @@ use crate::slice6_dto::{
     parse_workflow_run_update,
 };
 use crate::slice7_dto::{
-    DictationChunkResultDto, DictationStartInputDto, DictationStateDto,
+    DictationStartInputDto, DictationStateDto,
     LocalSpeechModelActionResultDto, LocalSpeechModelsListResultDto, SpeechConfigDto,
     SpeechConfigPatchInputDto, VoiceCapabilitiesDto, VoiceModeResultDto, VoiceSessionStateDto,
     VoiceSpeechEventDto, build_set_speech_config_request, parse_local_speech_model_action_response,
@@ -154,7 +155,7 @@ use crate::slice8_dto::{
     AuthenticationAttemptUpdateDto, AuthenticationCancelResultDto,
     AuthenticationDisconnectResultDto, AuthenticationInputDto, AuthenticationInputResultDto,
     AuthenticationListSourcesResultDto, AuthenticationObserveAttemptResultDto,
-    AuthenticationRevokeResultDto, AuthenticationSourceDto, AuthenticationSourcesUpdateDto,
+    AuthenticationSourceDto, AuthenticationSourcesUpdateDto,
     AuthenticationStartInputDto, AuthenticationStartResultDto, PluginActionResultDto,
     PluginCatalogGetResultDto, PluginDirectoryInspectResultDto, PluginDirectoryInstallInputDto,
     PluginListResultDto, PluginLogsGetResultDto, PluginNotificationDto, PluginRegistryGetResultDto,
@@ -163,10 +164,10 @@ use crate::slice8_dto::{
     PluginSetRequiredResultDto, PluginSourceInstallInputDto, PluginSourceStatusResultDto,
     PluginSourceUpdateApplyInputDto, PluginSourceUpdateApplyResultDto,
     PluginSourceUpdatePreviewInputDto, PluginSourceUpdatePreviewResultDto,
-    PluginSourceUpdateResultDto, PluginSummaryDto, build_plugin_catalog_request,
+    PluginSummaryDto, build_plugin_catalog_request,
     decode_and_validate_plugin_binary, parse_auth_cancel_response, parse_auth_disconnect_response,
     parse_auth_input_response, parse_auth_list_sources_response,
-    parse_auth_observe_attempt_response, parse_auth_revoke_response, parse_auth_start_response,
+    parse_auth_observe_attempt_response, parse_auth_start_response,
     parse_plugin_catalog_response, parse_plugin_directory_inspect_response,
     parse_plugin_directory_install_response, parse_plugin_disable_response,
     parse_plugin_enable_response, parse_plugin_json_input, parse_plugin_list_response,
@@ -176,7 +177,6 @@ use crate::slice8_dto::{
     parse_plugin_rpc_subscribe_response, parse_plugin_set_required_response,
     parse_plugin_source_install_response, parse_plugin_source_status_response,
     parse_plugin_source_update_apply_response, parse_plugin_source_update_preview_response,
-    parse_plugin_source_update_response,
 };
 use crate::terminal_bridge::{
     CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
@@ -399,7 +399,6 @@ type WorkflowRunListenerEntry = (String, Callback<WorkflowRunSummaryDto>);
 type VoiceSpeechListenerEntry = (String, Callback<VoiceSpeechEventDto>);
 type PluginRpcEventListenerEntry = (String, Callback<PluginRpcEventDto>);
 type PluginRpcClosedListenerEntry = (String, Callback<PluginRpcClosedDto>);
-type PluginNotificationListenerEntry = (String, Callback<PluginNotificationDto>);
 type AuthSourcesUpdateListenerEntry = (String, Callback<AuthenticationSourcesUpdateDto>);
 type AuthAttemptUpdateListenerEntry = (String, Callback<AuthenticationAttemptUpdateDto>);
 type CheckoutStatusUpdateListenerEntry = Callback<CheckoutStatusUpdateEventDto>;
@@ -431,8 +430,6 @@ thread_local! {
     static ENGINE_PLUGIN_RPC_EVENT_LISTENERS: RefCell<HashMap<u64, PluginRpcEventListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_PLUGIN_RPC_CLOSED_LISTENERS: RefCell<HashMap<u64, PluginRpcClosedListenerEntry>> =
-        RefCell::new(HashMap::new());
-    static ENGINE_PLUGIN_NOTIFICATION_LISTENERS: RefCell<HashMap<u64, PluginNotificationListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_AUTH_SOURCES_LISTENERS: RefCell<HashMap<u64, AuthSourcesUpdateListenerEntry>> =
         RefCell::new(HashMap::new());
@@ -505,8 +502,6 @@ enum PendingEngineDispatch {
     PluginRpcEvent(PluginRpcEventDto),
     #[cfg(not(target_arch = "wasm32"))]
     PluginRpcClosed(PluginRpcClosedDto),
-    #[cfg(not(target_arch = "wasm32"))]
-    PluginNotification(PluginNotificationDto),
     #[cfg(not(target_arch = "wasm32"))]
     AuthSourcesUpdate(AuthenticationSourcesUpdateDto),
     #[cfg(not(target_arch = "wasm32"))]
@@ -583,7 +578,6 @@ fn maybe_prune_thread_mailbox() {
         && ENGINE_VOICE_SPEECH_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_PLUGIN_RPC_EVENT_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_PLUGIN_RPC_CLOSED_LISTENERS.with(|m| m.borrow().is_empty())
-        && ENGINE_PLUGIN_NOTIFICATION_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_AUTH_SOURCES_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_AUTH_ATTEMPT_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_CHECKOUT_STATUS_LISTENERS.with(|m| m.borrow().is_empty())
@@ -744,16 +738,6 @@ fn drain_pending_engine_dispatches() {
                 });
             }
             #[cfg(not(target_arch = "wasm32"))]
-            PendingEngineDispatch::PluginNotification(ev) => {
-                ENGINE_PLUGIN_NOTIFICATION_LISTENERS.with(|map| {
-                    for (sub_host, cb) in map.borrow().values() {
-                        if sub_host == &ev.host_id {
-                            cb.post(ev.clone());
-                        }
-                    }
-                });
-            }
-            #[cfg(not(target_arch = "wasm32"))]
             PendingEngineDispatch::AuthSourcesUpdate(ev) => {
                 ENGINE_AUTH_SOURCES_LISTENERS.with(|map| {
                     for (sub_host, cb) in map.borrow().values() {
@@ -848,8 +832,6 @@ struct OwnedSubscriptionRecord {
     sub_key: u64,
     kind: String, // "directory" | "timeline"
     target: String,
-    #[allow(dead_code)]
-    server_subscription_id: Option<String>,
 }
 
 struct HostEntry {
@@ -1312,7 +1294,6 @@ impl RuntimeCore {
                     host_id,
                     serde_json::to_string(&ev).ok(),
                 );
-                enqueue_dispatch_all(PendingEngineDispatch::PluginNotification(ev));
             }
             PluginBridgeEvent::AuthSourcesUpdate(ev) => {
                 self.emit_event(
@@ -1402,7 +1383,7 @@ async fn restore_owned_subscriptions(
             restored += 1;
         }
     }
-    for (sub_key, kind, target) in subs {
+    for (_sub_key, kind, target) in subs {
         let req = match kind.as_str() {
             "directory" => json!({
                 "type": "session.events.set_subscription.request",
@@ -1413,18 +1394,7 @@ async fn restore_owned_subscriptions(
                 "agentId": target,
             }),
         };
-        if let Ok(resp) = conn.send_rpc(req, true, Duration::from_secs(5)).await {
-            let server_sub_id = resp
-                .get("payload")
-                .and_then(|p| p.get("subscriptionId"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let mut guard = runtime.hosts.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get_mut(host_id)
-                && let Some(sub) = entry.subscriptions.get_mut(&sub_key)
-            {
-                sub.server_subscription_id = server_sub_id;
-            }
+        if conn.send_rpc(req, true, Duration::from_secs(5)).await.is_ok() {
             restored += 1;
         }
     }
@@ -2058,7 +2028,7 @@ impl HostRuntime {
         rt.ensure_persisted_hosts_loaded();
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = rt;
+            let _ = (rt, host_id);
             Err(feature_unavailable_error(
                 "HostRuntime.probeLatency",
                 "RTT probe is unavailable in wasm32 native stub",
@@ -2088,19 +2058,6 @@ impl HostRuntime {
             rt.publish_snapshot();
             Ok(rtt_ms)
         }
-    }
-
-    /// Reloads persisted hosts from `client_hosts.json` in `nsh_core::data_dir()` if present.
-    pub fn reload_saved_hosts() -> Vec<HostSummaryDto> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            *core()
-                .loaded_hosts_dir
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-        }
-        core().ensure_persisted_hosts_loaded();
-        core().snapshot().hosts
     }
 
     /// Returns a pure `HostApi` (`LyrelApi`) capability handle bound to `host_id`.
@@ -3058,15 +3015,6 @@ impl HostApi {
         register_owned_subscription(&self.host_id, "directory", &scope, listener)
     }
 
-    /// Subscribes to timeline updates for `agent_id` (`owned_subscriptions`); auto-restores on reconnect.
-    pub fn subscribe_timeline(
-        &self,
-        agent_id: String,
-        #[args(event)] listener: Callback<Value>,
-    ) -> Result<Stop, String> {
-        register_owned_subscription(&self.host_id, "timeline", &agent_id, listener)
-    }
-
     /// Subscribes to Rust-coalesced (`16–32ms`) timeline updates for `agent_id`.
     /// Registers an `owned_subscription` so reconnect automatically restores it.
     pub fn subscribe_timeline_reduced(
@@ -3094,7 +3042,6 @@ impl HostApi {
                     sub_key,
                     kind: "timeline".to_owned(),
                     target: agent_id.clone(),
-                    server_subscription_id: None,
                 },
             );
         }
@@ -4995,53 +4942,6 @@ impl HostApi {
         Ok(parse_terminal_list(&resp))
     }
 
-    /// Subscribes to terminal collection change events for a `cwd` / `workspace_id` scope.
-    pub async fn subscribe_terminals(
-        this: Instance<Self>,
-        cwd: Option<String>,
-        workspace_id: Option<String>,
-    ) -> Result<(), String> {
-        let host_id = host_id_from(&this)?;
-        let mut msg = json!({ "type": "subscribe_terminals_request" });
-        if let Some(c) = cwd {
-            msg["cwd"] = Value::String(c);
-        }
-        if let Some(ws) = workspace_id {
-            msg["workspaceId"] = Value::String(ws);
-        }
-        let _ = send_host_rpc(&host_id, msg, true, 10_000).await?;
-        Ok(())
-    }
-
-    /// Unsubscribes from terminal collection change events (fire-and-forget notification).
-    pub async fn unsubscribe_terminals(
-        this: Instance<Self>,
-        cwd: Option<String>,
-        workspace_id: Option<String>,
-    ) -> Result<(), String> {
-        let host_id = host_id_from(&this)?;
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (host_id, cwd, workspace_id);
-            Err(feature_unavailable_error(
-                "HostApi.unsubscribeTerminals",
-                "native WebSocket transport is unavailable in wasm32 native stub",
-            ))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let conn = core().get_conn(&host_id)?;
-            let mut msg = json!({ "type": "unsubscribe_terminals_request" });
-            if let Some(c) = cwd {
-                msg["cwd"] = Value::String(c);
-            }
-            if let Some(ws) = workspace_id {
-                msg["workspaceId"] = Value::String(ws);
-            }
-            conn.send_session_notification(msg)
-        }
-    }
-
     /// Creates a new managed **Terminal** on the host (supporting **Terminal profile** selection).
     pub async fn create_terminal(
         this: Instance<Self>,
@@ -5306,20 +5206,6 @@ impl HostApi {
         .await
     }
 
-    /// Reads the host's persisted **Terminal profile** defaults (`lyrel.terminal_profile.config.get.request`).
-    pub async fn get_terminal_profile_config(
-        this: Instance<Self>,
-    ) -> Result<Value, String> {
-        let host_id = host_id_from(&this)?;
-        send_host_rpc(
-            &host_id,
-            json!({ "type": "lyrel.terminal_profile.config.get.request" }),
-            true,
-            10_000,
-        )
-        .await
-    }
-
     /// Updates the host's persisted **Terminal profile** defaults (`lyrel.terminal_profile.config.set.request`).
     pub async fn set_terminal_profile_config(
         this: Instance<Self>,
@@ -5373,25 +5259,6 @@ impl HostApi {
             &host_id,
             json!({
                 "type": "lyrel.terminal.focus.request",
-                "terminalId": terminal_id,
-            }),
-            true,
-            10_000,
-        )
-        .await?;
-        Ok(parse_terminal_activity(&resp))
-    }
-
-    /// Marks a **Terminal** as read (clears `finished` only, preserves `needs_input`).
-    pub async fn mark_terminal_read(
-        this: Instance<Self>,
-        terminal_id: String,
-    ) -> Result<TerminalActivityDto, String> {
-        let host_id = host_id_from(&this)?;
-        let resp = send_host_rpc(
-            &host_id,
-            json!({
-                "type": "lyrel.terminal.mark_read.request",
                 "terminalId": terminal_id,
             }),
             true,
@@ -6223,26 +6090,6 @@ impl HostApi {
         .await
     }
 
-    /// Renames the current branch (`checkout.rename_branch.request`).
-    pub async fn checkout_rename_branch(
-        this: Instance<Self>,
-        cwd: String,
-        branch: String,
-    ) -> Result<Value, String> {
-        let host_id = host_id_from(&this)?;
-        send_host_rpc(
-            &host_id,
-            json!({
-                "type": "checkout.rename_branch.request",
-                "cwd": cwd,
-                "branch": branch,
-            }),
-            false,
-            20_000,
-        )
-        .await
-    }
-
     /// Saves working tree changes to Git stash (`stash_save_request`).
     pub async fn stash_save(
         this: Instance<Self>,
@@ -6611,30 +6458,6 @@ impl HostApi {
             msg["confirmedRemovals"] = json!(removals);
         }
         send_host_rpc(&host_id, msg, false, 10_000).await
-    }
-
-    /// Reconciles managed orchestration skills on the host (`agent.skills.reconcile.request`).
-    pub async fn reconcile_agent_skills(this: Instance<Self>) -> Result<Value, String> {
-        let host_id = host_id_from(&this)?;
-        send_host_rpc(
-            &host_id,
-            json!({ "type": "agent.skills.reconcile.request" }),
-            false,
-            10_000,
-        )
-        .await
-    }
-
-    /// Uninstalls managed orchestration skills on the host (`agent.skills.uninstall.request`).
-    pub async fn uninstall_agent_skills(this: Instance<Self>) -> Result<Value, String> {
-        let host_id = host_id_from(&this)?;
-        send_host_rpc(
-            &host_id,
-            json!({ "type": "agent.skills.uninstall.request" }),
-            false,
-            10_000,
-        )
-        .await
     }
 
     /// Imports a legacy client-side skill selection only if unset on the host
@@ -7332,50 +7155,6 @@ impl HostApi {
         }
         let resp = send_host_rpc(&host_id, msg, true, 10_000).await?;
         parse_tunnel_exposures_list_response(&resp)
-    }
-
-    /// Opens a tunnel exposure for a local target (`tunnel.exposure.open.request`).
-    pub async fn tunnel_open_exposure(
-        this: Instance<Self>,
-        input: TunnelExposureOpenInputDto,
-    ) -> Result<TunnelExposureDto, String> {
-        let host_id = host_id_from(&this)?;
-        let mut msg = json!({
-            "type": "tunnel.exposure.open.request",
-            "providerId": input.provider_id,
-            "host": input.host,
-            "port": input.port,
-        });
-        if let Some(id) = input.id {
-            msg["id"] = Value::String(id);
-        }
-        if let Some(label) = input.label {
-            msg["label"] = Value::String(label);
-        }
-        if let Some(slug) = input.slug {
-            msg["slug"] = Value::String(slug);
-        }
-        let resp = send_host_rpc(&host_id, msg, false, 30_000).await?;
-        parse_tunnel_exposure(&resp)
-    }
-
-    /// Closes an active tunnel exposure (`tunnel.exposure.close.request`).
-    pub async fn tunnel_close_exposure(
-        this: Instance<Self>,
-        exposure_id: String,
-    ) -> Result<TunnelExposureCloseResultDto, String> {
-        let host_id = host_id_from(&this)?;
-        let resp = send_host_rpc(
-            &host_id,
-            json!({
-                "type": "tunnel.exposure.close.request",
-                "exposureId": exposure_id,
-            }),
-            false,
-            15_000,
-        )
-        .await?;
-        parse_tunnel_exposure_close_response(&resp)
     }
 
     // -------------------------------------------------------------------------
@@ -8259,22 +8038,6 @@ impl HostApi {
         parse_schedule_action_response(&resp)
     }
 
-    /// Inspects one persisted schedule (`schedule/inspect`).
-    pub async fn inspect_schedule(
-        this: Instance<Self>,
-        schedule_id: String,
-    ) -> Result<ScheduleInspectResultDto, String> {
-        let host_id = host_id_from(&this)?;
-        let resp = send_host_rpc(
-            &host_id,
-            json!({ "type": "schedule/inspect", "scheduleId": schedule_id }),
-            true,
-            10_000,
-        )
-        .await?;
-        parse_schedule_inspect_response(&resp)
-    }
-
     /// Updates a persisted schedule (`schedule/update`).
     pub async fn update_schedule(
         this: Instance<Self>,
@@ -8770,35 +8533,6 @@ impl HostApi {
         core().voice.output_muted(&self.host_id)
     }
 
-    /// Resamples a base64 PCM16LE dictation chunk to 16 kHz mono, updates the native level
-    /// meter, and transmits `dictation_stream_chunk` with a monotonic `seq`.
-    pub async fn send_dictation_pcm_base64(
-        this: Instance<Self>,
-        pcm16le_base64: String,
-        source_rate_hz: Option<u32>,
-    ) -> Result<DictationChunkResultDto, String> {
-        let host_id = host_id_from(&this)?;
-        let (dictation_id, seq, chunk) =
-            core()
-                .voice
-                .prepare_dictation_chunk(&host_id, &pcm16le_base64, source_rate_hz)?;
-        let msg = json!({
-            "type": "dictation_stream_chunk",
-            "dictationId": dictation_id,
-            "seq": seq,
-            "audio": chunk.pcm16le_base64,
-            "format": chunk.format,
-        });
-        send_host_notification(&host_id, msg)?;
-        Ok(DictationChunkResultDto {
-            dictation_id,
-            seq,
-            bytes_sent: chunk.byte_len,
-            format: chunk.format.to_owned(),
-            level_rms: chunk.level_rms,
-        })
-    }
-
     /// Stops capture, flushes any remaining audio chunks, finishes the active dictation stream
     /// (`dictation_stream_finish`), and returns updated state.
     ///
@@ -9283,24 +9017,6 @@ impl HostApi {
         )
         .await?;
         parse_plugin_registry_get_response(&resp)
-    }
-
-    /// Updates managed source plugins (`plugin.source.update.request`).
-    pub async fn update_plugin_source(
-        this: Instance<Self>,
-        plugin_id: Option<String>,
-    ) -> Result<PluginSourceUpdateResultDto, String> {
-        let host_id = host_id_from(&this)?;
-        let mut msg = json!({ "type": "plugin.source.update.request" });
-        if let Some(pid) = plugin_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            msg["pluginId"] = Value::String(pid.to_owned());
-        }
-        let resp = send_host_rpc(&host_id, msg, false, 120_000).await?;
-        parse_plugin_source_update_response(&resp)
     }
 
     /// Generates reviewable managed source update proposals prior to confirmation.
@@ -9835,30 +9551,6 @@ impl HostApi {
         parse_auth_disconnect_response(&resp)
     }
 
-    /// Revokes credentials for an authentication source (`authentication.revoke.request`).
-    pub async fn revoke_auth_source(
-        this: Instance<Self>,
-        source_id: String,
-    ) -> Result<AuthenticationRevokeResultDto, String> {
-        let host_id = host_id_from(&this)?;
-        let sid = source_id.trim();
-        if sid.is_empty() {
-            return Err(coded_error(
-                CODE_INVALID_ARGUMENT,
-                "sourceId must not be empty",
-                false,
-            ));
-        }
-        let resp = send_host_rpc(
-            &host_id,
-            json!({ "type": "authentication.revoke.request", "sourceId": sid }),
-            false,
-            15_000,
-        )
-        .await?;
-        parse_auth_revoke_response(&resp)
-    }
-
     /// Subscribes to `plugin.rpc.event` and `0x20 Event` binary plugin subscription frames.
     pub fn on_plugin_rpc_event(
         &self,
@@ -9891,25 +9583,6 @@ impl HostApi {
         });
         Ok(Stop::new(move || {
             ENGINE_PLUGIN_RPC_CLOSED_LISTENERS.with(|map| {
-                map.borrow_mut().remove(&id);
-            });
-            maybe_prune_thread_mailbox();
-        }))
-    }
-
-    /// Subscribes to `plugin.notification` events.
-    pub fn on_plugin_notification(
-        &self,
-        #[args(event)] listener: Callback<PluginNotificationDto>,
-    ) -> Result<Stop, String> {
-        let _ = current_thread_mailbox_id();
-        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
-        let host_id = self.host_id.clone();
-        ENGINE_PLUGIN_NOTIFICATION_LISTENERS.with(|map| {
-            map.borrow_mut().insert(id, (host_id, listener));
-        });
-        Ok(Stop::new(move || {
-            ENGINE_PLUGIN_NOTIFICATION_LISTENERS.with(|map| {
                 map.borrow_mut().remove(&id);
             });
             maybe_prune_thread_mailbox();
@@ -10011,7 +9684,6 @@ fn register_owned_subscription(
                 sub_key,
                 kind: kind.to_owned(),
                 target: target.to_owned(),
-                server_subscription_id: None,
             },
         );
     }

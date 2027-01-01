@@ -334,20 +334,6 @@ enum Operator {
     Binary(BinaryOperator),
 }
 
-/// Parse a dotted reference path (including `paseo.*` aliases) into canonical `ExprPath`.
-pub fn parse_expr_path(dotted: &str) -> Result<ExprPath, ExpressionError> {
-    let parts: Vec<&str> = dotted
-        .trim()
-        .split('.')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() {
-        return Err(ExpressionError::Syntax("empty reference path".into()));
-    }
-    parse_path_segments(&parts)
-}
-
 /// Parse a standalone expression (optionally wrapped in `${{ ... }}` or `{{ ... }}`).
 pub fn parse_expression(source: &str) -> Result<ExprNode, ExpressionError> {
     let unwrapped = unwrap_expression(source)?;

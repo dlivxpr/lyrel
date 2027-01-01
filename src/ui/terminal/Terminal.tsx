@@ -30,7 +30,6 @@ export function buildTerminalPalette(isDark: boolean = colorScheme() === "dark")
   const foreground = token("foreground");
   const background = token("background");
   const mutedFg = token("muted-foreground");
-  const primary = token("primary");
   const destructive = token("destructive");
   const success = token("success");
   const warning = token("warning");

@@ -27,11 +27,7 @@ use crate::managed_processes::ManagedProcessLedger;
 /// Default bounded control-plane RPC timeout (`45s`, within the `30s`–`60s` contract).
 pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Minimum recommended control-plane timeout (`30s`).
-pub const CONTROL_TIMEOUT_MIN: Duration = Duration::from_secs(30);
 
-/// Maximum recommended control-plane timeout (`60s`).
-pub const CONTROL_TIMEOUT_MAX: Duration = Duration::from_secs(60);
 
 /// Default graceful shutdown wait before escalating to force kill (`2s`).
 pub const DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);

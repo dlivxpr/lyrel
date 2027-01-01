@@ -161,16 +161,6 @@ pub fn execute_speech_cli(args: &[String]) -> SpeechCliOutput {
     runtime.block_on(execute_parsed_command(cmd))
 }
 
-/// Executes the speech CLI inside an existing async Tokio runtime and returns captured output.
-pub async fn execute_speech_cli_async(args: &[String]) -> SpeechCliOutput {
-    match parse_speech_cli_args(args) {
-        Ok(cmd) => execute_parsed_command(cmd).await,
-        Err((msg, json_mode)) => {
-            SpeechCliOutput::err(EXIT_USAGE_OR_FORMAT_ERROR, json_mode, "invalid_args", msg)
-        }
-    }
-}
-
 fn cmd_is_json(cmd: &SpeechCliCommand) -> bool {
     match cmd {
         SpeechCliCommand::Status { json, .. } | SpeechCliCommand::TestWav { json, .. } => *json,

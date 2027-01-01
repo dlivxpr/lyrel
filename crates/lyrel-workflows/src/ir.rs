@@ -60,14 +60,6 @@ impl TransitionTargetIR {
         })
     }
 
-    /// Return the target state id if this is a `{ next }` transition.
-    pub fn as_next(&self) -> Option<&str> {
-        match self {
-            Self::Next(n) => Some(&n.next),
-            Self::Terminal(_) => None,
-        }
-    }
-
     /// Return the terminal target if this is a `{ terminal }` transition.
     pub fn as_terminal(&self) -> Option<&TerminalTargetIR> {
         match self {

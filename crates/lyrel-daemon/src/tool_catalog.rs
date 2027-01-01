@@ -839,31 +839,6 @@ impl ToolCatalogTokenRegistry {
         ))
     }
 
-    /// Issues a per-agent MCP endpoint & bearer token ONLY when the provider does not support
-    /// native Lyrel tools and `filter.paseo_tools` is enabled.
-    pub fn issue_for_agent(
-        &self,
-        agent_id: &str,
-        supports_native_paseo_tools: bool,
-        filter: ToolFilter,
-        tool_policy: ToolPolicy,
-        endpoint_url: &str,
-    ) -> Option<McpSessionEndpoint> {
-        if supports_native_paseo_tools || !filter.paseo_tools {
-            self.revoke_agent(agent_id);
-            return None;
-        }
-        let Some((entry, endpoint)) =
-            Self::build_token_entry(agent_id, filter, tool_policy, endpoint_url)
-        else {
-            self.revoke_agent(agent_id);
-            return None;
-        };
-        let mut guard = self.by_agent.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(agent_id.to_owned(), entry);
-        Some(endpoint)
-    }
-
     /// Stages a candidate MCP token for `agent_id` WITHOUT overwriting or revoking the
     /// currently active token in `by_agent`, so a failed provider switch leaves the
     /// surviving session's token intact.
@@ -914,21 +889,6 @@ impl ToolCatalogTokenRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(agent_id);
-    }
-
-    /// Updates the stored `ToolPolicy` for an active agent token binding.
-    pub fn update_policy(&self, agent_id: &str, tool_policy: ToolPolicy) {
-        let mut guard = self.by_agent.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get_mut(agent_id) {
-            entry.binding.tool_policy = tool_policy.clone();
-        }
-        let mut staged = self
-            .staged_by_agent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = staged.get_mut(agent_id) {
-            entry.binding.tool_policy = tool_policy;
-        }
     }
 
     /// Looks up an agent binding using constant-time SHA-256 digest comparison across all tokens.

@@ -420,30 +420,6 @@ impl ProjectRegistry {
         Ok(rec)
     }
 
-    /// Re-detects and persists a project's normalized Git remote `projectKey`.
-    pub fn refresh_project_key(&self, project_id: &str) -> Result<ProjectRecord, ProjectError> {
-        let root = {
-            let guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
-            let rec = guard
-                .get(project_id)
-                .ok_or_else(|| ProjectError::NotFound(project_id.to_owned()))?;
-            PathBuf::from(&rec.root_path)
-        };
-        let detected_key = detect_project_key(&root);
-        let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
-        let rec = guard
-            .get_mut(project_id)
-            .ok_or_else(|| ProjectError::NotFound(project_id.to_owned()))?;
-        if rec.project_key != detected_key {
-            rec.project_key = detected_key;
-            rec.updated_at = now_iso();
-            let updated = rec.clone();
-            self.persist_locked(&guard)?;
-            return Ok(updated);
-        }
-        Ok(rec.clone())
-    }
-
     /// Lists all registered projects sorted deterministically by `project_id`.
     pub fn list(&self) -> Vec<ProjectRecord> {
         let guard = self.records.lock().unwrap_or_else(|e| e.into_inner());

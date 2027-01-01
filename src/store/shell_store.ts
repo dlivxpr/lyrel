@@ -409,15 +409,10 @@ const selectedWorkspaceIdsSignal = signal<string[]>([]);
 const headerItemsSignal = signal<SidebarSlotItem<SidebarHeaderItemId>[]>([...DEFAULT_HEADER_ITEMS]);
 const footerItemsSignal = signal<SidebarSlotItem<SidebarFooterItemId>[]>([...DEFAULT_FOOTER_ITEMS]);
 const dockLayoutSignal = signal<DockAreaLayout>(createDefaultDockLayout());
-const zoomedPanelSignal = signal<string | null>(null);
 const commandCenterOpenSignal = signal(false);
-const popOutCounterSignal = signal(0);
 const lastPopOutNoticeSignal = signal<string | null>(null);
 const windowBoundsSignal = signal<PersistedShellConfig["windowBounds"]>(undefined);
 const statusBannerSignal = signal<string | null>(null);
-
-// Per-panel preserved UI counter proving DockArea keep-alive across splits/moves.
-const panelCountersSignal = signal<Record<string, number>>({});
 
 // Transient UI notice list for single-shell feedback (deep-link copy, blocked shortcut, etc.).
 export function shellStatusBanner(): string | null {
@@ -457,10 +452,6 @@ export function setFocusMode(enabled: boolean): void {
   const previous = focusModePreviousSidebarOpenSignal();
   if (previous !== null) sidebarOpenSignal.set(previous);
   focusModePreviousSidebarOpenSignal.set(null);
-}
-
-export function toggleFocusMode(): void {
-  setFocusMode(!focusModeSignal());
 }
 
 export function setSidebarOpen(open: boolean): void {
@@ -574,18 +565,6 @@ export function setManualWorkspaceOrder(ids: readonly string[]): void {
   void persistShellConfig();
 }
 
-/** Moves one workspace in the manual order and persists the result. */
-export function moveWorkspaceManual(workspaceId: string, toIndex: number): void {
-  manualWorkspaceOrderSignal.update((current) => {
-    const next = [...current];
-    const from = next.indexOf(workspaceId);
-    if (from >= 0) next.splice(from, 1);
-    next.splice(Math.max(0, Math.min(toIndex, next.length)), 0, workspaceId);
-    return next;
-  });
-  void persistShellConfig();
-}
-
 /** Returns the IDs selected for Sidebar batch actions. */
 export function selectedWorkspaceIds(): string[] { return selectedWorkspaceIdsSignal(); }
 
@@ -601,11 +580,6 @@ export function clearWorkspaceSelection(): void { selectedWorkspaceIdsSignal.set
 
 export function sidebarHeaderItems(): SidebarSlotItem<SidebarHeaderItemId>[] {
   return headerItemsSignal();
-}
-
-export function moveSidebarHeaderItem(fromId: SidebarHeaderItemId, toId: SidebarHeaderItemId): void {
-  headerItemsSignal.update((items) => reorderSlots(items, fromId, toId));
-  void persistShellConfig();
 }
 
 export function shiftSidebarHeaderItem(id: SidebarHeaderItemId, delta: -1 | 1): void {
@@ -624,11 +598,6 @@ export function sidebarFooterItems(): SidebarSlotItem<SidebarFooterItemId>[] {
   return footerItemsSignal();
 }
 
-export function moveSidebarFooterItem(fromId: SidebarFooterItemId, toId: SidebarFooterItemId): void {
-  footerItemsSignal.update((items) => reorderSlots(items, fromId, toId));
-  void persistShellConfig();
-}
-
 export function shiftSidebarFooterItem(id: SidebarFooterItemId, delta: -1 | 1): void {
   footerItemsSignal.update((items) => shiftSlot(items, id, delta));
   void persistShellConfig();
@@ -645,33 +614,12 @@ export function dockLayout(): DockAreaLayout {
   return dockLayoutSignal();
 }
 
-export function setDockLayout(layout: DockAreaLayout): void {
-  dockLayoutSignal.set(layout);
-  if (layout.left && typeof layout.left.open === "boolean") {
-    sidebarOpenSignal.set(layout.left.open);
-  }
-}
-
-export function zoomedPanel(): string | null {
-  return zoomedPanelSignal();
-}
-
-export function setZoomedPanel(panelId: string | null): void {
-  zoomedPanelSignal.set(panelId);
-}
-
 export function commandCenterOpen(): boolean {
   return commandCenterOpenSignal();
 }
 
 export function setCommandCenterOpen(open: boolean): void {
   commandCenterOpenSignal.set(open);
-}
-
-export function nextPopOutPlacement(screenPoint: Point | null): PopOutPlacement {
-  const idx = popOutCounterSignal();
-  popOutCounterSignal.set(idx + 1);
-  return computePopOutPlacement(screenPoint, idx);
 }
 
 export function lastPopOutNotice(): string | null {
@@ -682,10 +630,6 @@ export function setLastPopOutNotice(msg: string | null): void {
   lastPopOutNoticeSignal.set(msg);
 }
 
-export function savedWindowBounds(): PersistedShellConfig["windowBounds"] {
-  return windowBoundsSignal();
-}
-
 export function saveWindowBounds(bounds: {
   x: number;
   y: number;
@@ -694,17 +638,6 @@ export function saveWindowBounds(bounds: {
 }): void {
   windowBoundsSignal.set(bounds);
   void persistShellConfig();
-}
-
-export function panelCounter(panelId: string): number {
-  return panelCountersSignal()[panelId] ?? 0;
-}
-
-export function bumpPanelCounter(panelId: string): void {
-  panelCountersSignal.update((prev) => ({
-    ...prev,
-    [panelId]: (prev[panelId] ?? 0) + 1,
-  }));
 }
 
 export function snapshotShellConfig(): PersistedShellConfig {
@@ -806,10 +739,7 @@ export function resetShellStore(): void {
   headerItemsSignal.set([...DEFAULT_HEADER_ITEMS]);
   footerItemsSignal.set([...DEFAULT_FOOTER_ITEMS]);
   dockLayoutSignal.set(createDefaultDockLayout());
-  zoomedPanelSignal.set(null);
   commandCenterOpenSignal.set(false);
-  popOutCounterSignal.set(0);
   lastPopOutNoticeSignal.set(null);
   statusBannerSignal.set(null);
-  panelCountersSignal.set({});
 }

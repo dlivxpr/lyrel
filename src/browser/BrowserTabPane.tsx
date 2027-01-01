@@ -84,7 +84,6 @@ import {
   resolveBrowserFeatureCapabilities,
   resolveBrowserViewportIcon,
   resolveViewportFrameDimensions,
-  supportsBrowserNativeSurface,
   type BrowserZoomLevel,
 } from "./viewport";
 

@@ -216,11 +216,6 @@ impl OpenCodeSession {
         &self.cancel_gate
     }
 
-    /// Returns the resolved service source (`ExplicitUrl`, `ExternalLocalV2`, or `Managed`).
-    pub fn service_source(&self) -> &ResolvedOpenCodeService {
-        &self.service
-    }
-
     fn auth_header(&self) -> Option<String> {
         self.service_manager
             .auth_header_for(self.service.source.url())
