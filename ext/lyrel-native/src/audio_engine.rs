@@ -566,7 +566,7 @@ impl Default for SharedPipeline {
 }
 
 /// Internal platform audio backend abstraction.
-trait PlatformAudioBackend {
+trait PlatformAudioBackend: Send {
     fn name(&self) -> &'static str;
     fn list_devices(&self) -> Result<Vec<AudioDeviceDto>, String>;
     fn start_capture(
@@ -832,7 +832,11 @@ mod desktop_cpal {
                     }
                 }
             }
-            self.host.default_input_device().ok_or_else(|| {
+            if let Some(device) = self.host.default_input_device() {
+                return Ok(device);
+            }
+            let mut devices = self.host.input_devices().map_err(|e| map_cpal_error(&e))?;
+            devices.next().ok_or_else(|| {
                 audio_error(
                     CODE_DEVICE_UNAVAILABLE,
                     "no default input device found",
@@ -1349,7 +1353,7 @@ export function lyrel_web_audio_constraints_json() {
     }
 }
 
-fn default_platform_backend() -> Box<dyn PlatformAudioBackend> {
+fn default_platform_backend() -> Box<dyn PlatformAudioBackend + Send> {
     #[cfg(all(
         not(target_arch = "wasm32"),
         any(target_os = "windows", target_os = "macos", target_os = "linux")
@@ -1367,6 +1371,185 @@ fn default_platform_backend() -> Box<dyn PlatformAudioBackend> {
     }
 }
 
+/// Thread-safe (`Send`) audio capture session decoupled from NSH main-thread `AnimatedRef`.
+///
+/// Used by [`VoiceBridge`] / [`HostRuntime`] to run OS (`cpal`) or synthetic capture and
+/// feed a shared lock-free [`AudioLevelMeter`] across worker threads.
+pub struct AudioCaptureSession {
+    backend: Box<dyn PlatformAudioBackend + Send>,
+    pipeline: Arc<Mutex<SharedPipeline>>,
+    meter: AudioLevelMeter,
+    capture_active: bool,
+    active_input_device: Option<String>,
+    last_error: Option<String>,
+    disposed: bool,
+}
+
+impl AudioCaptureSession {
+    /// Creates a real OS audio capture session sharing `meter`.
+    pub fn new_with_meter(meter: AudioLevelMeter) -> Self {
+        Self::from_backend_with_meter(default_platform_backend(), meter)
+    }
+
+    /// Creates a deterministic synthetic capture session sharing `meter`.
+    pub fn create_synthetic_with_meter(
+        sample_rate_hz: Option<u32>,
+        meter: AudioLevelMeter,
+        simulate_access_denied: bool,
+    ) -> Self {
+        let rate = sample_rate_hz.unwrap_or(SAMPLE_RATE_HZ);
+        let mut backend = SyntheticAudioBackend::new(rate);
+        backend.simulated_access_denied = simulate_access_denied;
+        Self::from_backend_with_meter(Box::new(backend), meter)
+    }
+
+    fn from_backend_with_meter(
+        backend: Box<dyn PlatformAudioBackend + Send>,
+        meter: AudioLevelMeter,
+    ) -> Self {
+        Self {
+            backend,
+            pipeline: Arc::new(Mutex::new(SharedPipeline::default())),
+            meter,
+            capture_active: false,
+            active_input_device: None,
+            last_error: None,
+            disposed: false,
+        }
+    }
+
+    /// Starts microphone capture via the active platform backend (checks OS permissions).
+    pub fn start_capture(&mut self, device_id: Option<String>) -> Result<String, String> {
+        if self.disposed {
+            return Err(audio_error(
+                CODE_ENGINE_DISPOSED,
+                "AudioCaptureSession has been disposed",
+                false,
+            ));
+        }
+        match self.backend.start_capture(
+            device_id.as_deref(),
+            self.pipeline.clone(),
+            self.meter.clone(),
+        ) {
+            Ok(id) => {
+                self.capture_active = true;
+                self.active_input_device = Some(id.clone());
+                self.last_error = None;
+                Ok(id)
+            }
+            Err(err) => {
+                self.capture_active = false;
+                self.last_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Stops microphone capture and resets the meter.
+    pub fn stop_capture(&mut self) {
+        self.backend.stop_capture();
+        self.capture_active = false;
+        self.active_input_device = None;
+        self.meter.reset();
+    }
+
+    /// Drains all queued 16 kHz PCM16LE mono capture samples directly as signed `i16`.
+    pub fn drain_captured_samples_i16(&mut self) -> Result<Vec<i16>, String> {
+        if self.disposed {
+            return Err(audio_error(
+                CODE_ENGINE_DISPOSED,
+                "AudioCaptureSession has been disposed",
+                false,
+            ));
+        }
+        let samples: Vec<i16> = self
+            .pipeline
+            .lock()
+            .map(|mut guard| guard.capture_queue.drain(..).collect())
+            .unwrap_or_default();
+        Ok(samples)
+    }
+
+    /// Injects base64 PCM16LE audio into the capture queue (resampled to 16 kHz mono).
+    pub fn push_synthetic_capture(
+        &mut self,
+        pcm16le_base64: String,
+        source_rate_hz: Option<u32>,
+    ) -> Result<u32, String> {
+        if self.disposed {
+            return Err(audio_error(
+                CODE_ENGINE_DISPOSED,
+                "AudioCaptureSession has been disposed",
+                false,
+            ));
+        }
+        let bytes = STANDARD.decode(pcm16le_base64.trim()).map_err(|e| {
+            audio_error(
+                CODE_INVALID_AUDIO_FORMAT,
+                format!("invalid base64 audio payload: {e}"),
+                false,
+            )
+        })?;
+        let samples = pcm16le_bytes_to_i16(&bytes)?;
+        let from_rate = source_rate_hz.unwrap_or(SAMPLE_RATE_HZ);
+        let mut resampled = resample_mono_pcm16le(&samples, from_rate, SAMPLE_RATE_HZ)?;
+        if let Ok(mut guard) = self.pipeline.lock() {
+            guard.processor.process_capture(&mut resampled);
+            push_bounded(&mut guard.capture_queue, &resampled, MAX_CAPTURE_SAMPLES);
+        }
+        self.meter.update_from_pcm16(&resampled);
+        Ok((resampled.len() * 2) as u32)
+    }
+
+    /// Generates and injects a deterministic sine wave into capture (resampled to 16 kHz mono).
+    pub fn push_synthetic_sine(
+        &mut self,
+        frequency_hz: f64,
+        duration_ms: u32,
+        amplitude: f64,
+        source_rate_hz: Option<u32>,
+    ) -> Result<u32, String> {
+        if self.disposed {
+            return Err(audio_error(
+                CODE_ENGINE_DISPOSED,
+                "AudioCaptureSession has been disposed",
+                false,
+            ));
+        }
+        let from_rate = source_rate_hz.unwrap_or(SAMPLE_RATE_HZ);
+        let generated = generate_sine_pcm16le(frequency_hz, duration_ms, amplitude, from_rate)?;
+        let mut resampled = resample_mono_pcm16le(&generated, from_rate, SAMPLE_RATE_HZ)?;
+        if let Ok(mut guard) = self.pipeline.lock() {
+            guard.processor.process_capture(&mut resampled);
+            push_bounded(&mut guard.capture_queue, &resampled, MAX_CAPTURE_SAMPLES);
+        }
+        self.meter.update_from_pcm16(&resampled);
+        Ok((resampled.len() * 2) as u32)
+    }
+
+    /// Stops capture and clears buffers idempotently.
+    pub fn close(&mut self) {
+        if self.disposed {
+            return;
+        }
+        self.backend.stop_capture();
+        self.capture_active = false;
+        self.active_input_device = None;
+        self.meter.reset();
+        if let Ok(mut guard) = self.pipeline.lock() {
+            guard.capture_queue.clear();
+        }
+        self.disposed = true;
+    }
+}
+
+impl Drop for AudioCaptureSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Cross-platform full-duplex audio engine normalized to 16 kHz PCM16LE mono.
 ///
 /// NSH provides automatic `.dispose()` and `using` (`Symbol.dispose`) lifecycle methods on
@@ -1374,7 +1557,7 @@ fn default_platform_backend() -> Box<dyn PlatformAudioBackend> {
 /// teardown before the JS reference leaves scope.
 #[class]
 pub struct AudioEngine {
-    backend: Box<dyn PlatformAudioBackend>,
+    backend: Box<dyn PlatformAudioBackend + Send>,
     pipeline: Arc<Mutex<SharedPipeline>>,
     meter: AudioLevelMeter,
     meter_target: Option<AnimatedRef>,
@@ -1389,7 +1572,7 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    fn from_backend(backend: Box<dyn PlatformAudioBackend>) -> Self {
+    fn from_backend(backend: Box<dyn PlatformAudioBackend + Send>) -> Self {
         Self {
             backend,
             pipeline: Arc::new(Mutex::new(SharedPipeline::default())),

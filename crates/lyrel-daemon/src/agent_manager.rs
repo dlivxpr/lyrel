@@ -36,11 +36,13 @@ use crate::database::{DaemonDatabase, DatabaseError};
 use crate::directory_sync::{BackgroundVisibility, DirectorySyncService, SyncCollectionService};
 use crate::heartbeat::{HeartbeatRecord, HeartbeatStore};
 use crate::plugins::hooks::{
-    PluginHookDispatcher, PluginHookError, ensure_provider_supports_launch_wrap,
+    PluginHookDispatcher, PluginHookError, ResolvedPluginAgentTool,
+    ensure_provider_supports_launch_wrap,
 };
 use crate::provider_snapshots::{ProviderSnapshotManager, builtin_provider_manifest};
 use crate::schedules::{DEFAULT_TICK_INTERVAL, ScheduleClock, SystemScheduleClock};
 use crate::tool_catalog::{ToolCatalogTokenRegistry, ToolFilter};
+use lyrel_plugin_sdk::extensions::AgentToolResult;
 use lyrel_plugin_sdk::hooks::PluginHookName;
 
 /// Default `resumeOnStartup` setting (`false`).
@@ -363,6 +365,7 @@ pub struct AgentManager {
     mcp_tokens: Arc<ToolCatalogTokenRegistry>,
     mcp_endpoint_url: Mutex<Option<String>>,
     plugin_hooks: std::sync::RwLock<Option<Arc<PluginHookDispatcher>>>,
+    plugin_agent_tools: Mutex<HashMap<String, Vec<ResolvedPluginAgentTool>>>,
     next_run_id: Mutex<u64>,
     events_tx: broadcast::Sender<AgentManagerEvent>,
     heartbeat_scheduler_started: AtomicBool,
@@ -435,6 +438,7 @@ impl AgentManager {
             mcp_tokens: Arc::new(ToolCatalogTokenRegistry::new()),
             mcp_endpoint_url: Mutex::new(None),
             plugin_hooks: std::sync::RwLock::new(None),
+            plugin_agent_tools: Mutex::new(HashMap::new()),
             next_run_id: Mutex::new(1),
             events_tx,
             heartbeat_scheduler_started: AtomicBool::new(false),
@@ -453,6 +457,45 @@ impl AgentManager {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Returns all plugin-provided `AgentTool`s resolved for `agent_id`.
+    pub fn list_plugin_tools_for_agent(&self, agent_id: &str) -> Vec<ResolvedPluginAgentTool> {
+        let bound = self
+            .plugin_agent_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_id)
+            .cloned()
+            .unwrap_or_default();
+        if !bound.is_empty() {
+            return bound;
+        }
+        self.plugin_hooks()
+            .map(|h| h.resolve_open_agent_tools(&[]).unwrap_or_default())
+            .unwrap_or_default()
+    }
+
+    /// Executes a plugin-provided `AgentTool` for `agent_id` via `__lyrel.agent_tool.<name>`.
+    pub async fn invoke_plugin_tool_for_agent(
+        &self,
+        agent_id: &str,
+        tool_name: &str,
+        input: Value,
+    ) -> Result<AgentToolResult, AgentManagerError> {
+        let hooks = self.plugin_hooks().ok_or_else(|| {
+            AgentManagerError::Provider(AgentProviderError::Other {
+                code: "plugin_hooks_unavailable",
+                message: "Plugin runtime is not attached".to_owned(),
+            })
+        })?;
+        let tools = self.list_plugin_tools_for_agent(agent_id);
+        let matched = tools.into_iter().find(|t| t.descriptor.name == tool_name);
+        let plugin_id = matched.as_ref().and_then(|t| t.plugin_id.as_deref());
+        hooks
+            .invoke_agent_tool(plugin_id, agent_id, tool_name, input)
+            .await
+            .map_err(Into::into)
     }
 
     /// Exposes the per-agent MCP token registry shared with `/_internal/mcp/agents`.
@@ -842,14 +885,14 @@ impl AgentManager {
         raw_options.extend(input.provider_options);
         raw_options.retain(|_, v| !v.is_null());
         let normalized_options = convert_legacy_options(&legacy_provider, &raw_options)?;
-        let effective_model = input
+        let mut effective_model = input
             .model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or(prefs.default_model);
-        let effective_mode = input
+        let mut effective_mode = input
             .mode
             .as_deref()
             .map(str::trim)
@@ -861,7 +904,7 @@ impl AgentManager {
                     prefs.default_mode.as_deref(),
                 )
             });
-        let effective_thinking = input
+        let mut effective_thinking = input
             .thinking
             .as_deref()
             .map(str::trim)
@@ -881,8 +924,10 @@ impl AgentManager {
         let id = input
             .id
             .unwrap_or_else(|| format!("agt_{}", Uuid::new_v4().simple()));
+        let mut effective_title = input.title;
+        let mut effective_labels = BTreeMap::new();
         if let Some(hooks) = self.plugin_hooks() {
-            hooks
+            let outcome = hooks
                 .run_blocking(
                     PluginHookName::AgentCreateBefore,
                     json!({
@@ -890,15 +935,37 @@ impl AgentManager {
                         "provider": input.provider,
                         "cwd": input.cwd,
                         "workspaceId": input.workspace_id,
-                        "title": input.title,
+                        "title": effective_title,
                         "model": effective_model,
                         "mode": effective_mode,
+                        "thinking": effective_thinking,
                         "background": input.background,
                         "internal": input.internal,
                     }),
                     None,
                 )
                 .await?;
+            if let Some(patch) = outcome.patch.as_ref().and_then(Value::as_object) {
+                if let Some(t) = patch.get("title").and_then(Value::as_str) {
+                    effective_title = Some(t.to_owned());
+                }
+                if let Some(m) = patch.get("model").and_then(Value::as_str) {
+                    effective_model = Some(m.to_owned());
+                }
+                if let Some(m) = patch.get("mode").and_then(Value::as_str) {
+                    effective_mode = Some(m.to_owned());
+                }
+                if let Some(th) = patch.get("thinking").and_then(Value::as_str) {
+                    effective_thinking = Some(th.to_owned());
+                }
+                if let Some(lbls) = patch.get("labels").and_then(Value::as_object) {
+                    for (k, v) in lbls {
+                        if let Some(s) = v.as_str() {
+                            effective_labels.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
+            }
         }
         let now = now_iso();
         let record = AgentRecord {
@@ -906,7 +973,7 @@ impl AgentManager {
             provider: input.provider.clone(),
             cwd: input.cwd.clone(),
             workspace_id: input.workspace_id,
-            title: input.title,
+            title: effective_title,
             status: AgentStatus::Initializing,
             model: effective_model,
             mode: effective_mode,
@@ -925,7 +992,7 @@ impl AgentManager {
             archived_at: None,
             attention_required: None,
             tasks: Vec::new(),
-            labels: BTreeMap::new(),
+            labels: effective_labels,
             pending_handoff: None,
         };
         self.save_agent_record(&record)?;
@@ -1078,7 +1145,7 @@ impl AgentManager {
     pub async fn send_message(
         self: &Arc<Self>,
         agent_id: &str,
-        prompt: AgentPromptInput,
+        mut prompt: AgentPromptInput,
         urgency: Option<&str>,
     ) -> Result<SendMessageOutcome, AgentManagerError> {
         let record = self
@@ -1092,7 +1159,7 @@ impl AgentManager {
         }
 
         if let Some(hooks) = self.plugin_hooks() {
-            hooks
+            let outcome = hooks
                 .run_blocking(
                     PluginHookName::AgentMessageBefore,
                     json!({
@@ -1105,6 +1172,14 @@ impl AgentManager {
                     None,
                 )
                 .await?;
+            if let Some(patched_text) = outcome
+                .patch
+                .as_ref()
+                .and_then(|p| p.get("text"))
+                .and_then(Value::as_str)
+            {
+                prompt.text = patched_text.to_owned();
+            }
         }
 
         // Handle out-of-band slash commands without starting a turn.
@@ -1254,7 +1329,7 @@ impl AgentManager {
     pub async fn respond_permission(
         &self,
         agent_id: &str,
-        response: PermissionResponse,
+        mut response: PermissionResponse,
     ) -> Result<(), AgentManagerError> {
         let session_opt = self
             .runtimes
@@ -1266,7 +1341,7 @@ impl AgentManager {
             return Err(AgentManagerError::NotFound(agent_id.to_owned()));
         };
         if let Some(hooks) = self.plugin_hooks() {
-            hooks
+            let outcome = hooks
                 .run_blocking(
                     PluginHookName::AgentPermissionBefore,
                     json!({
@@ -1278,6 +1353,14 @@ impl AgentManager {
                     None,
                 )
                 .await?;
+            if let Some(patch) = outcome.patch.as_ref() {
+                if let Some(opt) = patch.get("optionId").and_then(Value::as_str) {
+                    response.option_id = Some(opt.to_owned());
+                }
+                if let Some(cancelled) = patch.get("cancelled").and_then(Value::as_bool) {
+                    response.cancelled = cancelled;
+                }
+            }
         }
         let permission_id = response.permission_id.clone();
         let option_id = response.option_id.clone();
@@ -1876,6 +1959,10 @@ impl AgentManager {
                 .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
             self.stop_runtime(agent_id).await;
             self.mcp_tokens.revoke_agent(agent_id);
+            self.plugin_agent_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(agent_id);
             let _ = self.heartbeats.disable_for_agent(agent_id);
             let now = now_iso();
             record.archived_at = Some(now.clone());
@@ -2164,6 +2251,10 @@ impl AgentManager {
             }
             self.stop_runtime(agent_id).await;
             self.mcp_tokens.revoke_agent(agent_id);
+            self.plugin_agent_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(agent_id);
             let _ = self.heartbeats.delete_for_agent(agent_id);
             let aid = agent_id.to_owned();
             let deleted = self.db.write(move |tx| {
@@ -2183,6 +2274,10 @@ impl AgentManager {
         self.enqueue_lifecycle_mutation(agent_id, || async {
             self.stop_runtime(agent_id).await;
             self.mcp_tokens.revoke_agent(agent_id);
+            self.plugin_agent_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(agent_id);
             let _ = self.heartbeats.disable_for_agent(agent_id);
             if let Some(mut record) = self.get_agent(agent_id)? {
                 record.status = AgentStatus::Closed;
@@ -3152,7 +3247,7 @@ impl AgentManager {
         };
         let base_wrap = provider.launch_wrap();
         let hook_res = if let Some(hooks) = self.plugin_hooks() {
-            let outcome = match hooks
+            let mut outcome = match hooks
                 .run_blocking(
                     PluginHookName::AgentOpenBefore,
                     json!({
@@ -3162,6 +3257,8 @@ impl AgentManager {
                         "workspaceId": record.workspace_id,
                         "model": effective_model,
                         "mode": effective_mode,
+                        "labels": record.labels,
+                        "reason": if handle.is_some() { "resume" } else { "create" },
                         "resuming": handle.is_some(),
                     }),
                     base_wrap,
@@ -3181,6 +3278,36 @@ impl AgentManager {
             ) {
                 self.mcp_tokens.discard_staged_agent(&record.id);
                 return Err(err.into());
+            }
+            let resolved_tools = match hooks.resolve_open_agent_tools(&outcome.open_patch.tools) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.mcp_tokens.discard_staged_agent(&record.id);
+                    return Err(err.into());
+                }
+            };
+            if !resolved_tools.is_empty() {
+                outcome.open_patch.tools = resolved_tools
+                    .iter()
+                    .filter_map(|tool| {
+                        let mut val = serde_json::to_value(&tool.descriptor).ok()?;
+                        if let Some(ref pid) = tool.plugin_id
+                            && let Some(obj) = val.as_object_mut()
+                        {
+                            obj.insert("pluginId".to_owned(), Value::String(pid.clone()));
+                        }
+                        Some(val)
+                    })
+                    .collect();
+                self.plugin_agent_tools
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(record.id.clone(), resolved_tools);
+            } else {
+                self.plugin_agent_tools
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&record.id);
             }
             let has_patch = !outcome.open_patch.env.is_empty()
                 || !outcome.open_patch.tools.is_empty()
@@ -3292,6 +3419,10 @@ impl AgentManager {
         if let Some(rt) = removed {
             rt._pump_task.abort();
             self.mcp_tokens.revoke_agent(agent_id);
+            self.plugin_agent_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(agent_id);
         }
     }
 
@@ -3343,6 +3474,10 @@ impl AgentManager {
             let _ = self.save_persistence_handle(agent_id, &persisted);
         }
         self.mcp_tokens.revoke_agent(agent_id);
+        self.plugin_agent_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(agent_id);
         self.clear_pending_permissions_for_agent(agent_id, "Provider process exited unexpectedly");
 
         if let Ok(Some(record)) = self.get_agent(agent_id)

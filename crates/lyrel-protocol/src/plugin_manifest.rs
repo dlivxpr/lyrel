@@ -170,7 +170,7 @@ pub struct PluginHtmlFrameManifest {
 }
 
 /// Optional client extension bundle metadata inside `lyrel-plugin.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginClientBundleManifest {
     /// Relative path to the client extension entry file or bundle archive.
@@ -187,6 +187,12 @@ pub struct PluginClientBundleManifest {
     /// Optional declarative/sandboxed `HtmlFrame` UI contribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html_frame: Option<PluginHtmlFrameManifest>,
+    /// Optional relative path to a zero-`eval` declarative client contributions JSON file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contributions_path: Option<String>,
+    /// Optional inline zero-`eval` declarative client contributions descriptor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contributions: Option<Value>,
 }
 
 /// Validated `lyrel-plugin.json` manifest contract.
@@ -419,6 +425,13 @@ impl PluginManifest {
                     &html_frame.entry,
                     PluginManifestErrorCode::InvalidClientEntry,
                     "client.htmlFrame.entry",
+                )?;
+            }
+            if let Some(contributions_path) = &client.contributions_path {
+                validate_relative_plugin_path(
+                    contributions_path,
+                    PluginManifestErrorCode::InvalidClientEntry,
+                    "client.contributionsPath",
                 )?;
             }
         }

@@ -101,6 +101,9 @@ pub use worktree_managers::{
 /// Timeout enforced on pure argv `build` execution during atomic `reload`.
 pub const PLUGIN_BUILD_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Maximum UTF-8 byte size permitted for declarative `client.contributionsPath` JSON files.
+pub const MAX_CLIENT_CONTRIBUTIONS_BYTES: usize = 512 * 1024;
+
 /// Stable machine-readable error codes emitted by [`PluginRuntimeService`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginRuntimeErrorCode {
@@ -392,6 +395,7 @@ impl PluginRuntimeService {
         worktree_managers.bind_runtime(&service);
         tunnel_providers.bind_runtime(&service);
         access_authenticators.bind_runtime(&service);
+        process::prune_stale_plugin_run_dirs(&service.lyrel_home, &service.managed_processes);
         service
     }
 
@@ -719,6 +723,7 @@ impl PluginRuntimeService {
                     .get(&r.id)
                     .map(|e| e.state)
                     .unwrap_or(PluginLifecycleState::Disabled);
+                let client_contributions = self.resolve_client_contributions(&r);
                 let client_bundle = r.manifest.client.as_ref().map(|c| PluginClientBundleRef {
                     entry: c.entry.clone(),
                     sha256: c.sha256.clone(),
@@ -738,9 +743,110 @@ impl PluginRuntimeService {
                     client_bundle,
                     settings_schema: r.manifest.settings_schema,
                     actions_schema: r.manifest.actions_schema,
+                    client_contributions,
                 }
             })
             .collect()
+    }
+
+    fn resolve_client_contributions(&self, record: &InstalledPluginRecord) -> Option<serde_json::Value> {
+        let client = record.manifest.client.as_ref()?;
+        if let Some(inline) = client.contributions.as_ref() {
+            return Some(inline.clone());
+        }
+        let rel_path = client.contributions_path.as_deref()?;
+        let resolved = match process::resolve_contained_plugin_path(
+            &record.install_dir,
+            rel_path,
+            "client.contributionsPath",
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                self.logs.append_entry(
+                    &self.lyrel_home,
+                    &record.id,
+                    PluginLogLevel::Warn,
+                    &format!("ignored invalid client.contributionsPath: {}", err.message),
+                    None,
+                );
+                return None;
+            }
+        };
+        let meta = match std::fs::metadata(&resolved) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => {
+                self.logs.append_entry(
+                    &self.lyrel_home,
+                    &record.id,
+                    PluginLogLevel::Warn,
+                    "ignored client.contributionsPath: target is not a regular file",
+                    None,
+                );
+                return None;
+            }
+            Err(err) => {
+                self.logs.append_entry(
+                    &self.lyrel_home,
+                    &record.id,
+                    PluginLogLevel::Warn,
+                    &format!("ignored client.contributionsPath metadata error: {err}"),
+                    None,
+                );
+                return None;
+            }
+        };
+        if meta.len() > MAX_CLIENT_CONTRIBUTIONS_BYTES as u64 {
+            self.logs.append_entry(
+                &self.lyrel_home,
+                &record.id,
+                PluginLogLevel::Warn,
+                &format!(
+                    "ignored client.contributionsPath exceeding {} bytes",
+                    MAX_CLIENT_CONTRIBUTIONS_BYTES
+                ),
+                None,
+            );
+            return None;
+        }
+        let raw = match std::fs::read(&resolved) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.logs.append_entry(
+                    &self.lyrel_home,
+                    &record.id,
+                    PluginLogLevel::Warn,
+                    &format!("ignored unreadable client.contributionsPath: {err}"),
+                    None,
+                );
+                return None;
+            }
+        };
+        if raw.len() > MAX_CLIENT_CONTRIBUTIONS_BYTES {
+            self.logs.append_entry(
+                &self.lyrel_home,
+                &record.id,
+                PluginLogLevel::Warn,
+                &format!(
+                    "ignored client.contributionsPath exceeding {} bytes",
+                    MAX_CLIENT_CONTRIBUTIONS_BYTES
+                ),
+                None,
+            );
+            return None;
+        }
+        match serde_json::from_slice::<serde_json::Value>(&raw) {
+            Ok(val) => Some(val),
+            Err(err) => {
+                self.logs.append_entry(
+                    &self.lyrel_home,
+                    &record.id,
+                    PluginLogLevel::Warn,
+                    &format!("ignored invalid JSON in client.contributionsPath: {err}"),
+                    None,
+                );
+                None
+            }
+        }
     }
 
     /// Returns the bounded redacted tail log entries for `plugin_id`.
@@ -786,6 +892,31 @@ impl PluginRuntimeService {
             record.enabled = true;
             self.save_record(record.clone())?;
             return Ok(self.build_summary(&record));
+        }
+
+        // If `server` binary is not yet built on disk and pure argv `build` is declared,
+        // run the build step before spawning.
+        if let Some(build_argv) = &record.manifest.build
+            && process::resolve_contained_plugin_path(
+                &record.install_dir,
+                &record.manifest.server,
+                "server",
+            )
+            .is_err()
+        {
+            self.set_state(plugin_id, PluginLifecycleState::Starting, None, None);
+            if let Err(err) = self
+                .run_build_argv(&record.install_dir, build_argv, plugin_id)
+                .await
+            {
+                self.set_state(
+                    plugin_id,
+                    PluginLifecycleState::Failed,
+                    Some(err.message.clone()),
+                    None,
+                );
+                return Err(err);
+            }
         }
 
         self.set_state(plugin_id, PluginLifecycleState::Starting, None, None);
@@ -1131,6 +1262,7 @@ impl PluginRuntimeService {
         }
 
         // Intentionally DO NOT delete `<LYREL_HOME>/plugin-data/<pluginId>`.
+        process::remove_plugin_run_dir(&self.lyrel_home, plugin_id);
         self.logs.append_entry(
             &self.lyrel_home,
             plugin_id,
@@ -1347,9 +1479,36 @@ impl PluginRuntimeService {
         validate_build_argv(argv).map_err(|e| {
             PluginRuntimeError::new(PluginRuntimeErrorCode::BuildFailed, e.to_string())
         })?;
-        let program = &argv[0];
+        let program_owned: String = {
+            let raw_program = &argv[0];
+            #[cfg(windows)]
+            {
+                if (raw_program.contains('/') || raw_program.contains('\\'))
+                    && !raw_program.to_ascii_lowercase().ends_with(".exe")
+                    && process::resolve_contained_plugin_path(
+                        install_dir,
+                        raw_program,
+                        "build[0]",
+                    )
+                    .is_err()
+                    && let Ok(resolved_exe) = process::resolve_contained_plugin_path(
+                        install_dir,
+                        &format!("{raw_program}.exe"),
+                        "build[0]",
+                    )
+                {
+                    resolved_exe.to_string_lossy().into_owned()
+                } else {
+                    raw_program.clone()
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                raw_program.clone()
+            }
+        };
         let args = &argv[1..];
-        let std_cmd = self.managed_processes.build_command(program, args);
+        let std_cmd = self.managed_processes.build_command(&program_owned, args);
         let mut cmd = Command::from(std_cmd);
         cmd.current_dir(install_dir)
             .stdin(Stdio::null())

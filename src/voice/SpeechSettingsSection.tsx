@@ -1,5 +1,10 @@
-import { cleanup, effect, signal, Storage, Text, View, type JSX } from "nsh";
+import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
+import {
+  getMuteAudioWhileDictatingPref,
+  hydrateMuteAudioWhileDictatingPref,
+  setMuteAudioWhileDictatingPref,
+} from "./outputMute";
 import {
   HostRuntime,
   type HostServerFeaturesDto,
@@ -27,8 +32,6 @@ import {
   type ModelActionError,
   type SpeechSiteId,
 } from "./SpeechProviderSheet";
-
-const MUTE_AUDIO_WHILE_DICTATING_KEY = "lyrel.voice.muteAudioWhileDictating";
 
 const FALLBACK_SPEECH_CONFIG: SpeechConfigDto = {
   dictationEnabled: true,
@@ -177,6 +180,15 @@ function resolveDefaultLocalModelLabel(
   return ready?.name ?? matching[0]?.name ?? null;
 }
 
+function isOfficialOpenAiBaseUrl(rawUrl: string): boolean {
+  const normalized = rawUrl.trim().replace(/\/+$/, "").toLowerCase();
+  return (
+    normalized === "https://api.openai.com/v1" ||
+    normalized === "https://api.openai.com" ||
+    normalized.startsWith("https://api.openai.com/")
+  );
+}
+
 function summarizeSpeechSite(
   siteId: SpeechSiteId,
   cfg: SpeechConfigDto,
@@ -192,6 +204,9 @@ function summarizeSpeechSite(
   if (provider === "openai") {
     if (siteId === "voiceMode.tts") {
       return `${t("settings.voice.providers.openaiCompatible")} · ${cfg.openaiTtsModel}`;
+    }
+    if (!isOfficialOpenAiBaseUrl(cfg.openaiBaseUrl)) {
+      return `${t("settings.voice.providers.openaiCompatible")} · ${cfg.openaiSttModel}`;
     }
     return `${t("settings.voice.providers.openai")} · ${
       cfg.openaiApiKeyConfigured ? cfg.openaiSttModel : t("settings.voice.openai.missingKey")
@@ -229,12 +244,13 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
 
   const config = signal<SpeechConfigDto | null>(null);
   const activeSheetSite = signal<SpeechSiteId | null>(null);
-  const muteAudioPref = signal(props.muteAudioWhileDictating ?? true);
+  const muteAudioPref = signal(
+    props.muteAudioWhileDictating ?? getMuteAudioWhileDictatingPref(),
+  );
 
-  void Storage.getItem(MUTE_AUDIO_WHILE_DICTATING_KEY)
-    .then((raw) => {
-      if (raw === "false") muteAudioPref.set(false);
-      else if (raw === "true") muteAudioPref.set(true);
+  void hydrateMuteAudioWhileDictatingPref()
+    .then((enabled) => {
+      muteAudioPref.set(enabled);
     })
     .catch(() => {});
 
@@ -244,11 +260,7 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
   const handleMuteAudioChange = async (enabled: boolean) => {
     muteAudioPref.set(enabled);
     props.onChangeMuteAudioWhileDictating?.(enabled);
-    try {
-      await Storage.setItem(MUTE_AUDIO_WHILE_DICTATING_KEY, enabled ? "true" : "false");
-    } catch {
-      // Best-effort persistence.
-    }
+    await setMuteAudioWhileDictatingPref(enabled);
   };
 
   const activeHost = () => {

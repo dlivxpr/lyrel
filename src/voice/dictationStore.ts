@@ -1,6 +1,12 @@
 import { signal, type AnimatedValue } from "nsh";
 import { AppSettings } from "nsh/mobile";
 import type { HostApi, VoiceSpeechEventDto } from "lyrel-native";
+import {
+  acquireOutputMute,
+  getMuteAudioWhileDictatingPref,
+  hydrateMuteAudioWhileDictatingPref,
+  isAppAudioOutputMuted,
+} from "./outputMute";
 
 /** Explicit dictation state machine phases rendered across Composer surfaces. */
 export type DictationPhase =
@@ -8,7 +14,11 @@ export type DictationPhase =
   | "requesting_permission"
   | "recording"
   | "finalizing"
+  | "empty"
   | "error";
+
+/** Reason dictation completed without producing insertable text. */
+export type DictationEmptyReason = "no-audio" | "no-transcript";
 
 /** User-selectable Composer dictation gesture modes. */
 export type DictationMode = "toggle" | "pushToTalk";
@@ -49,10 +59,14 @@ export interface DictationAdapter {
   start(input: {
     dictationId?: string;
     transcriptionPrompt: string | null;
+    useSynthetic?: boolean;
   }): Promise<{ dictationId: string }>;
-  finish(dictationId: string): Promise<void>;
+  finish(
+    dictationId: string,
+  ): Promise<void | { empty?: boolean; reason?: DictationEmptyReason }>;
   cancel(dictationId: string): Promise<void>;
   subscribe(listener: (event: DictationStreamEvent) => void): () => void;
+  setOutputMuted?(muted: boolean): void;
   runLevelMeter?(target: AnimatedValue): Promise<void> | void;
   unbindLevelMeter?(): void;
   checkAppSettingsAvailable?(): Promise<boolean>;
@@ -64,7 +78,9 @@ export interface DictationControllerOptions {
   adapter: DictationAdapter;
   initialMode?: DictationMode;
   getPromptContext?: () => DictationPromptContext | undefined;
+  shouldMuteOutput?: () => boolean;
   onFinalText?: (text: string) => void;
+  onEmpty?: (reason: DictationEmptyReason) => void;
 }
 
 /** Public reactive state and actions for Composer dictation. */
@@ -77,6 +93,7 @@ export interface DictationController {
   readonly elapsedMs: () => number;
   readonly ackSeq: () => number;
   readonly finishTimeoutMs: () => number | null;
+  readonly emptyReason: () => DictationEmptyReason | null;
   readonly errorInfo: () => DictationErrorInfo | null;
   readonly permissionDenied: () => boolean;
   readonly appSettingsAvailable: () => boolean;
@@ -88,6 +105,7 @@ export interface DictationController {
   cancel(): Promise<void>;
   retry(): Promise<void>;
   dismissError(): void;
+  dismissEmpty(): void;
   openSettings(): Promise<boolean>;
   handlePress(): void;
   handlePressDown(): void;
@@ -147,27 +165,55 @@ export function formatElapsedMs(elapsedMs: number): string {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
+function unwrapCodedError(rawCode: string, rawMessage: string): { code: string; message: string } {
+  const trimmed = rawMessage.trim();
+  let code = rawCode;
+  let candidateJson = trimmed;
+  const prefixed = trimmed.match(/^(ERR_[A-Z_]+|[a-z0-9_]+):\s*(\{[\s\S]*\})$/i);
+  if (prefixed) {
+    if (!code || code === "dictation_error") {
+      code = prefixed[1];
+    }
+    candidateJson = prefixed[2];
+  }
+  if (candidateJson.startsWith("{") && candidateJson.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(candidateJson) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object") {
+        const parsedCode =
+          typeof parsed.code === "string" && parsed.code.trim() ? parsed.code.trim() : code;
+        const parsedMessage =
+          typeof parsed.message === "string" && parsed.message.trim()
+            ? parsed.message.trim()
+            : trimmed;
+        return { code: parsedCode || "dictation_error", message: parsedMessage };
+      }
+    } catch {
+      // Leave unparsed non-JSON error text intact.
+    }
+  }
+  return { code: code || "dictation_error", message: trimmed || "dictation_error" };
+}
+
 function extractErrorParts(err: unknown): { code: string; message: string } {
   if (err && typeof err === "object") {
     const obj = err as Record<string, unknown>;
-    const code = typeof obj.code === "string" && obj.code.trim() ? obj.code.trim() : "";
-    const message =
+    const rawCode = typeof obj.code === "string" && obj.code.trim() ? obj.code.trim() : "";
+    const rawMessage =
       typeof obj.message === "string" && obj.message.trim()
         ? obj.message.trim()
         : err instanceof Error
           ? err.message
           : String(err);
-    return {
-      code: code || (message.match(/^(ERR_[A-Z_]+|[a-z_]+_error|permission_denied)/i)?.[1] ?? "dictation_error"),
-      message,
-    };
+    const derivedCode =
+      rawCode ||
+      (rawMessage.match(/^(ERR_[A-Z_]+|[a-z_]+_error|permission_denied)/i)?.[1] ??
+        "dictation_error");
+    return unwrapCodedError(derivedCode, rawMessage);
   }
   const text = String(err ?? "dictation_error").trim();
   const matched = text.match(/^(ERR_[A-Z_]+|[a-z0-9_]+)(?::\s*|$)/i);
-  return {
-    code: matched?.[1] ?? "dictation_error",
-    message: text || "dictation_error",
-  };
+  return unwrapCodedError(matched?.[1] ?? "dictation_error", text || "dictation_error");
 }
 
 /** Returns `true` when an error reflects denied microphone/audio permission or `ERR_ACCESS_DENIED`. */
@@ -223,18 +269,23 @@ export function parseDictationSpeechEvent(
         dictationId,
         text: typeof payload.text === "string" ? payload.text : "",
       };
-    case "dictation_stream_error":
+    case "dictation_stream_error": {
+      const rawCode = typeof payload.code === "string" ? payload.code : "dictation_error";
+      const rawMessage =
+        typeof payload.message === "string" ? payload.message : "dictation_error";
+      const unwrapped = unwrapCodedError(rawCode, rawMessage);
       return {
         kind: "error",
         dictationId,
-        code: typeof payload.code === "string" ? payload.code : "dictation_error",
-        message: typeof payload.message === "string" ? payload.message : "dictation_error",
+        code: unwrapped.code,
+        message: unwrapped.message,
         retryable: payload.retryable !== false,
         committedText:
           typeof payload.committedText === "string" && payload.committedText.trim()
             ? payload.committedText.trim()
             : null,
       };
+    }
     default:
       return null;
   }
@@ -267,6 +318,7 @@ function combineCommittedAndFinal(
 /** Creates the production [`DictationAdapter`] wired to `HostApi` and mobile `AppSettings`. */
 export function createHostApiDictationAdapter(
   getApi: () => HostApi | null,
+  opts?: { useSynthetic?: boolean },
 ): DictationAdapter {
   let activeStop: (() => void) | null = null;
   const listeners = new Set<(event: DictationStreamEvent) => void>();
@@ -294,6 +346,7 @@ export function createHostApiDictationAdapter(
       const state = await api.startDictation({
         dictationId: input.dictationId ?? null,
         transcriptionPrompt: input.transcriptionPrompt,
+        useSynthetic: input.useSynthetic ?? opts?.useSynthetic ?? null,
       });
       return {
         dictationId: state.dictationId ?? input.dictationId ?? `dict-${Date.now()}`,
@@ -304,12 +357,24 @@ export function createHostApiDictationAdapter(
       if (!api) {
         throw new Error("dictation_disconnected: Host is not connected");
       }
-      await api.finishDictation();
+      const state = await api.finishDictation();
+      if (!state.active && state.nextSeq === 0 && state.state === "cancelled") {
+        return { empty: true, reason: "no-audio" as const };
+      }
     },
     async cancel() {
       const api = getApi();
       if (!api) return;
       await api.cancelDictation();
+    },
+    setOutputMuted(muted) {
+      const api = getApi();
+      if (!api) return;
+      try {
+        api.setAudioOutputMuted(muted);
+      } catch {
+        // Ignore on disconnected or legacy mock HostApi instances.
+      }
     },
     subscribe(listener) {
       listeners.add(listener);
@@ -372,6 +437,7 @@ export function createDictationController(
   const elapsedMs = signal(0);
   const ackSeq = signal(-1);
   const finishTimeoutMs = signal<number | null>(null);
+  const emptyReason = signal<DictationEmptyReason | null>(null);
   const errorInfo = signal<DictationErrorInfo | null>(null);
   const permissionDenied = signal(false);
   const appSettingsAvailable = signal(false);
@@ -385,6 +451,48 @@ export function createDictationController(
   let elapsedTimer: ReturnType<typeof setInterval> | null = null;
   let levelTarget: AnimatedValue | null = null;
   let levelPumpActive = false;
+  let activeMuteRelease: (() => void) | null = null;
+  const cancelledIds = new Set<string>();
+
+  const markIdCancelled = (id: string | null | undefined) => {
+    if (!id) return;
+    cancelledIds.add(id);
+    if (cancelledIds.size > 32) {
+      const oldest = cancelledIds.values().next().value;
+      if (oldest !== undefined) cancelledIds.delete(oldest);
+    }
+  };
+
+  const releaseMuteHold = () => {
+    if (activeMuteRelease) {
+      const rel = activeMuteRelease;
+      activeMuteRelease = null;
+      rel();
+      if (!isAppAudioOutputMuted()) {
+        try {
+          options.adapter.setOutputMuted?.(false);
+        } catch {
+          // Ignore unmute failures on disconnected hosts.
+        }
+      }
+    }
+  };
+
+  const acquireMuteHold = (token: string) => {
+    const shouldMute = options.shouldMuteOutput
+      ? options.shouldMuteOutput()
+      : getMuteAudioWhileDictatingPref();
+    if (!shouldMute) return;
+    releaseMuteHold();
+    activeMuteRelease = acquireOutputMute(token);
+    try {
+      options.adapter.setOutputMuted?.(true);
+    } catch {
+      // Ignore adapter mute failures on disconnected/mock hosts.
+    }
+  };
+
+  void hydrateMuteAudioWhileDictatingPref();
 
   const stopElapsedTimer = (captureFinal: boolean) => {
     if (elapsedTimer !== null) {
@@ -465,9 +573,11 @@ export function createDictationController(
   ) => {
     stopElapsedTimer(false);
     stopLevelMeter();
+    releaseMuteHold();
     if (committedText) {
       committedSegments.update((prev) => appendCommittedSegment(prev, committedText));
     }
+    emptyReason.set(null);
     errorInfo.set({ code, message, retryable, permissionDenied: denied });
     permissionDenied.set(denied);
     appSettingsAvailable.set(false);
@@ -479,6 +589,9 @@ export function createDictationController(
 
   const unsubscribe = options.adapter.subscribe((event) => {
     if (disposed) return;
+    if (event.dictationId && cancelledIds.has(event.dictationId)) {
+      return;
+    }
     const currentId = dictationId();
     const currentPhase = phase();
     if (!currentId || (event.dictationId && event.dictationId !== currentId)) {
@@ -498,6 +611,7 @@ export function createDictationController(
         if (currentPhase === "recording" || currentPhase === "finalizing") {
           stopElapsedTimer(true);
           stopLevelMeter();
+          releaseMuteHold();
           finishTimeoutMs.set(event.timeoutMs);
           phase.set("finalizing");
         }
@@ -509,6 +623,7 @@ export function createDictationController(
         const combined = combineCommittedAndFinal(committedSegments(), event.text);
         stopElapsedTimer(true);
         stopLevelMeter();
+        releaseMuteHold();
         dictationId.set(null);
         partialText.set("");
         committedSegments.set([]);
@@ -516,9 +631,14 @@ export function createDictationController(
         permissionDenied.set(false);
         appSettingsAvailable.set(false);
         elapsedMs.set(0);
-        phase.set("idle");
         if (combined) {
+          emptyReason.set(null);
+          phase.set("idle");
           options.onFinalText?.(combined);
+        } else {
+          emptyReason.set("no-transcript");
+          phase.set("empty");
+          options.onEmpty?.("no-transcript");
         }
         break;
       }
@@ -543,7 +663,7 @@ export function createDictationController(
   const startInternal = async (preserveCommitted: boolean) => {
     if (disposed) return;
     const current = phase();
-    if (current !== "idle" && current !== "error") return;
+    if (current !== "idle" && current !== "error" && current !== "empty") return;
 
     attemptSeq += 1;
     const attempt = attemptSeq;
@@ -559,6 +679,7 @@ export function createDictationController(
     ackSeq.set(-1);
     finishTimeoutMs.set(null);
     elapsedMs.set(0);
+    emptyReason.set(null);
     errorInfo.set(null);
     permissionDenied.set(false);
     appSettingsAvailable.set(false);
@@ -570,11 +691,13 @@ export function createDictationController(
         transcriptionPrompt: prompt,
       });
       if (disposed || attempt !== activeAttemptId) {
+        markIdCancelled(started.dictationId);
         void options.adapter.cancel(started.dictationId).catch(() => {});
         return;
       }
       dictationId.set(started.dictationId);
       phase.set("recording");
+      acquireMuteHold(`dictation:${started.dictationId}:${attempt}`);
       startElapsedTimer();
       startLevelMeter();
 
@@ -604,10 +727,21 @@ export function createDictationController(
     const attempt = activeAttemptId;
     stopElapsedTimer(true);
     stopLevelMeter();
+    releaseMuteHold();
     phase.set("finalizing");
 
     try {
-      await options.adapter.finish(id);
+      const finishResult = await options.adapter.finish(id);
+      if (disposed || attempt !== activeAttemptId) return;
+      if (finishResult && typeof finishResult === "object" && finishResult.empty) {
+        const reason = finishResult.reason ?? "no-audio";
+        dictationId.set(null);
+        partialText.set("");
+        elapsedMs.set(0);
+        emptyReason.set(reason);
+        phase.set("empty");
+        options.onEmpty?.(reason);
+      }
     } catch (err) {
       if (disposed || attempt !== activeAttemptId) return;
       const parts = extractErrorParts(err);
@@ -619,16 +753,19 @@ export function createDictationController(
   const cancelInternal = async () => {
     if (disposed) return;
     const prevId = dictationId();
+    markIdCancelled(prevId);
     activeAttemptId = ++attemptSeq;
     pendingReleaseAfterStart = false;
     stopElapsedTimer(false);
     stopLevelMeter();
+    releaseMuteHold();
     dictationId.set(null);
     partialText.set("");
     committedSegments.set([]);
     elapsedMs.set(0);
     ackSeq.set(-1);
     finishTimeoutMs.set(null);
+    emptyReason.set(null);
     errorInfo.set(null);
     permissionDenied.set(false);
     appSettingsAvailable.set(false);
@@ -652,6 +789,7 @@ export function createDictationController(
     elapsedMs,
     ackSeq,
     finishTimeoutMs,
+    emptyReason,
     errorInfo,
     permissionDenied,
     appSettingsAvailable,
@@ -689,6 +827,15 @@ export function createDictationController(
       elapsedMs.set(0);
       phase.set("idle");
     },
+    dismissEmpty() {
+      if (phase() !== "empty") return;
+      activeAttemptId = ++attemptSeq;
+      emptyReason.set(null);
+      partialText.set("");
+      dictationId.set(null);
+      elapsedMs.set(0);
+      phase.set("idle");
+    },
     async openSettings() {
       if (!options.adapter.openAppSettings) return false;
       try {
@@ -700,7 +847,7 @@ export function createDictationController(
     handlePress() {
       if (mode() !== "toggle") return;
       const current = phase();
-      if (current === "idle" || current === "error") {
+      if (current === "idle" || current === "error" || current === "empty") {
         void startInternal(current === "error");
       } else if (current === "recording") {
         void finishInternal();
@@ -709,7 +856,7 @@ export function createDictationController(
     handlePressDown() {
       if (mode() !== "pushToTalk") return;
       const current = phase();
-      if (current === "idle" || current === "error") {
+      if (current === "idle" || current === "error" || current === "empty") {
         void startInternal(current === "error");
       }
     },
@@ -721,10 +868,12 @@ export function createDictationController(
       if (disposed) return;
       disposed = true;
       const prevId = dictationId();
+      markIdCancelled(prevId);
       activeAttemptId = ++attemptSeq;
       pendingReleaseAfterStart = false;
       stopElapsedTimer(false);
       stopLevelMeter();
+      releaseMuteHold();
       unsubscribe();
       if (prevId) {
         void options.adapter.cancel(prevId).catch(() => {});

@@ -730,6 +730,7 @@ mod tests {
                 }),
                 settings_schema: None,
                 actions_schema: None,
+                client_contributions: None,
             },
             PluginCatalogEntry {
                 id: "miss-plugin".to_owned(),
@@ -749,6 +750,7 @@ mod tests {
                 }),
                 settings_schema: None,
                 actions_schema: None,
+                client_contributions: None,
             },
         ];
 

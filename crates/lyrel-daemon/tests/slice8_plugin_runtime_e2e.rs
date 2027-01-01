@@ -1020,3 +1020,500 @@ async fn logs_ring_buffer_bounded_and_daemon_log_redacts_secrets_and_no_binary_p
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn catalog_resolves_inline_and_contained_contributions_path_and_rejects_oversized_or_escaping()
+{
+    let home = TempDir::new().unwrap();
+    let plugin_root = TempDir::new().unwrap();
+    let state = build_state(&home, true);
+    let bin_name = if cfg!(windows) {
+        "hello_plugin.exe"
+    } else {
+        "hello_plugin"
+    };
+
+    // 1. Inline `client.contributions`
+    let inline_dir = plugin_root.path().join("inline-contrib");
+    fs::create_dir_all(&inline_dir).unwrap();
+    fs::copy(hello_plugin_binary(), inline_dir.join(bin_name)).unwrap();
+    fs::write(
+        inline_dir.join("lyrel-plugin.json"),
+        serde_json::to_string(&json!({
+            "id": "inline-contrib",
+            "version": "1.0.0",
+            "lyrel": ">=0.1.0",
+            "server": bin_name,
+            "client": {
+                "entry": "client.json",
+                "contributions": {
+                    "screens": [{ "id": "main", "title": "Inline Screen" }]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    state
+        .plugins
+        .register_local_plugin(&inline_dir, PluginSourceKind::Directory, None, false, false)
+        .unwrap();
+
+    // 2. Valid `client.contributionsPath`
+    let path_dir = plugin_root.path().join("path-contrib");
+    fs::create_dir_all(path_dir.join("client")).unwrap();
+    fs::copy(hello_plugin_binary(), path_dir.join(bin_name)).unwrap();
+    fs::write(
+        path_dir.join("client").join("contributions.json"),
+        serde_json::to_string(&json!({
+            "sidebarFooterItems": [{ "id": "footer", "title": "Path Footer" }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        path_dir.join("lyrel-plugin.json"),
+        serde_json::to_string(&json!({
+            "id": "path-contrib",
+            "version": "1.0.0",
+            "lyrel": ">=0.1.0",
+            "server": bin_name,
+            "client": {
+                "entry": "client/contributions.json",
+                "contributionsPath": "client/contributions.json"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    state
+        .plugins
+        .register_local_plugin(&path_dir, PluginSourceKind::Directory, None, false, false)
+        .unwrap();
+
+    // 3. Oversized (> 512 KiB) `client.contributionsPath` ignored safely
+    let big_dir = plugin_root.path().join("big-contrib");
+    fs::create_dir_all(&big_dir).unwrap();
+    fs::copy(hello_plugin_binary(), big_dir.join(bin_name)).unwrap();
+    let big_payload = format!(r#"{{"pad":"{}"}}"#, "x".repeat(520 * 1024));
+    fs::write(big_dir.join("big.json"), big_payload).unwrap();
+    fs::write(
+        big_dir.join("lyrel-plugin.json"),
+        serde_json::to_string(&json!({
+            "id": "big-contrib",
+            "version": "1.0.0",
+            "lyrel": ">=0.1.0",
+            "server": bin_name,
+            "client": {
+                "entry": "big.json",
+                "contributionsPath": "big.json"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    state
+        .plugins
+        .register_local_plugin(&big_dir, PluginSourceKind::Directory, None, false, false)
+        .unwrap();
+
+    // 4. Invalid JSON `client.contributionsPath` ignored safely
+    let bad_json_dir = plugin_root.path().join("bad-json-contrib");
+    fs::create_dir_all(&bad_json_dir).unwrap();
+    fs::copy(hello_plugin_binary(), bad_json_dir.join(bin_name)).unwrap();
+    fs::write(bad_json_dir.join("bad.json"), "{ not valid json").unwrap();
+    fs::write(
+        bad_json_dir.join("lyrel-plugin.json"),
+        serde_json::to_string(&json!({
+            "id": "bad-json-contrib",
+            "version": "1.0.0",
+            "lyrel": ">=0.1.0",
+            "server": bin_name,
+            "client": {
+                "entry": "bad.json",
+                "contributionsPath": "bad.json"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    state
+        .plugins
+        .register_local_plugin(
+            &bad_json_dir,
+            PluginSourceKind::Directory,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+
+    let catalog = state.plugins.catalog();
+    let by_id: std::collections::HashMap<_, _> =
+        catalog.into_iter().map(|c| (c.id.clone(), c)).collect();
+
+    assert_eq!(
+        by_id["inline-contrib"].client_contributions.as_ref().unwrap()["screens"][0]["title"],
+        "Inline Screen"
+    );
+    assert_eq!(
+        by_id["path-contrib"].client_contributions.as_ref().unwrap()["sidebarFooterItems"][0]
+            ["title"],
+        "Path Footer"
+    );
+    assert!(by_id["big-contrib"].client_contributions.is_none());
+    assert!(by_id["bad-json-contrib"].client_contributions.is_none());
+}
+
+#[tokio::test]
+async fn unbuilt_directory_with_pure_argv_build_installs_and_cross_platform_exe_resolves() {
+    let home = TempDir::new().unwrap();
+    let plugin_root = TempDir::new().unwrap();
+    let state = build_state(&home, true);
+
+    // Manifest omits `.exe` on Windows; server binary does not exist until pure argv `build` or copy.
+    let dir = plugin_root.path().join("cross-exe-plugin");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("lyrel-plugin.json"),
+        serde_json::to_string(&json!({
+            "id": "cross-exe-plugin",
+            "version": "0.1.0",
+            "lyrel": ">=0.1.0 <2.0.0",
+            "server": "hello_plugin",
+            "build": ["cargo", "--version"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Inspection succeeds with a non-fatal build warning even before binary exists.
+    let insp = lyrel_daemon::plugins::sources::inspect_directory(
+        &state.plugins,
+        &dir.to_string_lossy(),
+    )
+    .expect("inspect unbuilt dir with build step");
+    assert!(insp.has_build);
+    assert!(
+        insp.warnings
+            .iter()
+            .any(|w| w.contains("not yet built"))
+    );
+
+    // Copy binary as `hello_plugin.exe` (Windows) or `hello_plugin` (Unix) and verify install + enable works
+    // even when manifest `server` omits `.exe`.
+    let dst_name = if cfg!(windows) {
+        "hello_plugin.exe"
+    } else {
+        "hello_plugin"
+    };
+    fs::copy(hello_plugin_binary(), dir.join(dst_name)).unwrap();
+
+    let summary = lyrel_daemon::plugins::sources::install_directory(
+        &state.plugins,
+        &dir.to_string_lossy(),
+        None,
+    )
+    .expect("install directory with cross-platform server name");
+    assert_eq!(summary.id, "cross-exe-plugin");
+
+    let enabled = state
+        .plugins
+        .enable_plugin("cross-exe-plugin")
+        .await
+        .expect("enable plugin resolving .exe on Windows");
+    assert!(enabled.enabled);
+    assert!(state.plugins.get_running_handle("cross-exe-plugin").is_some());
+
+    state.plugins.disable_plugin("cross-exe-plugin").await.unwrap();
+}
+
+#[tokio::test]
+async fn install_directory_rewrites_parent_cargo_path_deps_for_offline_reload() {
+    let home = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let state = build_state(&home, true);
+
+    // Create a sibling pure-std crate at `../helper_dep`.
+    let helper_dir = workspace_root.path().join("helper_dep");
+    fs::create_dir_all(helper_dir.join("src")).unwrap();
+    fs::write(
+        helper_dir.join("Cargo.toml"),
+        "[package]\nname = \"helper_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        helper_dir.join("src").join("lib.rs"),
+        "pub fn greeting() -> &'static str { \"hello-from-sibling\" }\n",
+    )
+    .unwrap();
+
+    // Create plugin crate referencing `../helper_dep` and a local `src/lib.rs`.
+    let plugin_dir = workspace_root.path().join("cargo-rel-plugin");
+    fs::create_dir_all(plugin_dir.join("src")).unwrap();
+    let original_cargo_toml = "[package]\nname = \"cargo-rel-plugin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[dependencies]\nhelper_dep = { path = \"../helper_dep\" }\n";
+    fs::write(plugin_dir.join("Cargo.toml"), original_cargo_toml).unwrap();
+    fs::write(
+        plugin_dir.join("Cargo.lock"),
+        "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 3\n\n[[package]]\nname = \"cargo-rel-plugin\"\nversion = \"0.1.0\"\ndependencies = [\n \"helper_dep\",\n]\n\n[[package]]\nname = \"helper_dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin_dir.join("src").join("lib.rs"),
+        "pub fn run() -> &'static str { helper_dep::greeting() }\n",
+    )
+    .unwrap();
+
+    let server_name = if cfg!(windows) {
+        "hello_plugin.exe"
+    } else {
+        "hello_plugin"
+    };
+    fs::copy(hello_plugin_binary(), plugin_dir.join(server_name)).unwrap();
+    fs::write(
+        plugin_dir.join("lyrel-plugin.json"),
+        serde_json::to_string(&json!({
+            "id": "cargo-rel-plugin",
+            "version": "0.1.0",
+            "lyrel": ">=0.1.0 <2.0.0",
+            "server": "hello_plugin",
+            "build": ["cargo", "build", "--offline"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let summary = lyrel_daemon::plugins::sources::install_directory(
+        &state.plugins,
+        &plugin_dir.to_string_lossy(),
+        None,
+    )
+    .expect("install directory with ../ Cargo path dependency");
+    assert_eq!(summary.id, "cargo-rel-plugin");
+
+    // Source Cargo.toml must NEVER be mutated.
+    assert_eq!(
+        fs::read_to_string(plugin_dir.join("Cargo.toml")).unwrap(),
+        original_cargo_toml
+    );
+
+    // Installed Cargo.toml must rewrite `../helper_dep` to canonical forward-slash path,
+    // keep local `src/lib.rs`, and preserve `Cargo.lock`.
+    let installed_dir = lyrel_daemon::paths::plugins_dir(home.path()).join("cargo-rel-plugin");
+    assert!(installed_dir.join("Cargo.lock").is_file());
+    let installed_cargo = fs::read_to_string(installed_dir.join("Cargo.toml")).unwrap();
+    assert!(
+        !installed_cargo.contains("../helper_dep"),
+        "expected ../helper_dep to be rewritten, got:\n{installed_cargo}"
+    );
+    assert!(
+        !installed_cargo.contains("\\\\?\\"),
+        "expected Windows verbatim prefix stripped, got:\n{installed_cargo}"
+    );
+    assert!(
+        installed_cargo.contains("path = \"src/lib.rs\""),
+        "expected local src/lib.rs path preserved, got:\n{installed_cargo}"
+    );
+    let canonical_helper = fs::canonicalize(&helper_dir).unwrap();
+    let expected_forward = canonical_helper
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+    assert!(
+        installed_cargo.contains(&expected_forward),
+        "expected canonical path '{expected_forward}' in:\n{installed_cargo}"
+    );
+
+    // Enable and then reload: reload executes `cargo build --offline` inside installed_dir.
+    state
+        .plugins
+        .enable_plugin("cargo-rel-plugin")
+        .await
+        .expect("enable cargo-rel-plugin");
+    let reloaded = state
+        .plugins
+        .reload_plugin("cargo-rel-plugin")
+        .await
+        .expect("reload cargo-rel-plugin after Cargo.toml path rewrite");
+    assert!(reloaded.enabled);
+    assert!(state.plugins.get_running_handle("cargo-rel-plugin").is_some());
+
+    state.plugins.disable_plugin("cargo-rel-plugin").await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_running_compiled_cargo_plugin_avoids_windows_exe_lock_and_cleans_shadow_dir() {
+    let home = TempDir::new().unwrap();
+    let plugin_src_root = TempDir::new().unwrap();
+    let state = build_state(&home, true);
+
+    let plugin_dir = plugin_src_root.path().join("shadow-reload-plugin");
+    fs::create_dir_all(plugin_dir.join("src")).unwrap();
+    fs::write(
+        plugin_dir.join("Cargo.toml"),
+        "[package]\nname = \"shadow_reload_plugin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+
+    let make_main_rs = |tag: &str| {
+        format!(
+            r##"use std::io::{{self, Read, Write}};
+
+fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<String>> {{
+    let mut len_buf = [0u8; 4];
+    match r.read_exact(&mut len_buf) {{
+        Ok(()) => {{}}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }}
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload)?;
+    Ok(Some(String::from_utf8_lossy(&payload[1..]).into_owned()))
+}}
+
+fn write_json_frame<W: Write>(w: &mut W, json: &str) -> io::Result<()> {{
+    let frame_len = (1 + json.len()) as u32;
+    w.write_all(&frame_len.to_be_bytes())?;
+    w.write_all(&[1u8])?;
+    w.write_all(json.as_bytes())?;
+    w.flush()
+}}
+
+fn main() {{
+    let _tag = "{tag}";
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut r = stdin.lock();
+    let mut w = stdout.lock();
+
+    // 1. Read HostHello
+    let _ = read_frame(&mut r).expect("read HostHello");
+    // 2. Send PluginHello
+    write_json_frame(
+        &mut w,
+        r#"{{"type":"plugin_hello","protocolVersion":1,"pluginId":"shadow-reload-plugin","version":"0.1.0","registration":{{}}}}"#,
+    )
+    .expect("write PluginHello");
+    // 3. Read HostReady
+    let _ = read_frame(&mut r).expect("read HostReady");
+
+    // 4. Serve until Shutdown
+    while let Ok(Some(msg)) = read_frame(&mut r) {{
+        if msg.contains(r#""type":"shutdown""#) {{
+            let _ = write_json_frame(&mut w, r#"{{"type":"shutdown_ack"}}"#);
+            break;
+        }}
+    }}
+}}
+"##
+        )
+    };
+
+    fs::write(plugin_dir.join("src").join("main.rs"), make_main_rs("v1")).unwrap();
+    fs::write(
+        plugin_dir.join("lyrel-plugin.json"),
+        serde_json::to_string(&json!({
+            "id": "shadow-reload-plugin",
+            "version": "0.1.0",
+            "lyrel": ">=0.1.0 <2.0.0",
+            "server": "target/debug/shadow_reload_plugin",
+            "build": ["cargo", "build", "--offline"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Install unbuilt Cargo plugin and enable it (triggers initial `cargo build --offline`).
+    lyrel_daemon::plugins::sources::install_directory(
+        &state.plugins,
+        &plugin_dir.to_string_lossy(),
+        None,
+    )
+    .expect("install shadow-reload-plugin");
+
+    let enabled = state
+        .plugins
+        .enable_plugin("shadow-reload-plugin")
+        .await
+        .expect("enable shadow-reload-plugin");
+    assert!(enabled.enabled);
+
+    let handle1 = state
+        .plugins
+        .get_running_handle("shadow-reload-plugin")
+        .expect("running handle1");
+    let inst1_id = handle1.instance_id;
+
+    let installed_dir = lyrel_daemon::paths::plugins_dir(home.path()).join("shadow-reload-plugin");
+    let shadow_root = lyrel_daemon::paths::plugins_dir(home.path())
+        .join(".run")
+        .join("shadow-reload-plugin");
+
+    #[cfg(windows)]
+    {
+        let inst1_shadow = shadow_root.join(inst1_id.to_string());
+        assert!(
+            inst1_shadow.join("shadow_reload_plugin.exe").is_file(),
+            "expected Windows shadow exe at {}",
+            inst1_shadow.display()
+        );
+        let ledger_cmds: Vec<String> = state
+            .managed_processes
+            .list()
+            .into_iter()
+            .filter(|r| r.owner.provider == "plugin" && r.owner.kind == "shadow-reload-plugin")
+            .map(|r| r.command)
+            .collect();
+        assert!(
+            ledger_cmds
+                .iter()
+                .any(|c| c.contains(".run") && c.contains(&inst1_id.to_string())),
+            "expected ManagedProcessLedger command to reference shadow dir, got {ledger_cmds:?}"
+        );
+    }
+
+    // Mutate source inside installed_dir so `cargo build --offline` actively recompiles and
+    // overwrites `target/debug/shadow_reload_plugin(.exe)` WHILE inst1 is still running!
+    fs::write(installed_dir.join("src").join("main.rs"), make_main_rs("v2")).unwrap();
+
+    let reloaded = state
+        .plugins
+        .reload_plugin("shadow-reload-plugin")
+        .await
+        .expect("reload running compiled plugin without Windows exe file lock");
+    assert!(reloaded.enabled);
+
+    let handle2 = state
+        .plugins
+        .get_running_handle("shadow-reload-plugin")
+        .expect("running handle2");
+    assert_ne!(handle2.instance_id, inst1_id);
+
+    #[cfg(windows)]
+    {
+        let inst2_shadow = shadow_root.join(handle2.instance_id.to_string());
+        assert!(inst2_shadow.join("shadow_reload_plugin.exe").is_file());
+        // Wait briefly for the async exit monitor task of inst1 to clean up inst1's shadow dir.
+        let inst1_shadow = shadow_root.join(inst1_id.to_string());
+        for _ in 0..40 {
+            if !inst1_shadow.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !inst1_shadow.exists(),
+            "expected old shadow dir {} to be cleaned up after exit",
+            inst1_shadow.display()
+        );
+    }
+
+    // Remove plugin and confirm `.run/shadow-reload-plugin` is cleaned up.
+    state
+        .plugins
+        .remove_plugin("shadow-reload-plugin")
+        .await
+        .expect("remove shadow-reload-plugin");
+    assert!(!shadow_root.exists());
+}

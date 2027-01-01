@@ -9,7 +9,9 @@ use lyrel_protocol::binary::plugin::PluginFrame;
 use serde_json::Value;
 
 use crate::context::{HandshakeState, LyrelHandle, PluginContext};
-use crate::extensions::PluginRegistration;
+use crate::extensions::{
+    AGENT_TOOL_RPC_PREFIX, AgentToolResult, PluginRegistration,
+};
 use crate::frame::{IpcFrame, IpcFrameError, read_ipc_frame, write_ipc_frame};
 use crate::hooks::{HookDecision, PluginHookName};
 use crate::protocol::{
@@ -123,6 +125,20 @@ pub trait PluginHandler {
         _payload: Value,
     ) -> Result<HookDecision, PluginSdkError> {
         Ok(HookDecision::Continue)
+    }
+
+    /// Handles an agent tool invocation (`__lyrel.agent_tool.<name>`).
+    fn invoke_agent_tool<W: Write>(
+        &mut self,
+        _ctx: &mut PluginContext<'_, W>,
+        tool_name: &str,
+        _input: Value,
+        _caller: &RpcCaller,
+    ) -> Result<AgentToolResult, PluginSdkError> {
+        Err(PluginSdkError::new(
+            "tool_not_found",
+            format!("unknown agent tool '{tool_name}'"),
+        ))
     }
 }
 
@@ -282,7 +298,22 @@ impl<H: PluginHandler> PluginServer<H> {
             } => {
                 let res = {
                     let mut ctx = make_ctx(writer, state);
-                    self.handler.invoke(&mut ctx, &method, input, &caller)
+                    if let Some(tool_name) = method.strip_prefix(AGENT_TOOL_RPC_PREFIX) {
+                        self.handler
+                            .invoke_agent_tool(
+                                &mut ctx,
+                                tool_name,
+                                input.unwrap_or(Value::Null),
+                                &caller,
+                            )
+                            .and_then(|tool_res| {
+                                serde_json::to_value(tool_res).map_err(|err| {
+                                    PluginSdkError::new("encode_error", err.to_string())
+                                })
+                            })
+                    } else {
+                        self.handler.invoke(&mut ctx, &method, input, &caller)
+                    }
                 };
                 let resp = match res {
                     Ok(value) => IpcControlMessage::RpcInvokeResponse {

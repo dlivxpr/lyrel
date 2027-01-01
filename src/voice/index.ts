@@ -25,6 +25,17 @@ export {
   type RealtimeVoicePanelProps,
 } from "./RealtimeVoicePanel";
 export {
+  acquireOutputMute,
+  getMuteAudioWhileDictatingPref,
+  hydrateMuteAudioWhileDictatingPref,
+  isAppAudioOutputMuted,
+  MUTE_AUDIO_WHILE_DICTATING_KEY,
+  releaseOutputMute,
+  resetOutputMuteForTest,
+  setMuteAudioWhileDictatingPref,
+  subscribeOutputMute,
+} from "./outputMute";
+export {
   buildThinkingCueWav,
   disposeThinkingCue,
   playThinkingCue,

@@ -378,34 +378,50 @@ fn resolve_safe_local_dir(raw_path: &str) -> Result<PathBuf, PluginRuntimeError>
 }
 
 /// Ensures `candidate` resolves strictly inside `root` (defeating symlink escapes).
+///
+/// On Windows, when `field == "server"` and `relative` omits `.exe`, also checks
+/// `<relative>.exe` inside `root`.
 fn ensure_contained_file(
     root: &Path,
     relative: &str,
     field: &str,
 ) -> Result<PathBuf, PluginRuntimeError> {
-    let joined = root.join(relative);
-    let canonical = fs::canonicalize(&joined).map_err(|e| {
-        PluginRuntimeError::new(
-            PluginRuntimeErrorCode::InvalidPath,
-            format!("{field} '{}' cannot be resolved: {e}", joined.display()),
-        )
-    })?;
-    if !canonical.starts_with(root) {
-        return Err(PluginRuntimeError::new(
-            PluginRuntimeErrorCode::InvalidPath,
-            format!(
-                "{field} '{}' escapes plugin directory via symlink",
-                relative
-            ),
-        ));
+    let check_one = |rel: &str| -> Result<PathBuf, PluginRuntimeError> {
+        let joined = root.join(rel);
+        let canonical = fs::canonicalize(&joined).map_err(|e| {
+            PluginRuntimeError::new(
+                PluginRuntimeErrorCode::InvalidPath,
+                format!("{field} '{}' cannot be resolved: {e}", joined.display()),
+            )
+        })?;
+        if !canonical.starts_with(root) {
+            return Err(PluginRuntimeError::new(
+                PluginRuntimeErrorCode::InvalidPath,
+                format!("{field} '{}' escapes plugin directory via symlink", rel),
+            ));
+        }
+        if !canonical.is_file() {
+            return Err(PluginRuntimeError::new(
+                PluginRuntimeErrorCode::InvalidPath,
+                format!("{field} '{}' is not a regular file", rel),
+            ));
+        }
+        Ok(canonical)
+    };
+
+    match check_one(relative) {
+        Ok(path) => Ok(path),
+        Err(first_err) => {
+            #[cfg(windows)]
+            if field == "server" && !relative.to_ascii_lowercase().ends_with(".exe") {
+                let with_exe = format!("{relative}.exe");
+                if let Ok(path) = check_one(&with_exe) {
+                    return Ok(path);
+                }
+            }
+            Err(first_err)
+        }
     }
-    if !canonical.is_file() {
-        return Err(PluginRuntimeError::new(
-            PluginRuntimeErrorCode::InvalidPath,
-            format!("{field} '{}' is not a regular file", relative),
-        ));
-    }
-    Ok(canonical)
 }
 
 fn validate_plugin_root_entries(
@@ -416,7 +432,13 @@ fn validate_plugin_root_entries(
         ensure_contained_file(canonical_root, PLUGIN_MANIFEST_FILENAME, "manifest")?;
     let _ = manifest_path;
     let manifest = runtime.load_and_validate_manifest_pub(canonical_root)?;
-    ensure_contained_file(canonical_root, &manifest.server, "server")?;
+    if let Err(err) = ensure_contained_file(canonical_root, &manifest.server, "server") {
+        let server_exists = canonical_root.join(&manifest.server).exists()
+            || fs::symlink_metadata(canonical_root.join(&manifest.server)).is_ok();
+        if manifest.build.is_none() || server_exists {
+            return Err(err);
+        }
+    }
 
     if let Some(client) = &manifest.client {
         if canonical_root.join(&client.entry).exists()
@@ -429,6 +451,39 @@ fn validate_plugin_root_entries(
                 || fs::symlink_metadata(canonical_root.join(&hf.entry)).is_ok())
         {
             ensure_contained_file(canonical_root, &hf.entry, "client.htmlFrame.entry")?;
+        }
+        if let Some(cp) = &client.contributions_path
+            && (canonical_root.join(cp).exists()
+                || fs::symlink_metadata(canonical_root.join(cp)).is_ok())
+        {
+            let resolved = ensure_contained_file(canonical_root, cp, "client.contributionsPath")?;
+            let meta = fs::metadata(&resolved).map_err(|e| {
+                PluginRuntimeError::new(
+                    PluginRuntimeErrorCode::InvalidPath,
+                    format!("client.contributionsPath '{cp}' metadata error: {e}"),
+                )
+            })?;
+            if meta.len() > crate::plugins::MAX_CLIENT_CONTRIBUTIONS_BYTES as u64 {
+                return Err(PluginRuntimeError::new(
+                    PluginRuntimeErrorCode::InvalidManifest,
+                    format!(
+                        "client.contributionsPath '{cp}' exceeds {} bytes limit",
+                        crate::plugins::MAX_CLIENT_CONTRIBUTIONS_BYTES
+                    ),
+                ));
+            }
+            let raw = fs::read(&resolved).map_err(|e| {
+                PluginRuntimeError::new(
+                    PluginRuntimeErrorCode::InvalidManifest,
+                    format!("client.contributionsPath '{cp}' read error: {e}"),
+                )
+            })?;
+            serde_json::from_slice::<Value>(&raw).map_err(|e| {
+                PluginRuntimeError::new(
+                    PluginRuntimeErrorCode::InvalidManifest,
+                    format!("client.contributionsPath '{cp}' invalid JSON: {e}"),
+                )
+            })?;
         }
     }
     if let Some(icon) = &manifest.icon
@@ -483,6 +538,14 @@ pub fn inspect_directory(
             "plugin requires Lyrel '{}', host is '{}'",
             manifest.lyrel,
             runtime.host_semver()
+        ));
+    }
+    if manifest.build.is_some()
+        && ensure_contained_file(&canonical_root, &manifest.server, "server").is_err()
+    {
+        warnings.push(format!(
+            "server binary '{}' is not yet built; build step will run before starting",
+            manifest.server
         ));
     }
     let overview_markdown = read_sanitized_overview(&canonical_root);
@@ -567,6 +630,10 @@ pub fn install_directory(
         remove_dir_all_best_effort(&staging);
         return Err(err);
     }
+    if let Err(err) = rewrite_copied_cargo_manifest_paths(&canonical_root, &staging) {
+        remove_dir_all_best_effort(&staging);
+        return Err(err);
+    }
     if dest.exists() {
         remove_dir_all_best_effort(&dest);
     }
@@ -600,6 +667,276 @@ pub fn install_directory(
             Err(err)
         }
     }
+}
+
+fn to_toml_forward_slash_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let stripped = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!("//{unc}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    };
+    stripped.replace('\\', "/")
+}
+
+fn strip_toml_comment_outside_quotes(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => return &line[..i],
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+fn is_cargo_dependency_section(section: &str) -> bool {
+    let s = section.trim();
+    if matches!(
+        s,
+        "dependencies" | "dev-dependencies" | "build-dependencies" | "workspace.dependencies"
+    ) {
+        return true;
+    }
+    if s.starts_with("dependencies.")
+        || s.starts_with("dev-dependencies.")
+        || s.starts_with("build-dependencies.")
+        || s.starts_with("workspace.dependencies.")
+        || s.starts_with("patch.")
+    {
+        return true;
+    }
+    if s.starts_with("target.") {
+        return s.ends_with(".dependencies")
+            || s.ends_with(".dev-dependencies")
+            || s.ends_with(".build-dependencies")
+            || s.contains(".dependencies.")
+            || s.contains(".dev-dependencies.")
+            || s.contains(".build-dependencies.");
+    }
+    false
+}
+
+fn parse_toml_string_literal(
+    s: &str,
+    open_idx: usize,
+) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    let quote = *bytes.get(open_idx)?;
+    if quote == b'\'' {
+        // Basic literal string `'...'` (skip multiline `'''` to be conservative).
+        if bytes.get(open_idx + 1) == Some(&b'\'') {
+            return None;
+        }
+        let rest = &s[open_idx + 1..];
+        let close_rel = rest.find('\'')?;
+        let val = rest[..close_rel].to_string();
+        return Some((val, open_idx + 1 + close_rel + 1));
+    }
+    if quote == b'"' {
+        // Basic string `"..."` (skip multiline `"""`).
+        if bytes.get(open_idx + 1) == Some(&b'"') {
+            return None;
+        }
+        let mut out = String::new();
+        let mut i = open_idx + 1;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' {
+                let next = *bytes.get(i + 1)?;
+                match next {
+                    b'\\' => out.push('\\'),
+                    b'"' => out.push('"'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => {
+                        out.push('\\');
+                        out.push(next as char);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                return Some((out, i + 1));
+            }
+            let ch = s[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn rewrite_cargo_toml_line(
+    body: &str,
+    source_root: &Path,
+    dest_dir: &Path,
+) -> Result<Option<String>, PluginRuntimeError> {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut changed = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' {
+            out.push_str(&body[i..]);
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            if let Some((_, end_idx)) = parse_toml_string_literal(body, i) {
+                out.push_str(&body[i..end_idx]);
+                i = end_idx;
+                continue;
+            }
+            let ch = body[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let at_boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'{' | b',' | b'.');
+        if at_boundary && body[i..].starts_with("path") {
+            let after_key = i + 4;
+            let next_ok = bytes
+                .get(after_key)
+                .map(|c| matches!(c, b' ' | b'\t' | b'='))
+                .unwrap_or(false);
+            if next_ok {
+                let mut eq_idx = after_key;
+                while eq_idx < bytes.len() && matches!(bytes[eq_idx], b' ' | b'\t') {
+                    eq_idx += 1;
+                }
+                if bytes.get(eq_idx) == Some(&b'=') {
+                    let mut val_idx = eq_idx + 1;
+                    while val_idx < bytes.len() && matches!(bytes[val_idx], b' ' | b'\t') {
+                        val_idx += 1;
+                    }
+                    if let Some((raw_rel, end_idx)) = parse_toml_string_literal(body, val_idx) {
+                        let rel_path = Path::new(&raw_rel);
+                        if !raw_rel.is_empty()
+                            && rel_path.is_relative()
+                            && !dest_dir.join(rel_path).exists()
+                        {
+                            let candidate = source_root.join(rel_path);
+                            if candidate.exists() {
+                                let canonical_target = fs::canonicalize(&candidate).map_err(|e| {
+                                    PluginRuntimeError::new(
+                                        PluginRuntimeErrorCode::InvalidPath,
+                                        format!(
+                                            "failed to canonicalize Cargo path dependency '{}': {e}",
+                                            candidate.display()
+                                        ),
+                                    )
+                                })?;
+                                let abs_forward = to_toml_forward_slash_path(&canonical_target)
+                                    .replace('"', "\\\"");
+                                out.push_str(&body[i..val_idx]);
+                                out.push('"');
+                                out.push_str(&abs_forward);
+                                out.push('"');
+                                i = end_idx;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ch = body[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if changed { Ok(Some(out)) } else { Ok(None) }
+}
+
+/// Rewrites broken relative `path = "..."` Cargo dependencies inside a copied
+/// plugin's `Cargo.toml` to canonical forward-slash absolute paths resolved
+/// against the original `source_root` (never modifying `source_root`).
+fn rewrite_copied_cargo_manifest_paths(
+    source_root: &Path,
+    dest_dir: &Path,
+) -> Result<(), PluginRuntimeError> {
+    let dest_cargo = dest_dir.join("Cargo.toml");
+    if !dest_cargo.is_file() {
+        return Ok(());
+    }
+    let content = fs::read_to_string(&dest_cargo).map_err(|e| {
+        PluginRuntimeError::new(
+            PluginRuntimeErrorCode::StorageError,
+            format!("failed to read copied Cargo.toml '{}': {e}", dest_cargo.display()),
+        )
+    })?;
+
+    let mut out = String::with_capacity(content.len());
+    let mut modified = false;
+    let mut in_deps_section = false;
+
+    for raw_line in content.split_inclusive('\n') {
+        let (body, ending) = if let Some(stripped) = raw_line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = raw_line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (raw_line, "")
+        };
+
+        let no_comment = strip_toml_comment_outside_quotes(body).trim();
+        if no_comment.starts_with('[') && !no_comment.starts_with("[[") && no_comment.ends_with(']')
+        {
+            let inner = &no_comment[1..no_comment.len() - 1];
+            in_deps_section = is_cargo_dependency_section(inner);
+            out.push_str(raw_line);
+            continue;
+        }
+
+        if in_deps_section
+            && let Some(rewritten) = rewrite_cargo_toml_line(body, source_root, dest_dir)?
+        {
+            out.push_str(&rewritten);
+            out.push_str(ending);
+            modified = true;
+            continue;
+        }
+        out.push_str(raw_line);
+    }
+
+    if modified {
+        fs::write(&dest_cargo, out).map_err(|e| {
+            PluginRuntimeError::new(
+                PluginRuntimeErrorCode::StorageError,
+                format!("failed to write Cargo.toml '{}': {e}", dest_cargo.display()),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn copy_dir_contained(root: &Path, src: &Path, dst: &Path) -> Result<(), PluginRuntimeError> {
@@ -912,6 +1249,8 @@ fn client_bundle_changed(current: &PluginManifest, target: &PluginManifest) -> b
                 || a.api_version != b.api_version
                 || a.signed != b.signed
                 || a.html_frame != b.html_frame
+                || a.contributions_path != b.contributions_path
+                || a.contributions != b.contributions
         }
         _ => true,
     }

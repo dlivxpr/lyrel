@@ -19,7 +19,22 @@ import { DevicesGovernanceSection } from "../devices";
 import { ExternalMcpSettingsSection } from "../mcp-server";
 import { NotificationsSettingsSection } from "../notifications";
 import { reopenOnboarding } from "../onboarding";
-import { PluginsSettingsSection } from "../plugins/ui";
+import {
+  createScreenRenderContext,
+  dedupedSidebarEntries,
+  findPluginScreen,
+  getActivePluginSidebarView,
+  listPluginCommands,
+  listPluginKeybindings,
+  listPluginScreens,
+  PluginScreenHost,
+  PluginsSettingsSection,
+  resolvePluginTitle,
+  selectDefaultSidebarView,
+  selectPluginSidebarView,
+  setPluginKeybindingOverride,
+  translatePlugin,
+} from "../plugins";
 import { currentRoute, navigate } from "../router";
 import { resetShortcutOverrides } from "../store/shortcuts_store";
 import {
@@ -71,6 +86,7 @@ import {
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
+  ShortcutInput,
   Switch,
   WindowDragBar,
   type IconName,
@@ -175,6 +191,8 @@ export function SettingsPage(): JSX.Element {
   const openProviderId = signal<string | null>(null);
   const openAgentProfileId = signal<string | null>(null);
   const creatingAgentProfile = signal(false);
+  const selectedPluginScreen = signal<{ pluginId: string; screenId: string } | null>(null);
+  const pluginShortcutError = signal<string | null>(null);
 
   let disposed = false;
   cleanup(() => {
@@ -204,6 +222,7 @@ export function SettingsPage(): JSX.Element {
   };
 
   const selectSection = (id: SettingsSectionId) => {
+    selectedPluginScreen.set(null);
     const cur = activeSection();
     if (cur === id) {
       // Pressing an already-active master-detail or hosts item closes drill-down back to list
@@ -216,6 +235,11 @@ export function SettingsPage(): JSX.Element {
   };
 
   const leaveDetail = () => {
+    if (selectedPluginScreen()) {
+      selectedPluginScreen.set(null);
+      mobileDetail.set(false);
+      return;
+    }
     if (openClientHostId()) {
       openClientHostId.set(null);
       return;
@@ -294,6 +318,23 @@ export function SettingsPage(): JSX.Element {
   });
 
   const renderSectionTitle = (sec: SettingsSectionId): string => {
+    const selPlugin = selectedPluginScreen();
+    if (selPlugin) {
+      const def = findPluginScreen(selPlugin.pluginId, selPlugin.screenId);
+      if (def) {
+        return resolvePluginTitle(
+          def.title,
+          createScreenRenderContext(
+            selPlugin.pluginId,
+            selPlugin.screenId,
+            activeHostId(),
+            undefined,
+          ),
+          def.id,
+        );
+      }
+      return t("plugins.runtime.screenNotFoundTitle");
+    }
     const dev = DEVICE_SECTIONS.find((s) => s.id === sec);
     if (dev) return t(dev.labelKey as Parameters<typeof t>[0]);
     const host = HOST_SECTIONS.find((s) => s.id === sec);
@@ -405,6 +446,81 @@ export function SettingsPage(): JSX.Element {
 
   const renderSidebarPrefsSection = (): JSX.Element => (
     <View class="gap-6">
+      <SettingsSection
+        testID="sidebar-nav-section-view"
+        title={t("settings.appearance.sidebar.view.title")}
+      >
+        <SettingsCard>
+          <SettingsRow
+            label={t("settings.appearance.sidebar.view.label")}
+            control={() => {
+              const views = dedupedSidebarEntries("view");
+              const active = getActivePluginSidebarView();
+              const currentValue = active
+                ? `${active.pluginId}::${active.viewId}`
+                : "__default__";
+              const items = [
+                {
+                  value: "__default__",
+                  title: t("settings.appearance.sidebar.view.default"),
+                },
+                ...views.map((entry) => ({
+                  value: `${entry.pluginId}::${entry.id}`,
+                  title: resolvePluginTitle(
+                    entry.contribution.title,
+                    {
+                      hostIds: entry.hostIds,
+                      t: (k, p) => translatePlugin(entry.pluginId, k, p),
+                    },
+                    entry.id,
+                  ),
+                })),
+              ];
+              return (
+                <Select
+                  testID="settings-sidebar-view-select"
+                  size="sm"
+                  presentation="auto"
+                  value={
+                    items.some((it) => it.value === currentValue)
+                      ? currentValue
+                      : "__default__"
+                  }
+                  accessibilityLabel={t("settings.appearance.sidebar.view.label")}
+                  items={items}
+                  onChange={({ value }) => {
+                    if (!value || value === "__default__") {
+                      selectDefaultSidebarView();
+                      return;
+                    }
+                    const sep = value.indexOf("::");
+                    if (sep > 0) {
+                      selectPluginSidebarView(value.slice(0, sep), value.slice(sep + 2));
+                    }
+                  }}
+                />
+              );
+            }}
+          />
+          {() => {
+            const active = getActivePluginSidebarView();
+            const views = dedupedSidebarEntries("view");
+            const valid =
+              !active ||
+              views.some((v) => v.pluginId === active.pluginId && v.id === active.viewId);
+            if (valid) return null;
+            return (
+              <Text
+                testID="settings-sidebar-view-unavailable"
+                class="px-3.5 pb-2.5 text-xs text-muted-foreground"
+              >
+                {t("settings.appearance.sidebar.view.unavailable")}
+              </Text>
+            );
+          }}
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title={t("settingsNav.sidebar")}>
         <SettingsCard>
           <SettingsRow
@@ -747,8 +863,80 @@ export function SettingsPage(): JSX.Element {
   );
 
   const renderShortcutsSection = (): JSX.Element => (
-    <View testID="settings-shortcuts-section" class="gap-4">
+    <View testID="settings-shortcuts-section" class="gap-6">
       <ShortcutList editable hideResetAll />
+      {() => {
+        const keybindings = listPluginKeybindings();
+        if (keybindings.length === 0) return null;
+        const commands = listPluginCommands();
+        return (
+          <SettingsSection
+            testID="settings-plugin-shortcuts-section"
+            title={t("shortcutsV23.groupPlugins")}
+          >
+            <SettingsCard>
+              {() =>
+                pluginShortcutError() ? (
+                  <Text
+                    testID="settings-plugin-shortcuts-error"
+                    class="px-3.5 pt-2.5 text-xs text-destructive"
+                  >
+                    {pluginShortcutError()}
+                  </Text>
+                ) : null
+              }
+              {keybindings.map((kb) => {
+                const cmd = commands.find((c) => c.canonicalId === kb.commandId);
+                const label = cmd?.label ?? kb.commandId;
+                return (
+                  <SettingsRow
+                    testID={`settings-plugin-shortcut-row-${kb.pluginId}-${kb.id}`}
+                    label={label}
+                    description={kb.pluginId}
+                    control={
+                      <View class="flex-row items-center gap-2">
+                        <ShortcutInput
+                          testID={`settings-plugin-shortcut-input-${kb.pluginId}-${kb.id}`}
+                          size="sm"
+                          class="w-40"
+                          value={kb.effectiveShortcut ?? ""}
+                          placeholder={t("shortcutsV23.unset")}
+                          accessibilityLabel={label}
+                          onChange={({ value }) => {
+                            try {
+                              pluginShortcutError.set(null);
+                              const trimmed = value.trim();
+                              setPluginKeybindingOverride(
+                                kb.commandId,
+                                trimmed.length > 0 ? trimmed : null,
+                              );
+                            } catch {
+                              pluginShortcutError.set(t("shortcutsV23.invalid"));
+                            }
+                          }}
+                        />
+                        {kb.overridden ? (
+                          <Button
+                            testID={`settings-plugin-shortcut-reset-${kb.pluginId}-${kb.id}`}
+                            variant="ghost"
+                            size="sm"
+                            onPress={() => {
+                              pluginShortcutError.set(null);
+                              setPluginKeybindingOverride(kb.commandId, null);
+                            }}
+                          >
+                            {t("shortcutsV23.reset")}
+                          </Button>
+                        ) : null}
+                      </View>
+                    }
+                  />
+                );
+              })}
+            </SettingsCard>
+          </SettingsSection>
+        );
+      }}
     </View>
   );
 
@@ -979,7 +1167,8 @@ export function SettingsPage(): JSX.Element {
                   {t("settingsNav.thisDevice")}
                 </Text>
                 {DEVICE_SECTIONS.map((item) => {
-                  const selected = () => activeSection() === item.id;
+                  const selected = () =>
+                    !selectedPluginScreen() && activeSection() === item.id;
                   return (
                     <Button
                       testID={`settings-nav-${item.id}`}
@@ -1079,7 +1268,8 @@ export function SettingsPage(): JSX.Element {
                       </View>
 
                       {HOST_SECTIONS.map((item) => {
-                        const selected = () => activeSection() === item.id;
+                        const selected = () =>
+                          !selectedPluginScreen() && activeSection() === item.id;
                         return (
                           <Button
                             testID={`settings-nav-${item.id}`}
@@ -1115,6 +1305,75 @@ export function SettingsPage(): JSX.Element {
                     </>
                   );
                 }}
+
+                {() => {
+                  const pluginScreens = listPluginScreens({ settingsOnly: true });
+                  if (pluginScreens.length === 0) return null;
+                  return (
+                    <>
+                      <Text class="px-2.5 pt-5 pb-1.5 text-xs font-medium text-foreground-extra-muted">
+                        {t("settings.appearance.sidebar.plugins.title")}
+                      </Text>
+                      {pluginScreens.map((scr) => {
+                        const selected = () => {
+                          const cur = selectedPluginScreen();
+                          return (
+                            cur?.pluginId === scr.pluginId &&
+                            cur?.screenId === scr.id
+                          );
+                        };
+                        const title = resolvePluginTitle(
+                          scr.title,
+                          createScreenRenderContext(
+                            scr.pluginId,
+                            scr.id,
+                            activeHostId(),
+                            undefined,
+                          ),
+                          scr.id,
+                        );
+                        return (
+                          <Button
+                            testID={`settings-nav-plugin-${scr.pluginId}-${scr.id}`}
+                            variant="ghost"
+                            size="sm"
+                            selected={selected()}
+                            class={`min-h-8 w-full justify-start rounded-lg px-2 py-1 ${
+                              selected()
+                                ? "bg-surface-sidebar-selected text-sidebar-foreground"
+                                : "text-sidebar-foreground/85 hover:bg-surface-sidebar-hover"
+                            }`}
+                            onPress={() => {
+                              clearItemSelections();
+                              selectedPluginScreen.set({
+                                pluginId: scr.pluginId,
+                                screenId: scr.id,
+                              });
+                              if (windowSize().width < 720) mobileDetail.set(true);
+                            }}
+                          >
+                            <View class="flex-row items-center gap-2">
+                              <Icon
+                                name="blocks"
+                                size="sm"
+                                tone={selected() ? "foreground" : "muted-foreground"}
+                              />
+                              <Text
+                                class={`text-[13px] ${
+                                  selected()
+                                    ? "font-medium text-foreground"
+                                    : "text-muted-foreground"
+                                }`}
+                              >
+                                {title}
+                              </Text>
+                            </View>
+                          </Button>
+                        );
+                      })}
+                    </>
+                  );
+                }}
               </View>
             </Scroll>
           </View>
@@ -1129,8 +1388,9 @@ export function SettingsPage(): JSX.Element {
             class="min-h-0 min-w-0 flex-1 bg-background"
           >
             {() => {
+              const selPlugin = selectedPluginScreen();
               const sec = activeSection();
-              if (isMasterDetailSettingsSection(sec)) {
+              if (!selPlugin && isMasterDetailSettingsSection(sec)) {
                 return (
                   <View class="min-h-0 flex-1">
                     <WindowDragBar safeRight class="px-4" />
@@ -1170,7 +1430,7 @@ export function SettingsPage(): JSX.Element {
                         style={{ maxWidth: DEFAULT_CONTENT_MAX_WIDTH }}
                       >
                         {() =>
-                          sec === "hosts" && openClientHostId() ? null : (
+                          !selPlugin && sec === "hosts" && openClientHostId() ? null : (
                             <View class="flex-row items-center justify-between gap-3">
                               <Text
                                 role="header"
@@ -1179,12 +1439,20 @@ export function SettingsPage(): JSX.Element {
                               >
                                 {renderSectionTitle(sec)}
                               </Text>
-                              {sec === "shortcuts" ? (
+                              {!selPlugin && sec === "shortcuts" ? (
                                 <Button
                                   testID="settings-shortcuts-reset-all-btn"
                                   variant="outline"
                                   size="sm"
-                                  onPress={() => void resetShortcutOverrides()}
+                                  onPress={() => {
+                                    pluginShortcutError.set(null);
+                                    for (const kb of listPluginKeybindings()) {
+                                      if (kb.overridden) {
+                                        setPluginKeybindingOverride(kb.commandId, null);
+                                      }
+                                    }
+                                    void resetShortcutOverrides();
+                                  }}
                                 >
                                   {t("shortcutsV23.resetAll")}
                                 </Button>
@@ -1193,7 +1461,17 @@ export function SettingsPage(): JSX.Element {
                           )
                         }
 
-                        {() => renderStandardSectionContent(sec)}
+                        {() =>
+                          selPlugin ? (
+                            <PluginScreenHost
+                              testID="settings-plugin-screen-host"
+                              pluginId={selPlugin.pluginId}
+                              screenId={selPlugin.screenId}
+                            />
+                          ) : (
+                            renderStandardSectionContent(sec)
+                          )
+                        }
                       </View>
                     </View>
                   </Scroll>

@@ -15,12 +15,13 @@ pub mod runtime;
 pub use bytes::Bytes;
 pub use context::{LyrelHandle, PluginContext};
 pub use extensions::{
-    AccessAuthenticator, AccessAuthenticatorDescriptor, AgentProvider, AgentProviderCapability,
-    AgentProviderDescriptor, AuthenticationSource, AuthenticationSourceDescriptor,
-    DEFAULT_WORKTREE_MANAGER_TIMEOUT_SECS, PLUGIN_PROVIDER_PROTOCOL_VERSION,
-    PluginNotificationInput, PluginRegistration, ProviderCatalogRefreshPolicy, TunnelProvider,
-    TunnelProviderDescriptor, UsageSource, UsageSourceDescriptor, WorktreeManager,
-    WorktreeManagerDescriptor,
+    AGENT_TOOL_RPC_PREFIX, AccessAuthenticator, AccessAuthenticatorDescriptor, AgentProvider,
+    AgentProviderCapability, AgentProviderDescriptor, AgentTool, AgentToolDescriptor,
+    AgentToolResult, AuthenticationSource, AuthenticationSourceDescriptor,
+    DEFAULT_WORKTREE_MANAGER_TIMEOUT_SECS, MAX_AGENT_TOOL_NAME_LEN,
+    PLUGIN_PROVIDER_PROTOCOL_VERSION, PluginNotificationInput, PluginRegistration,
+    ProviderCatalogRefreshPolicy, TunnelProvider, TunnelProviderDescriptor, UsageSource,
+    UsageSourceDescriptor, WorktreeManager, WorktreeManagerDescriptor, is_valid_agent_tool_name,
 };
 pub use frame::{
     IPC_KIND_BINARY, IPC_KIND_CONTROL_JSON, IpcFrame, IpcFrameError, MAX_IPC_FRAME_BYTES,

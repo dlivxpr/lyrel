@@ -150,6 +150,15 @@ export function SpeechProviderSheet(props: SpeechProviderSheetProps): JSX.Elemen
   const modelError = signal<string | null>(null);
 
   const isTts = () => props.siteId === "voiceMode.tts";
+  const isCustomBaseUrl = () => {
+    const trimmed = baseUrlDraft().trim().replace(/\/+$/, "").toLowerCase();
+    return (
+      trimmed.length > 0 &&
+      trimmed !== "https://api.openai.com/v1" &&
+      trimmed !== "https://api.openai.com" &&
+      !trimmed.startsWith("https://api.openai.com/")
+    );
+  };
   const controlsDisabled = () => !props.supported || props.isOffline || props.saving;
 
   const handleSave = async () => {
@@ -492,6 +501,16 @@ export function SpeechProviderSheet(props: SpeechProviderSheetProps): JSX.Elemen
                     {props.modelsNotice}
                   </Text>
                 ) : null}
+                {!props.modelsLoading &&
+                !props.modelsError &&
+                list.some((m) => m.kind.toLowerCase() === (isTts() ? "tts" : "stt") && m.status !== "ready") ? (
+                  <Text
+                    testID="speech-local-model-missing-hint"
+                    class="text-xs text-muted-foreground"
+                  >
+                    {t("voice.settings.modelsDesc")}
+                  </Text>
+                ) : null}
               </View>
             );
           }
@@ -564,7 +583,11 @@ export function SpeechProviderSheet(props: SpeechProviderSheetProps): JSX.Elemen
 
               <SettingsRow
                 title={t("settings.voice.openai.apiKey")}
-                description={t("settings.voice.openai.apiKeyHint")}
+                description={
+                  isTts() || isCustomBaseUrl()
+                    ? t("settings.voice.openai.apiKeyOptionalHint")
+                    : t("settings.voice.openai.apiKeyHint")
+                }
                 controlLayout="fill"
                 control={
                   <View class="gap-1.5">
@@ -578,7 +601,9 @@ export function SpeechProviderSheet(props: SpeechProviderSheetProps): JSX.Elemen
                           placeholder={
                             props.config.openaiApiKeyConfigured
                               ? t("settings.voice.openai.savedKeyPlaceholder")
-                              : t("settings.voice.openai.keyPlaceholder")
+                              : isTts() || isCustomBaseUrl()
+                                ? t("settings.voice.openai.optionalKeyPlaceholder")
+                                : t("settings.voice.openai.keyPlaceholder")
                           }
                           accessibilityLabel={t("settings.voice.openai.apiKey")}
                           disabled={controlsDisabled()}

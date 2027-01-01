@@ -6,8 +6,15 @@ import {
   isPermissionDeniedError,
   parseDictationSpeechEvent,
   type DictationAdapter,
+  type DictationEmptyReason,
   type DictationStreamEvent,
 } from "./dictationStore";
+import {
+  acquireOutputMute,
+  isAppAudioOutputMuted,
+  resetOutputMuteForTest,
+  setMuteAudioWhileDictatingPref,
+} from "./outputMute";
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -28,11 +35,13 @@ function createDeferred<T>(): Deferred<T> {
 function createMockAdapter(options?: {
   startDeferred?: () => Deferred<{ dictationId: string }>;
   appSettingsAvailable?: boolean;
+  finishResult?: { empty?: boolean; reason?: DictationEmptyReason };
 }) {
   const listeners = new Set<(event: DictationStreamEvent) => void>();
   const started: Array<{ dictationId?: string; transcriptionPrompt: string | null }> = [];
   const finished: string[] = [];
   const cancelled: string[] = [];
+  const outputMutes: boolean[] = [];
   let settingsOpened = 0;
   let levelMeterRuns = 0;
   let levelMeterUnbinds = 0;
@@ -52,9 +61,13 @@ function createMockAdapter(options?: {
     },
     async finish(dictationId) {
       finished.push(dictationId);
+      return options?.finishResult;
     },
     async cancel(dictationId) {
       cancelled.push(dictationId);
+    },
+    setOutputMuted(muted) {
+      outputMutes.push(muted);
     },
     subscribe(listener) {
       listeners.add(listener);
@@ -88,6 +101,7 @@ function createMockAdapter(options?: {
     started,
     finished,
     cancelled,
+    outputMutes,
     emit,
     getSettingsOpened: () => settingsOpened,
     getLevelMeterRuns: () => levelMeterRuns,
@@ -345,6 +359,188 @@ test("push-to-talk release during requesting_permission finishes cleanly after s
   mock.emit({ kind: "final", dictationId: "d-ptt", text: "quick note" });
   expect(ctrl.phase()).toBe("idle");
   expect(finals).toEqual(["quick note"]);
+
+  ctrl.dispose();
+});
+
+test("empty transcript and empty no-audio enter explicit empty phase without stray insertion", async () => {
+  resetOutputMuteForTest();
+  const mockNoTranscript = createMockAdapter();
+  const finals: string[] = [];
+  const empties: string[] = [];
+  const ctrl = createDictationController({
+    adapter: mockNoTranscript.adapter,
+    onFinalText: (text) => finals.push(text),
+    onEmpty: (reason) => empties.push(reason),
+  });
+
+  await ctrl.start();
+  expect(isAppAudioOutputMuted()).toBe(true);
+  await ctrl.finish();
+  expect(isAppAudioOutputMuted()).toBe(false);
+
+  mockNoTranscript.emit({ kind: "final", dictationId: "dict-1", text: "   \n " });
+  expect(ctrl.phase()).toBe("empty");
+  expect(ctrl.emptyReason()).toBe("no-transcript");
+  expect(finals).toEqual([]);
+  expect(empties).toEqual(["no-transcript"]);
+
+  ctrl.dismissEmpty();
+  expect(ctrl.phase()).toBe("idle");
+  expect(ctrl.emptyReason()).toBeNull();
+  ctrl.dispose();
+
+  // Empty no-audio reported synchronously by finish() transitions straight out of finalizing.
+  const mockNoAudio = createMockAdapter({
+    finishResult: { empty: true, reason: "no-audio" },
+  });
+  const ctrl2 = createDictationController({
+    adapter: mockNoAudio.adapter,
+    onFinalText: (text) => finals.push(text),
+    onEmpty: (reason) => empties.push(reason),
+  });
+  await ctrl2.start();
+  expect(isAppAudioOutputMuted()).toBe(true);
+  await ctrl2.finish();
+  expect(ctrl2.phase()).toBe("empty");
+  expect(ctrl2.emptyReason()).toBe("no-audio");
+  expect(isAppAudioOutputMuted()).toBe(false);
+  expect(empties).toEqual(["no-transcript", "no-audio"]);
+  ctrl2.dispose();
+});
+
+test("muteAudioWhileDictating mutes output during recording and restores on cancel/error", async () => {
+  resetOutputMuteForTest();
+  await setMuteAudioWhileDictatingPref(true);
+  const mock = createMockAdapter();
+  const ctrl = createDictationController({
+    adapter: mock.adapter,
+    onFinalText: () => {},
+  });
+
+  await ctrl.start();
+  expect(isAppAudioOutputMuted()).toBe(true);
+  expect(mock.outputMutes).toEqual([true]);
+
+  await ctrl.cancel();
+  expect(isAppAudioOutputMuted()).toBe(false);
+  expect(mock.outputMutes).toEqual([true, false]);
+
+  // Error restores mute immediately.
+  await ctrl.start();
+  expect(isAppAudioOutputMuted()).toBe(true);
+  mock.emit({
+    kind: "error",
+    dictationId: "dict-2",
+    code: "stt_failed",
+    message: "provider error",
+    retryable: true,
+    committedText: null,
+  });
+  expect(isAppAudioOutputMuted()).toBe(false);
+  ctrl.dispose();
+
+  // When preference is disabled, recording leaves app audio unmuted.
+  await setMuteAudioWhileDictatingPref(false);
+  const mock2 = createMockAdapter();
+  const ctrl2 = createDictationController({
+    adapter: mock2.adapter,
+    onFinalText: () => {},
+  });
+  await ctrl2.start();
+  expect(isAppAudioOutputMuted()).toBe(false);
+  expect(mock2.outputMutes).toEqual([]);
+  ctrl2.dispose();
+  resetOutputMuteForTest();
+});
+
+test("cancelled dictationId stays poisoned and late partial/final events never leak into subsequent session", async () => {
+  resetOutputMuteForTest();
+  const mock = createMockAdapter();
+  const finals: string[] = [];
+  const ctrl = createDictationController({
+    adapter: mock.adapter,
+    onFinalText: (text) => finals.push(text),
+  });
+
+  await ctrl.start();
+  const cancelledId = ctrl.dictationId()!;
+  await ctrl.cancel();
+
+  // Start a new dictation session right away.
+  await ctrl.start();
+  const activeId = ctrl.dictationId()!;
+  expect(activeId).not.toBe(cancelledId);
+
+  // Late events from the cancelled ID must be discarded cleanly.
+  mock.emit({ kind: "partial", dictationId: cancelledId, text: "stale partial" });
+  mock.emit({ kind: "final", dictationId: cancelledId, text: "stale final" });
+  expect(ctrl.phase()).toBe("recording");
+  expect(ctrl.partialText()).toBe("");
+  expect(finals).toEqual([]);
+
+  await ctrl.finish();
+  mock.emit({ kind: "final", dictationId: activeId, text: "fresh transcript" });
+  expect(finals).toEqual(["fresh transcript"]);
+  ctrl.dispose();
+});
+
+test("overlapping mute holds prevent premature adapter unmute while refcount > 0", async () => {
+  resetOutputMuteForTest();
+  await setMuteAudioWhileDictatingPref(true);
+
+  const mock = createMockAdapter();
+  const ctrl = createDictationController({
+    adapter: mock.adapter,
+    onFinalText: () => {},
+  });
+
+  // External mute hold keeps refcount > 0 across dictation finish/cancel.
+  const releaseExternal = acquireOutputMute("external-hold");
+  expect(isAppAudioOutputMuted()).toBe(true);
+
+  await ctrl.start();
+  expect(mock.outputMutes).toEqual([true]);
+
+  await ctrl.cancel();
+  expect(isAppAudioOutputMuted()).toBe(true);
+  // Adapter must NOT receive setOutputMuted(false) while external hold is active!
+  expect(mock.outputMutes).toEqual([true]);
+
+  // Release external hold, then start+finish a second session -> unmutes cleanly when refcount hits 0.
+  releaseExternal();
+  expect(isAppAudioOutputMuted()).toBe(false);
+
+  await ctrl.start();
+  expect(mock.outputMutes).toEqual([true, true]);
+  await ctrl.finish();
+  expect(isAppAudioOutputMuted()).toBe(false);
+  expect(mock.outputMutes).toEqual([true, true, false]);
+
+  ctrl.dispose();
+  resetOutputMuteForTest();
+});
+
+test("coded JSON audio errors unwrap cleanly to human-readable message", async () => {
+  const startGate = createDeferred<{ dictationId: string }>();
+  const mock = createMockAdapter({ startDeferred: () => startGate });
+  const ctrl = createDictationController({
+    adapter: mock.adapter,
+    onFinalText: () => {},
+  });
+
+  const p = ctrl.start();
+  startGate.reject(
+    new Error(
+      'device_unavailable: {"code":"device_unavailable","message":"no default input device found","retryable":true}',
+    ),
+  );
+  await p;
+
+  expect(ctrl.phase()).toBe("error");
+  expect(ctrl.errorInfo()?.code).toBe("device_unavailable");
+  expect(ctrl.errorInfo()?.message).toBe("no default input device found");
+  expect(ctrl.errorInfo()?.message).not.toContain("{");
 
   ctrl.dispose();
 });

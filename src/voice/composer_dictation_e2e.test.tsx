@@ -336,3 +336,151 @@ test("Paseo compact mode renders inline full-width DictationOverlay bar and rest
   await app.waitFor("id:composer-focus-hint");
   await app.waitFor("No daemon providers loaded");
 });
+
+test("Desktop cursor-middle insertion adds smart leading/trailing spaces, replaces selection, and restores output mute", async () => {
+  const app = await open("./DictationFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    storage: {
+      [FIXTURE_DICTATION_KEY]: JSON.stringify({
+        forceDesktop: true,
+        initialMode: "toggle",
+      }),
+    },
+  });
+
+  await app.waitFor("id:dictation-mic-btn");
+  await app.press("id:drv-seed-adjacent");
+  await app.waitFor("text:draft:beforeafter");
+
+  // Start dictation -> output is muted while recording.
+  await app.press("label:Start dictation");
+  await app.press("id:drv-resolve-start");
+  await app.waitFor("Listening");
+  await app.waitUntil(() => app.texts("id:fixture-counts").join("").includes("mute:true"));
+
+  await app.press("label:Stop dictation");
+  await app.waitUntil(() => app.texts("id:fixture-counts").join("").includes("mute:false"));
+  await app.press("id:drv-emit-final");
+  await app.waitUntil(() => app.accessibility("id:dictation-status-panel") === null);
+  await app.press("id:drv-read-draft");
+  await app.waitFor("text:draft:before spoken after");
+
+  // Selection replacement in the middle preserves surrounding words with smart spacing.
+  await app.press("id:drv-seed-selection");
+  await app.waitFor("text:draft:beforeMIDDLEafter");
+  await app.press("label:Start dictation");
+  await app.press("id:drv-resolve-start");
+  await app.waitFor("Listening");
+  await app.press("label:Stop dictation");
+  await app.press("id:drv-emit-final");
+  await app.waitUntil(() => app.accessibility("id:dictation-status-panel") === null);
+  await app.press("id:drv-read-draft");
+  await app.waitFor("text:draft:before spoken after");
+});
+
+test("Desktop empty transcript and no-audio recordings show explicit feedback without stray insertion", async () => {
+  const app = await open("./DictationFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    storage: {
+      [FIXTURE_DICTATION_KEY]: JSON.stringify({
+        forceDesktop: true,
+        initialMode: "toggle",
+      }),
+    },
+  });
+
+  await app.waitFor("id:dictation-mic-btn");
+  await app.press("id:drv-seed-adjacent");
+  await app.waitFor("text:draft:beforeafter");
+
+  // 1. Empty transcript shows "No speech detected" and leaves draft untouched.
+  await app.press("label:Start dictation");
+  await app.press("id:drv-resolve-start");
+  await app.waitFor("Listening");
+  await app.press("label:Stop dictation");
+  await app.press("id:drv-emit-empty-final");
+  await app.waitFor("id:dictation-empty-guidance");
+  await app.waitFor("No speech detected");
+  await app.press("id:drv-read-draft");
+  await app.waitFor("text:draft:beforeafter");
+
+  // Dismiss empty feedback cleanly.
+  await app.press("id:dictation-cancel-btn");
+  await app.waitUntil(() => app.accessibility("id:dictation-status-panel") === null);
+
+  // 2. Empty no-audio recording shows "No audio captured" and supports retry.
+  await app.press("id:drv-arm-no-audio");
+  await app.press("label:Start dictation");
+  await app.press("id:drv-resolve-start");
+  await app.waitFor("Listening");
+  await app.press("label:Stop dictation");
+  await app.waitFor("id:dictation-empty-guidance");
+  await app.waitFor("No audio captured");
+
+  await app.press("id:dictation-retry-btn");
+  await app.waitFor("Requesting microphone access...");
+  await app.press("id:drv-resolve-start");
+  await app.waitFor("Listening");
+});
+
+test("Desktop plugin slash command `/cmd args` executes locally with args and real hostId without calling onSend", async () => {
+  const app = await open("./DictationFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    storage: {
+      [FIXTURE_DICTATION_KEY]: JSON.stringify({
+        forceDesktop: true,
+        initialMode: "toggle",
+      }),
+    },
+  });
+
+  await app.waitFor("id:drv-seed-plugin-slash");
+  await app.press("id:drv-seed-plugin-slash");
+  await app.waitFor("text:draft:/echo hello world");
+
+  await app.press("id:composer-send-btn");
+  await app.waitUntil(() =>
+    app.texts("id:fixture-counts").join("").includes("slash:host_dict_fx|hello world"),
+  );
+  expect(app.texts("id:fixture-counts").join("")).toContain("send:0");
+
+  await app.press("id:drv-read-draft");
+  await app.waitFor("text:draft:");
+});
+
+test("Desktop workspace-scoped plugin slash command runs inside active agent Composer with workspace scope", async () => {
+  const app = await open("./DictationFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    storage: {
+      [FIXTURE_DICTATION_KEY]: JSON.stringify({
+        forceDesktop: true,
+        initialMode: "toggle",
+      }),
+    },
+  });
+
+  await app.waitFor("id:drv-seed-workspace-slash");
+  await app.press("id:drv-seed-workspace-slash");
+  await app.waitFor("text:draft:/git-status --short");
+
+  await app.press("id:composer-send-btn");
+  await app.waitUntil(() =>
+    app.texts("id:fixture-counts").join("").includes("slash:ws:workspace|host_dict_fx|--short"),
+  );
+  expect(app.texts("id:fixture-counts").join("")).toContain("send:0");
+
+  await app.press("id:drv-read-draft");
+  await app.waitFor("text:draft:");
+});

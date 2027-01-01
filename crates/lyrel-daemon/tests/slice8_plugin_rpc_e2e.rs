@@ -1185,3 +1185,48 @@ async fn settings_ready_and_invalid_push_live_and_notifications_dedupe_and_rate_
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn atomic_reload_cleans_up_active_rpc_subscriptions_without_leak() {
+    let home = TempDir::new().unwrap();
+    let plugin_root = TempDir::new().unwrap();
+    let plugin_dir = install_hello_plugin_dir(plugin_root.path(), "hello-reload-sub", None);
+    let state = build_state(&home);
+    state
+        .plugins
+        .register_local_plugin(&plugin_dir, PluginSourceKind::Directory, None, true, false)
+        .unwrap();
+    let server = start_server(Arc::clone(&state)).await;
+    let (mut ws, _) = connect_ws(server.local_addr(), "reload-sub-owner").await;
+
+    let sub_resp = send_rpc_and_wait(
+        &mut ws,
+        json!({
+            "type": "plugin.rpc.subscribe.request",
+            "requestId": "sub-rel-1",
+            "pluginId": "hello-reload-sub",
+            "method": "hello.stream",
+            "input": { "label": "before-reload" }
+        }),
+        "sub-rel-1",
+    )
+    .await;
+    let sub_id = sub_resp["message"]["payload"]["subscriptionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(state.plugins.rpc().active_subscription_count(), 1);
+
+    let reloaded = state.plugins.reload_plugin("hello-reload-sub").await.unwrap();
+    assert!(reloaded.enabled);
+
+    let closed = wait_for_json(&mut ws, |v| {
+        v["message"]["type"] == "plugin.rpc.closed"
+            && v["message"]["payload"]["subscriptionId"] == sub_id
+    })
+    .await;
+    assert_eq!(closed["message"]["payload"]["code"], "plugin_stopped");
+    assert_eq!(state.plugins.rpc().active_subscription_count(), 0);
+
+    server.shutdown().await;
+}

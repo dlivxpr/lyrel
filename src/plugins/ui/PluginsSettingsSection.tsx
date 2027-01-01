@@ -34,6 +34,7 @@ import {
   listManagedExtensionStatuses,
   type ManagedExtensionStatus,
 } from "../extensions_runtime";
+import { refreshPluginHostSync } from "../host_sync";
 import { DeclarativeSchemaForm, type DeclarativePluginSchema } from "../html_frame";
 import {
   AdaptiveModalSheet,
@@ -258,11 +259,17 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
   };
 
   let hostSeq = 0;
+  let trustOpSeq = 0;
+  let rowOpSeq = 0;
+  let lastHostKey = resolvedHostKey();
+  let lastClient = props.client;
   let disposed = false;
 
   cleanup(() => {
     disposed = true;
     hostSeq += 1;
+    trustOpSeq += 1;
+    rowOpSeq += 1;
   });
 
   const setRowMessage = (
@@ -336,10 +343,18 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
   };
 
   effect(() => {
-    void resolvedHostKey();
-    void props.client;
+    const nextHostKey = resolvedHostKey();
+    const nextClient = props.client;
     queueMicrotask(() => {
       if (disposed) return;
+      if (nextHostKey !== lastHostKey || nextClient !== lastClient) {
+        lastHostKey = nextHostKey;
+        lastClient = nextClient;
+        trustOpSeq += 1;
+        rowOpSeq += 1;
+        trustBusy.set(false);
+        rowBusyId.set(null);
+      }
       rowMessages.set({});
       expandedSettingsId.set(null);
       logsPluginId.set(null);
@@ -366,8 +381,11 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
     if (trustBusy()) return;
     trustError.set(null);
     const capturedHostId = activeHost()?.hostId ?? null;
+    const capturedHostKey = resolvedHostKey();
     const capturedHostLabel = activeHost()?.label ?? capturedHostId ?? "Host";
-    const capturedSeq = hostSeq;
+    const capturedOpSeq = ++trustOpSeq;
+    const isStale = () =>
+      disposed || capturedOpSeq !== trustOpSeq || capturedHostKey !== resolvedHostKey();
     // Lock BEFORE AlertDialog so re-entrant clicks cannot race while open (STD-09).
     trustBusy.set(true);
 
@@ -386,12 +404,12 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
           ],
         });
       } catch (err) {
-        if (!disposed && capturedSeq === hostSeq) trustBusy.set(false);
+        if (!isStale()) trustBusy.set(false);
         throw err;
       }
-      if (disposed || capturedSeq !== hostSeq || choice.action !== "confirm") {
+      if (isStale() || choice.action !== "confirm") {
         // Explicitly preserve `false` when cancelled, dismissed, or host switched.
-        if (!disposed && capturedSeq === hostSeq) {
+        if (!isStale()) {
           pluginsEnabled.set(false);
           trustBusy.set(false);
         }
@@ -403,25 +421,31 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       const effective = await withClientForHost(capturedHostId, (c) =>
         c.setPluginsEnabled(nextChecked),
       );
-      if (disposed || capturedSeq !== hostSeq || effective === null) return;
+      if (isStale() || effective === null) return;
       pluginsEnabled.set(effective);
       await refreshAll();
+      if (!isStale()) {
+        void refreshPluginHostSync(capturedHostId ?? undefined);
+      }
     } catch (err) {
-      if (disposed || capturedSeq !== hostSeq) return;
+      if (isStale()) return;
       if (isPluginPermissionDeniedError(err)) {
         permissionDenied.set(true);
       }
       trustError.set(t("plugins.settings.trustToggleFailed", { error: safePluginErrorText(err) }));
     } finally {
-      if (!disposed && capturedSeq === hostSeq) trustBusy.set(false);
+      if (!isStale()) trustBusy.set(false);
     }
   };
 
   const handleToggleEnabled = async (plugin: PluginSummaryDto) => {
     if (rowBusyId() !== null) return;
     const capturedHostId = activeHost()?.hostId ?? null;
+    const capturedHostKey = resolvedHostKey();
     const capturedHostLabel = activeHost()?.label ?? capturedHostId ?? "Host";
-    const capturedSeq = hostSeq;
+    const capturedOpSeq = ++rowOpSeq;
+    const isStale = () =>
+      disposed || capturedOpSeq !== rowOpSeq || capturedHostKey !== resolvedHostKey();
     rowBusyId.set(plugin.id);
     if (!plugin.enabled) {
       let choice;
@@ -438,11 +462,11 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
           ],
         });
       } catch (err) {
-        if (!disposed && capturedSeq === hostSeq) rowBusyId.set(null);
+        if (!isStale()) rowBusyId.set(null);
         throw err;
       }
-      if (disposed || capturedSeq !== hostSeq || choice.action !== "confirm") {
-        if (!disposed && capturedSeq === hostSeq) rowBusyId.set(null);
+      if (isStale() || choice.action !== "confirm") {
+        if (!isStale()) rowBusyId.set(null);
         return;
       }
     }
@@ -451,7 +475,7 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       const res = plugin.enabled
         ? await withClientForHost(capturedHostId, (c) => c.disablePlugin(plugin.id))
         : await withClientForHost(capturedHostId, (c) => c.enablePlugin(plugin.id));
-      if (disposed || capturedSeq !== hostSeq || !res) return;
+      if (isStale() || !res) return;
       if (!res.ok) {
         const msg = res.error ? safePluginErrorText(res.error.message) : "Request rejected";
         if (res.error && isPluginPermissionDeniedError(res.error)) {
@@ -465,12 +489,15 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       } else {
         await refreshAll();
       }
+      if (!isStale()) {
+        void refreshPluginHostSync(capturedHostId ?? undefined);
+      }
     } catch (err) {
-      if (disposed || capturedSeq !== hostSeq) return;
+      if (isStale()) return;
       if (isPluginPermissionDeniedError(err)) permissionDenied.set(true);
       setRowMessage(plugin.id, "destructive", t("plugins.settings.actionFailed", { pluginId: plugin.id, error: safePluginErrorText(err) }));
     } finally {
-      if (!disposed && capturedSeq === hostSeq) rowBusyId.set(null);
+      if (!isStale()) rowBusyId.set(null);
     }
   };
 
@@ -502,6 +529,7 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       } else {
         await refreshAll();
       }
+      void refreshPluginHostSync(activeHost()?.hostId ?? undefined);
     } catch (err) {
       if (disposed) return;
       if (isPluginPermissionDeniedError(err)) permissionDenied.set(true);
@@ -550,8 +578,11 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
   const handleRemove = async (plugin: PluginSummaryDto) => {
     if (rowBusyId() !== null) return;
     const capturedHostId = activeHost()?.hostId ?? null;
+    const capturedHostKey = resolvedHostKey();
     const capturedHostLabel = activeHost()?.label ?? capturedHostId ?? "Host";
-    const capturedSeq = hostSeq;
+    const capturedOpSeq = ++rowOpSeq;
+    const isStale = () =>
+      disposed || capturedOpSeq !== rowOpSeq || capturedHostKey !== resolvedHostKey();
     const dataDir = resolvePluginDataDirDisplay(plugin.id, plugin.dataDir);
     rowBusyId.set(plugin.id);
     let choice;
@@ -567,18 +598,18 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
         ],
       });
     } catch (err) {
-      if (!disposed && capturedSeq === hostSeq) rowBusyId.set(null);
+      if (!isStale()) rowBusyId.set(null);
       throw err;
     }
-    if (disposed || capturedSeq !== hostSeq || choice.action !== "remove") {
-      if (!disposed && capturedSeq === hostSeq) rowBusyId.set(null);
+    if (isStale() || choice.action !== "remove") {
+      if (!isStale()) rowBusyId.set(null);
       return;
     }
 
     clearRowMessage(plugin.id);
     try {
       const res = await withClientForHost(capturedHostId, (c) => c.removePlugin(plugin.id));
-      if (disposed || capturedSeq !== hostSeq || !res) return;
+      if (isStale() || !res) return;
       if (!res.removed) {
         const msg = res.error ? safePluginErrorText(res.error.message) : "Remove failed";
         if (res.error && isPluginPermissionDeniedError(res.error)) permissionDenied.set(true);
@@ -587,12 +618,13 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       }
       plugins.update((prev) => prev.filter((p) => p.id !== plugin.id));
       if (expandedSettingsId() === plugin.id) expandedSettingsId.set(null);
+      void refreshPluginHostSync(capturedHostId ?? undefined);
     } catch (err) {
-      if (disposed || capturedSeq !== hostSeq) return;
+      if (isStale()) return;
       if (isPluginPermissionDeniedError(err)) permissionDenied.set(true);
       setRowMessage(plugin.id, "destructive", t("plugins.settings.actionFailed", { pluginId: plugin.id, error: safePluginErrorText(err) }));
     } finally {
-      if (!disposed) rowBusyId.set(null);
+      if (!isStale()) rowBusyId.set(null);
     }
   };
 
@@ -656,6 +688,7 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       dirInspection.set(null);
       dirPath.set("");
       await refreshAll();
+      void refreshPluginHostSync(activeHost()?.hostId ?? undefined);
     } catch (err) {
       if (disposed) return;
       if (isPluginPermissionDeniedError(err)) permissionDenied.set(true);
@@ -703,6 +736,7 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       gitSubdir.set("");
       gitRef.set("");
       await refreshAll();
+      void refreshPluginHostSync(activeHost()?.hostId ?? undefined);
     } catch (err) {
       if (disposed) return;
       if (isPluginPermissionDeniedError(err)) permissionDenied.set(true);
@@ -788,6 +822,7 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       updateDialogOpen.set(false);
       updateProposals.set([]);
       await refreshAll();
+      void refreshPluginHostSync(activeHost()?.hostId ?? undefined);
     } catch (err) {
       if (disposed) return;
       if (isPluginPermissionDeniedError(err)) permissionDenied.set(true);
@@ -1024,7 +1059,10 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
               hostKey={resolvedHostKey()}
               client={childClient}
               installedIds={installedIds()}
-              onInstalled={() => void refreshAll()}
+              onInstalled={() => {
+                void refreshAll();
+                void refreshPluginHostSync(activeHost()?.hostId ?? undefined);
+              }}
             />
           );
         }
@@ -1293,6 +1331,26 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
               <Text role="header" class="text-xs font-semibold text-foreground">
                 {t("plugins.settings.dirInstallHeading")}
               </Text>
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                {[
+                  { id: "host-monitor", path: "plugin-examples/host-monitor" },
+                  { id: "git-status", path: "plugin-examples/git-status" },
+                ].map((example) => (
+                  <Button
+                    testID={`${testBase()}-dir-quickfill-${example.id}`}
+                    variant="outline"
+                    size="sm"
+                    disabled={dirInspectBusy() || dirInstallBusy() || permissionDenied()}
+                    onPress={() => {
+                      dirPath.set(example.path);
+                      dirPathError.set(null);
+                      dirStatus.set(null);
+                    }}
+                  >
+                    {example.path}
+                  </Button>
+                ))}
+              </View>
               <View class="flex-row flex-wrap items-end gap-2">
                 <View class="min-w-60 flex-1">
                   <Field

@@ -330,6 +330,7 @@ fn plugins_all_22_outbound_typed_payloads_notification_limits_and_features() {
                     client_bundle: Some(bundle),
                     settings_schema: None,
                     actions_schema: None,
+                    client_contributions: None,
                 }],
                 cached_bundles: None,
                 error: None,

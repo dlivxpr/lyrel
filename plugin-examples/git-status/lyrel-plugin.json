@@ -1,0 +1,13 @@
+{
+  "id": "git-status",
+  "name": "Git Status",
+  "version": "0.1.0",
+  "lyrel": ">=0.1.0 <2.0.0",
+  "description": "Inspect Git branch, ahead/behind counts, dirty files, and worktrees in Composer, Workspace rows, and Panels.",
+  "server": "target/release/git-status",
+  "build": ["cargo", "build", "--release"],
+  "client": {
+    "entry": "client/contributions.json",
+    "contributionsPath": "client/contributions.json"
+  }
+}

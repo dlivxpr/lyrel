@@ -1,0 +1,77 @@
+{
+  "apiVersion": "1.0",
+  "composerPills": [
+    {
+      "id": "git-branch",
+      "label": "Git Status",
+      "badge": "git",
+      "icon": "git-branch",
+      "order": 20,
+      "rpcMethod": "git_status.inspect",
+      "items": [
+        {
+          "id": "inspect",
+          "label": "Inspect Git Status",
+          "icon": "git-branch",
+          "rpcMethod": "git_status.inspect"
+        },
+        {
+          "id": "insert-summary",
+          "label": "Insert Git Status Note",
+          "icon": "file-text",
+          "appendText": "Please inspect git status and review uncommitted changes."
+        }
+      ]
+    }
+  ],
+  "workspaceRowBadges": [
+    {
+      "id": "git-dirty-badge",
+      "order": 20,
+      "label": "git",
+      "tone": "info"
+    }
+  ],
+  "panels": [
+    {
+      "id": "git-status-panel",
+      "title": "Git Status",
+      "icon": "git-branch",
+      "locations": ["workspace", "explorer"],
+      "minWidth": 280,
+      "rpcMethod": "git_status.inspect",
+      "pollIntervalMs": 5000,
+      "actions": [
+        {
+          "id": "refresh",
+          "label": "Refresh Git Status",
+          "variant": "secondary",
+          "rpcMethod": "git_status.inspect"
+        }
+      ]
+    }
+  ],
+  "slashCommands": [
+    {
+      "id": "git-status",
+      "name": "git-status",
+      "description": "Inspect current Git branch, dirty count, ahead/behind, and worktrees",
+      "argumentHint": "[cwd]",
+      "scope": "workspace",
+      "immediate": true,
+      "rpcMethod": "git_status.inspect",
+      "openPanelId": "git-status-panel"
+    }
+  ],
+  "commands": [
+    {
+      "id": "inspect-git",
+      "label": "Git Status: Open Panel",
+      "group": "Git Status",
+      "keywords": ["git", "branch", "dirty", "worktree"],
+      "context": "workspace",
+      "openPanelId": "git-status-panel",
+      "rpcMethod": "git_status.inspect"
+    }
+  ]
+}

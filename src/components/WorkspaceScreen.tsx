@@ -79,7 +79,26 @@ import {
   type GitPolicySnapshot,
 } from "../git";
 import { resolveDeviceType } from "../notifications";
-import { findPluginPanel, PluginPanelHost } from "../plugins";
+import {
+  findPluginPanel,
+  listPluginPanels,
+  listPluginWorkspaceHeaderButtons,
+  PluginPanelHost,
+  resolveFileTakeoverPanel,
+  resolvePluginPanelIdentity,
+  resolvePluginTitle,
+  translatePlugin,
+  type PluginPanelContribution,
+  type PluginPanelLocation,
+} from "../plugins";
+import {
+  clearPluginPanelOpenRequest,
+  pendingPluginPanelOpenRequest,
+} from "../plugins/host_sync";
+import {
+  activePluginWorkspaceId,
+  publishPluginActiveWorkspaceId,
+} from "../plugins/frozen_state";
 import { formatDeepLink, isMultiWindowSupported, navigate, type AppRoute } from "../router";
 import {
   applyDiffStreamEvent,
@@ -109,6 +128,7 @@ import {
   Menu,
   MenuItem,
   MenuSeparator,
+  Popover,
   ProviderIcon,
   ResizablePanel,
   ResizablePanelGroup,
@@ -216,6 +236,8 @@ export type WorkspaceTabItem =
     readonly title: string;
     readonly pluginId: string;
     readonly pluginPanelId: string;
+    readonly filePath?: string | null;
+    readonly rawParams?: unknown;
   }
   | {
     readonly id: string;
@@ -906,6 +928,9 @@ const sideDockLayoutSignal = signal<DockAreaLayout>(DEFAULT_SIDE_DOCK_LAYOUT);
 const sideDockLayoutByWorkspace = signal<Record<string, DockAreaLayout>>({});
 const sidePaneTabByWorkspace = signal<Record<string, SidePaneTabKind>>({});
 const sidePaneOpenByWorkspace = signal<Record<string, boolean>>({});
+const selectedExplorerPluginPanelByWorkspace = signal<
+  Record<string, { readonly pluginId: string; readonly panelId: string }>
+>({});
 let activeSideDockWorkspaceKey: string | null = null;
 let activeSideDockRef: DockAreaRef | null = null;
 
@@ -1058,11 +1083,22 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     const key = wsKey();
     untracked(() => setActiveWorkspaceSideDock(key));
   });
+  effect(() => {
+    const wid = props.workspace.workspaceId;
+    untracked(() => publishPluginActiveWorkspaceId(wid));
+  });
+  cleanup(() => {
+    const wid = props.workspace.workspaceId;
+    if (activePluginWorkspaceId() === wid) {
+      publishPluginActiveWorkspaceId(null);
+    }
+  });
   const loadingAgents = signal(false);
   const activeCompareKey = signal<string | undefined>(undefined);
   const terminalProfiles = signal<TerminalProfileDto[]>([]);
   const composers = signal<ReadonlyMap<string, RichComposerHandle>>(new Map());
   const renamingTab = signal<RenamingWorkspaceTab | null>(null);
+  const headerPopoverOpenKey = signal<string | null>(null);
   const agentMetaById = signal<
     Record<string, { title?: string; provider?: string; running?: boolean }>
   >({});
@@ -1987,6 +2023,88 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     });
   };
 
+  const openPluginPanel = (
+    panel: PluginPanelContribution,
+    opts?: {
+      location?: PluginPanelLocation;
+      filePath?: string | null;
+      rawParams?: unknown;
+      titleOverride?: string;
+    },
+  ) => {
+    const ws = props.workspace;
+    const key = wsKey();
+    const location: PluginPanelLocation =
+      opts?.location ??
+      (panel.locations.includes("workspace")
+        ? "workspace"
+        : panel.locations[0] ?? "workspace");
+
+    if (location === "explorer") {
+      selectedExplorerPluginPanelByWorkspace.update((prev) => ({
+        ...prev,
+        [key]: { pluginId: panel.pluginId, panelId: panel.id },
+      }));
+      openWorkspaceSidePaneTab("plugin");
+      return;
+    }
+
+    const paramsObj =
+      opts?.rawParams && typeof opts.rawParams === "object" && !Array.isArray(opts.rawParams)
+        ? (opts.rawParams as Record<string, unknown>)
+        : {};
+    const identityKey = resolvePluginPanelIdentity(panel, ws.hostId, paramsObj);
+    const tabId = opts?.filePath
+      ? `plugin:${identityKey}:file:${opts.filePath}`
+      : `plugin:${identityKey}`;
+    const resolvedTitle =
+      opts?.titleOverride ??
+      resolvePluginTitle(
+        panel.title,
+        {
+          hostId: ws.hostId,
+          params: paramsObj,
+          t: (k, p) => translatePlugin(panel.pluginId, k, p),
+        },
+        panel.id,
+      );
+
+    pushOrFocusTab({
+      id: tabId,
+      kind: "plugin",
+      title: resolvedTitle,
+      pluginId: panel.pluginId,
+      pluginPanelId: panel.id,
+      filePath: opts?.filePath ?? null,
+      rawParams: opts?.rawParams,
+    });
+  };
+
+  effect(() => {
+    const req = pendingPluginPanelOpenRequest();
+    if (!req) return;
+    const panel = findPluginPanel(req.pluginId, req.panelId);
+    queueMicrotask(() => {
+      if (disposed) return;
+      if (panel) {
+        const rawLocation =
+          req.params && typeof req.params.location === "string"
+            ? (req.params.location as PluginPanelLocation)
+            : undefined;
+        const filePath =
+          req.params && typeof req.params.filePath === "string"
+            ? req.params.filePath
+            : undefined;
+        openPluginPanel(panel, {
+          location: rawLocation,
+          filePath,
+          rawParams: req.params,
+        });
+      }
+      clearPluginPanelOpenRequest(req.seq);
+    });
+  });
+
   const openEditorTab = (
     relPath?: string | null,
     options?: { line?: number; column?: number; preview?: boolean },
@@ -2009,6 +2127,17 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         title: t("shell.dock.editorTab"),
         filePath: null,
         pinned: true,
+      });
+      return;
+    }
+
+    const takeoverPanel = resolveFileTakeoverPanel(norm);
+    if (takeoverPanel) {
+      openPluginPanel(takeoverPanel, {
+        location: takeoverPanel.locations.includes("file") ? "file" : "workspace",
+        filePath: norm,
+        rawParams: { filePath: norm },
+        titleOverride: fileBasename(norm),
       });
       return;
     }
@@ -3142,6 +3271,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         return <Icon name="terminal" size="sm" tone="muted-foreground" />;
       case "workflows":
         return <Icon name="layers" size="sm" tone="muted-foreground" />;
+      case "plugin": {
+        const panelDef =
+          tab.pluginId && tab.pluginPanelId
+            ? findPluginPanel(tab.pluginId, tab.pluginPanelId)
+            : undefined;
+        return <Icon name={panelDef?.icon ?? "blocks"} size="sm" tone="muted-foreground" />;
+      }
       default:
         return <Icon name="message-square" size="sm" tone="muted-foreground" />;
     }
@@ -3186,6 +3322,16 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               return { additions, deletions, files: snap.files.length };
             })()}
             onOpenChanges={() => openWorkspaceSidePaneTab("changes")}
+            onOpenPluginPanel={(panel, agentId) =>
+              openPluginPanel(panel, {
+                location: panel.locations.includes("explorer")
+                  ? "explorer"
+                  : panel.locations.includes("side")
+                    ? "side"
+                    : "workspace",
+                rawParams: { agentId },
+              })
+            }
             onForkAgent={handleForkAgent}
             onArchiveAgent={async () => {
               const ok = await archiveAgentById(tab.agentId);
@@ -3439,14 +3585,22 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         );
       case "workflows":
         return <WorkspaceWorkflowsHost hostId={ws.hostId} workspaceId={ws.workspaceId} />;
-      case "plugin":
+      case "plugin": {
+        const mergedParams: Record<string, unknown> = { cwd: ws.cwd };
+        if (tab.rawParams && typeof tab.rawParams === "object" && !Array.isArray(tab.rawParams)) {
+          Object.assign(mergedParams, tab.rawParams as Record<string, unknown>);
+        }
         return (
           <PluginPanelHost
             pluginId={tab.pluginId ?? ""}
             panelId={tab.pluginPanelId ?? ""}
             tabId={tab.id}
+            initialHostId={ws.hostId}
+            filePath={tab.filePath ?? null}
+            rawParams={mergedParams}
           />
         );
+      }
     }
   };
 
@@ -3604,9 +3758,33 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       );
     }
     if (tab === "plugin") {
-      const plugin = currentTabs().find((item): item is Extract<WorkspaceTabItem, { kind: "plugin" }> => item.kind === "plugin");
-      return plugin ? (
-        <PluginPanelHost pluginId={plugin.pluginId} panelId={plugin.pluginPanelId} tabId={`side-pane:${plugin.id}`} />
+      const selectedExplorer = selectedExplorerPluginPanelByWorkspace()[wsKey()];
+      const activeMainPlugin = currentTabs().find(
+        (item): item is Extract<WorkspaceTabItem, { kind: "plugin" }> => item.kind === "plugin",
+      );
+      const fallbackExplorer =
+        listPluginPanels("explorer")[0] ??
+        listPluginPanels("side")[0] ??
+        listPluginPanels()[0];
+
+      const targetPluginId =
+        selectedExplorer?.pluginId ??
+        activeMainPlugin?.pluginId ??
+        fallbackExplorer?.pluginId;
+      const targetPanelId =
+        selectedExplorer?.panelId ??
+        activeMainPlugin?.pluginPanelId ??
+        fallbackExplorer?.id;
+
+      return targetPluginId && targetPanelId ? (
+        <PluginPanelHost
+          testID={`side-pane-plugin-host-${targetPluginId}-${targetPanelId}`}
+          pluginId={targetPluginId}
+          panelId={targetPanelId}
+          initialHostId={ws.hostId}
+          rawParams={{ cwd: ws.cwd }}
+          tabId={`side-pane:${ws.workspaceId}:${targetPluginId}:${targetPanelId}`}
+        />
       ) : (
         <View class="flex-1 items-center justify-center p-4">
           <Text class="text-sm text-muted-foreground">{t("workspaceHeader.noPluginPanel")}</Text>
@@ -3770,6 +3948,32 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                 >
                   {t("shell.workspaceView.openForge")}
                 </MenuItem>
+                {() => {
+                  const wsPanels = listPluginPanels("workspace");
+                  if (wsPanels.length === 0) return null;
+                  return (
+                    <>
+                      <MenuSeparator />
+                      {wsPanels.map((panel) => (
+                        <MenuItem
+                          testID={`workspace-menu-plugin-panel-${panel.pluginId}-${panel.id}`}
+                          icon={panel.icon ?? "blocks"}
+                          onSelect={() => openPluginPanel(panel, { location: "workspace" })}
+                        >
+                          {resolvePluginTitle(
+                            panel.title,
+                            {
+                              hostId: props.workspace.hostId,
+                              params: {},
+                              t: (k, p) => translatePlugin(panel.pluginId, k, p),
+                            },
+                            panel.id,
+                          )}
+                        </MenuItem>
+                      ))}
+                    </>
+                  );
+                }}
                 <MenuSeparator />
                 <MenuItem
                   onSelect={() => {
@@ -3812,8 +4016,152 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               </Menu>
             </View>
 
-            {/* Right: Workspace Scripts + Open-in-Folder/Editor + Commit + Toggle Side Pane */}
+            {/* Right: Plugin Header Buttons + Workspace Scripts + Open-in-Folder/Editor + Commit + Toggle Side Pane */}
             <View class="shrink-0 flex-row items-center gap-1.5">
+              {() => {
+                const headerBtns = listPluginWorkspaceHeaderButtons();
+                if (headerBtns.length === 0) return null;
+                const ctx = {
+                  hostId: props.workspace.hostId,
+                  workspaceId: props.workspace.workspaceId,
+                };
+                return (
+                  <View
+                    testID="workspace-plugin-header-buttons"
+                    class="flex-row items-center gap-1"
+                  >
+                    {headerBtns.map((btn) => {
+                      const btnKey = `${btn.pluginId}:${btn.id}`;
+                      const isDisabled = Boolean(btn.disabled?.());
+                      const testId = `workspace-plugin-header-btn-${btn.pluginId}-${btn.id}`;
+                      if (btn.kind === "menu" || (btn.items && btn.items.length > 0)) {
+                        return (
+                          <Menu
+                            testID={`${testId}-menu`}
+                            trigger={
+                              <View
+                                testID={testId}
+                                role="button"
+                                focusable={!isDisabled}
+                                accessibilityLabel={btn.label}
+                                accessibilityState={{ disabled: isDisabled }}
+                                class={`h-7 flex-row items-center gap-1 rounded-md px-2 ${
+                                  isDisabled ? "opacity-50" : "hover:bg-accent/60"
+                                }`}
+                              >
+                                {btn.icon ? (
+                                  <Icon name={btn.icon} size="sm" tone="muted-foreground" />
+                                ) : null}
+                                <Text class="text-xs font-medium text-foreground">
+                                  {btn.label}
+                                </Text>
+                                <Icon name="chevron-down" size="xs" tone="muted-foreground" />
+                              </View>
+                            }
+                          >
+                            {(btn.items ?? []).map((entry) => (
+                              <MenuItem
+                                testID={`${testId}-item-${entry.id}`}
+                                icon={entry.icon}
+                                disabled={Boolean(isDisabled || entry.disabled)}
+                                onSelect={() => {
+                                  void Promise.resolve(entry.onSelect(ctx)).catch((err) => {
+                                    setShellStatusBanner(
+                                      err instanceof Error ? err.message : String(err),
+                                    );
+                                  });
+                                }}
+                              >
+                                {entry.label}
+                              </MenuItem>
+                            ))}
+                          </Menu>
+                        );
+                      }
+
+                      if (btn.kind === "popover" && btn.renderPopover) {
+                        const isOpen = () => headerPopoverOpenKey() === btnKey;
+                        const closePopover = () => {
+                          if (headerPopoverOpenKey() === btnKey) {
+                            headerPopoverOpenKey.set(null);
+                          }
+                        };
+                        let popoverBody: JSX.Element;
+                        try {
+                          popoverBody = btn.renderPopover({
+                            ...ctx,
+                            close: closePopover,
+                          });
+                        } catch (err) {
+                          popoverBody = (
+                            <Text class="p-2 text-xs text-destructive">
+                              {err instanceof Error ? err.message : String(err)}
+                            </Text>
+                          );
+                        }
+                        return (
+                          <Popover
+                            testID={`${testId}-popover`}
+                            open={isOpen()}
+                            onOpenChange={({ open }) => {
+                              if (isDisabled && open) return;
+                              headerPopoverOpenKey.set(open ? btnKey : null);
+                            }}
+                            placement="bottom"
+                            align="end"
+                            trigger={
+                              <View
+                                testID={testId}
+                                role="button"
+                                focusable={!isDisabled}
+                                accessibilityLabel={btn.label}
+                                accessibilityState={{ disabled: isDisabled }}
+                                class={`h-7 flex-row items-center gap-1 rounded-md px-2 ${
+                                  isDisabled ? "opacity-50" : "hover:bg-accent/60"
+                                }`}
+                              >
+                                {btn.icon ? (
+                                  <Icon name={btn.icon} size="sm" tone="muted-foreground" />
+                                ) : null}
+                                <Text class="text-xs font-medium text-foreground">
+                                  {btn.label}
+                                </Text>
+                              </View>
+                            }
+                          >
+                            {popoverBody}
+                          </Popover>
+                        );
+                      }
+
+                      return (
+                        <Button
+                          testID={testId}
+                          variant="ghost"
+                          size="sm"
+                          disabled={isDisabled}
+                          accessibilityLabel={btn.label}
+                          onPress={() => {
+                            if (!btn.onPress) return;
+                            void Promise.resolve(btn.onPress(ctx)).catch((err) => {
+                              setShellStatusBanner(
+                                err instanceof Error ? err.message : String(err),
+                              );
+                            });
+                          }}
+                        >
+                          <View class="flex-row items-center gap-1">
+                            {btn.icon ? (
+                              <Icon name={btn.icon} size="sm" tone="muted-foreground" />
+                            ) : null}
+                            <Text class="text-xs font-medium text-foreground">{btn.label}</Text>
+                          </View>
+                        </Button>
+                      );
+                    })}
+                  </View>
+                );
+              }}
               <WorkspaceScriptsButton
                 testID="workspace-scripts-button"
                 hostId={props.workspace.hostId}
@@ -4550,6 +4898,32 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                       {sidePaneTabLabel(tab)}
                     </MenuItem>
                   ))}
+                  {() => {
+                    const explorerPanels = listPluginPanels("explorer");
+                    if (explorerPanels.length === 0) return null;
+                    return (
+                      <>
+                        <MenuSeparator />
+                        {explorerPanels.map((panel) => (
+                          <MenuItem
+                            testID={`side-pane-add-plugin-${panel.pluginId}-${panel.id}`}
+                            icon={panel.icon ?? "blocks"}
+                            onSelect={() => openPluginPanel(panel, { location: "explorer" })}
+                          >
+                            {resolvePluginTitle(
+                              panel.title,
+                              {
+                                hostId: props.workspace.hostId,
+                                params: {},
+                                t: (k, p) => translatePlugin(panel.pluginId, k, p),
+                              },
+                              panel.id,
+                            )}
+                          </MenuItem>
+                        ))}
+                      </>
+                    );
+                  }}
                 </Menu>
               </View>
             )}
@@ -4782,6 +5156,7 @@ function DraftAgentPane(props: {
       </View>
 
       <RichComposer
+        hostId={props.workspace.hostId}
         workspaceId={props.workspace.workspaceId}
         draftId={props.draftId}
         cwd={props.workspace.cwd}

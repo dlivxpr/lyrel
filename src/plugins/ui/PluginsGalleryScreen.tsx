@@ -28,6 +28,7 @@ import {
 } from "../../ui";
 import { PluginDetailView } from "./PluginDetailView";
 import { PluginIconBadge } from "./PluginIconBadge";
+import { refreshPluginHostSync } from "../host_sync";
 import {
   createHostPluginsUiClient,
   isPluginPermissionDeniedError,
@@ -86,10 +87,12 @@ export function PluginsGalleryScreen(props: PluginsGalleryScreenProps): JSX.Elem
 
   let disposed = false;
   let loadSeq = 0;
+  let trustOpSeq = 0;
 
   cleanup(() => {
     disposed = true;
     loadSeq += 1;
+    trustOpSeq += 1;
   });
 
   const testBase = () => props.testID ?? "plugins-gallery-screen";
@@ -278,26 +281,30 @@ export function PluginsGalleryScreen(props: PluginsGalleryScreenProps): JSX.Elem
 
   const handleEnablePlugins = async () => {
     if (trustBusy() || !hasSource()) return;
-    const choice = await AlertDialog.show({
-      title: t("plugins.settings.trustConfirmTitle"),
-      description: t("plugins.settings.trustConfirmDesc"),
-      actions: [
-        { id: "cancel", label: t("plugins.settings.trustConfirmCancel"), role: "cancel" },
-        { id: "enable", label: t("plugins.settings.trustConfirmAction"), role: "default" },
-      ],
-    });
-    if (choice.action !== "enable" || disposed) return;
+    const capturedOpSeq = ++trustOpSeq;
+    const capturedHostId = activeHost()?.hostId ?? null;
+    const isStale = () => disposed || capturedOpSeq !== trustOpSeq;
     trustBusy.set(true);
     try {
+      const choice = await AlertDialog.show({
+        title: t("plugins.settings.trustConfirmTitle"),
+        description: t("plugins.settings.trustConfirmDesc"),
+        actions: [
+          { id: "cancel", label: t("plugins.settings.trustConfirmCancel"), role: "cancel" },
+          { id: "enable", label: t("plugins.settings.trustConfirmAction"), role: "default" },
+        ],
+      });
+      if (choice.action !== "enable" || isStale()) return;
       const enabled = await withClient((c) => c.setPluginsEnabled(true));
-      if (!disposed) {
+      if (!isStale()) {
         pluginsEnabled.set(enabled);
         await loadAll();
+        void refreshPluginHostSync(capturedHostId ?? undefined);
       }
     } catch (err) {
-      if (!disposed) error.set(safePluginErrorText(err));
+      if (!isStale()) error.set(safePluginErrorText(err));
     } finally {
-      if (!disposed) trustBusy.set(false);
+      if (!isStale()) trustBusy.set(false);
     }
   };
 
@@ -309,6 +316,7 @@ export function PluginsGalleryScreen(props: PluginsGalleryScreenProps): JSX.Elem
         enabled ? c.enablePlugin(plugin.id) : c.disablePlugin(plugin.id),
       );
       await loadAll();
+      void refreshPluginHostSync(activeHost()?.hostId);
     } catch (err) {
       if (!disposed) error.set(safePluginErrorText(err));
     } finally {
@@ -336,6 +344,7 @@ export function PluginsGalleryScreen(props: PluginsGalleryScreenProps): JSX.Elem
           text: t("plugins.directory.installSuccess", { pluginId: item.id }),
         });
         await loadAll();
+        void refreshPluginHostSync(activeHost()?.hostId);
       }
     } catch (err) {
       if (!disposed) {

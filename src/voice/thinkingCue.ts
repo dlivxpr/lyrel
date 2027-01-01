@@ -1,4 +1,5 @@
 import { Sound } from "nsh";
+import { isAppAudioOutputMuted, subscribeOutputMute } from "./outputMute";
 
 export interface ThinkingCueOptions {
   /** Subtle playback volume (`0.0..=1.0`, default `0.35`). */
@@ -57,10 +58,23 @@ export function buildThinkingCueWav(
 let cachedThinkingSound: Sound | null = null;
 let loadingSoundPromise: Promise<Sound | null> | null = null;
 
-/** Preloads and plays the soft Realtime Voice thinking cue when audio is supported. */
+subscribeOutputMute((muted) => {
+  if (muted) {
+    try {
+      cachedThinkingSound?.stop();
+    } catch {
+      // Best-effort stop when output mute engages.
+    }
+  }
+});
+
+/** Preloads and plays the soft Realtime Voice thinking cue when audio is supported and unmuted. */
 export async function playThinkingCue(
   options: ThinkingCueOptions = {},
 ): Promise<boolean> {
+  if (isAppAudioOutputMuted()) {
+    return false;
+  }
   try {
     if (!cachedThinkingSound) {
       if (!loadingSoundPromise) {

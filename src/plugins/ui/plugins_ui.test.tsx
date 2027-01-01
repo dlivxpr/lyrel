@@ -1,6 +1,7 @@
 import { expect, open, test, type App } from "nsh/test";
 import {
   isSafeHttpsUrl,
+  parseDeclarativeSchemaJson,
   parseGitSourceInput,
   sanitizeOverviewMarkdown,
 } from "./index";
@@ -382,4 +383,135 @@ test("Web client extensions section shows build-time read-only status, bilingual
   expect(
     app.texts().some((s) => s.includes("plugins.clientExtensions.")),
   ).toBe(false);
+});
+
+test("Local directory example quick-fill populates path and inspect/install works alongside manual input", async () => {
+  const app = await open("./PluginsUiFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en",
+  });
+
+  await app.waitFor("id:plugins-settings-dir-quickfill-host-monitor");
+  await app.waitFor("id:plugins-settings-dir-quickfill-git-status");
+
+  await app.press("id:plugins-settings-dir-quickfill-host-monitor");
+  expect(app.value("id:plugins-settings-dir-path-input")).toBe("plugin-examples/host-monitor");
+
+  await app.press("id:plugins-settings-dir-quickfill-git-status");
+  expect(app.value("id:plugins-settings-dir-path-input")).toBe("plugin-examples/git-status");
+
+  await app.press("id:plugins-settings-dir-inspect-btn");
+  await app.waitFor("id:plugins-settings-dir-inspection-card");
+  await app.press("id:plugins-settings-dir-install-btn");
+  await app.waitFor("id:plugins-settings-plugin-row-local-demo");
+});
+
+test("Standard JSON Schema settingsSchema (host-monitor) parses cleanly and renders inline Settings form in PluginsSettingsSection", async () => {
+  const parsed = parseDeclarativeSchemaJson(
+    JSON.stringify({
+      type: "object",
+      properties: {
+        refreshIntervalMs: {
+          type: "number",
+          title: "Refresh interval (ms)",
+          default: 3000,
+          minimum: 500,
+          maximum: 60000,
+        },
+        showCpu: {
+          type: "boolean",
+          title: "Show CPU metrics",
+          default: true,
+        },
+        mode: {
+          type: "string",
+          title: "Sample mode",
+          enum: ["fast", "detailed"],
+          default: "fast",
+        },
+      },
+      required: ["refreshIntervalMs"],
+    }),
+    "Host Monitor Settings",
+  );
+  expect(parsed).not.toBe(null);
+  expect(parsed!.title).toBe("Host Monitor Settings");
+  expect(parsed!.fields.length).toBe(3);
+  expect(parsed!.fields[0]).toEqual({
+    kind: "number",
+    key: "refreshIntervalMs",
+    label: "Refresh interval (ms)",
+    description: undefined,
+    required: true,
+    min: 500,
+    max: 60000,
+    defaultValue: 3000,
+  });
+  expect(parsed!.fields[1]).toEqual({
+    kind: "boolean",
+    key: "showCpu",
+    label: "Show CPU metrics",
+    description: undefined,
+    defaultValue: true,
+  });
+  expect(parsed!.fields[2]).toEqual({
+    kind: "select",
+    key: "mode",
+    label: "Sample mode",
+    description: undefined,
+    required: undefined,
+    options: [
+      { value: "fast", label: "fast" },
+      { value: "detailed", label: "detailed" },
+    ],
+    defaultValue: "fast",
+  });
+  expect(parsed!.actions).toEqual([{ id: "apply", label: "Apply", variant: "primary" }]);
+
+  const app = await open("./PluginsUiFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en",
+  });
+
+  await app.waitFor("id:plugins-settings-plugin-row-hello-plugin");
+  await app.press("id:fixture-add-host-monitor");
+  await app.waitFor("id:plugins-settings-plugin-row-host-monitor");
+  await app.waitFor("id:plugins-settings-settings-btn-host-monitor");
+  await app.press("id:plugins-settings-settings-btn-host-monitor");
+  await app.waitFor("id:plugins-settings-schema-form-host-monitor");
+  expect(textOf(app, "id:plugins-settings-schema-form-host-monitor")).toContain("Refresh interval (ms)");
+  expect(textOf(app, "id:plugins-settings-schema-form-host-monitor")).toContain("Show CPU metrics");
+  await app.press("id:plugins-settings-schema-form-host-monitor-action-apply");
+  await app.waitUntil(() =>
+    textOf(app, "id:fixture-telemetry").includes("schema=host-monitor:apply:"),
+  );
+});
+
+test("PluginsSettingsSection keeps plugins-settings-enabled-switch interactive after toggling ON (no hostSeq lock)", async () => {
+  const app = await open("./PluginsUiFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en",
+  });
+
+  await app.waitFor("id:plugins-settings-enabled-switch");
+  await app.waitUntil(() => textOf(app, "id:plugins-settings-trust-badge").includes("Disabled"));
+
+  // Toggle ON -> confirm AlertDialog -> triggers refreshAll() -> switch MUST stay enabled.
+  app.onDialog(() => "Enable Plugins");
+  await app.press("id:plugins-settings-enabled-switch");
+  await app.waitUntil(() => textOf(app, "id:plugins-settings-trust-badge").includes("Enabled"));
+  await app.waitUntil(() =>
+    textOf(app, "id:fixture-telemetry").includes("enabledCalls=1|lastEnabled=true"),
+  );
+
+  // Immediately toggle OFF again (no AlertDialog) to prove switch is interactive (not stuck disabled).
+  await app.press("id:plugins-settings-enabled-switch");
+  await app.waitUntil(() => textOf(app, "id:plugins-settings-trust-badge").includes("Disabled"));
+  expect(textOf(app, "id:fixture-telemetry")).toContain("enabledCalls=2|lastEnabled=false");
 });

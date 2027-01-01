@@ -3,17 +3,35 @@ use std::io::Cursor;
 
 use bytes::Bytes;
 use lyrel_plugin_sdk::{
-    AgentProviderCapability, AgentProviderDescriptor, DEFAULT_WORKTREE_MANAGER_TIMEOUT_SECS,
-    HookDecision, HostInfo, IpcControlMessage, IpcFrame, IpcFrameError,
-    PLUGIN_IPC_PROTOCOL_VERSION, PLUGIN_PROVIDER_PROTOCOL_VERSION, PluginContext, PluginFrame,
-    PluginFrameError, PluginHandler, PluginHookName, PluginHookTiming, PluginLogLevel,
-    PluginNotificationInput, PluginRegistration, PluginSdkError, PluginServer, PluginSettingError,
-    PluginSettingsState, PluginValue, ProviderCatalogRefreshPolicy, RpcCaller,
-    TunnelProviderDescriptor, UsageSourceDescriptor, WorktreeManagerDescriptor, read_ipc_frame,
-    validate_plugin_value, write_ipc_frame,
+    AGENT_TOOL_RPC_PREFIX, AgentProviderCapability, AgentProviderDescriptor, AgentTool,
+    AgentToolDescriptor, AgentToolResult, DEFAULT_WORKTREE_MANAGER_TIMEOUT_SECS, HookDecision,
+    HostInfo, IpcControlMessage, IpcFrame, IpcFrameError, PLUGIN_IPC_PROTOCOL_VERSION,
+    PLUGIN_PROVIDER_PROTOCOL_VERSION, PluginContext, PluginFrame, PluginFrameError, PluginHandler,
+    PluginHookName, PluginHookTiming, PluginLogLevel, PluginNotificationInput, PluginRegistration,
+    PluginSdkError, PluginServer, PluginSettingError, PluginSettingsState, PluginValue,
+    ProviderCatalogRefreshPolicy, RpcCaller, TunnelProviderDescriptor, UsageSourceDescriptor,
+    WorktreeManagerDescriptor, is_valid_agent_tool_name, read_ipc_frame, validate_plugin_value,
+    write_ipc_frame,
 };
 use lyrel_protocol::session::tunnels::TunnelStability;
 use serde_json::{Value, json};
+
+struct EchoAgentTool;
+
+impl AgentTool for EchoAgentTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "echo_summary".to_owned(),
+            title: Some("Echo Summary".to_owned()),
+            description: "Echoes a summary message from plugin AgentTool".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"]
+            }),
+        }
+    }
+}
 
 struct LoopbackHelloPlugin {
     seen_settings_revisions: Vec<(u64, bool)>,
@@ -71,6 +89,7 @@ impl PluginHandler for LoopbackHelloPlugin {
                 icon: None,
                 default_enabled: false,
             }],
+            agent_tools: vec![EchoAgentTool.descriptor()],
             notifications: true,
             ..PluginRegistration::default()
         }
@@ -173,6 +192,30 @@ impl PluginHandler for LoopbackHelloPlugin {
     ) -> Result<HookDecision, PluginSdkError> {
         assert_eq!(hook, PluginHookName::AgentOpenBefore);
         Ok(HookDecision::Continue)
+    }
+
+    fn invoke_agent_tool<W: std::io::Write>(
+        &mut self,
+        ctx: &mut PluginContext<'_, W>,
+        tool_name: &str,
+        input: Value,
+        caller: &RpcCaller,
+    ) -> Result<AgentToolResult, PluginSdkError> {
+        if tool_name == "echo_summary" {
+            let text = input
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return Ok(AgentToolResult {
+                text: Some(format!("{}:{}:{}", ctx.plugin_id, caller.account_id, text)),
+                structured_content: Some(json!({ "echo": text, "host": ctx.host.id })),
+                is_error: false,
+            });
+        }
+        Err(PluginSdkError::new(
+            "tool_not_found",
+            format!("unknown agent tool '{tool_name}'"),
+        ))
     }
 }
 
@@ -420,4 +463,117 @@ fn all_27_hooks_and_21_provider_capabilities_match_exact_contract() {
     assert_eq!(unique_caps.len(), 21);
     assert!(unique_caps.contains("session.launch_wrap"));
     assert!(unique_caps.contains("timeline.plugin"));
+}
+
+#[test]
+fn agent_tool_registration_and_invocation_loopback() {
+    assert!(is_valid_agent_tool_name("echo_summary"));
+    assert!(!is_valid_agent_tool_name(""));
+    assert!(!is_valid_agent_tool_name("InvalidCaps"));
+    assert!(!is_valid_agent_tool_name("123_start"));
+    assert!(!is_valid_agent_tool_name(&"a".repeat(65)));
+
+    let mut host_to_plugin = Vec::new();
+    let host_frames = vec![
+        IpcFrame::Control(IpcControlMessage::HostHello {
+            protocol_version: PLUGIN_IPC_PROTOCOL_VERSION,
+            lyrel_version: "0.1.0".to_owned(),
+            host: HostInfo {
+                id: "host-local".to_owned(),
+                name: "Local Host".to_owned(),
+                lyrel_version: "0.1.0".to_owned(),
+                platform: "windows".to_owned(),
+                arch: "x86_64".to_owned(),
+            },
+            data_dir: "C:/tmp/lyrel/plugin-data/tool-plugin".to_owned(),
+            plugin_id: "tool-plugin".to_owned(),
+            service_account: "plugin:tool-plugin".to_owned(),
+            settings: PluginSettingsState::Ready {
+                revision: 1,
+                values: json!({}),
+            },
+        }),
+        IpcFrame::Control(IpcControlMessage::HostReady {
+            accepted: true,
+            reason: None,
+        }),
+        IpcFrame::Control(IpcControlMessage::RpcInvokeRequest {
+            request_id: "tool-ok".to_owned(),
+            method: format!("{AGENT_TOOL_RPC_PREFIX}echo_summary"),
+            input: Some(json!({ "text": "hello-tool" })),
+            caller: RpcCaller {
+                account_id: "acct-tool".to_owned(),
+                client_id: Some("cli-1".to_owned()),
+                is_local: true,
+            },
+        }),
+        IpcFrame::Control(IpcControlMessage::RpcInvokeRequest {
+            request_id: "tool-missing".to_owned(),
+            method: format!("{AGENT_TOOL_RPC_PREFIX}missing_tool"),
+            input: Some(json!({})),
+            caller: RpcCaller {
+                account_id: "acct-tool".to_owned(),
+                client_id: None,
+                is_local: true,
+            },
+        }),
+        IpcFrame::Control(IpcControlMessage::Shutdown {
+            reason: Some("test_done".to_owned()),
+        }),
+    ];
+    for frame in &host_frames {
+        write_ipc_frame(&mut host_to_plugin, frame).unwrap();
+    }
+
+    let mut reader = Cursor::new(host_to_plugin);
+    let mut plugin_to_host = Vec::new();
+    let mut server = PluginServer::new(LoopbackHelloPlugin::new());
+    server.serve(&mut reader, &mut plugin_to_host).unwrap();
+
+    let mut out_reader = Cursor::new(plugin_to_host);
+    let mut emitted = Vec::new();
+    while let Some(frame) = read_ipc_frame(&mut out_reader).unwrap() {
+        emitted.push(frame);
+    }
+
+    match &emitted[0] {
+        IpcFrame::Control(IpcControlMessage::PluginHello { registration, .. }) => {
+            assert_eq!(registration.agent_tools.len(), 1);
+            assert_eq!(registration.agent_tools[0].name, "echo_summary");
+        }
+        other => panic!("expected PluginHello, got {other:?}"),
+    }
+
+    let ok_resp = emitted
+        .iter()
+        .find_map(|f| match f {
+            IpcFrame::Control(IpcControlMessage::RpcInvokeResponse {
+                request_id,
+                result,
+                error,
+                ..
+            }) if request_id == "tool-ok" => Some((result.clone(), error.clone())),
+            _ => None,
+        })
+        .expect("tool-ok response");
+    assert!(ok_resp.1.is_none());
+    let val = ok_resp.0.expect("tool result");
+    assert_eq!(val["text"], "tool-plugin:acct-tool:hello-tool");
+    assert_eq!(val["structuredContent"]["echo"], "hello-tool");
+    assert_eq!(val["isError"], false);
+
+    let err_resp = emitted
+        .iter()
+        .find_map(|f| match f {
+            IpcFrame::Control(IpcControlMessage::RpcInvokeResponse {
+                request_id,
+                result,
+                error,
+                ..
+            }) if request_id == "tool-missing" => Some((result.clone(), error.clone())),
+            _ => None,
+        })
+        .expect("tool-missing response");
+    assert!(err_resp.0.is_none());
+    assert_eq!(err_resp.1.expect("tool error").code, "tool_not_found");
 }

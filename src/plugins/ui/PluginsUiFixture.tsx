@@ -161,6 +161,7 @@ export function PluginsUiFixture(): JSX.Element {
   const clientExtensionsOverride = signal<readonly ManagedExtensionStatus[] | undefined>(undefined);
 
   let pluginsState: PluginSummaryDto[] = makeDefaultPlugins();
+  let catalogState: PluginCatalogEntryDto[] = makeDefaultCatalog();
   let pluginsEnabledState = false;
   let logsEntries: PluginLogEntryDto[] = [
     {
@@ -227,7 +228,7 @@ export function PluginsUiFixture(): JSX.Element {
       if (m === "empty" || m === "error") {
         return { requestId: "cat-empty", plugins: [] };
       }
-      return { requestId: "cat-ok", plugins: makeDefaultCatalog() };
+      return { requestId: "cat-ok", plugins: [...catalogState] };
     },
     async setPluginsEnabled(enabled) {
       setEnabledCalls.update((n) => n + 1);
@@ -419,6 +420,66 @@ export function PluginsUiFixture(): JSX.Element {
         <Button testID="fixture-locale-zh" size="sm" variant="outline" onPress={() => setLocale("zh-CN")}>ZH</Button>
         <Button testID="fixture-locale-en" size="sm" variant="outline" onPress={() => setLocale("en")}>EN</Button>
         <Button testID="fixture-show-gallery" size="sm" variant="outline" onPress={() => showGallery.set(!showGallery())}>Gallery</Button>
+        <Button
+          testID="fixture-add-host-monitor"
+          size="sm"
+          variant="outline"
+          onPress={() => {
+            pluginsState = [
+              ...pluginsState.filter((p) => p.id !== "host-monitor"),
+              {
+                id: "host-monitor",
+                version: "0.1.0",
+                name: "Host Monitor",
+                description: "Live CPU, memory, disk, and top process telemetry.",
+                enabled: true,
+                required: false,
+                state: "running",
+                sourceKind: "directory",
+                source: "plugin-examples/host-monitor",
+              },
+            ];
+            catalogState = [
+              ...catalogState.filter((c) => c.id !== "host-monitor"),
+              {
+                id: "host-monitor",
+                name: "Host Monitor",
+                version: "0.1.0",
+                description: "Live CPU, memory, disk, and top process telemetry.",
+                enabled: true,
+                required: false,
+                state: "running",
+                settingsSchemaJson: JSON.stringify({
+                  type: "object",
+                  properties: {
+                    refreshIntervalMs: {
+                      type: "number",
+                      title: "Refresh interval (ms)",
+                      default: 3000,
+                      minimum: 500,
+                      maximum: 60000,
+                    },
+                    showCpu: {
+                      type: "boolean",
+                      title: "Show CPU metrics",
+                      default: true,
+                    },
+                    mode: {
+                      type: "string",
+                      title: "Sample mode",
+                      enum: ["fast", "detailed"],
+                      default: "fast",
+                    },
+                  },
+                  required: ["refreshIntervalMs"],
+                }),
+              },
+            ];
+            hostKey.set(`hm-${Date.now()}`);
+          }}
+        >
+          AddHostMonitor
+        </Button>
         <Button
           testID="fixture-mode-web-extensions"
           size="sm"

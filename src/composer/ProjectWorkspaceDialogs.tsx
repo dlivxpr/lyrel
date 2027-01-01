@@ -799,6 +799,8 @@ export interface NewWorkspaceDialogProps {
     title?: string | null;
     kind?: string;
     branch?: string | null;
+    options?: Readonly<Record<string, unknown>>;
+    metadata?: Readonly<Record<string, unknown>>;
   }) => void;
 }
 
@@ -808,16 +810,54 @@ export interface NewWorkspaceDialogProps {
  * - `worktree`: **New worktree** (**Branch off / Check out**) & **Existing worktree** attach
  * - `forge_checkout`: unlocked Slice 3 searchable PR/MR **Branch off / Check out** into a managed **Worktree**
  */
+/** Extracts deduplicated workspace label names from plugin creation options/metadata. */
+export function extractPluginWorkspaceLabels(
+  options?: Readonly<Record<string, unknown>>,
+  metadata?: Readonly<Record<string, unknown>>,
+): string[] {
+  const out = new Set<string>();
+  const addValue = (val: unknown) => {
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed) out.add(trimmed);
+    } else if (Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === "string") {
+          const trimmed = item.trim();
+          if (trimmed) out.add(trimmed);
+        }
+      }
+    }
+  };
+  addValue(options?.label);
+  addValue(options?.labels);
+  addValue(metadata?.label);
+  addValue(metadata?.labels);
+  return [...out];
+}
+
+async function applyPluginWorkspaceCreationExtras(
+  api: HostApi,
+  workspaceId: string | undefined,
+  options: Readonly<Record<string, unknown>>,
+  metadata: Readonly<Record<string, unknown>>,
+): Promise<void> {
+  if (!workspaceId) return;
+  const labels = extractPluginWorkspaceLabels(options, metadata);
+  for (const label of labels) {
+    try {
+      await api.setWorkspaceLabelAssignment(workspaceId, label, true);
+    } catch {
+      // Label assignment from plugin metadata is best-effort.
+    }
+  }
+}
+
 export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element {
   const selectedProjectId = signal<string | null>(null);
   const titleDraft = signal("");
-  const pluginNewWorkspaceHandle = createControlledNewWorkspaceHandle({
-    onChange: (snap) => {
-      if (snap.title !== titleDraft()) {
-        titleDraft.set(snap.title);
-      }
-    },
-  });
+  const pluginOptionsDraft = signal<Readonly<Record<string, unknown>>>({});
+  const pluginMetadataDraft = signal<Readonly<Record<string, unknown>>>({});
   const isolation = signal<IsolationMode>("project_directory");
   const worktreeSubMode = signal<WorktreeSubMode>("new_worktree");
   const branchAction = signal<WorktreeBranchActionMode>("branchOff");
@@ -829,6 +869,55 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
   const discoveredWorktrees = signal<DiscoveredWorktreeDto[]>([]);
   const loadingWorktrees = signal(false);
   const existingWorktreePath = signal("");
+  const pluginNewWorkspaceHandle = createControlledNewWorkspaceHandle({
+    onChange: (snap) => {
+      if (snap.title !== titleDraft()) {
+        titleDraft.set(snap.title);
+      }
+      pluginOptionsDraft.set(snap.options);
+      pluginMetadataDraft.set(snap.metadata);
+      const optIso = snap.options.isolation;
+      if (
+        optIso === "project_directory" ||
+        optIso === "worktree" ||
+        optIso === "forge_checkout"
+      ) {
+        isolation.set(optIso);
+      }
+      const optSub = snap.options.worktreeSubMode;
+      if (optSub === "new_worktree" || optSub === "existing_worktree") {
+        worktreeSubMode.set(optSub);
+      }
+      const optAction = snap.options.branchAction;
+      if (optAction === "branchOff" || optAction === "checkOut") {
+        branchAction.set(optAction);
+      }
+      const optBase = snap.options.baseBranch ?? snap.options.base;
+      if (typeof optBase === "string") {
+        baseBranch.set(optBase);
+      }
+      const optBranch = snap.options.branchName ?? snap.options.branch;
+      if (typeof optBranch === "string") {
+        newBranchName.set(optBranch);
+      }
+      const optWtPath = snap.options.existingWorktreePath;
+      if (typeof optWtPath === "string") {
+        existingWorktreePath.set(optWtPath);
+      }
+      const optPr = snap.options.forgeNumber ?? snap.options.prNumber;
+      if (typeof optPr === "string" || typeof optPr === "number") {
+        forgeSelectedNumber.set(String(optPr));
+      }
+      const optForgeAction = snap.options.forgeBranchAction;
+      if (optForgeAction === "branch_off" || optForgeAction === "check_out") {
+        forgeBranchAction.set(optForgeAction);
+      }
+      const optForgeBranch = snap.options.forgeBranchName;
+      if (typeof optForgeBranch === "string") {
+        forgeBranchName.set(optForgeBranch);
+      }
+    },
+  });
   // Forge checkout state (Slice 3 unlocked).
   const forgeSearchQuery = signal("");
   const forgeSearchResults = signal<ForgeSearchItem[]>([]);
@@ -1078,6 +1167,9 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
         retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
         titleDraft.set("");
         forgeBranchName.set("");
+        const optsSnap = pluginOptionsDraft();
+        const metaSnap = pluginMetadataDraft();
+        await applyPluginWorkspaceCreationExtras(api, ws?.workspaceId, optsSnap, metaSnap);
         props.onWorkspaceCreated?.({
           workspaceId: ws?.workspaceId,
           projectId: project.projectId,
@@ -1085,6 +1177,8 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
           title: trimmedTitle,
           kind: ws?.kind ?? "worktree",
           branch: ws?.branch ?? res?.payload?.forgeCheckout?.headBranch ?? null,
+          options: optsSnap,
+          metadata: metaSnap,
         });
         return;
       }
@@ -1131,6 +1225,9 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
         retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
         titleDraft.set("");
         newBranchName.set("");
+        const optsSnap = pluginOptionsDraft();
+        const metaSnap = pluginMetadataDraft();
+        await applyPluginWorkspaceCreationExtras(api, ws?.workspaceId, optsSnap, metaSnap);
         props.onWorkspaceCreated?.({
           workspaceId: ws?.workspaceId,
           projectId: project.projectId,
@@ -1138,6 +1235,8 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
           title: trimmedTitle,
           kind: ws?.kind ?? "worktree",
           branch: ws?.branch ?? (customBranch || chosenBase),
+          options: optsSnap,
+          metadata: metaSnap,
         });
         return;
       }
@@ -1175,6 +1274,9 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
         phase.set("created");
         retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
         titleDraft.set("");
+        const optsSnap = pluginOptionsDraft();
+        const metaSnap = pluginMetadataDraft();
+        await applyPluginWorkspaceCreationExtras(api, ws?.workspaceId, optsSnap, metaSnap);
         props.onWorkspaceCreated?.({
           workspaceId: ws?.workspaceId,
           projectId: project.projectId,
@@ -1182,6 +1284,8 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
           title: trimmedTitle,
           kind: ws?.kind ?? "worktree",
           branch: ws?.branch ?? null,
+          options: optsSnap,
+          metadata: metaSnap,
         });
         return;
       }
@@ -1210,12 +1314,17 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
       // Rotate idempotency key after confirmed creation.
       retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
       titleDraft.set("");
+      const optsSnap = pluginOptionsDraft();
+      const metaSnap = pluginMetadataDraft();
+      await applyPluginWorkspaceCreationExtras(api, ws?.workspaceId, optsSnap, metaSnap);
       props.onWorkspaceCreated?.({
         workspaceId: ws?.workspaceId,
         projectId: project.projectId,
         cwd: project.rootPath,
         title: trimmedTitle,
         kind: ws?.kind,
+        options: optsSnap,
+        metadata: metaSnap,
       });
     } catch (err) {
       const msg = String(err);
@@ -1305,21 +1414,41 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
               value={titleDraft()}
               placeholder={t("composerDeep.newWorkspaceTitlePlaceholder")}
               accessibilityLabel={t("composerDeep.newWorkspaceTitleLabel")}
-              onChange={({ value }) => titleDraft.set(value)}
+              onChange={({ value }) => {
+                titleDraft.set(value);
+                if (pluginNewWorkspaceHandle.getTitle() !== value) {
+                  pluginNewWorkspaceHandle.setTitle(value);
+                }
+              }}
             />
           </Field>
 
           {() => {
             if (listPluginNewWorkspaceItems().length === 0) return null;
+            const metaEntries = Object.entries(pluginMetadataDraft());
             return (
-              <NewWorkspacePluginItems
-                handle={pluginNewWorkspaceHandle}
-                disabled={
-                  phase() === "validating" ||
-                  phase() === "creating" ||
-                  phase() === "syncing"
-                }
-              />
+              <View class="gap-1.5">
+                <NewWorkspacePluginItems
+                  handle={pluginNewWorkspaceHandle}
+                  disabled={
+                    phase() === "validating" ||
+                    phase() === "creating" ||
+                    phase() === "syncing"
+                  }
+                />
+                {metaEntries.length > 0 ? (
+                  <View
+                    testID="new-workspace-plugin-metadata-summary"
+                    class="flex-row flex-wrap items-center gap-1"
+                  >
+                    {metaEntries.map(([k, v]) => (
+                      <Badge variant="outline" size="sm">
+                        {`${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`}
+                      </Badge>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
             );
           }}
 

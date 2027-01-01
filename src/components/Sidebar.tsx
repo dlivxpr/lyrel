@@ -80,8 +80,12 @@ import {
 } from "../editor";
 import { workspaceServiceHealthSummary } from "../automation/scripts";
 import {
+  activeHostForPlugin,
   dedupedSidebarEntries,
+  getActivePluginSidebarView,
   resolveWorkspaceRowPluginBadge,
+  selectDefaultSidebarView,
+  selectPluginSidebarView,
   translatePlugin,
 } from "../plugins";
 import {
@@ -1455,7 +1459,132 @@ export function Sidebar(props: SidebarProps): JSX.Element {
         </View>
       </WindowDragBar>
 
-      {/* Workspaces section header + Display Preferences popover */}
+      {/* Plugin Sidebar Header Items (`dedupedSidebarEntries("header")`) */}
+      {() => {
+        const headerEntries = dedupedSidebarEntries("header");
+        if (headerEntries.length === 0) return null;
+        return (
+          <View
+            testID="sidebar-plugin-header-items"
+            class="gap-0.5 border-b border-sidebar-border px-2 py-1"
+          >
+            {headerEntries.map((entry) => {
+              let content: JSX.Element;
+              try {
+                content = entry.contribution.render({
+                  pluginId: entry.pluginId,
+                  hostIds: entry.hostIds,
+                  activeHostId: activeHostForPlugin(entry.pluginId, entry.hostIds[0] ?? null),
+                  t: (key, params) => translatePlugin(entry.pluginId, key, params),
+                });
+              } catch (err) {
+                content = (
+                  <Text class="px-2 py-1 text-xs text-destructive">
+                    {err instanceof Error ? err.message : String(err)}
+                  </Text>
+                );
+              }
+              return (
+                <View testID={`sidebar-plugin-header-${entry.pluginId}-${entry.id}`}>
+                  {content}
+                </View>
+              );
+            })}
+          </View>
+        );
+      }}
+
+      {/* Main Sidebar Body: active Plugin Sidebar View OR built-in Workspaces list */}
+      {() => {
+        const activeView = getActivePluginSidebarView();
+        const viewEntries = dedupedSidebarEntries("view");
+        const matchedView = activeView
+          ? viewEntries.find(
+              (entry) =>
+                entry.pluginId === activeView.pluginId && entry.id === activeView.viewId,
+            ) ?? null
+          : null;
+
+        if (matchedView) {
+          const rawTitle = matchedView.contribution.title;
+          const viewTitle =
+            typeof rawTitle === "function"
+              ? rawTitle({
+                  hostIds: matchedView.hostIds,
+                  t: (k, p) => translatePlugin(matchedView.pluginId, k, p),
+                })
+              : translatePlugin(matchedView.pluginId, rawTitle);
+
+          let viewBody: JSX.Element;
+          try {
+            viewBody = matchedView.contribution.render({
+              pluginId: matchedView.pluginId,
+              hostIds: matchedView.hostIds,
+              activeHostId: activeHostForPlugin(
+                matchedView.pluginId,
+                matchedView.hostIds[0] ?? null,
+              ),
+              t: (key, params) => translatePlugin(matchedView.pluginId, key, params),
+            });
+          } catch (err) {
+            viewBody = (
+              <View testID="plugin-sidebar-view-error" class="gap-2 p-3">
+                <Text class="text-xs text-destructive">{t("sidebar.view.failed")}</Text>
+                <Text class="text-xs text-muted-foreground">
+                  {err instanceof Error ? err.message : String(err)}
+                </Text>
+                <Button
+                  testID="plugin-sidebar-view-error-default-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => selectDefaultSidebarView()}
+                >
+                  {t("sidebar.view.useDefault")}
+                </Button>
+              </View>
+            );
+          }
+
+          return (
+            <View testID="plugin-sidebar-view" class="min-h-0 flex-1">
+              <View class="flex-row items-center justify-between gap-1.5 border-b border-sidebar-border px-3 py-1.5">
+                <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+                  <Icon
+                    name={matchedView.contribution.icon ?? "blocks"}
+                    size="sm"
+                    tone="muted-foreground"
+                  />
+                  <Text
+                    testID="plugin-sidebar-view-title"
+                    role="header"
+                    class="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
+                  >
+                    {viewTitle}
+                  </Text>
+                </View>
+                <Button
+                  testID="sidebar-plugin-view-default-btn"
+                  variant="ghost"
+                  size="sm"
+                  accessibilityLabel={t("sidebar.view.useDefault")}
+                  onPress={() => selectDefaultSidebarView()}
+                >
+                  <View class="flex-row items-center gap-1">
+                    <Icon name="arrow-left" size="xs" tone="muted-foreground" />
+                    <Text class="text-xs text-muted-foreground">
+                      {t("settings.appearance.sidebar.view.default")}
+                    </Text>
+                  </View>
+                </Button>
+              </View>
+              <View class="min-h-0 flex-1">{viewBody}</View>
+            </View>
+          );
+        }
+
+        return (
+          <>
+            {/* Workspaces section header + Display Preferences popover */}
       <View
         class="flex-row items-center justify-between pr-3 pl-4 pt-2 pb-1"
         onMouseEnter={() => sectionHovered.set(true)}
@@ -2088,11 +2217,15 @@ export function Sidebar(props: SidebarProps): JSX.Element {
           );
         }}
       </List>
+          </>
+        );
+      }}
 
-      {/* Optional Plugin sidebar entries */}
+      {/* Optional Plugin sidebar view switchers */}
       {() => {
         const pluginEntries = dedupedSidebarEntries("view");
         if (pluginEntries.length === 0) return null;
+        const activeView = getActivePluginSidebarView();
         return (
           <View
             testID="sidebar-plugin-entries"
@@ -2107,21 +2240,33 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                       t: (k, p) => translatePlugin(entry.pluginId, k, p),
                     })
                   : translatePlugin(entry.pluginId, rawTitle);
+              const isSelected = Boolean(
+                activeView &&
+                activeView.pluginId === entry.pluginId &&
+                activeView.viewId === entry.id,
+              );
               return (
                 <Button
                   testID={`sidebar-plugin-${entry.pluginId}-${entry.id}`}
                   variant="ghost"
                   size="sm"
-                  class="w-full justify-start gap-2 px-2"
-                  onPress={() =>
-                    navigate({
-                      kind: "plugin",
-                      pluginId: entry.pluginId,
-                      screenId: entry.id,
-                    })
-                  }
+                  selected={isSelected}
+                  class={`w-full justify-start gap-2 px-2 ${
+                    isSelected ? "bg-surface-sidebar-selected" : ""
+                  }`}
+                  onPress={() => {
+                    if (isSelected) {
+                      selectDefaultSidebarView();
+                    } else {
+                      selectPluginSidebarView(entry.pluginId, entry.id);
+                    }
+                  }}
                 >
-                  <Icon name="blocks" size="sm" tone="muted-foreground" />
+                  <Icon
+                    name={entry.contribution.icon ?? "blocks"}
+                    size="sm"
+                    tone={isSelected ? "foreground" : "muted-foreground"}
+                  />
                   <Text class="text-xs text-sidebar-foreground">{label}</Text>
                 </Button>
               );
@@ -2188,16 +2333,28 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               testID="sidebar-plugin-footer-items"
               class="gap-0.5 border-t border-sidebar-border px-1 pt-1"
             >
-              {pluginEntries.map((entry) => (
-                <View testID={`sidebar-plugin-footer-${entry.pluginId}-${entry.id}`}>
-                  {entry.contribution.render({
+              {pluginEntries.map((entry) => {
+                let content: JSX.Element;
+                try {
+                  content = entry.contribution.render({
                     pluginId: entry.pluginId,
                     hostIds: entry.hostIds,
-                    activeHostId: entry.hostIds[0] ?? null,
+                    activeHostId: activeHostForPlugin(entry.pluginId, entry.hostIds[0] ?? null),
                     t: (key, params) => translatePlugin(entry.pluginId, key, params),
-                  })}
-                </View>
-              ))}
+                  });
+                } catch (err) {
+                  content = (
+                    <Text class="px-2 py-1 text-xs text-destructive">
+                      {err instanceof Error ? err.message : String(err)}
+                    </Text>
+                  );
+                }
+                return (
+                  <View testID={`sidebar-plugin-footer-${entry.pluginId}-${entry.id}`}>
+                    {content}
+                  </View>
+                );
+              })}
             </View>
           );
         }}

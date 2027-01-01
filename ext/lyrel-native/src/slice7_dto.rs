@@ -556,6 +556,10 @@ pub struct DictationStartInputDto {
     pub use_synthetic: Option<bool>,
     /// Optional default source sample rate in Hz for subsequent chunks (defaults to `16000`).
     pub source_rate_hz: Option<u32>,
+    /// Optional input audio device identifier (defaults to system default input device).
+    pub device_id: Option<String>,
+    /// When `use_synthetic` is `true`, optionally simulate OS microphone permission denial.
+    pub simulate_permission_denied: Option<bool>,
 }
 
 /// Outcome returned by `HostApi.sendDictationPcmBase64`.

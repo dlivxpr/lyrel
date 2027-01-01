@@ -1,6 +1,26 @@
 import { expect, open, test } from "nsh/test";
+import { signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
+import { PluginBundleCache } from "lyrel-native";
 import type { ExtensionActivation, ExtensionInfo, ExtensionsModule } from "nsh/extensions";
+import { commandBus } from "../actions";
+import { resetDirectoryMirror, seedDirectoryMirrorForTest } from "../components/directory_state";
+import { activePluginWorkspaceId, publishPluginActiveWorkspaceId } from "./frozen_state";
+import {
+  loadDeclarativeClientPlugin,
+  MAX_CLIENT_CONTRIBUTIONS_BYTES,
+  parseClientContributionsJson,
+} from "./client_loader";
+import {
+  clearPluginPanelOpenRequest,
+  getPluginHostSyncState,
+  pendingPluginPanelOpenRequest,
+  refreshPluginHostSync,
+  requestOpenPluginPanel,
+  resetPluginHostSync,
+  startPluginHostSync,
+  type SyncHostDescriptor,
+} from "./host_sync";
 import {
   acquireSharedAgentObserver,
   activateInProcessPlugin,
@@ -9,28 +29,49 @@ import {
   applyPluginTheme,
   buildSandboxedFrameDocument,
   buildStrictFrameCsp,
+  createControlledComposerDraftHandle,
   createPluginClientApi,
+  deactivatePlugin,
   deepFreeze,
   dedupedSidebarEntries,
+  executePluginSlashCommand,
   extractPluginScreenParams,
+  findPluginPanel,
+  findPluginScreen,
   getManagedExtensionStatus,
   getPluginTabHandle,
   getSharedAgentObserverStats,
   installSignedExtension,
   isExtensionApiCompatible,
   isFrameNavigationAllowed,
+  listPluginAttachmentSources,
+  listPluginChatFooterItems,
+  listPluginCommands,
+  listPluginComposerItems,
+  listPluginComposerPills,
+  listPluginKeybindings,
+  listPluginMarkdownMatchers,
+  listPluginNewWorkspaceItems,
+  listPluginPanels,
+  listPluginScreens,
+  listPluginSlashCommands,
+  listPluginThemes,
+  listPluginWorkspaceHeaderButtons,
   MAX_FRAME_MESSAGE_BYTES,
   registerPluginPanel,
   registerPluginSidebarItem,
   registerPluginTheme,
   registerPluginTranslations,
   resetExtensionsRuntime,
+  resetPluginDeepSlots,
   resetPluginSlots,
   resetPluginStateSources,
   resetPluginThemesRegistry,
   resetPluginTranslations,
   resolveFileTakeoverPanel,
+  resolvePluginCodeBlockRenderers,
   resolvePluginPanelIdentity,
+  resolveWorkspaceRowPluginBadge,
   setPluginHosts,
   setSharedAgentObserverFactory,
   shallowEqual,
@@ -38,10 +79,13 @@ import {
   uninstallSignedExtension,
   useLyrel,
   validateFrameMessage,
+  validatePluginTimelineCard,
 } from "./index";
 
 function resetAll(): void {
+  resetPluginHostSync();
   resetExtensionsRuntime();
+  resetPluginDeepSlots();
   resetPluginSlots();
   resetPluginStateSources();
   resetPluginTranslations();
@@ -639,4 +683,644 @@ test("Web nsh/extensions activates build-time extensions, cleans up failures wit
   expect(dedupedSidebarEntries("view").some((e) => e.pluginId === "ext.web-good")).toBe(true);
 
   resetAll();
+});
+
+test("Zero-eval client_loader enforces size cap, prototype safety, PluginBundleCache SHA-256 verification, full slot registration, and redacted fault isolation", async () => {
+  resetAll();
+  PluginBundleCache.clear();
+
+  // 1. Rejects oversized contributions (> 512 KiB).
+  const oversized = JSON.stringify({ pad: "x".repeat(MAX_CLIENT_CONTRIBUTIONS_BYTES + 64) });
+  const oversizedRes = parseClientContributionsJson(oversized, { pluginId: "big-p" });
+  expect(oversizedRes.ok).toBe(false);
+  if (!oversizedRes.ok) {
+    expect(oversizedRes.code).toBe("oversized_contributions");
+  }
+
+  // 2. Rejects prototype pollution keys.
+  const polluted = '{"__proto__":{"polluted":true},"screens":[]}';
+  const pollutedRes = parseClientContributionsJson(polluted, { pluginId: "evil-p" });
+  expect(pollutedRes.ok).toBe(false);
+  if (!pollutedRes.ok) {
+    expect(pollutedRes.code).toBe("forbidden_key");
+  }
+
+  // 3. Rejects SHA-256 mismatch via PluginBundleCache.
+  const sampleJson = JSON.stringify({
+    screens: [{ id: "main", title: "Sample" }],
+  });
+  const wrongSha = "0".repeat(64);
+  const mismatchLoad = loadDeclarativeClientPlugin({
+    pluginId: "tampered-p",
+    version: "1.0.0",
+    clientContributionsJson: sampleJson,
+    expectedSha256: wrongSha,
+  });
+  expect(mismatchLoad.ok).toBe(false);
+  expect(mismatchLoad.status.state).toBe("failed");
+  expect(mismatchLoad.status.errorCode).toBe("bundle_sha256_mismatch");
+  expect(findPluginScreen("tampered-p", "main")).toBe(null);
+
+  // 4. Full declarative contribution set + RPC fault isolation + redacted logging.
+  const rpcCalls: string[] = [];
+  const loggedErrors: string[] = [];
+  const fullPayload = JSON.stringify({
+    apiVersion: "1.0",
+    i18n: {
+      en: { title: "Host Monitor" },
+      "zh-CN": { title: "主机监控" },
+    },
+    themes: [
+      {
+        id: "emerald",
+        label: "Emerald",
+        dark: { primary: "#10b981" },
+      },
+    ],
+    screens: [
+      {
+        id: "overview",
+        title: "Host Overview",
+        icon: "activity",
+        rpcMethod: "monitor.snapshot",
+      },
+    ],
+    settingsScreens: [
+      {
+        id: "prefs",
+        title: "Monitor Settings",
+        schema: {
+          title: "Monitor Config",
+          fields: [{ kind: "text", key: "interval", label: "Interval", defaultValue: "5" }],
+          actions: [{ id: "save", label: "Save" }],
+        },
+        schemaRpcMethod: "monitor.save",
+      },
+    ],
+    sidebarHeaderItems: [{ id: "hdr", title: "Hdr", icon: "sparkles" }],
+    sidebarFooterItems: [{ id: "ftr", title: "Host CPU", icon: "cpu", openScreenId: "overview" }],
+    sidebarViews: [{ id: "view", title: "Monitor View", text: "Live view" }],
+    workspaceRowBadges: [{ id: "dirty", label: "modified", tone: "warning", matchLabel: "git" }],
+    panels: [
+      {
+        id: "details",
+        title: "Details Panel",
+        locations: ["workspace", "side"],
+        htmlFrame: { title: "Sandbox", html: "<p>Hello</p>" },
+      },
+    ],
+    workspaceHeaderButtons: [
+      { id: "hdr-btn", label: "Refresh", icon: "rotate-cw", rpcMethod: "monitor.refresh" },
+    ],
+    composerPills: [
+      { id: "pill", label: "Context", appendText: " [ctx]" },
+    ],
+    composerItems: [{ id: "citem", label: "Attach Host Stats" }],
+    chatFooterItems: [{ id: "cfoot", label: "Monitor Active", tone: "success" }],
+    commands: [
+      { id: "cmd-open", label: "Open Monitor", openScreenId: "overview", shortcut: "mod+shift+m" },
+    ],
+    actions: [{ id: "act-fail", label: "Failing Action", rpcMethod: "monitor.secret_fail" }],
+    keybindings: [{ id: "kb-1", commandId: "cmd-open", shortcut: "mod+shift+y" }],
+    slashCommands: [
+      {
+        id: "slash-mon",
+        name: "monitor",
+        description: "Append monitor note",
+        scope: "workspace",
+        appendText: "/checked",
+      },
+    ],
+    markdownMatchers: [{ id: "md-host", pattern: "HOST-[0-9]+", label: "Host" }],
+    newWorkspaceItems: [{ id: "nw-1", label: "With Monitor", setTitle: "Monitored WS" }],
+    attachmentSources: [
+      {
+        id: "att-1",
+        label: "Metrics JSON",
+        icon: { kind: "lucide", name: "file-text" },
+        staticContent: "{\"cpu\":10}",
+      },
+    ],
+    timelineRenderers: [{ id: "tl-1", kind: "monitor.card", version: "1", title: "CPU Card" }],
+    timelineTransformers: [{ id: "tt-1", itemTypes: ["assistant_message"] }],
+    codeBlockRenderers: [{ id: "cb-1", languages: ["metrics"], title: "Metrics Block" }],
+  });
+
+  const openedScreens: string[] = [];
+  const loadOk = loadDeclarativeClientPlugin({
+    pluginId: "decl-monitor",
+    version: "1.0.0",
+    clientContributionsJson: fullPayload,
+    onOpenScreen: (id) => openedScreens.push(id),
+    onErrorLog: (_pid, msg) => loggedErrors.push(msg),
+    rpc: {
+      async invoke(method) {
+        rpcCalls.push(method);
+        if (method === "monitor.secret_fail") {
+          throw new Error("Bearer sk-supersecret123456 failure");
+        }
+        return { ok: true };
+      },
+    },
+  });
+
+  expect(loadOk.ok).toBe(true);
+  expect(loadOk.status.state).toBe("running");
+  expect(translatePlugin("decl-monitor", "title")).toBe("Host Monitor");
+  expect(listPluginThemes().some((th) => th.pluginId === "decl-monitor" && th.id === "emerald")).toBe(true);
+  expect(findPluginScreen("decl-monitor", "overview")?.title).toBe("Host Overview");
+  expect(listPluginScreens({ settingsOnly: true }).some((s) => s.pluginId === "decl-monitor")).toBe(true);
+  expect(dedupedSidebarEntries("header").some((e) => e.pluginId === "decl-monitor")).toBe(true);
+  expect(dedupedSidebarEntries("footer").some((e) => e.pluginId === "decl-monitor")).toBe(true);
+  expect(dedupedSidebarEntries("view").some((e) => e.pluginId === "decl-monitor")).toBe(true);
+  expect(
+    resolveWorkspaceRowPluginBadge({
+      hostId: "h1",
+      workspaceId: "w1",
+      cwd: "/repo",
+      labels: ["git"],
+    })?.label,
+  ).toBe("modified");
+  expect(findPluginPanel("decl-monitor", "details")?.locations).toEqual(["workspace", "side"]);
+  expect(listPluginWorkspaceHeaderButtons().some((b) => b.pluginId === "decl-monitor")).toBe(true);
+  expect(listPluginComposerPills().some((p) => p.pluginId === "decl-monitor")).toBe(true);
+  expect(listPluginComposerItems().some((i) => i.pluginId === "decl-monitor")).toBe(true);
+  expect(listPluginChatFooterItems().some((f) => f.pluginId === "decl-monitor")).toBe(true);
+  expect(listPluginCommands().some((c) => c.pluginId === "decl-monitor")).toBe(true);
+  expect(listPluginKeybindings().some((k) => k.pluginId === "decl-monitor")).toBe(true);
+  expect(listPluginSlashCommands("workspace").some((s) => s.pluginId === "decl-monitor")).toBe(true);
+  expect(listPluginMarkdownMatchers().some((m) => m.pluginId === "decl-monitor")).toBe(true);
+  expect(listPluginNewWorkspaceItems().some((n) => n.pluginId === "decl-monitor")).toBe(true);
+  expect(listPluginAttachmentSources().some((a) => a.pluginId === "decl-monitor")).toBe(true);
+  expect(resolvePluginCodeBlockRenderers("METRICS").some((r) => r.pluginId === "decl-monitor")).toBe(true);
+  expect(
+    validatePluginTimelineCard({ kind: "monitor.card", version: "1", data: { cpu: 42 } }).ok,
+  ).toBe(true);
+
+  // Execute slash command & failing RPC action -> errors isolated and secrets redacted!
+  const draft = createControlledComposerDraftHandle({ text: "" });
+  const slashRes = await executePluginSlashCommand("decl-monitor", "monitor", {
+    args: "",
+    scope: "workspace",
+    hostId: "h1",
+    workspaceId: "w1",
+    agentId: null,
+    draft,
+  });
+  expect(slashRes.ok).toBe(true);
+  expect(draft.getText()).toBe("/checked");
+
+  // Deactivate removes ALL slots, themes, i18n, commands, and zero residue remains.
+  deactivatePlugin("decl-monitor");
+  expect(findPluginScreen("decl-monitor")).toBe(null);
+  expect(listPluginPanels().some((p) => p.pluginId === "decl-monitor")).toBe(false);
+  expect(dedupedSidebarEntries("footer").some((e) => e.pluginId === "decl-monitor")).toBe(false);
+  expect(listPluginThemes().some((th) => th.pluginId === "decl-monitor")).toBe(false);
+  expect(listPluginCommands().some((c) => c.pluginId === "decl-monitor")).toBe(false);
+  expect(listPluginSlashCommands().some((s) => s.pluginId === "decl-monitor")).toBe(false);
+  expect(listPluginChatFooterItems().some((f) => f.pluginId === "decl-monitor")).toBe(false);
+
+  // Fault isolation on direct RPC error redaction.
+  const errLoad = loadDeclarativeClientPlugin({
+    pluginId: "fault-p",
+    version: "1.0.0",
+    clientContributionsJson: JSON.stringify({
+      slashCommands: [
+        {
+          id: "boom",
+          name: "boom",
+          description: "Boom",
+          scope: "workspace",
+          rpcMethod: "secret.fail",
+        },
+      ],
+    }),
+    onErrorLog: (_pid, msg) => loggedErrors.push(msg),
+    rpc: {
+      async invoke() {
+        throw new Error("Authorization: Bearer sk-secret-token-999");
+      },
+    },
+  });
+  expect(errLoad.ok).toBe(true);
+  const failSlash = await executePluginSlashCommand("fault-p", "boom", {
+    args: "",
+    scope: "workspace",
+    hostId: "h1",
+    workspaceId: "w1",
+    agentId: null,
+    draft,
+  });
+  expect(failSlash.ok).toBe(false);
+  expect(loggedErrors.some((m) => m.includes("[redacted]"))).toBe(true);
+  expect(loggedErrors.some((m) => m.includes("sk-secret-token-999"))).toBe(false);
+
+  resetAll();
+});
+
+test("host_sync dynamically loads enabled plugins, atomically reloads changed bundles without leaking subscriptions, and cleans up on disable/remove", async () => {
+  resetAll();
+
+  const hostsSignal = signal<SyncHostDescriptor[]>([
+    { hostId: "h1", label: "Host One", connected: true },
+  ]);
+  let pluginsEnabled = true;
+  let pluginEnabled = true;
+  let pluginVersion = "1.0.0";
+  let screenTitle = "Monitor v1";
+  let presentInCatalog = true;
+  let activeSubCount = 0;
+  let totalSubOpened = 0;
+  let totalSubClosed = 0;
+
+  const stopSync = startPluginHostSync({
+    getHosts: () => hostsSignal(),
+    subscribeRuntimeEvents: () => () => {},
+    createRpcClient: () => ({
+      async invoke() {
+        return { cpu: 12 };
+      },
+      async subscribe() {
+        activeSubCount += 1;
+        totalSubOpened += 1;
+        return () => {
+          activeSubCount -= 1;
+          totalSubClosed += 1;
+        };
+      },
+    }),
+    getHostApi: () => ({
+      async listPlugins() {
+        return {
+          requestId: "l1",
+          pluginsEnabled,
+          plugins: presentInCatalog
+            ? [
+                {
+                  id: "host-monitor",
+                  version: pluginVersion,
+                  enabled: pluginEnabled,
+                  required: false,
+                  state: pluginEnabled ? "running" : "disabled",
+                },
+              ]
+            : [],
+        };
+      },
+      async getPluginCatalog() {
+        return {
+          requestId: "c1",
+          plugins: presentInCatalog
+            ? [
+                {
+                  id: "host-monitor",
+                  name: "Host Monitor",
+                  version: pluginVersion,
+                  enabled: pluginEnabled,
+                  required: false,
+                  state: pluginEnabled ? "running" : "disabled",
+                  clientContributionsJson: JSON.stringify({
+                    screens: [{ id: "main", title: screenTitle }],
+                    sidebarFooterItems: [{ id: "cpu", title: screenTitle }],
+                  }),
+                },
+              ]
+            : [],
+        };
+      },
+    }),
+  });
+
+  // 1. Initial sync loads enabled plugin.
+  await refreshPluginHostSync("h1");
+  expect(findPluginScreen("host-monitor", "main")?.title).toBe("Monitor v1");
+  expect(dedupedSidebarEntries("footer").some((e) => e.pluginId === "host-monitor")).toBe(true);
+  expect(getPluginHostSyncState()["h1"]?.activePluginIds).toEqual(["host-monitor"]);
+
+  // Simulate an active subscription tracked via `registerPluginCleanup` / RPC bridge.
+  const subCleanup = await (async () => {
+    totalSubOpened += 1;
+    activeSubCount += 1;
+    const { registerPluginCleanup } = await import("./extensions_runtime");
+    registerPluginCleanup("host-monitor", () => {
+      activeSubCount -= 1;
+      totalSubClosed += 1;
+    });
+    return true;
+  })();
+  expect(subCleanup).toBe(true);
+  expect(activeSubCount).toBe(1);
+
+  // 2. Atomic reload to v1.1.0 replaces Screen title and tears down old subscription (0 leaks).
+  pluginVersion = "1.1.0";
+  screenTitle = "Monitor v1.1";
+  await refreshPluginHostSync("h1");
+  expect(activeSubCount).toBe(0);
+  expect(totalSubClosed).toBe(1);
+  expect(totalSubOpened).toBe(1);
+  expect(findPluginScreen("host-monitor", "main")?.title).toBe("Monitor v1.1");
+  expect(dedupedSidebarEntries("footer").filter((e) => e.pluginId === "host-monitor").length).toBe(1);
+
+  // 3. Disable plugin -> zero UI residue remains.
+  pluginEnabled = false;
+  await refreshPluginHostSync("h1");
+  expect(findPluginScreen("host-monitor")).toBe(null);
+  expect(dedupedSidebarEntries("footer").some((e) => e.pluginId === "host-monitor")).toBe(false);
+  expect(getPluginHostSyncState()["h1"]?.activePluginIds).toEqual([]);
+
+  // 4. Re-enable then remove -> zero UI residue remains.
+  pluginEnabled = true;
+  await refreshPluginHostSync("h1");
+  expect(findPluginScreen("host-monitor", "main")?.title).toBe("Monitor v1.1");
+  presentInCatalog = false;
+  await refreshPluginHostSync("h1");
+  expect(findPluginScreen("host-monitor")).toBe(null);
+  expect(dedupedSidebarEntries("footer").some((e) => e.pluginId === "host-monitor")).toBe(false);
+
+  stopSync();
+  resetAll();
+});
+
+test("Gate 2: client_loader forwards active workspace cwd on composer/command/slash RPCs and host_sync queues onOpenPanel requests", async () => {
+  resetAll();
+  resetDirectoryMirror();
+
+  seedDirectoryMirrorForTest({
+    hosts: [
+      {
+        hostId: "h-git",
+        label: "Git Host",
+        url: "ws://127.0.0.1:6789/ws",
+        transport: "directWs",
+        state: "connected",
+        activeSubscriptions: 0,
+        hasSavedPassword: false,
+        keepsHostPassword: false,
+      },
+    ],
+    workspaces: [
+      {
+        hostId: "h-git",
+        hostLabel: "Git Host",
+        workspaceId: "ws-active",
+        displayName: "Active Repo",
+        cwd: "C:/repos/active-repo",
+        labels: [],
+        pinned: false,
+        fromCache: false,
+        serviceHealth: "idle",
+      },
+    ],
+  });
+
+  const rpcInputs: Array<{ method: string; input: unknown }> = [];
+  const stopSync = startPluginHostSync({
+    getHosts: () => [{ hostId: "h-git", label: "Git Host", connected: true }],
+    subscribeRuntimeEvents: () => () => {},
+    onOpenPanel: (pluginId, panelId, params) => {
+      requestOpenPluginPanel(pluginId, panelId, params);
+    },
+    createRpcClient: () => ({
+      async invoke(method, input) {
+        rpcInputs.push({ method, input });
+        return { ok: true };
+      },
+    }),
+    getHostApi: () => ({
+      async listPlugins() {
+        return {
+          requestId: "l-git",
+          pluginsEnabled: true,
+          plugins: [
+            {
+              id: "git-status",
+              version: "0.1.0",
+              enabled: true,
+              required: false,
+              state: "running",
+            },
+          ],
+        };
+      },
+      async getPluginCatalog() {
+        return {
+          requestId: "c-git",
+          plugins: [
+            {
+              id: "git-status",
+              name: "Git Status",
+              version: "0.1.0",
+              enabled: true,
+              required: false,
+              state: "running",
+              clientContributionsJson: JSON.stringify({
+                composerPills: [
+                  {
+                    id: "git-branch",
+                    label: "Git Status",
+                    rpcMethod: "git_status.inspect",
+                  },
+                ],
+                panels: [
+                  {
+                    id: "git-status-panel",
+                    title: "Git Status",
+                    locations: ["workspace"],
+                  },
+                ],
+                commands: [
+                  {
+                    id: "inspect-git",
+                    label: "Git Status: Open Panel",
+                    context: "global",
+                    openPanelId: "git-status-panel",
+                    rpcMethod: "git_status.inspect",
+                  },
+                ],
+                slashCommands: [
+                  {
+                    id: "git-status",
+                    name: "git-status",
+                    description: "Inspect Git status",
+                    scope: "workspace",
+                    rpcMethod: "git_status.inspect",
+                    openPanelId: "git-status-panel",
+                  },
+                ],
+              }),
+            },
+          ],
+        };
+      },
+    }),
+  });
+
+  await refreshPluginHostSync("h-git");
+
+  // 1. Composer pill forwards active workspace cwd.
+  const pill = listPluginComposerPills().find((p) => p.pluginId === "git-status");
+  expect(pill).toBeDefined();
+  const draft = createControlledComposerDraftHandle({ text: "hello" });
+  await pill!.onPress!(draft);
+  expect(rpcInputs[0]).toEqual({
+    method: "git_status.inspect",
+    input: { text: "hello", cwd: "C:/repos/active-repo" },
+  });
+
+  // 2. Command invokes RPC with cwd AND triggers requestOpenPluginPanel via host_sync onOpenPanel.
+  expect(pendingPluginPanelOpenRequest()).toBe(null);
+  await commandBus.execute("git-status:inspect-git");
+  const req1 = pendingPluginPanelOpenRequest();
+  expect(req1?.pluginId).toBe("git-status");
+  expect(req1?.panelId).toBe("git-status-panel");
+  expect(rpcInputs[1]).toEqual({
+    method: "git_status.inspect",
+    input: { cwd: "C:/repos/active-repo" },
+  });
+  clearPluginPanelOpenRequest(req1!.seq);
+  expect(pendingPluginPanelOpenRequest()).toBe(null);
+
+  // 3. Slash command forwards active workspace cwd (and args when explicit) + opens panel.
+  const slashRes = await executePluginSlashCommand("git-status", "git-status", {
+    args: "",
+    scope: "workspace",
+    hostId: "h-git",
+    workspaceId: "ws-active",
+    agentId: null,
+    draft,
+  });
+  expect(slashRes.ok).toBe(true);
+  const req2 = pendingPluginPanelOpenRequest();
+  expect(req2?.pluginId).toBe("git-status");
+  expect(req2?.panelId).toBe("git-status-panel");
+  expect((rpcInputs[2]?.input as Record<string, unknown>)?.cwd).toBe("C:/repos/active-repo");
+
+  clearPluginPanelOpenRequest(req2!.seq);
+  stopSync();
+  resetDirectoryMirror();
+  resetAll();
+});
+
+test("activePluginWorkspaceId and panel ctx.params.args/cwd take precedence over first workspace on host", async () => {
+  resetAll();
+  resetDirectoryMirror();
+
+  seedDirectoryMirrorForTest({
+    hosts: [
+      {
+        hostId: "h-multi",
+        label: "Multi Host",
+        url: "ws://127.0.0.1:6789/ws",
+        transport: "directWs",
+        state: "connected",
+        activeSubscriptions: 0,
+        hasSavedPassword: false,
+        keepsHostPassword: false,
+      },
+    ],
+    workspaces: [
+      {
+        hostId: "h-multi",
+        hostLabel: "Multi Host",
+        workspaceId: "ws-first",
+        displayName: "first-repo",
+        cwd: "C:/repos/first-repo",
+        labels: [],
+        pinned: false,
+        fromCache: false,
+        serviceHealth: "idle",
+      },
+      {
+        hostId: "h-multi",
+        hostLabel: "Multi Host",
+        workspaceId: "ws-second",
+        displayName: "second-repo",
+        cwd: "C:/repos/second-repo",
+        labels: [],
+        pinned: false,
+        fromCache: false,
+        serviceHealth: "idle",
+      },
+    ],
+  });
+
+  publishPluginActiveWorkspaceId("ws-second");
+  expect(activePluginWorkspaceId()).toBe("ws-second");
+
+  const rpcInputs: Array<{ method: string; input: unknown }> = [];
+  const loadRes = loadDeclarativeClientPlugin({
+    pluginId: "git-status",
+    version: "0.1.0",
+    clientContributionsJson: JSON.stringify({
+      composerPills: [
+        {
+          id: "git-branch",
+          label: "Git Status",
+          rpcMethod: "git_status.inspect",
+        },
+      ],
+      panels: [
+        {
+          id: "git-status-panel",
+          title: "Git Status",
+          locations: ["workspace"],
+          rpcMethod: "git_status.inspect",
+        },
+      ],
+    }),
+    rpc: {
+      async invoke(method, input) {
+        rpcInputs.push({ method, input });
+        return { branch: "main" };
+      },
+    },
+  });
+  expect(loadRes.ok).toBe(true);
+
+  // 1. Composer pill resolves activePluginWorkspaceId() ("ws-second") instead of "ws-first".
+  const pill = listPluginComposerPills().find((p) => p.pluginId === "git-status");
+  expect(pill).toBeDefined();
+  const draft = createControlledComposerDraftHandle({ text: "check" });
+  await pill!.onPress!(draft);
+  expect(rpcInputs[0]).toEqual({
+    method: "git_status.inspect",
+    input: { text: "check", cwd: "C:/repos/second-repo" },
+  });
+
+  // 2. Panel context prefers ctx.params.args, then ctx.params.cwd, then activePluginWorkspaceId().
+  const panel = findPluginPanel("git-status", "git-status-panel");
+  expect(panel).toBeDefined();
+  const tab = getPluginTabHandle("h-multi", "git-status", "tab-1", "Git Status");
+  const panelBaseCtx = {
+    pluginId: "git-status",
+    panelId: "git-status-panel",
+    hostId: "h-multi",
+    filePath: null as string | null,
+    tab,
+    lyrel: () => useLyrel(),
+    t: (key: string) => key,
+  };
+
+  panel!.render({
+    ...panelBaseCtx,
+    params: { args: " C:/repos/from-args ", cwd: "C:/repos/from-cwd" },
+  });
+  panel!.render({
+    ...panelBaseCtx,
+    params: { cwd: " C:/repos/from-cwd " },
+  });
+  panel!.render({
+    ...panelBaseCtx,
+    params: {},
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  expect((rpcInputs[1]?.input as Record<string, unknown>)?.cwd).toBe("C:/repos/from-args");
+  expect((rpcInputs[2]?.input as Record<string, unknown>)?.cwd).toBe("C:/repos/from-cwd");
+  expect((rpcInputs[3]?.input as Record<string, unknown>)?.cwd).toBe("C:/repos/second-repo");
+
+  resetAll();
+  expect(activePluginWorkspaceId()).toBe(null);
+  resetDirectoryMirror();
 });

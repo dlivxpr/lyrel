@@ -1,0 +1,43 @@
+{
+  "id": "host-monitor",
+  "name": "Host Monitor",
+  "version": "0.1.0",
+  "lyrel": ">=0.1.0 <2.0.0",
+  "description": "Live CPU, memory, disk, and top process telemetry for connected Lyrel hosts.",
+  "server": "target/release/host-monitor",
+  "build": ["cargo", "build", "--release"],
+  "client": {
+    "entry": "client/contributions.json",
+    "contributionsPath": "client/contributions.json"
+  },
+  "settingsSchema": {
+    "type": "object",
+    "properties": {
+      "refreshIntervalMs": {
+        "type": "number",
+        "title": "Refresh interval (ms)",
+        "default": 3000
+      },
+      "showCpu": {
+        "type": "boolean",
+        "title": "Show CPU metrics",
+        "default": true
+      },
+      "showMemory": {
+        "type": "boolean",
+        "title": "Show memory metrics",
+        "default": true
+      },
+      "showDisk": {
+        "type": "boolean",
+        "title": "Show disk metrics",
+        "default": true
+      },
+      "topProcesses": {
+        "type": "number",
+        "title": "Top processes count",
+        "default": 5
+      }
+    }
+  }
+}

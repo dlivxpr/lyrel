@@ -1374,17 +1374,32 @@ export function AppShell(props: AppShellProps): JSX.Element {
           shellAddProjectInitialPath.set(undefined);
           addProjectOpen.set(true);
         }}
-        onWorkspaceCreated={({ workspaceId, title, cwd }) => {
+        onWorkspaceCreated={({ workspaceId, title, cwd, options, metadata }) => {
           const targetHost = resolveTargetHost(newWorkspaceHostIdSignal());
           newWorkspaceOpen.set(false);
+          const customBanner =
+            typeof metadata?.statusBanner === "string" && metadata.statusBanner.trim()
+              ? metadata.statusBanner.trim()
+              : typeof options?.statusBanner === "string" && options.statusBanner.trim()
+                ? options.statusBanner.trim()
+                : null;
           setShellStatusBanner(
-            t("composerDeep.newWorkspaceProgressCreated", {
-              name: title ?? cwd,
-            }),
+            customBanner ??
+              t("composerDeep.newWorkspaceProgressCreated", {
+                name: title ?? cwd,
+              }),
           );
-          if (targetHost && workspaceId) {
+          if (targetHost && workspaceId && options?.autoNavigate !== false) {
             setSelectedWorkspaceKey(`${targetHost.hostId}:${workspaceId}`);
-            launchedAgentHintSignal.set(null);
+            launchedAgentHintSignal.set(
+              options?.initialTabKind === "terminal"
+                ? {
+                    workspaceKey: `${targetHost.hostId}:${workspaceId}`,
+                    agentId: null,
+                    tabKind: "terminal",
+                  }
+                : null,
+            );
             navigate({
               kind: "workspace",
               hostId: targetHost.hostId,

@@ -1028,6 +1028,31 @@ export function matchPluginMarkdownText(
 // 5. Composer header buttons / pills / pill items / items & New Workspace items
 // ===========================================================================
 
+export interface PluginWorkspaceHeaderMenuEntry {
+  readonly id: string;
+  readonly label: string;
+  readonly icon?: IconName;
+  readonly disabled?: boolean;
+  readonly onSelect: (ctx: { hostId: string | null; workspaceId: string }) => void | Promise<void>;
+}
+
+export interface PluginWorkspaceHeaderButtonContribution {
+  readonly id: string;
+  readonly pluginId: string;
+  readonly label: string;
+  readonly icon?: IconName;
+  readonly order?: number;
+  readonly disabled?: () => boolean;
+  readonly kind?: "action" | "menu" | "popover";
+  readonly items?: readonly PluginWorkspaceHeaderMenuEntry[];
+  readonly onPress?: (ctx: { hostId: string | null; workspaceId: string }) => void | Promise<void>;
+  readonly renderPopover?: (ctx: {
+    hostId: string | null;
+    workspaceId: string;
+    close: () => void;
+  }) => JSX.Element;
+}
+
 export interface PluginComposerHeaderButtonContribution {
   readonly id: string;
   readonly pluginId: string;
@@ -1081,11 +1106,71 @@ export interface PluginNewWorkspaceItemContribution {
   readonly onSelect: (handle: PluginNewWorkspaceHandle) => void | Promise<void>;
 }
 
+const workspaceHeaderButtonsSignal = signal<PluginWorkspaceHeaderButtonContribution[]>([]);
 const composerHeaderButtonsSignal = signal<PluginComposerHeaderButtonContribution[]>([]);
 const composerPillsSignal = signal<PluginComposerPillContribution[]>([]);
 const composerPillItemsSignal = signal<PluginComposerPillItemContribution[]>([]);
 const composerItemsSignal = signal<PluginComposerItemContribution[]>([]);
 const newWorkspaceItemsSignal = signal<PluginNewWorkspaceItemContribution[]>([]);
+
+export interface PluginWorkspaceHeaderButtonRegistration {
+  (): void;
+  readonly update: (
+    patch: Partial<Omit<PluginWorkspaceHeaderButtonContribution, "id" | "pluginId">>,
+  ) => void;
+  readonly remove: () => void;
+}
+
+export function registerPluginWorkspaceHeaderButton(
+  contribution: PluginWorkspaceHeaderButtonContribution,
+): PluginWorkspaceHeaderButtonRegistration {
+  const key = `${contribution.pluginId}:${contribution.id}`;
+  workspaceHeaderButtonsSignal.update((prev) => [
+    ...prev.filter((item) => `${item.pluginId}:${item.id}` !== key),
+    contribution,
+  ]);
+  const disposeDeep = registerDeepSlot({
+    kind: "composerItem",
+    id: `workspaceHeader:${contribution.id}`,
+    pluginId: contribution.pluginId,
+    payload: Object.freeze({ id: contribution.id, label: contribution.label, role: "workspaceHeaderButton" }),
+  });
+  const remove = () => {
+    disposeDeep();
+    workspaceHeaderButtonsSignal.update((prev) =>
+      prev.filter((item) => `${item.pluginId}:${item.id}` !== key),
+    );
+  };
+  const update = (
+    patch: Partial<Omit<PluginWorkspaceHeaderButtonContribution, "id" | "pluginId">>,
+  ) => {
+    workspaceHeaderButtonsSignal.update((prev) =>
+      prev.map((item) =>
+        `${item.pluginId}:${item.id}` === key ? { ...item, ...patch } : item,
+      ),
+    );
+  };
+  return Object.assign(remove, { update, remove });
+}
+
+export function updatePluginWorkspaceHeaderButton(
+  pluginId: string,
+  id: string,
+  patch: Partial<Omit<PluginWorkspaceHeaderButtonContribution, "id" | "pluginId">>,
+): void {
+  const key = `${pluginId}:${id}`;
+  workspaceHeaderButtonsSignal.update((prev) =>
+    prev.map((item) =>
+      `${item.pluginId}:${item.id}` === key ? { ...item, ...patch } : item,
+    ),
+  );
+}
+
+export function listPluginWorkspaceHeaderButtons(): readonly PluginWorkspaceHeaderButtonContribution[] {
+  return [...workspaceHeaderButtonsSignal()].sort(
+    (a, b) => (a.order ?? 100) - (b.order ?? 100) || a.pluginId.localeCompare(b.pluginId),
+  );
+}
 
 export function registerPluginComposerHeaderButton(
   contribution: PluginComposerHeaderButtonContribution,
@@ -1875,6 +1960,7 @@ export function unregisterPluginDeepSlots(pluginId: string): void {
     pluginKeybindingsSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
     slashCommandsSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
     markdownMatchersSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
+    workspaceHeaderButtonsSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
     composerHeaderButtonsSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
     composerPillsSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
     composerPillItemsSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
@@ -1898,6 +1984,7 @@ export function resetPluginDeepSlots(): void {
     keybindingOverridesSignal.set({});
     slashCommandsSignal.set([]);
     markdownMatchersSignal.set([]);
+    workspaceHeaderButtonsSignal.set([]);
     composerHeaderButtonsSignal.set([]);
     composerPillsSignal.set([]);
     composerPillItemsSignal.set([]);

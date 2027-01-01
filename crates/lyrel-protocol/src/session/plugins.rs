@@ -207,6 +207,9 @@ pub struct PluginCatalogEntry {
     /// Optional declarative actions schema for unsigned/remote UIs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actions_schema: Option<Value>,
+    /// Optional structured zero-`eval` declarative client contributions resolved by the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_contributions: Option<Value>,
 }
 
 /// One redacted structured log entry in a plugin's bounded ring buffer.

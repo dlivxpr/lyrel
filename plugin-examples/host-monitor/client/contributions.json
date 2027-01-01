@@ -1,0 +1,111 @@
+{
+  "apiVersion": "1.0",
+  "sidebarFooterItems": [
+    {
+      "id": "host-monitor-footer",
+      "slot": "footer",
+      "title": "Host Monitor",
+      "icon": "activity",
+      "order": 30,
+      "badge": "live",
+      "tone": "info",
+      "openScreenId": "monitor",
+      "rpcMethod": "host_monitor.snapshot",
+      "rpcSubscribeMethod": "host_monitor.stream"
+    }
+  ],
+  "screens": [
+    {
+      "id": "monitor",
+      "title": "Host Monitor",
+      "icon": "activity",
+      "description": "Live CPU, memory, disk, and process metrics for the active host.",
+      "rpcMethod": "host_monitor.snapshot",
+      "rpcSubscribeMethod": "host_monitor.stream",
+      "pollIntervalMs": 3000,
+      "actions": [
+        {
+          "id": "refresh",
+          "label": "Refresh metrics",
+          "variant": "secondary",
+          "rpcMethod": "host_monitor.snapshot"
+        }
+      ]
+    }
+  ],
+  "settingsScreens": [
+    {
+      "id": "settings",
+      "title": "Host Monitor",
+      "icon": "settings",
+      "description": "Configure Host Monitor polling interval and visible metric groups.",
+      "rpcMethod": "host_monitor.settings_info",
+      "schemaRpcMethod": "host_monitor.settings_info",
+      "schema": {
+        "title": "Host Monitor Settings",
+        "description": "Adjust live telemetry cadence and metric groups.",
+        "fields": [
+          {
+            "kind": "number",
+            "key": "refreshIntervalMs",
+            "label": "Refresh interval (ms)",
+            "min": 500,
+            "max": 60000,
+            "defaultValue": 3000
+          },
+          {
+            "kind": "boolean",
+            "key": "showCpu",
+            "label": "Show CPU metrics",
+            "defaultValue": true
+          },
+          {
+            "kind": "boolean",
+            "key": "showMemory",
+            "label": "Show memory metrics",
+            "defaultValue": true
+          },
+          {
+            "kind": "boolean",
+            "key": "showDisk",
+            "label": "Show disk metrics",
+            "defaultValue": true
+          },
+          {
+            "kind": "number",
+            "key": "topProcesses",
+            "label": "Top processes",
+            "min": 1,
+            "max": 20,
+            "defaultValue": 5
+          }
+        ],
+        "actions": [
+          {
+            "id": "apply",
+            "label": "Apply",
+            "variant": "primary"
+          }
+        ]
+      }
+    }
+  ],
+  "commands": [
+    {
+      "id": "open-monitor",
+      "label": "Host Monitor: Open Screen",
+      "group": "Host Monitor",
+      "keywords": ["cpu", "memory", "disk", "metrics", "processes"],
+      "context": "global",
+      "openScreenId": "monitor"
+    },
+    {
+      "id": "refresh-metrics",
+      "label": "Host Monitor: Refresh Metrics",
+      "group": "Host Monitor",
+      "keywords": ["cpu", "memory", "refresh"],
+      "context": "global",
+      "rpcMethod": "host_monitor.snapshot"
+    }
+  ]
+}

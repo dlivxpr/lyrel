@@ -179,6 +179,8 @@ pub struct PluginCatalogEntryDto {
     pub settings_schema_json: Option<String>,
     /// Optional serialized JSON actions schema for unsigned/remote UIs.
     pub actions_schema_json: Option<String>,
+    /// Optional serialized JSON zero-`eval` declarative client contributions resolved by the daemon.
+    pub client_contributions_json: Option<String>,
 }
 
 /// One redacted structured log entry in a plugin's bounded ring buffer.
@@ -1087,6 +1089,7 @@ fn map_catalog_entry(c: PluginCatalogEntry) -> PluginCatalogEntryDto {
         client_bundle: c.client_bundle.map(map_bundle_ref),
         settings_schema_json: opt_value_json(c.settings_schema),
         actions_schema_json: opt_value_json(c.actions_schema),
+        client_contributions_json: opt_value_json(c.client_contributions),
     }
 }
 

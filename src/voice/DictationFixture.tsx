@@ -1,13 +1,17 @@
-import { mount, signal, Storage, Text, View, type AnimatedValue, type JSX } from "nsh";
+import { cleanup, mount, signal, Storage, Text, View, type AnimatedValue, type JSX } from "nsh";
 import { setLocale } from "nsh/i18n";
 import { RichComposer } from "../composer/RichComposer";
 import { extractPlainTextFromRichDoc } from "../components/timeline_utils";
+import { registerPluginSlashCommand } from "../plugins";
 import { Button, type RichEditorRef } from "../ui";
-import type {
-  DictationAdapter,
-  DictationMode,
-  DictationStreamEvent,
+import {
+  createDictationController,
+  type DictationAdapter,
+  type DictationEmptyReason,
+  type DictationMode,
+  type DictationStreamEvent,
 } from "./dictationStore";
+import { isAppAudioOutputMuted, resetOutputMuteForTest } from "./outputMute";
 
 export const FIXTURE_DICTATION_KEY = "lyrel.fixture.s7t08";
 
@@ -61,10 +65,40 @@ export function DictationFixture(): JSX.Element {
   const startCount = signal(0);
   const sendCount = signal(0);
   const lastLevelPushed = signal(0);
+  const pluginSlashExec = signal("");
+
+  const unregisterSlash = registerPluginSlashCommand({
+    id: "echo",
+    pluginId: "fx-plugin",
+    name: "echo",
+    description: "Echo arguments locally",
+    argumentHint: "<text>",
+    scope: "agent",
+    immediate: true,
+    run: (ctx) => {
+      pluginSlashExec.set(`${ctx.hostId ?? "null"}|${ctx.args}`);
+    },
+  });
+  const unregisterWorkspaceSlash = registerPluginSlashCommand({
+    id: "git-status",
+    pluginId: "git-status",
+    name: "git-status",
+    description: "Show workspace git status",
+    scope: "workspace",
+    immediate: true,
+    run: (ctx) => {
+      pluginSlashExec.set(`ws:${ctx.scope}|${ctx.hostId ?? "null"}|${ctx.args}`);
+    },
+  });
+  cleanup(() => {
+    unregisterSlash();
+    unregisterWorkspaceSlash();
+  });
 
   let editorRef: RichEditorRef | null = null;
   let pendingStart: Deferred<{ dictationId: string }> | null = null;
   let currentLevelAnim: AnimatedValue | null = null;
+  let nextFinishEmptyReason: DictationEmptyReason | null = null;
   let seq = 0;
   const listeners = new Set<(event: DictationStreamEvent) => void>();
 
@@ -93,6 +127,11 @@ export function DictationFixture(): JSX.Element {
     },
     async finish() {
       finishedCount.update((n) => n + 1);
+      if (nextFinishEmptyReason) {
+        const reason = nextFinishEmptyReason;
+        nextFinishEmptyReason = null;
+        return { empty: true, reason };
+      }
     },
     async cancel() {
       cancelledCount.update((n) => n + 1);
@@ -120,6 +159,7 @@ export function DictationFixture(): JSX.Element {
   };
 
   void (async () => {
+    resetOutputMuteForTest();
     setLocale("en");
     try {
       const raw = await Storage.getItem(FIXTURE_DICTATION_KEY);
@@ -133,13 +173,14 @@ export function DictationFixture(): JSX.Element {
   })();
 
   return (
-    <View testID="dictation-fixture-root" class="flex-1 justify-end gap-2 bg-background p-3">
+    <View testID="dictation-fixture-root" class="flex-1 justify-end gap-1.5 bg-background p-2">
       {/* Deterministic test-driver controls above the real RichComposer */}
-      <View class="flex-row flex-wrap gap-1 border-b border-border pb-2">
+      <View class="flex-row flex-wrap gap-1 border-b border-border pb-1">
         <Button
           testID="drv-seed-caret"
           variant="ghost"
           size="sm"
+          style={{ minHeight: 24, height: 24 }}
           onPress={() => {
             if (!editorRef) return;
             void (async () => {
@@ -157,9 +198,52 @@ export function DictationFixture(): JSX.Element {
           Seed Caret
         </Button>
         <Button
+          testID="drv-seed-adjacent"
+          variant="ghost"
+          size="sm"
+          style={{ minHeight: 24, height: 24 }}
+          onPress={() => {
+            if (!editorRef) return;
+            void (async () => {
+              await editorRef!.setDocJson({
+                type: "doc",
+                content: [{ type: "paragraph", content: [{ type: "text", text: "beforeafter" }] }],
+              });
+              // Caret between "before" (6 chars, pos 1..7) and "after" -> pos 7.
+              editorRef!.setSelection(7, 7);
+              editorRef!.focus();
+              await refreshDraft();
+            })();
+          }}
+        >
+          Seed Adjacent
+        </Button>
+        <Button
+          testID="drv-seed-selection"
+          variant="ghost"
+          size="sm"
+          style={{ minHeight: 24, height: 24 }}
+          onPress={() => {
+            if (!editorRef) return;
+            void (async () => {
+              await editorRef!.setDocJson({
+                type: "doc",
+                content: [{ type: "paragraph", content: [{ type: "text", text: "beforeMIDDLEafter" }] }],
+              });
+              // Select "MIDDLE": pos 7..13.
+              editorRef!.setSelection(7, 13);
+              editorRef!.focus();
+              await refreshDraft();
+            })();
+          }}
+        >
+          Seed Selection
+        </Button>
+        <Button
           testID="drv-resolve-start"
           variant="ghost"
           size="sm"
+          style={{ minHeight: 24, height: 24 }}
           onPress={() => {
             if (!pendingStart) return;
             seq += 1;
@@ -176,6 +260,7 @@ export function DictationFixture(): JSX.Element {
           testID="drv-reject-denied"
           variant="ghost"
           size="sm"
+          style={{ minHeight: 24, height: 24 }}
           onPress={() => {
             if (!pendingStart) return;
             const d = pendingStart;
@@ -189,6 +274,7 @@ export function DictationFixture(): JSX.Element {
           testID="drv-push-level"
           variant="ghost"
           size="sm"
+          style={{ minHeight: 24, height: 24 }}
           onPress={() => {
             currentLevelAnim?.set(0.75);
             lastLevelPushed.set(0.75);
@@ -200,6 +286,7 @@ export function DictationFixture(): JSX.Element {
           testID="drv-emit-partial"
           variant="ghost"
           size="sm"
+          style={{ minHeight: 24, height: 24 }}
           onPress={() => {
             emit({
               kind: "partial",
@@ -214,6 +301,7 @@ export function DictationFixture(): JSX.Element {
           testID="drv-emit-finish-accepted"
           variant="ghost"
           size="sm"
+          style={{ minHeight: 24, height: 24 }}
           onPress={() => {
             emit({
               kind: "finish_accepted",
@@ -228,6 +316,7 @@ export function DictationFixture(): JSX.Element {
           testID="drv-emit-final"
           variant="ghost"
           size="sm"
+          style={{ minHeight: 24, height: 24 }}
           onPress={() => {
             emit({
               kind: "final",
@@ -243,6 +332,7 @@ export function DictationFixture(): JSX.Element {
           testID="drv-emit-final-late"
           variant="ghost"
           size="sm"
+          style={{ minHeight: 24, height: 24 }}
           onPress={() => {
             emit({
               kind: "final",
@@ -258,6 +348,7 @@ export function DictationFixture(): JSX.Element {
           testID="drv-emit-error-committed"
           variant="ghost"
           size="sm"
+          style={{ minHeight: 24, height: 24 }}
           onPress={() => {
             emit({
               kind: "error",
@@ -275,6 +366,7 @@ export function DictationFixture(): JSX.Element {
           testID="drv-emit-final-retry"
           variant="ghost"
           size="sm"
+          style={{ minHeight: 24, height: 24 }}
           onPress={() => {
             emit({
               kind: "final",
@@ -287,9 +379,73 @@ export function DictationFixture(): JSX.Element {
           Emit Retry Final
         </Button>
         <Button
+          testID="drv-emit-empty-final"
+          variant="ghost"
+          size="sm"
+          style={{ minHeight: 24, height: 24 }}
+          onPress={() => {
+            emit({
+              kind: "final",
+              dictationId: activeDictId(),
+              text: "   ",
+            });
+            queueMicrotask(() => void refreshDraft());
+          }}
+        >
+          Emit Empty Final
+        </Button>
+        <Button
+          testID="drv-arm-no-audio"
+          variant="ghost"
+          size="sm"
+          style={{ minHeight: 24, height: 24 }}
+          onPress={() => {
+            nextFinishEmptyReason = "no-audio";
+          }}
+        >
+          Arm No Audio
+        </Button>
+        <Button
+          testID="drv-seed-plugin-slash"
+          variant="ghost"
+          size="sm"
+          style={{ minHeight: 24, height: 24 }}
+          onPress={() => {
+            if (!editorRef) return;
+            void (async () => {
+              await editorRef!.setDocJson({
+                type: "doc",
+                content: [{ type: "paragraph", content: [{ type: "text", text: "/echo hello world" }] }],
+              });
+              await refreshDraft();
+            })();
+          }}
+        >
+          Seed Slash
+        </Button>
+        <Button
+          testID="drv-seed-workspace-slash"
+          variant="ghost"
+          size="sm"
+          style={{ minHeight: 24, height: 24 }}
+          onPress={() => {
+            if (!editorRef) return;
+            void (async () => {
+              await editorRef!.setDocJson({
+                type: "doc",
+                content: [{ type: "paragraph", content: [{ type: "text", text: "/git-status --short" }] }],
+              });
+              await refreshDraft();
+            })();
+          }}
+        >
+          Seed WS Slash
+        </Button>
+        <Button
           testID="drv-read-draft"
           variant="ghost"
           size="sm"
+          style={{ minHeight: 24, height: 24 }}
           onPress={() => void refreshDraft()}
         >
           Read Draft
@@ -305,13 +461,16 @@ export function DictationFixture(): JSX.Element {
           {`prompt:${lastPrompt().replace(/\n/g, " | ")}`}
         </Text>
         <Text testID="fixture-counts" class="font-mono text-xs text-muted-foreground">
-          {`start:${startCount()} fin:${finishedCount()} can:${cancelledCount()} send:${sendCount()} set:${settingsOpened()} meter:${levelRuns()}/${levelUnbinds()} lvl:${lastLevelPushed()}`}
+          {() =>
+            `start:${startCount()} fin:${finishedCount()} can:${cancelledCount()} send:${sendCount()} set:${settingsOpened()} meter:${levelRuns()}/${levelUnbinds()} lvl:${lastLevelPushed()} mute:${isAppAudioOutputMuted()} slash:${pluginSlashExec()}`
+          }
         </Text>
       </View>
 
       {() =>
         ready() ? (
           <RichComposer
+            hostId="host_dict_fx"
             workspaceId="ws_dictation_fx"
             agentId="agent_dictation_fx"
             workspaceLabel={config().workspaceLabel}

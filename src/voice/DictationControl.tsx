@@ -150,12 +150,21 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
         return t("voice.dictation.statusRecording");
       case "finalizing":
         return t("voice.dictation.statusFinalizing");
+      case "empty":
+        return controller.emptyReason() === "no-audio"
+          ? t("message.dictation.empty.noAudio")
+          : t("message.dictation.empty.noTranscript");
       case "error":
         return t("voice.dictation.statusError");
       default:
         return "";
     }
   };
+
+  const emptyLabel = (): string =>
+    controller.emptyReason() === "no-audio"
+      ? t("message.dictation.empty.noAudio")
+      : t("message.dictation.empty.noTranscript");
 
   const isBusy = () => {
     const phase = controller.phase();
@@ -284,24 +293,40 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
                   size={controlSize()}
                   class={`${btnSizeClass} bg-background/15 hover:bg-background/25`}
                   accessibilityLabel={
-                    p === "error"
+                    p === "error" || p === "empty"
                       ? t("message.dictation.discard")
                       : t("message.dictation.cancel")
                   }
-                  onPress={() => void controller.cancel()}
+                  onPress={() => {
+                    if (p === "empty") {
+                      controller.dismissEmpty();
+                    } else {
+                      void controller.cancel();
+                    }
+                  }}
                 >
                   <Icon name="x" size="md" tone="primary-foreground" />
                 </Button>
 
                 <View class="min-w-0 flex-1 items-center justify-center px-2">
-                  <AudioLevelMeter
-                    variant="paseo"
-                    tone="on-accent"
-                    active={p === "recording"}
-                    elapsedMs={controller.elapsedMs()}
-                    levelAnim={levelAnim}
-                    reducedMotion={isReduced()}
-                  />
+                  {p === "empty" ? (
+                    <Text
+                      testID="dictation-empty-guidance"
+                      role="status"
+                      class="text-sm font-medium text-primary-foreground"
+                    >
+                      {emptyLabel()}
+                    </Text>
+                  ) : (
+                    <AudioLevelMeter
+                      variant="paseo"
+                      tone="on-accent"
+                      active={p === "recording"}
+                      elapsedMs={controller.elapsedMs()}
+                      levelAnim={levelAnim}
+                      reducedMotion={isReduced()}
+                    />
+                  )}
                 </View>
 
                 <View class="flex-row items-center justify-end gap-2">
@@ -336,7 +361,7 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
                         </Button>
                       ) : null}
                     </>
-                  ) : p === "error" ? (
+                  ) : p === "error" || p === "empty" ? (
                     <Button
                       testID="dictation-retry-btn"
                       variant="ghost"
@@ -388,7 +413,9 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
                   variant={
                     controller.phase() === "recording" || controller.phase() === "error"
                       ? "destructive"
-                      : "info"
+                      : controller.phase() === "empty"
+                        ? "warning"
+                        : "info"
                   }
                   size="sm"
                 >
@@ -411,7 +438,7 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
 
               <View class="flex-row flex-wrap items-center gap-1">
                 {() =>
-                  controller.phase() === "error" ? (
+                  controller.phase() === "error" || controller.phase() === "empty" ? (
                     <Button
                       testID="dictation-retry-btn"
                       variant="secondary"
@@ -488,13 +515,19 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
                   size={controlSize()}
                   accessibilityLabel={t("voice.dictation.cancelLabel")}
                   reducedMotion={props.reducedMotion}
-                  onPress={() => void controller.cancel()}
+                  onPress={() => {
+                    if (controller.phase() === "empty") {
+                      controller.dismissEmpty();
+                    } else {
+                      void controller.cancel();
+                    }
+                  }}
                 >
                   <View class="flex-row items-center gap-1">
                     <Icon name="x" size="sm" tone="foreground" />
                     <Text class={isDesktop() ? "text-xs font-medium text-foreground" : "text-sm font-medium text-foreground"}>
                       {() =>
-                        controller.phase() === "error"
+                        controller.phase() === "error" || controller.phase() === "empty"
                           ? t("voice.dictation.dismissAction")
                           : t("voice.dictation.cancelAction")
                       }
@@ -535,6 +568,20 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
                     {committed.join(" ")}
                   </Text>
                 </View>
+              );
+            }}
+
+            {/* Empty recording / no-speech feedback */}
+            {() => {
+              if (controller.phase() !== "empty") return null;
+              return (
+                <Text
+                  testID="dictation-empty-guidance"
+                  role="status"
+                  class="text-xs text-muted-foreground"
+                >
+                  {emptyLabel()}
+                </Text>
               );
             }}
 

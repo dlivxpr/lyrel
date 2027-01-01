@@ -31,6 +31,28 @@ export {
   type PluginsGalleryTab,
 } from "./PluginsGalleryScreen";
 export {
+  DeclarativeChatFooterView,
+  DeclarativeCodeBlockView,
+  DeclarativeComposerItemView,
+  DeclarativeMarkdownBadge,
+  DeclarativeSidebarEntryView,
+  DeclarativeSurfaceView,
+  DeclarativeTimelineCardView,
+  PluginErrorCard,
+  type DeclarativeChatFooterViewProps,
+  type DeclarativeCodeBlockViewProps,
+  type DeclarativeComposerItemViewProps,
+  type DeclarativeHtmlFrameConfig,
+  type DeclarativeMarkdownBadgeProps,
+  type DeclarativeSidebarEntryViewProps,
+  type DeclarativeSurfaceViewProps,
+  type DeclarativeTimelineCardViewProps,
+  type DeclarativeViewAction,
+  type DeclarativeViewSpec,
+  type PluginErrorCardProps,
+  type PluginRpcBridge,
+} from "./PluginDeclarativeViews";
+export {
   PluginsSettingsSection,
   type PluginsSettingsSectionProps,
 } from "./PluginsSettingsSection";

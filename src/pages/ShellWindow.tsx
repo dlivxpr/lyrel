@@ -31,6 +31,7 @@ import {
   OnboardingWizard,
 } from "../onboarding";
 import { activateSignedExtensions } from "../plugins/extensions_runtime";
+import { requestOpenPluginPanel, startPluginHostSync } from "../plugins/host_sync";
 import {
   createColdStartDeepLinkGuard,
   createNotificationService,
@@ -365,6 +366,13 @@ export function RootShell(): JSX.Element {
     });
   });
 
+  const stopPluginHostSync = startPluginHostSync({
+    onOpenScreen: (pluginId, screenId, query) =>
+      openRouteWindow({ kind: "plugin", pluginId, screenId, query }),
+    onOpenPanel: (pluginId, panelId, params) =>
+      requestOpenPluginPanel(pluginId, panelId, params),
+  });
+
   void startDirectorySync().then((stop) => {
     if (disposed) {
       stop();
@@ -413,6 +421,7 @@ export function RootShell(): JSX.Element {
     stopAttentionListeners?.();
     stopAttentionListeners = null;
     activeNotificationService.stop();
+    stopPluginHostSync();
     stopCommands();
     stopRouter();
     stopDir?.();

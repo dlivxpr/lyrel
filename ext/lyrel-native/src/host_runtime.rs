@@ -8652,7 +8652,9 @@ impl HostApi {
         parse_local_speech_model_action_response(&resp)
     }
 
-    /// Starts a streaming dictation session (`dictation_stream_start`) and acquires `KeepAwake`.
+    /// Starts a streaming dictation session (`dictation_stream_start`), opens audio capture
+    /// through the OS audio stack (or explicit `useSynthetic: true` synthetic pipeline),
+    /// streams 16 kHz PCM16LE mono chunks, and acquires `KeepAwake`.
     pub async fn start_dictation(
         this: Instance<Self>,
         input: DictationStartInputDto,
@@ -8668,9 +8670,10 @@ impl HostApi {
                 let n = core().next_id.fetch_add(1, Ordering::Relaxed);
                 format!("dict_{n}")
             });
-        let state = core()
-            .voice
-            .begin_dictation(&host_id, dictation_id.clone(), &input);
+        let (state, capture_stop) =
+            core()
+                .voice
+                .start_dictation_capture(&host_id, dictation_id.clone(), &input)?;
         let mut msg = json!({
             "type": "dictation_stream_start",
             "dictationId": dictation_id,
@@ -8688,7 +8691,83 @@ impl HostApi {
             core().voice.abort_dictation_start(&host_id, &err);
             return Err(err);
         }
+
+        let pump_host_id = host_id.clone();
+        let pump_dict_id = dictation_id.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        client_runtime().spawn(async move {
+            while !capture_stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                if capture_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(chunks) = core().voice.drain_dictation_capture_chunks(&pump_host_id) else {
+                    break;
+                };
+                for (cid, seq, chunk) in chunks {
+                    if cid != pump_dict_id {
+                        break;
+                    }
+                    let msg = json!({
+                        "type": "dictation_stream_chunk",
+                        "dictationId": cid,
+                        "seq": seq,
+                        "audio": chunk.pcm16le_base64,
+                        "format": chunk.format,
+                    });
+                    if send_host_notification(&pump_host_id, msg).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        #[cfg(target_arch = "wasm32")]
+        let _ = (capture_stop, pump_host_id, pump_dict_id);
+
         Ok(state)
+    }
+
+    /// Injects deterministic base64 PCM16LE audio into the active synthetic dictation capture
+    /// pipeline, updating the native RMS level meter immediately.
+    pub fn push_synthetic_dictation_pcm_base64(
+        &self,
+        pcm16le_base64: String,
+        source_rate_hz: Option<u32>,
+    ) -> Result<u32, String> {
+        core().voice.push_synthetic_dictation_pcm_base64(
+            &self.host_id,
+            &pcm16le_base64,
+            source_rate_hz,
+        )
+    }
+
+    /// Generates and injects a deterministic sine wave into the active synthetic dictation
+    /// capture pipeline, updating the native RMS level meter immediately.
+    pub fn push_synthetic_dictation_sine(
+        &self,
+        frequency_hz: f64,
+        duration_ms: u32,
+        amplitude: f64,
+        source_rate_hz: Option<u32>,
+    ) -> Result<u32, String> {
+        core().voice.push_synthetic_dictation_sine(
+            &self.host_id,
+            frequency_hz,
+            duration_ms,
+            amplitude,
+            source_rate_hz,
+        )
+    }
+
+    /// Mutes or unmutes application audio output playback on this host (e.g. while dictating).
+    pub fn set_audio_output_muted(&self, muted: bool) {
+        core().voice.set_output_muted(&self.host_id, muted);
+    }
+
+    /// Returns whether application audio output playback is currently muted on this host.
+    #[getter]
+    pub fn audio_output_muted(&self) -> bool {
+        core().voice.output_muted(&self.host_id)
     }
 
     /// Resamples a base64 PCM16LE dictation chunk to 16 kHz mono, updates the native level
@@ -8720,12 +8799,24 @@ impl HostApi {
         })
     }
 
-    /// Finishes the active dictation stream (`dictation_stream_finish`) and returns updated state.
+    /// Stops capture, flushes any remaining audio chunks, finishes the active dictation stream
+    /// (`dictation_stream_finish`), and returns updated state.
     ///
-    /// If zero chunks were sent, cancels cleanly and releases `KeepAwake` immediately so the
+    /// If zero chunks were captured, cancels cleanly and releases `KeepAwake` immediately so the
     /// daemon does not stall waiting for chunk `0`.
     pub async fn finish_dictation(this: Instance<Self>) -> Result<DictationStateDto, String> {
         let host_id = host_id_from(&this)?;
+        let tail_chunks = core().voice.stop_dictation_capture_and_drain(&host_id)?;
+        for (cid, seq, chunk) in tail_chunks {
+            let msg = json!({
+                "type": "dictation_stream_chunk",
+                "dictationId": cid,
+                "seq": seq,
+                "audio": chunk.pcm16le_base64,
+                "format": chunk.format,
+            });
+            send_host_notification(&host_id, msg)?;
+        }
         let (dictation_id, next_seq) = core().voice.mark_dictation_finishing(&host_id)?;
         if next_seq == 0 {
             let _ = core().voice.cancel_dictation_local(&host_id);

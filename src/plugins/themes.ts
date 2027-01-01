@@ -7,6 +7,7 @@
  * via `setTheme(null)`.
  */
 import { setTheme, signal, type Theme, type Tokens } from "nsh";
+import { setRegisteredPluginThemes, type PluginThemeEntry } from "../ui";
 
 /** Exact set of semantic token names allowed in Lyrel plugin theme overrides. */
 export const ALLOWED_PLUGIN_THEME_TOKENS = new Set<keyof Tokens>([
@@ -85,6 +86,30 @@ export type PluginThemeApplyResult =
 const registeredThemesSignal = signal<RegisteredPluginTheme[]>([]);
 const activeThemeKeySignal = signal<string | null>(null);
 
+function syncUiThemeCatalog(items: readonly RegisteredPluginTheme[]): void {
+  const entries: PluginThemeEntry[] = [];
+  for (const item of items) {
+    const lightVars = (item.cssVars.light ?? {}) as Record<string, string | number>;
+    const darkVars = (item.cssVars.dark ?? {}) as Record<string, string | number>;
+    const themeVars = (item.cssVars.theme ?? {}) as Record<string, string | number>;
+    const hasLight = Object.keys(lightVars).length > 0;
+    const hasDark = Object.keys(darkVars).length > 0;
+    const scheme: "light" | "dark" = hasDark || !hasLight ? "dark" : "light";
+    const mergedVars: Record<string, string | number> = {
+      ...themeVars,
+      ...(scheme === "light" ? lightVars : darkVars),
+    };
+    entries.push({
+      id: makeThemeKey(item.pluginId, item.id),
+      label: item.label,
+      scheme,
+      pluginId: item.pluginId,
+      vars: mergedVars,
+    });
+  }
+  setRegisteredPluginThemes(entries);
+}
+
 const UNSAFE_CSS_PATTERN = /(url\s*\(|expression\s*\(|javascript:|data:|[<>{};])/i;
 
 function makeThemeKey(pluginId: string, themeId: string): string {
@@ -154,15 +179,21 @@ export function registerPluginTheme(
     cssVars: validated.cssVars,
   });
 
-  registeredThemesSignal.update((prev) => [
-    ...prev.filter((item) => makeThemeKey(item.pluginId, item.id) !== key),
-    record,
-  ]);
+  registeredThemesSignal.update((prev) => {
+    const next = [
+      ...prev.filter((item) => makeThemeKey(item.pluginId, item.id) !== key),
+      record,
+    ];
+    syncUiThemeCatalog(next);
+    return next;
+  });
 
   return () => {
-    registeredThemesSignal.update((prev) =>
-      prev.filter((item) => makeThemeKey(item.pluginId, item.id) !== key),
-    );
+    registeredThemesSignal.update((prev) => {
+      const next = prev.filter((item) => makeThemeKey(item.pluginId, item.id) !== key);
+      syncUiThemeCatalog(next);
+      return next;
+    });
     if (activeThemeKeySignal() === key) {
       resetPluginTheme();
     }
@@ -209,7 +240,11 @@ export function resetPluginTheme(): void {
 export function unregisterPluginThemes(pluginId: string): void {
   const id = pluginId.trim();
   const active = activeThemeKeySignal();
-  registeredThemesSignal.update((prev) => prev.filter((item) => item.pluginId !== id));
+  registeredThemesSignal.update((prev) => {
+    const next = prev.filter((item) => item.pluginId !== id);
+    syncUiThemeCatalog(next);
+    return next;
+  });
   if (active && active.startsWith(`${id}:`)) {
     resetPluginTheme();
   }
@@ -228,5 +263,6 @@ export function activePluginTheme(): string | null {
 /** Clears all plugin theme registrations and restores default theme (for tests). */
 export function resetPluginThemesRegistry(): void {
   registeredThemesSignal.set([]);
+  syncUiThemeCatalog([]);
   resetPluginTheme();
 }

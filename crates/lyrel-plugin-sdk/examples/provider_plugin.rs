@@ -143,6 +143,12 @@ impl ProviderExamplePlugin {
         {
             return cfg;
         }
+        if let Ok(cwd) = std::env::current_dir()
+            && let Ok(raw) = fs::read_to_string(cwd.join("provider-config.json"))
+            && let Ok(cfg) = serde_json::from_str::<ProviderPluginConfig>(&raw)
+        {
+            return cfg;
+        }
         let Ok(path) = std::env::var("LYREL_PROVIDER_PLUGIN_CONFIG") else {
             return ProviderPluginConfig::default();
         };

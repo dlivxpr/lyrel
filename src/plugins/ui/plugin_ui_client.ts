@@ -238,7 +238,7 @@ export function validatePluginDirectoryPath(raw: string): string | null {
   return trimmed;
 }
 
-/** Safely parses `settingsSchemaJson` from catalog entries into `DeclarativePluginSchema`. */
+/** Safely parses `settingsSchemaJson` from catalog entries (declarative fields or JSON Schema) into `DeclarativePluginSchema`. */
 export function parseDeclarativeSchemaJson(
   raw: string | null | undefined,
   fallbackTitle: string,
@@ -253,64 +253,132 @@ export function parseDeclarativeSchemaJson(
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const obj = parsed as Record<string, unknown>;
   const rawFields = Array.isArray(obj.fields) ? obj.fields : null;
-  if (!rawFields || rawFields.length === 0) return null;
+  const rawProps =
+    !rawFields && obj.properties && typeof obj.properties === "object" && !Array.isArray(obj.properties)
+      ? (obj.properties as Record<string, unknown>)
+      : null;
+  if ((!rawFields || rawFields.length === 0) && !rawProps) return null;
 
   const fields: DeclarativeFieldSchema[] = [];
-  for (const item of rawFields) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const f = item as Record<string, unknown>;
-    const key = typeof f.key === "string" ? f.key.trim() : "";
-    const label = typeof f.label === "string" ? f.label.trim() : key;
-    if (!key) continue;
-    const description = typeof f.description === "string" ? f.description : undefined;
-    if (f.kind === "boolean") {
-      fields.push({
-        kind: "boolean",
-        key,
-        label,
-        description,
-        defaultValue: typeof f.defaultValue === "boolean" ? f.defaultValue : undefined,
-      });
-    } else if (f.kind === "number") {
-      fields.push({
-        kind: "number",
-        key,
-        label,
-        description,
-        required: typeof f.required === "boolean" ? f.required : undefined,
-        min: typeof f.min === "number" ? f.min : undefined,
-        max: typeof f.max === "number" ? f.max : undefined,
-        defaultValue: typeof f.defaultValue === "number" ? f.defaultValue : undefined,
-      });
-    } else if (f.kind === "select" && Array.isArray(f.options)) {
-      const options = f.options
-        .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
-        .map((o) => ({
-          value: String(o.value ?? ""),
-          label: String(o.label ?? o.value ?? ""),
-        }))
-        .filter((o) => o.value.length > 0);
-      if (options.length > 0) {
+  let isJsonSchema = false;
+
+  if (rawFields) {
+    for (const item of rawFields) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const f = item as Record<string, unknown>;
+      const key = typeof f.key === "string" ? f.key.trim() : "";
+      const label = typeof f.label === "string" ? f.label.trim() : key;
+      if (!key) continue;
+      const description = typeof f.description === "string" ? f.description : undefined;
+      if (f.kind === "boolean") {
         fields.push({
-          kind: "select",
+          kind: "boolean",
+          key,
+          label,
+          description,
+          defaultValue: typeof f.defaultValue === "boolean" ? f.defaultValue : undefined,
+        });
+      } else if (f.kind === "number") {
+        fields.push({
+          kind: "number",
           key,
           label,
           description,
           required: typeof f.required === "boolean" ? f.required : undefined,
-          options,
+          min: typeof f.min === "number" ? f.min : undefined,
+          max: typeof f.max === "number" ? f.max : undefined,
+          defaultValue: typeof f.defaultValue === "number" ? f.defaultValue : undefined,
+        });
+      } else if (f.kind === "select" && Array.isArray(f.options)) {
+        const options = f.options
+          .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
+          .map((o) => ({
+            value: String(o.value ?? ""),
+            label: String(o.label ?? o.value ?? ""),
+          }))
+          .filter((o) => o.value.length > 0);
+        if (options.length > 0) {
+          fields.push({
+            kind: "select",
+            key,
+            label,
+            description,
+            required: typeof f.required === "boolean" ? f.required : undefined,
+            options,
+            defaultValue: typeof f.defaultValue === "string" ? f.defaultValue : undefined,
+          });
+        }
+      } else if (f.kind === "text" || f.kind === "string" || f.kind === undefined) {
+        fields.push({
+          kind: "text",
+          key,
+          label,
+          description,
+          placeholder: typeof f.placeholder === "string" ? f.placeholder : undefined,
+          required: typeof f.required === "boolean" ? f.required : undefined,
           defaultValue: typeof f.defaultValue === "string" ? f.defaultValue : undefined,
         });
       }
-    } else if (f.kind === "text" || f.kind === "string" || f.kind === undefined) {
-      fields.push({
-        kind: "text",
-        key,
-        label,
-        description,
-        placeholder: typeof f.placeholder === "string" ? f.placeholder : undefined,
-        required: typeof f.required === "boolean" ? f.required : undefined,
-        defaultValue: typeof f.defaultValue === "string" ? f.defaultValue : undefined,
-      });
+    }
+  } else if (rawProps) {
+    isJsonSchema = true;
+    const requiredSet = new Set(
+      Array.isArray(obj.required) ? obj.required.map((r) => String(r).trim()) : [],
+    );
+    for (const [rawKey, rawProp] of Object.entries(rawProps)) {
+      const key = rawKey.trim();
+      if (!key || !rawProp || typeof rawProp !== "object" || Array.isArray(rawProp)) continue;
+      const p = rawProp as Record<string, unknown>;
+      const label = typeof p.title === "string" && p.title.trim() ? p.title.trim() : key;
+      const description = typeof p.description === "string" ? p.description : undefined;
+      const required = requiredSet.has(key) ? true : undefined;
+      const propType = typeof p.type === "string" ? p.type.trim().toLowerCase() : "string";
+
+      if (propType === "boolean") {
+        fields.push({
+          kind: "boolean",
+          key,
+          label,
+          description,
+          defaultValue: typeof p.default === "boolean" ? p.default : undefined,
+        });
+      } else if (propType === "number" || propType === "integer") {
+        fields.push({
+          kind: "number",
+          key,
+          label,
+          description,
+          required,
+          min: typeof p.minimum === "number" ? p.minimum : undefined,
+          max: typeof p.maximum === "number" ? p.maximum : undefined,
+          defaultValue: typeof p.default === "number" ? p.default : undefined,
+        });
+      } else if (Array.isArray(p.enum) && p.enum.length > 0) {
+        const options = p.enum
+          .map((v) => ({ value: String(v), label: String(v) }))
+          .filter((o) => o.value.length > 0);
+        if (options.length > 0) {
+          fields.push({
+            kind: "select",
+            key,
+            label,
+            description,
+            required,
+            options,
+            defaultValue: p.default !== undefined ? String(p.default) : undefined,
+          });
+        }
+      } else {
+        fields.push({
+          kind: "text",
+          key,
+          label,
+          description,
+          placeholder: typeof p.placeholder === "string" ? p.placeholder : undefined,
+          required,
+          defaultValue: typeof p.default === "string" ? p.default : undefined,
+        });
+      }
     }
   }
 
@@ -336,6 +404,14 @@ export function parseDeclarativeSchemaJson(
       label,
       variant,
       disabled: typeof a.disabled === "boolean" ? a.disabled : undefined,
+    });
+  }
+
+  if (actions.length === 0 && isJsonSchema) {
+    actions.push({
+      id: "apply",
+      label: "Apply",
+      variant: "primary",
     });
   }
 

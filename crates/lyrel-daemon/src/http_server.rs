@@ -1348,9 +1348,125 @@ async fn internal_agent_mcp_handler(State(ctx): State<AppContext>, req: Request)
         effective_binding.filter = disable_browser_tools_filter(&effective_binding.filter);
     }
 
+    let method = payload.get("method").and_then(serde_json::Value::as_str);
+    if method == Some("tools/call")
+        && let Some(params) = payload.get("params").and_then(serde_json::Value::as_object)
+        && let Some(tool_name) = params.get("name").and_then(serde_json::Value::as_str)
+    {
+        let plugin_tools = ctx
+            .state
+            .agents
+            .list_plugin_tools_for_agent(&effective_binding.agent_id);
+        if plugin_tools.iter().any(|t| t.descriptor.name == tool_name) {
+            let resp_id = payload.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let policy_decision = effective_binding.tool_policy.evaluate(tool_name);
+            let reply_val = match policy_decision {
+                Ok(crate::agent_types::ToolPolicyDecision::Allow) => {
+                    match ctx
+                        .state
+                        .agents
+                        .invoke_plugin_tool_for_agent(&effective_binding.agent_id, tool_name, args)
+                        .await
+                    {
+                        Ok(res) => {
+                            let text_out = res.text.clone().unwrap_or_else(|| {
+                                res.structured_content
+                                    .as_ref()
+                                    .and_then(|v| serde_json::to_string(v).ok())
+                                    .unwrap_or_default()
+                            });
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": resp_id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": text_out }],
+                                    "structuredContent": res.structured_content,
+                                    "isError": res.is_error,
+                                }
+                            })
+                        }
+                        Err(err) => json!({
+                            "jsonrpc": "2.0",
+                            "id": resp_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": err.to_string() }],
+                                "isError": true,
+                                "errorCode": err.code(),
+                            }
+                        }),
+                    }
+                }
+                Ok(crate::agent_types::ToolPolicyDecision::Ask) => json!({
+                    "jsonrpc": "2.0",
+                    "id": resp_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": format!("Tool '{tool_name}' requires explicit user approval") }],
+                        "isError": true,
+                        "errorCode": "permission_required",
+                    }
+                }),
+                Ok(crate::agent_types::ToolPolicyDecision::Deny { message }) => json!({
+                    "jsonrpc": "2.0",
+                    "id": resp_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": message }],
+                        "isError": true,
+                        "errorCode": "tool_denied",
+                    }
+                }),
+                Err(err) => json!({
+                    "jsonrpc": "2.0",
+                    "id": resp_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": err.to_string() }],
+                        "isError": true,
+                        "errorCode": "invalid_tool_policy",
+                    }
+                }),
+            };
+            return (StatusCode::OK, Json(reply_val)).into_response();
+        }
+    }
+
     match handle_mcp_json_rpc_async(&ctx.state.tool_catalog, &effective_binding, &payload).await {
         McpHttpReply::Accepted => StatusCode::ACCEPTED.into_response(),
-        McpHttpReply::Json(val) => (StatusCode::OK, Json(val)).into_response(),
+        McpHttpReply::Json(mut val) => {
+            if method == Some("tools/list") {
+                let plugin_tools = ctx
+                    .state
+                    .agents
+                    .list_plugin_tools_for_agent(&effective_binding.agent_id);
+                if !plugin_tools.is_empty()
+                    && let Some(arr) = val
+                        .pointer_mut("/result/tools")
+                        .and_then(serde_json::Value::as_array_mut)
+                {
+                    let existing: HashSet<String> = arr
+                        .iter()
+                        .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str).map(ToOwned::to_owned))
+                        .collect();
+                    for tool in plugin_tools {
+                        if !existing.contains(&tool.descriptor.name) {
+                            arr.push(json!({
+                                "name": tool.descriptor.name,
+                                "title": tool.descriptor.title,
+                                "description": tool.descriptor.description,
+                                "inputSchema": tool.descriptor.input_schema,
+                                "annotations": {
+                                    "lyrelGroup": "plugin",
+                                    "pluginId": tool.plugin_id,
+                                }
+                            }));
+                        }
+                    }
+                }
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
     }
 }
 

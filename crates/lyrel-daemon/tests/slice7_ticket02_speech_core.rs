@@ -616,6 +616,105 @@ async fn real_builtin_speech_worker_health_vad_and_honest_stt_error() {
 
     client.shutdown().await;
     assert!(ledger.list().is_empty());
+
+    // External LYREL_SPEECH_STT_CMD requires model presence on disk first, then executes in isolation.
+    let ext_home = TempDir::new().expect("temp ext LYREL_HOME");
+    let ext_ledger = Arc::new(ManagedProcessLedger::system(ext_home.path()));
+    let ext_cmd_spec = create_external_stt_cmd_script(ext_home.path());
+    let ext_spec = SpeechWorkerLaunchSpec {
+        program: bin_path.to_owned(),
+        args: vec![
+            "--speech-worker".to_owned(),
+            "--home".to_owned(),
+            ext_home.path().to_string_lossy().into_owned(),
+        ],
+    };
+    let ext_client = LocalSpeechWorkerClient::with_launch_spec(
+        ext_home.path().to_path_buf(),
+        Arc::clone(&ext_ledger),
+        ext_spec,
+    )
+    .with_stt_command(Some(ext_cmd_spec));
+
+    // Even with LYREL_SPEECH_STT_CMD configured, absent parakeet-stt.onnx still yields model_not_downloaded.
+    let missing_with_cmd = ext_client
+        .transcribe(SttRequest {
+            audio_pcm16le: make_sine_pcm16le(16_000, 440.0, 20, 5000),
+            sample_rate: 16_000,
+            language: Some("en".to_owned()),
+            prompt: Some("LyrelExternal".to_owned()),
+        })
+        .await
+        .expect_err("model_not_downloaded before external cmd");
+    assert_eq!(missing_with_cmd.code, "model_not_downloaded");
+
+    // Once parakeet-stt.onnx is present under $LYREL_HOME/speech/models, external STT command runs.
+    let ext_models_dir = ext_home.path().join("speech").join("models");
+    fs::create_dir_all(&ext_models_dir).unwrap();
+    fs::write(ext_models_dir.join("parakeet-stt.onnx"), b"stub-model").unwrap();
+
+    let ext_ok = ext_client
+        .transcribe(SttRequest {
+            audio_pcm16le: make_sine_pcm16le(16_000, 440.0, 20, 5000),
+            sample_rate: 16_000,
+            language: Some("en".to_owned()),
+            prompt: Some("LyrelExternal".to_owned()),
+        })
+        .await
+        .expect("external stt cmd succeeds with model present");
+    assert_eq!(ext_ok.text, "external-stt rate=16000 prompt=LyrelExternal");
+    assert_eq!(ext_ok.provider, SpeechProviderKind::Local);
+
+    ext_client.shutdown().await;
+    assert!(ext_ledger.list().is_empty());
+}
+
+fn create_external_stt_cmd_script(dir: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let script = dir.join("ext-stt.ps1");
+        let body = r#"$ErrorActionPreference = 'Stop'
+$raw = [Console]::In.ReadToEnd()
+$req = $raw | ConvertFrom-Json
+if (-not (Test-Path $env:LYREL_SPEECH_MODEL_PATH)) {
+    throw "missing LYREL_SPEECH_MODEL_PATH"
+}
+$text = "external-stt rate=$($req.sample_rate) prompt=$($req.prompt)"
+$resp = @{ text = $text; language = 'en' } | ConvertTo-Json -Compress
+[Console]::Out.WriteLine($resp)
+"#;
+        fs::write(&script, body).expect("write ext-stt.ps1");
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let ps_exe = Path::new(&sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        format!(
+            "\"{}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
+            ps_exe.display(),
+            script.display()
+        )
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("ext-stt.sh");
+        let body = r#"#!/usr/bin/env sh
+if [ ! -f "$LYREL_SPEECH_MODEL_PATH" ]; then
+  exit 2
+fi
+line=$(cat)
+sr=$(printf '%s' "$line" | sed -n 's/.*"sample_rate":\([0-9]*\).*/\1/p')
+prompt=$(printf '%s' "$line" | sed -n 's/.*"prompt":"\([^"]*\)".*/\1/p')
+printf '{"text":"external-stt rate=%s prompt=%s","language":"en"}\n' "$sr" "$prompt"
+"#;
+        fs::write(&script, body).expect("write ext-stt.sh");
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        format!("\"{}\"", script.display())
+    }
 }
 
 // ── 4. OpenAI provider against loopback mock HTTP ────────────────────────────
@@ -679,6 +778,23 @@ async fn spawn_mock_openai_server(mode: &'static str) -> (SocketAddr, tokio::tas
                         br#"{"error":"bad key sk-test-mock-key"}"#.to_vec(),
                         "",
                     ),
+                    "keyless_local" if req_line.contains("/audio/transcriptions") => {
+                        let has_auth = headers
+                            .lines()
+                            .any(|l| l.to_ascii_lowercase().starts_with("authorization:"));
+                        assert!(
+                            !has_auth,
+                            "keyless local OpenAI-compatible server must not receive Authorization"
+                        );
+                        let body_str = String::from_utf8_lossy(&buf[header_end + 4..]);
+                        assert!(body_str.contains("whisper-local-v3"));
+                        (
+                            "200 OK",
+                            "application/json",
+                            br#"{"text":"hello from local keyless whisper","language":"en"}"#.to_vec(),
+                            "",
+                        )
+                    }
                     "ok" if req_line.contains("/audio/transcriptions") => {
                         let body_str = String::from_utf8_lossy(&buf[header_end + 4..]);
                         assert!(body_str.contains("name=\"prompt\""));
@@ -816,6 +932,31 @@ async fn openai_provider_loopback_success_redirect_refusal_and_key_redaction() {
     server_handle.abort();
     err_handle.abort();
     redir_handle.abort();
+
+    // Hot-reload to keyless local OpenAI-compatible STT endpoint with custom sttModel.
+    let (local_addr, local_handle) = spawn_mock_openai_server("keyless_local").await;
+    resolver
+        .apply_patch(&json!({
+            "speech": {
+                "openai": {
+                    "baseUrl": format!("http://{local_addr}/v1"),
+                    "apiKey": null,
+                    "sttModel": "whisper-local-v3"
+                }
+            }
+        }))
+        .unwrap();
+    let local_stt = provider
+        .transcribe(SttRequest {
+            audio_pcm16le: make_sine_pcm16le(16_000, 440.0, 50, 5000),
+            sample_rate: 16_000,
+            language: Some("en".to_owned()),
+            prompt: None,
+        })
+        .await
+        .expect("keyless local openai-compatible stt");
+    assert_eq!(local_stt.text, "hello from local keyless whisper");
+    local_handle.abort();
 }
 
 // ── 5. Real Daemon WS E2E: server_info, models RBAC, path traversal, offline fixture ─

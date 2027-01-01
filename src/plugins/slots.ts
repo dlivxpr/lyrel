@@ -68,6 +68,27 @@ export interface PluginSidebarItemContribution {
   }) => JSX.Element;
 }
 
+/** Active custom Sidebar view selection (`null` means Paseo/Lyrel default workspace list). */
+export interface ActivePluginSidebarView {
+  readonly pluginId: string;
+  readonly viewId: string;
+}
+
+/** Contribution describing a per-agent item rendered at the bottom of the chat timeline (before turn status). */
+export interface PluginChatFooterItemContribution {
+  readonly id: string;
+  readonly pluginId: string;
+  readonly order?: number;
+  readonly render: (ctx: {
+    pluginId: string;
+    hostId: string | null;
+    workspaceId?: string;
+    agentId: string;
+    lyrel: () => Readonly<LyrelReadOnlySnapshot>;
+    t: (key: string, params?: PluginTranslationParams) => string;
+  }) => JSX.Element | null;
+}
+
 /** Single-slot badge rendered on a Sidebar **Workspace** row. */
 export interface PluginWorkspaceRowBadgeContribution {
   readonly id: string;
@@ -174,6 +195,8 @@ export const PLUGIN_TAB_STATE_STORAGE_KEY = "lyrel.plugin.tabState.v1";
 
 const screensSignal = signal<PluginScreenContribution[]>([]);
 const sidebarItemsSignal = signal<PluginSidebarItemContribution[]>([]);
+const activeSidebarViewSignal = signal<ActivePluginSidebarView | null>(null);
+const chatFooterItemsSignal = signal<PluginChatFooterItemContribution[]>([]);
 const workspaceRowBadgesSignal = signal<PluginWorkspaceRowBadgeContribution[]>([]);
 const panelsSignal = signal<PluginPanelContribution[]>([]);
 const deepSlotsSignal = signal<PluginDeepSlotContribution[]>([]);
@@ -678,10 +701,65 @@ export function getSharedAgentObserverStats(
 // Plugin Cleanup & Reset
 // ---------------------------------------------------------------------------
 
+/** Returns the currently active plugin Sidebar view (`null` for default workspace list). */
+export function getActivePluginSidebarView(): ActivePluginSidebarView | null {
+  return activeSidebarViewSignal();
+}
+
+/** Selects a registered plugin Sidebar view as active (replacing the default workspace list). */
+export function selectPluginSidebarView(pluginId: string, viewId: string): boolean {
+  const exists = sidebarItemsSignal().some(
+    (item) => item.slot === "view" && item.pluginId === pluginId && item.id === viewId,
+  );
+  if (!exists) return false;
+  activeSidebarViewSignal.set({ pluginId, viewId });
+  return true;
+}
+
+/** Restores the default built-in Sidebar workspace list. */
+export function selectDefaultSidebarView(): void {
+  activeSidebarViewSignal.set(null);
+}
+
+/** Toggles a plugin Sidebar view (switches to it if inactive, or back to default if active). */
+export function togglePluginSidebarView(pluginId: string, viewId: string): boolean {
+  const cur = activeSidebarViewSignal();
+  if (cur && cur.pluginId === pluginId && cur.viewId === viewId) {
+    activeSidebarViewSignal.set(null);
+    return false;
+  }
+  return selectPluginSidebarView(pluginId, viewId);
+}
+
+/** Registers a per-agent chat footer item rendered before turn status in `AgentTimeline`. */
+export function registerPluginChatFooterItem(contribution: PluginChatFooterItemContribution): () => void {
+  const key = slotKey(contribution.pluginId, contribution.id);
+  chatFooterItemsSignal.update((prev) => [
+    ...prev.filter((item) => slotKey(item.pluginId, item.id) !== key),
+    contribution,
+  ]);
+  return () => {
+    chatFooterItemsSignal.update((prev) =>
+      prev.filter((item) => slotKey(item.pluginId, item.id) !== key),
+    );
+  };
+}
+
+/** Lists all registered chat footer items sorted deterministically by `order` and `pluginId`. */
+export function listPluginChatFooterItems(): readonly PluginChatFooterItemContribution[] {
+  return [...chatFooterItemsSignal()].sort(
+    (a, b) => (a.order ?? 100) - (b.order ?? 100) || a.pluginId.localeCompare(b.pluginId),
+  );
+}
+
 /** Unregisters every slot contributed by `pluginId` (used on uninstall/rollback). */
 export function unregisterPluginSlots(pluginId: string): void {
   screensSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
   sidebarItemsSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
+  if (activeSidebarViewSignal()?.pluginId === pluginId) {
+    activeSidebarViewSignal.set(null);
+  }
+  chatFooterItemsSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
   workspaceRowBadgesSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
   panelsSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
   deepSlotsSignal.update((prev) => prev.filter((item) => item.pluginId !== pluginId));
@@ -710,6 +788,8 @@ export function createScreenRenderContext(
 export function resetPluginSlots(): void {
   screensSignal.set([]);
   sidebarItemsSignal.set([]);
+  activeSidebarViewSignal.set(null);
+  chatFooterItemsSignal.set([]);
   workspaceRowBadgesSignal.set([]);
   panelsSignal.set([]);
   deepSlotsSignal.set([]);

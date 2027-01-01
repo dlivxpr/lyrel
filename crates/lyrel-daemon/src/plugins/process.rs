@@ -36,6 +36,8 @@ use crate::atomic_fs::ensure_private_dir;
 use crate::managed_processes::{
     FORCE_SHUTDOWN_TIMEOUT, GRACEFUL_SHUTDOWN_TIMEOUT, ManagedProcessLedger,
 };
+use crate::paths::plugins_dir;
+use crate::pid_lock::is_pid_running;
 use crate::plugins::logs::PluginLogStore;
 
 /// Timeout enforced on the initial `HostHello -> PluginHello -> HostReady` handshake.
@@ -231,33 +233,53 @@ impl SpawnError {
 }
 
 /// Resolves and confines `entry` strictly inside `install_dir`.
+///
+/// On Windows, when `field == "server"` and `entry` omits `.exe`, falls back to
+/// `<entry>.exe` inside `install_dir` if the exact path is not present.
 pub fn resolve_contained_plugin_path(
     install_dir: &Path,
     entry: &str,
     field: &str,
 ) -> Result<PathBuf, SpawnError> {
-    validate_relative_plugin_path(entry, PluginManifestErrorCode::InvalidServerEntry, field)
-        .map_err(|e| SpawnError::invalid_path(e.message))?;
     let canonical_root = std::fs::canonicalize(install_dir).map_err(|e| {
         SpawnError::invalid_path(format!(
             "cannot canonicalize plugin root '{}': {e}",
             install_dir.display()
         ))
     })?;
-    let candidate = install_dir.join(entry);
-    let canonical_entry = std::fs::canonicalize(&candidate).map_err(|e| {
-        SpawnError::invalid_path(format!(
-            "plugin {field} '{}' not found at '{}': {e}",
-            entry,
-            candidate.display()
-        ))
-    })?;
-    if !canonical_entry.starts_with(&canonical_root) {
-        return Err(SpawnError::invalid_path(format!(
-            "plugin {field} '{entry}' escapes install directory"
-        )));
+
+    let resolve_one = |rel: &str| -> Result<PathBuf, SpawnError> {
+        validate_relative_plugin_path(rel, PluginManifestErrorCode::InvalidServerEntry, field)
+            .map_err(|e| SpawnError::invalid_path(e.message))?;
+        let candidate = install_dir.join(rel);
+        let canonical_entry = std::fs::canonicalize(&candidate).map_err(|e| {
+            SpawnError::invalid_path(format!(
+                "plugin {field} '{}' not found at '{}': {e}",
+                rel,
+                candidate.display()
+            ))
+        })?;
+        if !canonical_entry.starts_with(&canonical_root) {
+            return Err(SpawnError::invalid_path(format!(
+                "plugin {field} '{rel}' escapes install directory"
+            )));
+        }
+        Ok(canonical_entry)
+    };
+
+    match resolve_one(entry) {
+        Ok(path) => Ok(path),
+        Err(first_err) => {
+            #[cfg(windows)]
+            if field == "server" && !entry.to_ascii_lowercase().ends_with(".exe") {
+                let exe_entry = format!("{entry}.exe");
+                if let Ok(path) = resolve_one(&exe_entry) {
+                    return Ok(path);
+                }
+            }
+            Err(first_err)
+        }
     }
-    Ok(canonical_entry)
 }
 
 /// Generates a fresh 256-bit hex service token bound exclusively to one running plugin instance.
@@ -295,6 +317,171 @@ pub struct SpawnPluginRequest<'a> {
     pub callbacks: ProcessCallbacks,
 }
 
+/// Root directory holding instance-scoped Windows shadow executables (`$LYREL_HOME/plugins/.run`).
+pub(crate) fn plugin_run_root(lyrel_home: &Path) -> PathBuf {
+    plugins_dir(lyrel_home).join(".run")
+}
+
+/// Best-effort cleanup of an instance shadow directory (and empty parent plugin dir).
+pub(crate) fn cleanup_shadow_dir_best_effort(shadow_dir: &Path) {
+    if !shadow_dir.exists() {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(shadow_dir);
+    if let Some(plugin_run_dir) = shadow_dir.parent() {
+        // Only removes if empty.
+        let _ = std::fs::remove_dir(plugin_run_dir);
+    }
+}
+
+/// Removes `$LYREL_HOME/plugins/.run/<plugin_id>` (best-effort) when a plugin is removed.
+pub(crate) fn remove_plugin_run_dir(lyrel_home: &Path, plugin_id: &str) {
+    if plugin_id.is_empty()
+        || plugin_id == "."
+        || plugin_id == ".."
+        || plugin_id.contains(['/', '\\'])
+    {
+        return;
+    }
+    let run_root = plugin_run_root(lyrel_home);
+    let plugin_run_dir = run_root.join(plugin_id);
+    if plugin_run_dir.exists() {
+        let _ = std::fs::remove_dir_all(&plugin_run_dir);
+    }
+    if run_root.exists() {
+        let _ = std::fs::remove_dir(&run_root);
+    }
+}
+
+/// Prunes stale `$LYREL_HOME/plugins/.run/<plugin_id>/<instance_id>` shadow directories
+/// that are not held by any currently running plugin process recorded in `ledger`.
+pub(crate) fn prune_stale_plugin_run_dirs(lyrel_home: &Path, ledger: &ManagedProcessLedger) {
+    let run_root = plugin_run_root(lyrel_home);
+    if !run_root.is_dir() {
+        return;
+    }
+    let active_commands: Vec<PathBuf> = ledger
+        .list()
+        .into_iter()
+        .filter(|rec| rec.owner.provider == "plugin" && is_pid_running(rec.pid))
+        .map(|rec| {
+            let p = PathBuf::from(&rec.command);
+            std::fs::canonicalize(&p).unwrap_or(p)
+        })
+        .collect();
+
+    let Ok(plugin_entries) = std::fs::read_dir(&run_root) else {
+        return;
+    };
+    for plugin_entry in plugin_entries.flatten() {
+        let plugin_path = plugin_entry.path();
+        if !plugin_path.is_dir() {
+            continue;
+        }
+        if let Ok(inst_entries) = std::fs::read_dir(&plugin_path) {
+            for inst_entry in inst_entries.flatten() {
+                let inst_path = inst_entry.path();
+                if !inst_path.is_dir() {
+                    continue;
+                }
+                let canon_inst = std::fs::canonicalize(&inst_path).unwrap_or_else(|_| inst_path.clone());
+                let in_use = active_commands
+                    .iter()
+                    .any(|cmd| cmd.starts_with(&canon_inst) || cmd.starts_with(&inst_path));
+                if !in_use {
+                    let _ = std::fs::remove_dir_all(&inst_path);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(&plugin_path);
+    }
+    let _ = std::fs::remove_dir(&run_root);
+}
+
+#[cfg(windows)]
+fn prepare_shadow_executable(
+    lyrel_home: &Path,
+    plugin_id: &str,
+    instance_id: u64,
+    exe_path: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), SpawnError> {
+    let is_exe = exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    if !is_exe {
+        return Ok((exe_path.to_path_buf(), None));
+    }
+
+    let exe_name = exe_path.file_name().ok_or_else(|| {
+        SpawnError::spawn_failed(format!(
+            "plugin '{plugin_id}' executable path '{}' has no file name",
+            exe_path.display()
+        ))
+    })?;
+    let shadow_dir = plugin_run_root(lyrel_home)
+        .join(plugin_id)
+        .join(instance_id.to_string());
+    if shadow_dir.exists() {
+        let _ = std::fs::remove_dir_all(&shadow_dir);
+    }
+    ensure_private_dir(&shadow_dir).map_err(|e| {
+        SpawnError::spawn_failed(format!(
+            "cannot create plugin shadow dir '{}': {e}",
+            shadow_dir.display()
+        ))
+    })?;
+
+    let shadow_exe = shadow_dir.join(exe_name);
+    if let Err(err) = std::fs::copy(exe_path, &shadow_exe) {
+        cleanup_shadow_dir_best_effort(&shadow_dir);
+        return Err(SpawnError::spawn_failed(format!(
+            "failed to copy plugin '{plugin_id}' executable to shadow dir: {err}"
+        )));
+    }
+
+    if let Some(parent_dir) = exe_path.parent()
+        && let Ok(entries) = std::fs::read_dir(parent_dir)
+    {
+        for entry in entries.flatten() {
+            let sibling_path = entry.path();
+            if !sibling_path.is_file() {
+                continue;
+            }
+            let is_dll = sibling_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("dll"))
+                .unwrap_or(false);
+            if !is_dll {
+                continue;
+            }
+            if let Some(dll_name) = sibling_path.file_name()
+                && let Err(err) = std::fs::copy(&sibling_path, shadow_dir.join(dll_name))
+            {
+                cleanup_shadow_dir_best_effort(&shadow_dir);
+                return Err(SpawnError::spawn_failed(format!(
+                    "failed to copy sibling DLL '{}' for plugin '{plugin_id}': {err}",
+                    sibling_path.display()
+                )));
+            }
+        }
+    }
+
+    Ok((shadow_exe, Some(shadow_dir)))
+}
+
+#[cfg(not(windows))]
+fn prepare_shadow_executable(
+    _lyrel_home: &Path,
+    _plugin_id: &str,
+    _instance_id: u64,
+    exe_path: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), SpawnError> {
+    Ok((exe_path.to_path_buf(), None))
+}
+
 /// Spawns one plugin subprocess with `shell: false`, registers it in [`ManagedProcessLedger`],
 /// completes the `HostHello -> PluginHello -> HostReady` handshake, and starts async supervision.
 pub async fn spawn_plugin_process(
@@ -312,7 +499,21 @@ pub async fn spawn_plugin_process(
     let service_token = generate_service_token()?;
     let service_account = plugin_service_account(&plugin_id);
     let instance_id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-    let exe_str = exe_path.to_string_lossy().into_owned();
+
+    let (launch_exe_path, shadow_dir) = if req.manifest.build.is_some() {
+        let shadow_home = req.lyrel_home.to_path_buf();
+        let shadow_plugin_id = plugin_id.clone();
+        let shadow_src = exe_path.clone();
+        tokio::task::spawn_blocking(move || {
+            prepare_shadow_executable(&shadow_home, &shadow_plugin_id, instance_id, &shadow_src)
+        })
+        .await
+        .map_err(|e| SpawnError::spawn_failed(format!("shadow copy join failed: {e}")))??
+    } else {
+        (exe_path.clone(), None)
+    };
+
+    let exe_str = launch_exe_path.to_string_lossy().into_owned();
 
     // Always build commands via ManagedProcessLedger (shell: false, no daemon proxy mutation).
     let std_cmd = req.ledger.build_command(&exe_str, &[]);
@@ -323,24 +524,63 @@ pub async fn spawn_plugin_process(
         .stderr(Stdio::piped())
         .kill_on_drop(false);
 
-    let mut child = cmd.spawn().map_err(|e| {
-        SpawnError::spawn_failed(format!("failed to spawn plugin '{plugin_id}': {e}"))
-    })?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(dir) = shadow_dir.as_deref() {
+                cleanup_shadow_dir_best_effort(dir);
+            }
+            return Err(SpawnError::spawn_failed(format!(
+                "failed to spawn plugin '{plugin_id}': {e}"
+            )));
+        }
+    };
 
-    let pid = child.id().ok_or_else(|| {
-        SpawnError::spawn_failed(format!("spawned plugin '{plugin_id}' has no PID"))
-    })?;
+    let pid = match child.id() {
+        Some(pid) => pid,
+        None => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(dir) = shadow_dir.as_deref() {
+                cleanup_shadow_dir_best_effort(dir);
+            }
+            return Err(SpawnError::spawn_failed(format!(
+                "spawned plugin '{plugin_id}' has no PID"
+            )));
+        }
+    };
 
     // Immediately record in ManagedProcessLedger (blocking OS inspection off tokio worker).
     let ledger_for_reg = Arc::clone(&req.ledger);
     let plugin_id_for_reg = plugin_id.clone();
     let exe_for_reg = exe_str.clone();
-    let ledger_record = tokio::task::spawn_blocking(move || {
+    let ledger_record = match tokio::task::spawn_blocking(move || {
         ledger_for_reg.register_helper("plugin", &plugin_id_for_reg, pid, &exe_for_reg, &[])
     })
     .await
-    .map_err(|e| SpawnError::spawn_failed(format!("ledger registration join failed: {e}")))?
-    .map_err(|e| SpawnError::spawn_failed(format!("ledger registration failed: {e}")))?;
+    {
+        Ok(Ok(rec)) => rec,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(dir) = shadow_dir.as_deref() {
+                cleanup_shadow_dir_best_effort(dir);
+            }
+            return Err(SpawnError::spawn_failed(format!(
+                "ledger registration failed: {e}"
+            )));
+        }
+        Err(e) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(dir) = shadow_dir.as_deref() {
+                cleanup_shadow_dir_best_effort(dir);
+            }
+            return Err(SpawnError::spawn_failed(format!(
+                "ledger registration join failed: {e}"
+            )));
+        }
+    };
 
     let mut stdin = child
         .stdin
@@ -438,12 +678,18 @@ pub async fn spawn_plugin_process(
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = req.ledger.remove(&ledger_record.id);
+            if let Some(dir) = shadow_dir.as_deref() {
+                cleanup_shadow_dir_best_effort(dir);
+            }
             return Err(err);
         }
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = req.ledger.remove(&ledger_record.id);
+            if let Some(dir) = shadow_dir.as_deref() {
+                cleanup_shadow_dir_best_effort(dir);
+            }
             return Err(SpawnError::handshake_failed(format!(
                 "handshake timed out after {}s for plugin '{plugin_id}'",
                 HANDSHAKE_TIMEOUT.as_secs()
@@ -569,6 +815,7 @@ pub async fn spawn_plugin_process(
     let ledger_for_exit = Arc::clone(&req.ledger);
     let ledger_id_for_exit = ledger_record.id;
     let exit_plugin_id = plugin_id;
+    let exit_shadow_dir = shadow_dir;
     tokio::spawn(async move {
         let status = tokio::select! {
             st = child.wait() => st.ok(),
@@ -578,6 +825,9 @@ pub async fn spawn_plugin_process(
             }
         };
         let _ = ledger_for_exit.remove(&ledger_id_for_exit);
+        if let Some(dir) = exit_shadow_dir.as_deref() {
+            cleanup_shadow_dir_best_effort(dir);
+        }
         let code = status.and_then(|s| s.code());
         let intentional = stopping.load(Ordering::Acquire);
         let detail = if intentional {

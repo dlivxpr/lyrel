@@ -581,7 +581,7 @@ fn speech_test_wav_missing_openai_key_and_unlinked_sherpa_runtime_exit_1() {
             "speech": {
                 "dictation": { "enabled": true, "provider": "openai" },
                 "openai": {
-                    "baseUrl": "http://127.0.0.1:9/v1"
+                    "baseUrl": "https://api.openai.com/v1"
                 }
             }
         }),

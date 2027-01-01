@@ -153,6 +153,7 @@ export function shallowEqual(a: unknown, b: unknown): boolean {
 
 // Host-owned private source signals (never leaked directly to plugins).
 const activeHostIdOverrideSignal = signal<string | null>(null);
+const activeWorkspaceIdOverrideSignal = signal<string | null>(null);
 const agentsViewSignal = signal<FrozenAgentView[]>([]);
 const terminalsViewSignal = signal<FrozenTerminalView[]>([]);
 const filesViewSignal = signal<FrozenFileView[]>([]);
@@ -204,9 +205,21 @@ export function publishPluginActiveHostId(hostId: string | null): void {
   activeHostIdOverrideSignal.set(hostId);
 }
 
+/** Host-internal publisher setting the currently viewed active workspace id for plugins/loaders. */
+export function publishPluginActiveWorkspaceId(workspaceId: string | null): void {
+  const trimmed = workspaceId?.trim() ?? "";
+  activeWorkspaceIdOverrideSignal.set(trimmed.length > 0 ? trimmed : null);
+}
+
+/** Reads the active workspace id published by the host UI, if any. */
+export function activePluginWorkspaceId(): string | null {
+  return activeWorkspaceIdOverrideSignal();
+}
+
 /** Clears host-published plugin view projections (for isolated tests). */
 export function resetPluginStateSources(): void {
   activeHostIdOverrideSignal.set(null);
+  activeWorkspaceIdOverrideSignal.set(null);
   agentsViewSignal.set([]);
   terminalsViewSignal.set([]);
   filesViewSignal.set([]);

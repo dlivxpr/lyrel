@@ -20,9 +20,9 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 
 use crate::audio_engine::{
-    AudioLevelMeter, AudioProcessor, CODE_INVALID_AUDIO_FORMAT, PCM_FORMAT_MIME, SAMPLE_RATE_HZ,
-    SoftwareDspProcessor, audio_error, i16_slice_to_pcm16le_bytes, pcm16le_bytes_to_i16,
-    resample_mono_pcm16le,
+    AudioCaptureSession, AudioLevelMeter, AudioProcessor, CODE_INVALID_AUDIO_FORMAT,
+    PCM_FORMAT_MIME, SAMPLE_RATE_HZ, SoftwareDspProcessor, audio_error,
+    i16_slice_to_pcm16le_bytes, pcm16le_bytes_to_i16, resample_mono_pcm16le,
 };
 use crate::keep_awake::KeepAwakeController;
 use crate::slice7_dto::{
@@ -147,12 +147,18 @@ impl VoiceSessionHostState {
     }
 }
 
+/// Maximum PCM16LE samples emitted per capture pump chunk (`100 ms` at `16 kHz`).
+const CAPTURE_PUMP_CHUNK_SAMPLES: usize = (SAMPLE_RATE_HZ as usize) / 10;
+
 struct HostVoiceEntry {
     dictation: DictationHostState,
     voice: VoiceSessionHostState,
     dsp: SoftwareDspProcessor,
     meter: AudioLevelMeter,
     meter_stop: Option<Arc<AtomicBool>>,
+    capture_engine: Option<AudioCaptureSession>,
+    capture_stop: Option<Arc<AtomicBool>>,
+    output_muted: bool,
 }
 
 impl HostVoiceEntry {
@@ -163,6 +169,9 @@ impl HostVoiceEntry {
             dsp: SoftwareDspProcessor::default(),
             meter: AudioLevelMeter::new(),
             meter_stop: None,
+            capture_engine: None,
+            capture_stop: None,
+            output_muted: false,
         }
     }
 
@@ -177,6 +186,15 @@ impl HostVoiceEntry {
             flag.store(true, Ordering::SeqCst);
         }
         self.meter.reset();
+    }
+
+    fn stop_capture_engine(&mut self) {
+        if let Some(flag) = self.capture_stop.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(mut engine) = self.capture_engine.take() {
+            engine.close();
+        }
     }
 }
 
@@ -299,6 +317,7 @@ impl VoiceBridge {
         let entry = guard
             .entry(host_id.to_owned())
             .or_insert_with(HostVoiceEntry::new);
+        entry.stop_capture_engine();
         entry.dictation.active = true;
         entry.dictation.dictation_id = Some(dictation_id);
         entry.dictation.state = "recording".to_owned();
@@ -317,10 +336,255 @@ impl VoiceBridge {
         entry.dictation.to_dto()
     }
 
+    /// Starts audio capture via [`AudioEngine`] (real OS audio stack by default, or explicit
+    /// `use_synthetic: true` for deterministic testing), opens dictation state, and returns a
+    /// capture-pump stop flag alongside the initial [`DictationStateDto`].
+    ///
+    /// Never bypasses OS microphone permission checks: when `use_synthetic` is `false` or
+    /// omitted, OS/cpal failures (including `permission_denied` / `ERR_ACCESS_DENIED`) fail
+    /// immediately without falling back to synthetic capture.
+    pub fn start_dictation_capture(
+        &self,
+        host_id: &str,
+        dictation_id: String,
+        input: &DictationStartInputDto,
+    ) -> Result<(DictationStateDto, Arc<AtomicBool>), String> {
+        let meter = {
+            let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard
+                .entry(host_id.to_owned())
+                .or_insert_with(HostVoiceEntry::new);
+            entry.stop_capture_engine();
+            entry.meter.reset();
+            entry.meter.clone()
+        };
+
+        let mut engine = if input.use_synthetic.unwrap_or(false) {
+            AudioCaptureSession::create_synthetic_with_meter(
+                input.source_rate_hz,
+                meter,
+                input.simulate_permission_denied.unwrap_or(false),
+            )
+        } else {
+            AudioCaptureSession::new_with_meter(meter)
+        };
+
+        if let Err(err) = engine.start_capture(input.device_id.clone()) {
+            engine.close();
+            let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(host_id) {
+                entry.dictation.active = false;
+                entry.dictation.state = "error".to_owned();
+                entry.dictation.last_error = Some(err.clone());
+                self.release_token(&mut entry.dictation.keep_awake_token);
+                entry.meter.reset();
+            }
+            return Err(err);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(host_id.to_owned())
+            .or_insert_with(HostVoiceEntry::new);
+        entry.stop_capture_engine();
+        entry.capture_engine = Some(engine);
+        entry.capture_stop = Some(stop.clone());
+        entry.dictation.active = true;
+        entry.dictation.dictation_id = Some(dictation_id);
+        entry.dictation.state = "recording".to_owned();
+        entry.dictation.next_seq = 0;
+        entry.dictation.ack_seq = -1;
+        entry.dictation.finish_timeout_ms = None;
+        entry.dictation.partial_text = None;
+        entry.dictation.final_text = None;
+        entry.dictation.last_error = None;
+        entry.dictation.use_synthetic = input.use_synthetic.unwrap_or(false);
+        entry.dictation.source_rate_hz = input
+            .source_rate_hz
+            .filter(|r| *r > 0)
+            .unwrap_or(SAMPLE_RATE_HZ);
+        self.acquire_token(&mut entry.dictation.keep_awake_token, "dictation");
+        Ok((entry.dictation.to_dto(), stop))
+    }
+
+    /// Drains currently buffered 16 kHz PCM16LE samples from the active capture [`AudioEngine`]
+    /// and reserves the next monotonic `seq` chunk for transmission.
+    pub fn drain_dictation_capture_chunks(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<(String, u64, NormalizedCaptureChunk)>, String> {
+        let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get_mut(host_id) else {
+            return Ok(Vec::new());
+        };
+        if !entry.dictation.active || entry.dictation.state != "recording" {
+            return Ok(Vec::new());
+        }
+        let Some(dictation_id) = entry.dictation.dictation_id.clone() else {
+            return Ok(Vec::new());
+        };
+        let Some(engine) = entry.capture_engine.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let samples = engine.drain_captured_samples_i16()?;
+        if samples.is_empty() {
+            return Ok(Vec::new());
+        }
+        let level_rms = f64::from(entry.meter.rms());
+        let mut out = Vec::new();
+        for slice in samples.chunks(CAPTURE_PUMP_CHUNK_SAMPLES) {
+            let encoded_bytes = i16_slice_to_pcm16le_bytes(slice);
+            let seq = entry.dictation.next_seq;
+            entry.dictation.next_seq = entry.dictation.next_seq.saturating_add(1);
+            out.push((
+                dictation_id.clone(),
+                seq,
+                NormalizedCaptureChunk {
+                    pcm16le_base64: STANDARD.encode(&encoded_bytes),
+                    byte_len: encoded_bytes.len() as u32,
+                    format: PCM_FORMAT_MIME,
+                    level_rms,
+                },
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Stops the active dictation capture stream, drains any remaining tail PCM samples into
+    /// chunks, and disposes the capture [`AudioEngine`].
+    pub fn stop_dictation_capture_and_drain(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<(String, u64, NormalizedCaptureChunk)>, String> {
+        let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get_mut(host_id) else {
+            return Ok(Vec::new());
+        };
+        if let Some(flag) = entry.capture_stop.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let mut out = Vec::new();
+        if let Some(mut engine) = entry.capture_engine.take() {
+            engine.stop_capture();
+            let samples = engine.drain_captured_samples_i16().unwrap_or_default();
+            engine.close();
+            if entry.dictation.active
+                && let Some(dictation_id) = entry.dictation.dictation_id.clone()
+                && !samples.is_empty()
+            {
+                let level_rms = f64::from(entry.meter.rms());
+                for slice in samples.chunks(CAPTURE_PUMP_CHUNK_SAMPLES) {
+                    let encoded_bytes = i16_slice_to_pcm16le_bytes(slice);
+                    let seq = entry.dictation.next_seq;
+                    entry.dictation.next_seq = entry.dictation.next_seq.saturating_add(1);
+                    out.push((
+                        dictation_id.clone(),
+                        seq,
+                        NormalizedCaptureChunk {
+                            pcm16le_base64: STANDARD.encode(&encoded_bytes),
+                            byte_len: encoded_bytes.len() as u32,
+                            format: PCM_FORMAT_MIME,
+                            level_rms,
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Injects deterministic base64 PCM16LE audio into the active synthetic dictation capture
+    /// pipeline, updating the native RMS level meter immediately.
+    pub fn push_synthetic_dictation_pcm_base64(
+        &self,
+        host_id: &str,
+        pcm16le_base64: &str,
+        source_rate_hz: Option<u32>,
+    ) -> Result<u32, String> {
+        let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_mut(host_id).ok_or_else(|| {
+            audio_error(
+                CODE_INVALID_AUDIO_FORMAT,
+                "no active dictation stream for host",
+                false,
+            )
+        })?;
+        if !entry.dictation.active || !entry.dictation.use_synthetic {
+            return Err(audio_error(
+                CODE_INVALID_AUDIO_FORMAT,
+                "synthetic dictation capture is not active for host",
+                false,
+            ));
+        }
+        let engine = entry.capture_engine.as_mut().ok_or_else(|| {
+            audio_error(
+                CODE_INVALID_AUDIO_FORMAT,
+                "no capture engine bound to synthetic dictation stream",
+                false,
+            )
+        })?;
+        engine.push_synthetic_capture(pcm16le_base64.to_owned(), source_rate_hz)
+    }
+
+    /// Generates and injects a deterministic sine wave into the active synthetic dictation
+    /// capture pipeline, updating the native RMS level meter immediately.
+    pub fn push_synthetic_dictation_sine(
+        &self,
+        host_id: &str,
+        frequency_hz: f64,
+        duration_ms: u32,
+        amplitude: f64,
+        source_rate_hz: Option<u32>,
+    ) -> Result<u32, String> {
+        let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_mut(host_id).ok_or_else(|| {
+            audio_error(
+                CODE_INVALID_AUDIO_FORMAT,
+                "no active dictation stream for host",
+                false,
+            )
+        })?;
+        if !entry.dictation.active || !entry.dictation.use_synthetic {
+            return Err(audio_error(
+                CODE_INVALID_AUDIO_FORMAT,
+                "synthetic dictation capture is not active for host",
+                false,
+            ));
+        }
+        let engine = entry.capture_engine.as_mut().ok_or_else(|| {
+            audio_error(
+                CODE_INVALID_AUDIO_FORMAT,
+                "no capture engine bound to synthetic dictation stream",
+                false,
+            )
+        })?;
+        engine.push_synthetic_sine(frequency_hz, duration_ms, amplitude, source_rate_hz)
+    }
+
+    /// Sets or clears application audio output muting for `host_id` (e.g. while dictating).
+    pub fn set_output_muted(&self, host_id: &str, muted: bool) {
+        let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(host_id.to_owned())
+            .or_insert_with(HostVoiceEntry::new);
+        entry.output_muted = muted;
+        if muted {
+            entry.flush_playback();
+        }
+    }
+
+    /// Returns whether application audio output is currently muted for `host_id`.
+    pub fn output_muted(&self, host_id: &str) -> bool {
+        let guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(host_id).is_some_and(|e| e.output_muted)
+    }
+
     /// Rolls back a failed `dictation_stream_start` send and releases its `KeepAwake` lease.
     pub fn abort_dictation_start(&self, host_id: &str, err: &str) {
         let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get_mut(host_id) {
+            entry.stop_capture_engine();
             entry.dictation.active = false;
             entry.dictation.state = "error".to_owned();
             entry.dictation.last_error = Some(err.to_owned());
@@ -428,6 +692,7 @@ impl VoiceBridge {
     pub fn cancel_dictation_local(&self, host_id: &str) -> Option<String> {
         let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.get_mut(host_id)?;
+        entry.stop_capture_engine();
         let active_id = if entry.dictation.active {
             entry.dictation.dictation_id.clone()
         } else {
@@ -601,6 +866,7 @@ impl VoiceBridge {
         entry.voice.active = false;
         entry.voice.state = "suspended".to_owned();
         entry.voice.muted = false;
+        entry.output_muted = false;
         if let Some(r) = reason.filter(|s| !s.trim().is_empty()) {
             entry.voice.last_error = None;
             let _ = r;
@@ -608,6 +874,7 @@ impl VoiceBridge {
         entry.flush_playback();
         self.release_token(&mut entry.voice.keep_awake_token);
 
+        entry.stop_capture_engine();
         if entry.dictation.active {
             entry.dictation.active = false;
             entry.dictation.state = "cancelled".to_owned();
@@ -657,24 +924,43 @@ impl VoiceBridge {
 
         match msg_type {
             "dictation_stream_ack" => {
-                if let Some(ack_seq) = payload.get("ackSeq").and_then(Value::as_i64)
+                let evt_id = payload.get("dictationId").and_then(Value::as_str);
+                if entry.dictation.active
+                    && evt_id.is_none_or(|id| entry.dictation.dictation_id.as_deref() == Some(id))
+                    && let Some(ack_seq) = payload.get("ackSeq").and_then(Value::as_i64)
                     && ack_seq > entry.dictation.ack_seq
                 {
                     entry.dictation.ack_seq = ack_seq;
                 }
             }
             "dictation_stream_finish_accepted" => {
-                entry.dictation.state = "finalizing".to_owned();
-                if let Some(timeout_ms) = payload.get("timeoutMs").and_then(Value::as_u64) {
-                    entry.dictation.finish_timeout_ms = Some(timeout_ms);
+                let evt_id = payload.get("dictationId").and_then(Value::as_str);
+                if entry.dictation.active
+                    && evt_id.is_none_or(|id| entry.dictation.dictation_id.as_deref() == Some(id))
+                {
+                    entry.dictation.state = "finalizing".to_owned();
+                    if let Some(timeout_ms) = payload.get("timeoutMs").and_then(Value::as_u64) {
+                        entry.dictation.finish_timeout_ms = Some(timeout_ms);
+                    }
                 }
             }
             "dictation_stream_partial" => {
-                if let Some(text) = payload.get("text").and_then(Value::as_str) {
+                let evt_id = payload.get("dictationId").and_then(Value::as_str);
+                if entry.dictation.active
+                    && evt_id.is_none_or(|id| entry.dictation.dictation_id.as_deref() == Some(id))
+                    && let Some(text) = payload.get("text").and_then(Value::as_str)
+                {
                     entry.dictation.partial_text = Some(text.to_owned());
                 }
             }
             "dictation_stream_final" => {
+                let evt_id = payload.get("dictationId").and_then(Value::as_str);
+                if !entry.dictation.active
+                    || !evt_id.is_none_or(|id| entry.dictation.dictation_id.as_deref() == Some(id))
+                {
+                    return;
+                }
+                entry.stop_capture_engine();
                 let text = payload
                     .get("text")
                     .and_then(Value::as_str)
@@ -691,6 +977,13 @@ impl VoiceBridge {
                 }
             }
             "dictation_stream_error" => {
+                let evt_id = payload.get("dictationId").and_then(Value::as_str);
+                if !entry.dictation.active
+                    || !evt_id.is_none_or(|id| entry.dictation.dictation_id.as_deref() == Some(id))
+                {
+                    return;
+                }
+                entry.stop_capture_engine();
                 let code = payload
                     .get("code")
                     .and_then(Value::as_str)
@@ -746,6 +1039,9 @@ impl VoiceBridge {
                 }
             }
             "audio_output" => {
+                if entry.output_muted {
+                    return;
+                }
                 if let Some(id) = payload.get("id").and_then(Value::as_str) {
                     if entry.voice.pending_playback_ids.len() >= MAX_PENDING_PLAYBACK_IDS {
                         entry.voice.pending_playback_ids.pop_front();
@@ -1002,5 +1298,139 @@ mod tests {
         assert!(!bridge.voice_session_state("h1").active);
         assert!(!bridge.dictation_state("h1").active);
         assert_eq!(ka.active_count(), 0);
+    }
+
+    #[test]
+    fn synthetic_dictation_capture_drives_meter_and_drains_chunks_while_permission_denial_blocks_start() {
+        let (bridge, ka, _) = make_bridge();
+
+        // 1. Permission denied must fail immediately without holding KeepAwake.
+        let denied = bridge
+            .start_dictation_capture(
+                "h1",
+                "dict-denied".to_owned(),
+                &DictationStartInputDto {
+                    use_synthetic: Some(true),
+                    simulate_permission_denied: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(denied.contains("ERR_ACCESS_DENIED") || denied.contains("permission_denied"));
+        assert_eq!(ka.active_count(), 0);
+        assert!(!bridge.dictation_state("h1").active);
+
+        // 2. Explicit synthetic capture starts cleanly, drives shared meter, and drains chunks.
+        let (meter, _stop) = bridge.bind_level_meter("h1");
+        let (started, _cap_stop) = bridge
+            .start_dictation_capture(
+                "h1",
+                "dict-synth".to_owned(),
+                &DictationStartInputDto {
+                    use_synthetic: Some(true),
+                    source_rate_hz: Some(48_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(started.active);
+        assert_eq!(ka.active_count(), 1);
+
+        let bytes_pushed = bridge
+            .push_synthetic_dictation_sine("h1", 440.0, 150, 0.5, Some(48_000))
+            .unwrap();
+        assert_eq!(bytes_pushed, 4_800);
+        assert!(meter.rms() > 0.2);
+
+        let drained = bridge.drain_dictation_capture_chunks("h1").unwrap();
+        assert!(!drained.is_empty());
+        assert_eq!(drained[0].0, "dict-synth");
+        assert_eq!(drained[0].1, 0);
+        let total_bytes: u32 = drained.iter().map(|(_, _, c)| c.byte_len).sum();
+        assert_eq!(total_bytes, 4_800);
+
+        // Push tail audio and stop+drain.
+        bridge
+            .push_synthetic_dictation_sine("h1", 440.0, 50, 0.5, Some(16_000))
+            .unwrap();
+        let tail = bridge.stop_dictation_capture_and_drain("h1").unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].1, drained.len() as u64);
+        assert_eq!(tail[0].2.byte_len, 1_600);
+
+        let (_, next_seq) = bridge.mark_dictation_finishing("h1").unwrap();
+        assert_eq!(next_seq, (drained.len() + 1) as u64);
+    }
+
+    #[test]
+    fn output_mute_flushes_playback_and_blocks_audio_output_until_restored() {
+        let (bridge, _, _) = make_bridge();
+        bridge.set_output_muted("h1", true);
+        assert!(bridge.output_muted("h1"));
+
+        bridge.on_inbound_event(
+            "h1",
+            "audio_output",
+            &json!({
+                "type": "audio_output",
+                "payload": {
+                    "id": "play-muted",
+                    "audio": sine_b64(330.0, 50, 16_000),
+                    "format": "audio/pcm;rate=16000;bits=16",
+                    "isLast": false
+                }
+            }),
+        );
+        assert_eq!(bridge.voice_session_state("h1").queued_playback_bytes, 0);
+        assert!(bridge.voice_session_state("h1").pending_playback_ids.is_empty());
+
+        bridge.set_output_muted("h1", false);
+        assert!(!bridge.output_muted("h1"));
+        bridge.on_inbound_event(
+            "h1",
+            "audio_output",
+            &json!({
+                "type": "audio_output",
+                "payload": {
+                    "id": "play-unmuted",
+                    "audio": sine_b64(330.0, 50, 16_000),
+                    "format": "audio/pcm;rate=16000;bits=16",
+                    "isLast": false
+                }
+            }),
+        );
+        assert_eq!(bridge.voice_session_state("h1").queued_playback_bytes, 1_600);
+    }
+
+    #[test]
+    fn suspend_and_disconnect_reset_output_muted() {
+        let (bridge, _, _) = make_bridge();
+
+        bridge.set_output_muted("h1", true);
+        assert!(bridge.output_muted("h1"));
+        let _ = bridge.suspend_local("h1", Some("background"));
+        assert!(!bridge.output_muted("h1"));
+
+        // Inbound audio_output must queue again after suspend_local resets output_muted.
+        bridge.on_inbound_event(
+            "h1",
+            "audio_output",
+            &json!({
+                "type": "audio_output",
+                "payload": {
+                    "id": "play-after-suspend",
+                    "audio": sine_b64(330.0, 50, 16_000),
+                    "format": "audio/pcm;rate=16000;bits=16",
+                    "isLast": false
+                }
+            }),
+        );
+        assert_eq!(bridge.voice_session_state("h1").queued_playback_bytes, 1_600);
+
+        // cleanup_on_disconnect must also clear output_muted.
+        bridge.set_output_muted("h1", true);
+        assert!(bridge.output_muted("h1"));
+        bridge.cleanup_on_disconnect("h1");
+        assert!(!bridge.output_muted("h1"));
     }
 }

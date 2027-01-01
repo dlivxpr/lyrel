@@ -37,6 +37,10 @@ import {
 export interface ComposerPluginSlotsBarProps {
   /** Controlled draft handle (never raw store mutators). */
   draft: PluginComposerDraftHandle;
+  /** Optional callback to restore focus back to the Composer editor after a slot action. */
+  onFocusComposer?: () => void;
+  /** Maximum inline buttons/pills before overflowing into a compact "More" menu. */
+  maxVisibleItems?: number;
   /** Disables interactive plugin controls when disconnected or busy. */
   disabled?: boolean;
   /** Optional stable test identifier. */
@@ -54,6 +58,7 @@ export function ComposerPluginSlotsBar(props: ComposerPluginSlotsBarProps): JSX.
     errorNotice.set(null);
     try {
       await fn();
+      props.onFocusComposer?.();
     } catch (err) {
       errorNotice.set(err instanceof Error ? err.message : String(err));
     }
@@ -69,104 +74,165 @@ export function ComposerPluginSlotsBar(props: ComposerPluginSlotsBarProps): JSX.
           return null;
         }
 
+        const maxVisible = Math.max(1, props.maxVisibleItems ?? 6);
+        const totalInline = headerButtons.length + pills.length;
+        const visibleButtons = headerButtons.slice(0, maxVisible);
+        const remainingSlots = Math.max(0, maxVisible - visibleButtons.length);
+        const visiblePills = pills.slice(0, remainingSlots);
+        const overflowButtons = headerButtons.slice(visibleButtons.length);
+        const overflowPills = pills.slice(visiblePills.length);
+        const hasOverflow = overflowButtons.length > 0 || overflowPills.length > 0;
+
         return (
           <View class="gap-1.5">
-            <View class="flex-row flex-wrap items-center gap-1.5">
-              {headerButtons.map((btn) => {
-                const isDisabled = () => Boolean(props.disabled || btn.disabled?.());
-                return (
-                  <Button
-                    testID={`plugin-composer-header-${btn.pluginId}-${btn.id}`}
-                    variant="outline"
-                    size="sm"
-                    disabled={isDisabled()}
-                    accessibilityLabel={btn.label}
-                    onPress={() => void runSafely(() => btn.onPress(props.draft))}
-                  >
-                    <View class="flex-row items-center gap-1">
-                      {btn.icon ? (
-                        <Icon name={btn.icon} size="sm" tone="muted-foreground" />
-                      ) : null}
-                      <Text class="text-xs text-foreground">{btn.label}</Text>
-                    </View>
-                  </Button>
-                );
-              })}
-
-              {pills.map((pill) => {
-                const pillItems = listPluginComposerPillItems(pill.pluginId, pill.id);
-                const badgeText = () =>
-                  typeof pill.badge === "function" ? pill.badge() : pill.badge ?? null;
-                const isDisabled = () => Boolean(props.disabled || pill.disabled?.());
-
-                if (pillItems.length > 0) {
+            {totalInline > 0 ? (
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                {visibleButtons.map((btn) => {
+                  const isDisabled = () => Boolean(props.disabled || btn.disabled?.());
                   return (
-                    <Menu
-                      testID={`plugin-composer-pill-menu-${pill.pluginId}-${pill.id}`}
-                      presentation="auto"
-                      trigger={
-                        <View
-                          testID={`plugin-composer-pill-${pill.pluginId}-${pill.id}`}
-                          role="button"
-                          focusable={!isDisabled()}
-                          accessibilityLabel={pill.label}
-                          accessibilityState={{ disabled: isDisabled() }}
-                          class={`cursor-pointer flex-row items-center gap-1 rounded-full border border-border bg-secondary px-2.5 py-1 ${isDisabled() ? "opacity-50" : "hover:bg-surface-hover"}`}
-                        >
-                          {pill.icon ? (
-                            <Icon name={pill.icon} size="sm" tone="muted-foreground" />
-                          ) : null}
-                          <Text class="text-xs text-secondary-foreground">{pill.label}</Text>
-                          {badgeText() ? (
-                            <Badge variant="outline" size="sm">
-                              {badgeText()!}
-                            </Badge>
-                          ) : null}
-                        </View>
-                      }
+                    <Button
+                      testID={`plugin-composer-header-${btn.pluginId}-${btn.id}`}
+                      variant="outline"
+                      size="sm"
+                      disabled={isDisabled()}
+                      accessibilityLabel={btn.label}
+                      onPress={() => void runSafely(() => btn.onPress(props.draft))}
                     >
-                      {pillItems.map((entry) => (
-                        <MenuItem
-                          testID={`plugin-composer-pill-item-${entry.pluginId}-${entry.pillId}-${entry.id}`}
-                          icon={entry.icon}
-                          disabled={Boolean(props.disabled || entry.disabled?.())}
-                          onSelect={() => void runSafely(() => entry.onSelect(props.draft))}
-                        >
-                          {entry.label}
-                        </MenuItem>
-                      ))}
-                    </Menu>
+                      <View class="flex-row items-center gap-1">
+                        {btn.icon ? (
+                          <Icon name={btn.icon} size="sm" tone="muted-foreground" />
+                        ) : null}
+                        <Text class="text-xs text-foreground">{btn.label}</Text>
+                      </View>
+                    </Button>
                   );
-                }
+                })}
 
-                return (
-                  <Button
-                    testID={`plugin-composer-pill-${pill.pluginId}-${pill.id}`}
-                    variant="secondary"
-                    size="sm"
-                    disabled={isDisabled()}
-                    accessibilityLabel={pill.label}
-                    onPress={() => {
-                      if (pill.onPress) {
-                        void runSafely(() => pill.onPress!(props.draft));
-                      }
-                    }}
+                {visiblePills.map((pill) => {
+                  const pillItems = listPluginComposerPillItems(pill.pluginId, pill.id);
+                  const badgeText = () =>
+                    typeof pill.badge === "function" ? pill.badge() : pill.badge ?? null;
+                  const isDisabled = () => Boolean(props.disabled || pill.disabled?.());
+
+                  if (pillItems.length > 0) {
+                    return (
+                      <Menu
+                        testID={`plugin-composer-pill-menu-${pill.pluginId}-${pill.id}`}
+                        presentation="auto"
+                        trigger={
+                          <View
+                            testID={`plugin-composer-pill-${pill.pluginId}-${pill.id}`}
+                            role="button"
+                            focusable={!isDisabled()}
+                            accessibilityLabel={pill.label}
+                            accessibilityState={{ disabled: isDisabled() }}
+                            class={`cursor-pointer flex-row items-center gap-1 rounded-full border border-border bg-secondary px-2.5 py-1 ${isDisabled() ? "opacity-50" : "hover:bg-surface-hover"}`}
+                          >
+                            {pill.icon ? (
+                              <Icon name={pill.icon} size="sm" tone="muted-foreground" />
+                            ) : null}
+                            <Text class="text-xs text-secondary-foreground">{pill.label}</Text>
+                            {badgeText() ? (
+                              <Badge variant="outline" size="sm">
+                                {badgeText()!}
+                              </Badge>
+                            ) : null}
+                          </View>
+                        }
+                      >
+                        {pillItems.map((entry) => (
+                          <MenuItem
+                            testID={`plugin-composer-pill-item-${entry.pluginId}-${entry.pillId}-${entry.id}`}
+                            icon={entry.icon}
+                            disabled={Boolean(props.disabled || entry.disabled?.())}
+                            onSelect={() => void runSafely(() => entry.onSelect(props.draft))}
+                          >
+                            {entry.label}
+                          </MenuItem>
+                        ))}
+                      </Menu>
+                    );
+                  }
+
+                  return (
+                    <Button
+                      testID={`plugin-composer-pill-${pill.pluginId}-${pill.id}`}
+                      variant="secondary"
+                      size="sm"
+                      disabled={isDisabled()}
+                      accessibilityLabel={pill.label}
+                      onPress={() => {
+                        if (pill.onPress) {
+                          void runSafely(() => pill.onPress!(props.draft));
+                        }
+                      }}
+                    >
+                      <View class="flex-row items-center gap-1">
+                        {pill.icon ? (
+                          <Icon name={pill.icon} size="sm" tone="muted-foreground" />
+                        ) : null}
+                        <Text class="text-xs text-secondary-foreground">{pill.label}</Text>
+                        {badgeText() ? (
+                          <Badge variant="outline" size="sm">
+                            {badgeText()!}
+                          </Badge>
+                        ) : null}
+                      </View>
+                    </Button>
+                  );
+                })}
+
+                {hasOverflow ? (
+                  <Menu
+                    testID="composer-plugin-slots-overflow-menu"
+                    presentation="auto"
+                    trigger={
+                      <View
+                        testID="composer-plugin-slots-overflow-btn"
+                        role="button"
+                        focusable={!props.disabled}
+                        accessibilityLabel={t("sidebar.actions.more")}
+                        class={`cursor-pointer flex-row items-center gap-1 rounded-full border border-border bg-secondary px-2 py-1 ${props.disabled ? "opacity-50" : "hover:bg-surface-hover"}`}
+                      >
+                        <Icon name="more-horizontal" size="sm" tone="muted-foreground" />
+                      </View>
+                    }
                   >
-                    <View class="flex-row items-center gap-1">
-                      {pill.icon ? (
-                        <Icon name={pill.icon} size="sm" tone="muted-foreground" />
-                      ) : null}
-                      <Text class="text-xs text-secondary-foreground">{pill.label}</Text>
-                      {badgeText() ? (
-                        <Badge variant="outline" size="sm">
-                          {badgeText()!}
-                        </Badge>
-                      ) : null}
-                    </View>
-                  </Button>
-                );
-              })}
-            </View>
+                    {overflowButtons.map((btn) => (
+                      <MenuItem
+                        testID={`plugin-composer-overflow-btn-${btn.pluginId}-${btn.id}`}
+                        icon={btn.icon}
+                        disabled={Boolean(props.disabled || btn.disabled?.())}
+                        onSelect={() => void runSafely(() => btn.onPress(props.draft))}
+                      >
+                        {btn.label}
+                      </MenuItem>
+                    ))}
+                    {overflowPills.map((pill) => {
+                      const badge = typeof pill.badge === "function" ? pill.badge() : pill.badge;
+                      const label = badge ? `${pill.label} (${badge})` : pill.label;
+                      const subItems = listPluginComposerPillItems(pill.pluginId, pill.id);
+                      return (
+                        <MenuItem
+                          testID={`plugin-composer-overflow-pill-${pill.pluginId}-${pill.id}`}
+                          icon={pill.icon}
+                          disabled={Boolean(props.disabled || pill.disabled?.())}
+                          onSelect={() => {
+                            if (pill.onPress) {
+                              void runSafely(() => pill.onPress!(props.draft));
+                            } else if (subItems[0]) {
+                              void runSafely(() => subItems[0].onSelect(props.draft));
+                            }
+                          }}
+                        >
+                          {label}
+                        </MenuItem>
+                      );
+                    })}
+                  </Menu>
+                ) : null}
+              </View>
+            ) : null}
 
             {items.length > 0 ? (
               <View class="flex-row flex-wrap items-center gap-1.5">
@@ -177,8 +243,17 @@ export function ComposerPluginSlotsBar(props: ComposerPluginSlotsBarProps): JSX.
                         {item.render(props.draft)}
                       </View>
                     );
-                  } catch {
-                    return null;
+                  } catch (err) {
+                    return (
+                      <View
+                        testID={`plugin-composer-item-error-${item.pluginId}-${item.id}`}
+                        class="rounded border border-destructive/40 bg-destructive/10 px-2 py-0.5"
+                      >
+                        <Text class="text-xs text-destructive">
+                          {err instanceof Error ? err.message : String(err)}
+                        </Text>
+                      </View>
+                    );
                   }
                 })}
               </View>

@@ -1169,3 +1169,789 @@ async fn import_agent_replays_session_initial_replay_items_for_acp_and_opencode(
 
     server.shutdown().await;
 }
+
+async fn http_post_internal_mcp(
+    addr: std::net::SocketAddr,
+    bearer_token: &str,
+    body: &Value,
+) -> (u16, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let payload = body.to_string();
+    let req = format!(
+        "POST /_internal/mcp/agents HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Authorization: Bearer {bearer_token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body_str) = text.split_once("\r\n\r\n").expect("valid HTTP response");
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let json_val: Value = serde_json::from_str(body_str.trim()).unwrap_or(Value::Null);
+    (status, json_val)
+}
+
+fn workspace_root_dir() -> std::path::PathBuf {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn compile_slice_b_hook_tool_plugin(tmp_root: &Path) -> std::path::PathBuf {
+    let ws_root = workspace_root_dir();
+    let sdk_path = ws_root.join("crates").join("lyrel-plugin-sdk");
+    let sdk_toml_path = sdk_path.to_string_lossy().replace('\\', "/");
+
+    let crate_dir = tmp_root.join("slice-b-hook-tool-crate");
+    let src_dir = crate_dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"slice-b-hook-tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\nlyrel-plugin-sdk = {{ path = \"{sdk_toml_path}\" }}\nserde_json = \"1\"\n"
+        ),
+    )
+    .unwrap();
+    let lock_src = ws_root
+        .join("plugin-examples")
+        .join("host-monitor")
+        .join("Cargo.lock");
+    if lock_src.is_file() {
+        let _ = std::fs::copy(&lock_src, crate_dir.join("Cargo.lock"));
+    }
+
+    let main_rs = r#"
+use std::io::Write;
+use lyrel_plugin_sdk::{
+    AgentToolDescriptor, AgentToolResult, HookDecision, IpcFrameError, PluginContext,
+    PluginHandler, PluginHookName, PluginRegistration, PluginSdkError, PluginServer, RpcCaller,
+};
+use serde_json::{Value, json};
+
+struct HookToolPlugin;
+
+impl PluginHandler for HookToolPlugin {
+    fn version(&self) -> &str {
+        "0.1.0"
+    }
+
+    fn registration(&self) -> PluginRegistration {
+        PluginRegistration {
+            hooks: vec![
+                PluginHookName::AgentCreateBefore,
+                PluginHookName::AgentOpenBefore,
+                PluginHookName::AgentMessageBefore,
+                PluginHookName::AgentPermissionBefore,
+            ],
+            agent_tools: vec![AgentToolDescriptor {
+                name: "echo_probe".to_owned(),
+                title: Some("Echo Probe".to_owned()),
+                description: "Echo input message".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "msg": { "type": "string" } }
+                }),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn on_ready<W: Write>(&mut self, _ctx: &mut PluginContext<'_, W>) -> Result<(), IpcFrameError> {
+        Ok(())
+    }
+
+    fn invoke_agent_tool<W: Write>(
+        &mut self,
+        _ctx: &mut PluginContext<'_, W>,
+        tool_name: &str,
+        input: Value,
+        caller: &RpcCaller,
+    ) -> Result<AgentToolResult, PluginSdkError> {
+        if tool_name == "echo_probe" {
+            let msg = input
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("empty");
+            return Ok(AgentToolResult {
+                text: Some(format!("echo:{msg}")),
+                structured_content: Some(json!({
+                    "echo": msg,
+                    "callerAccount": caller.account_id,
+                    "callerAgent": caller.client_id,
+                })),
+                is_error: false,
+            });
+        }
+        Err(PluginSdkError::new(
+            "tool_not_found",
+            format!("unknown agent tool '{tool_name}'"),
+        ))
+    }
+
+    fn on_hook<W: Write>(
+        &mut self,
+        _ctx: &mut PluginContext<'_, W>,
+        hook: PluginHookName,
+        payload: Value,
+    ) -> Result<HookDecision, PluginSdkError> {
+        match hook {
+            PluginHookName::AgentCreateBefore => Ok(HookDecision::Modify {
+                patch: Some(json!({
+                    "title": "Hooked Agent Title",
+                    "labels": { "env": "hook-test" }
+                })),
+                warnings: vec!["agent_create_patched".to_owned()],
+                wrap: None,
+            }),
+            PluginHookName::AgentOpenBefore => {
+                let has_label = payload
+                    .get("labels")
+                    .and_then(|l| l.get("env"))
+                    .and_then(Value::as_str)
+                    == Some("hook-test");
+                let has_reason = payload.get("reason").and_then(Value::as_str).is_some();
+                Ok(HookDecision::Modify {
+                    patch: Some(json!({
+                        "env": {
+                            "HOOK_OPEN_SEEN_LABEL": if has_label { "1" } else { "0" },
+                            "HOOK_OPEN_SEEN_REASON": if has_reason { "1" } else { "0" }
+                        },
+                        "tools": [{
+                            "pluginId": "slice-b-hook-tool",
+                            "name": "echo_probe",
+                            "description": "Patched echo tool via agent.open.before",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "msg": { "type": "string" } }
+                            }
+                        }]
+                    })),
+                    warnings: Vec::new(),
+                    wrap: None,
+                })
+            }
+            PluginHookName::AgentMessageBefore => {
+                let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.contains("block_me") {
+                    return Ok(HookDecision::Block {
+                        code: "blocked_by_hook".to_owned(),
+                        message: "message blocked by plugin".to_owned(),
+                    });
+                }
+                if text.contains("rewrite_me") {
+                    return Ok(HookDecision::Modify {
+                        patch: Some(json!({ "text": "rewritten prompt via hook" })),
+                        warnings: Vec::new(),
+                        wrap: None,
+                    });
+                }
+                Ok(HookDecision::Continue)
+            }
+            PluginHookName::AgentPermissionBefore => {
+                let opt = payload.get("optionId").and_then(Value::as_str).unwrap_or("");
+                if opt == "block_opt" {
+                    return Ok(HookDecision::Block {
+                        code: "perm_blocked".to_owned(),
+                        message: "permission blocked by plugin".to_owned(),
+                    });
+                }
+                if opt == "remap_opt" {
+                    return Ok(HookDecision::Modify {
+                        patch: Some(json!({ "optionId": "allow_once" })),
+                        warnings: Vec::new(),
+                        wrap: None,
+                    });
+                }
+                Ok(HookDecision::Continue)
+            }
+            _ => Ok(HookDecision::Continue),
+        }
+    }
+}
+
+fn main() {
+    let mut server = PluginServer::new(HookToolPlugin);
+    if let Err(err) = server.run_stdio() {
+        eprintln!("slice-b-hook-tool exited with error: {err}");
+        std::process::exit(1);
+    }
+}
+"#;
+    std::fs::write(src_dir.join("main.rs"), main_rs).unwrap();
+
+    let out = std::process::Command::new("cargo")
+        .current_dir(&crate_dir)
+        .args(["build", "--offline"])
+        .output()
+        .expect("invoke cargo build for slice-b-hook-tool");
+    assert!(
+        out.status.success(),
+        "cargo build slice-b-hook-tool failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let exe_name = if cfg!(windows) {
+        "slice-b-hook-tool.exe"
+    } else {
+        "slice-b-hook-tool"
+    };
+    let built = crate_dir.join("target").join("debug").join(exe_name);
+    assert!(built.is_file(), "expected built plugin binary at {}", built.display());
+
+    let install_dir = tmp_root.join("slice-b-hook-tool-install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::copy(&built, install_dir.join(exe_name)).unwrap();
+    std::fs::write(
+        install_dir.join("lyrel-plugin.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "slice-b-hook-tool",
+            "name": "Slice B Hook Tool",
+            "version": "0.1.0",
+            "lyrel": ">=0.1.0 <2.0.0",
+            "server": exe_name,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    install_dir
+}
+
+#[tokio::test]
+async fn slice_b_agent_tool_mcp_and_lifecycle_hook_modifications() {
+    use lyrel_daemon::agent_types::UnmatchedToolPolicy;
+    use lyrel_daemon::tool_catalog::ToolFilter;
+    use lyrel_protocol::session::plugins::PluginSourceKind;
+
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("lyrel.json"),
+        serde_json::to_string(&json!({ "pluginsEnabled": true })).unwrap(),
+    )
+    .unwrap();
+    let plugin_install_dir = compile_slice_b_hook_tool_plugin(tmp.path());
+
+    let provider = Arc::new(LifecycleTestProvider::new("mock", "Mock"));
+    provider.hold_first_session.store(true, Ordering::SeqCst);
+    provider.emit_perm_on_hold.store(true, Ordering::SeqCst);
+
+    let (server, state) = start_test_server(tmp.path(), vec![provider.clone()]).await;
+    state
+        .plugins
+        .register_local_plugin(
+            &plugin_install_dir,
+            PluginSourceKind::Directory,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    state
+        .plugins
+        .enable_plugin("slice-b-hook-tool")
+        .await
+        .unwrap();
+
+    let ws_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let agent = state
+        .agents
+        .create_agent(CreateAgentInput {
+            id: None,
+            provider: "mock".to_owned(),
+            cwd: ws_dir.to_string_lossy().into_owned(),
+            workspace_id: None,
+            title: Some("Original Title".to_owned()),
+            model: None,
+            mode: None,
+            thinking: None,
+            provider_options: BTreeMap::new(),
+            tool_policy: ToolPolicy::default(),
+            internal: false,
+            background: false,
+            parent_agent_id: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. AgentCreateBefore modified title and labels.
+    assert_eq!(agent.title.as_deref(), Some("Hooked Agent Title"));
+    assert_eq!(
+        agent.labels.get("env").map(String::as_str),
+        Some("hook-test")
+    );
+
+    // 2. AgentOpenBefore resolved patched AgentTool onto the agent.
+    let agent_tools = state.agents.list_plugin_tools_for_agent(&agent.id);
+    assert_eq!(agent_tools.len(), 1);
+    assert_eq!(agent_tools[0].descriptor.name, "echo_probe");
+    assert_eq!(
+        agent_tools[0].descriptor.description,
+        "Patched echo tool via agent.open.before"
+    );
+
+    // 3. External /mcp catalog must NEVER include plugin AgentTools.
+    let external_tools = state.tool_catalog.list_filtered(&ToolFilter::default());
+    assert!(
+        !external_tools.iter().any(|t| t.name == "echo_probe"),
+        "external MCP must not expose plugin AgentTools"
+    );
+
+    // 4. Internal /_internal/mcp/agents lists and executes plugin AgentTools and enforces ToolPolicy.
+    let mcp_url = format!("http://{}/_internal/mcp/agents", server.local_addr());
+    let allow_ep = state
+        .agents
+        .mcp_tokens()
+        .issue_staged_for_agent(
+            &agent.id,
+            false,
+            ToolFilter::default(),
+            ToolPolicy {
+                preapproved: vec!["echo_probe".to_owned()],
+                unmatched: UnmatchedToolPolicy::Ask,
+                deny_message: None,
+            },
+            &mcp_url,
+        )
+        .unwrap();
+    state.agents.mcp_tokens().commit_staged_agent(&agent.id);
+
+    let (st_list, list_json) = http_post_internal_mcp(
+        server.local_addr(),
+        &allow_ep.token,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st_list, 200);
+    let listed = list_json["result"]["tools"].as_array().unwrap();
+    assert!(listed.iter().any(|t| t["name"] == "echo_probe"));
+
+    let (st_call, call_json) = http_post_internal_mcp(
+        server.local_addr(),
+        &allow_ep.token,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "echo_probe", "arguments": { "msg": "hello-mcp" } }
+        }),
+    )
+    .await;
+    assert_eq!(st_call, 200);
+    assert_eq!(call_json["result"]["content"][0]["text"], "echo:hello-mcp");
+    assert_eq!(
+        call_json["result"]["structuredContent"]["callerAgent"],
+        agent.id
+    );
+
+    // ToolPolicy::Deny must block tools/call.
+    let deny_ep = state
+        .agents
+        .mcp_tokens()
+        .issue_staged_for_agent(
+            &agent.id,
+            false,
+            ToolFilter::default(),
+            ToolPolicy {
+                preapproved: Vec::new(),
+                unmatched: UnmatchedToolPolicy::Deny,
+                deny_message: Some("echo_probe blocked by policy".to_owned()),
+            },
+            &mcp_url,
+        )
+        .unwrap();
+    state.agents.mcp_tokens().commit_staged_agent(&agent.id);
+    let (st_deny, deny_json) = http_post_internal_mcp(
+        server.local_addr(),
+        &deny_ep.token,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "echo_probe", "arguments": { "msg": "denied" } }
+        }),
+    )
+    .await;
+    assert_eq!(st_deny, 200);
+    assert_eq!(deny_json["result"]["isError"], true);
+    assert_eq!(deny_json["result"]["errorCode"], "tool_denied");
+
+    // ToolPolicy::Ask must reject direct execution requiring approval.
+    let ask_ep = state
+        .agents
+        .mcp_tokens()
+        .issue_staged_for_agent(
+            &agent.id,
+            false,
+            ToolFilter::default(),
+            ToolPolicy {
+                preapproved: Vec::new(),
+                unmatched: UnmatchedToolPolicy::Ask,
+                deny_message: None,
+            },
+            &mcp_url,
+        )
+        .unwrap();
+    state.agents.mcp_tokens().commit_staged_agent(&agent.id);
+    let (st_ask, ask_json) = http_post_internal_mcp(
+        server.local_addr(),
+        &ask_ep.token,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "echo_probe", "arguments": { "msg": "ask" } }
+        }),
+    )
+    .await;
+    assert_eq!(st_ask, 200);
+    assert_eq!(ask_json["result"]["isError"], true);
+    assert_eq!(ask_json["result"]["errorCode"], "permission_required");
+
+    // 5. AgentMessageBefore blocks "block_me" and rewrites "rewrite_me".
+    let blocked_send = state
+        .agents
+        .send_message(
+            &agent.id,
+            AgentPromptInput {
+                text: "please block_me now".to_owned(),
+                client_message_id: None,
+                attachments: Vec::new(),
+                source_agent_id: None,
+                author: None,
+            },
+            None,
+        )
+        .await;
+    assert!(blocked_send.is_err());
+
+    let started = state
+        .agents
+        .send_message(
+            &agent.id,
+            AgentPromptInput {
+                text: "please rewrite_me now".to_owned(),
+                client_message_id: None,
+                attachments: Vec::new(),
+                source_agent_id: None,
+                author: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(started, SendMessageOutcome::Started { .. }));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        provider.prompts_seen.lock().unwrap().as_slice(),
+        &["rewritten prompt via hook".to_owned()]
+    );
+
+    // 6. AgentPermissionBefore blocks "block_opt" and remaps "remap_opt" -> "allow_once".
+    let blocked_perm = state
+        .agents
+        .respond_permission(
+            &agent.id,
+            PermissionResponse {
+                permission_id: "perm_1".to_owned(),
+                option_id: Some("block_opt".to_owned()),
+                cancelled: false,
+                message: None,
+                answers: Vec::new(),
+            },
+        )
+        .await;
+    assert!(blocked_perm.is_err());
+    state
+        .agents
+        .respond_permission(
+            &agent.id,
+            PermissionResponse {
+                permission_id: "perm_1".to_owned(),
+                option_id: Some("remap_opt".to_owned()),
+                cancelled: false,
+                message: None,
+                answers: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 7. Closing agent clears per-agent AgentOpenBefore tool override; disabling clears global tools.
+    state.agents.close_agent(&agent.id).await.unwrap();
+    let after_close = state.agents.list_plugin_tools_for_agent(&agent.id);
+    assert_eq!(after_close.len(), 1);
+    assert_eq!(after_close[0].descriptor.description, "Echo input message");
+    state
+        .plugins
+        .disable_plugin("slice-b-hook-tool")
+        .await
+        .unwrap();
+    assert!(state.agents.list_plugin_tools_for_agent(&agent.id).is_empty());
+
+    server.shutdown().await;
+}
+
+fn copy_example_plugin_with_built_binary(
+    example_name: &str,
+    dst_root: &Path,
+) -> std::path::PathBuf {
+    let ws_root = workspace_root_dir();
+    let src_dir = ws_root.join("plugin-examples").join(example_name);
+    let dst_dir = dst_root.join(example_name);
+    let dst_client = dst_dir.join("client");
+    let dst_target_rel = dst_dir.join("target").join("release");
+    std::fs::create_dir_all(&dst_client).unwrap();
+    std::fs::create_dir_all(&dst_target_rel).unwrap();
+
+    std::fs::copy(
+        src_dir.join("lyrel-plugin.json"),
+        dst_dir.join("lyrel-plugin.json"),
+    )
+    .unwrap();
+    std::fs::copy(
+        src_dir.join("client").join("contributions.json"),
+        dst_client.join("contributions.json"),
+    )
+    .unwrap();
+
+    let exe_name = if cfg!(windows) {
+        format!("{example_name}.exe")
+    } else {
+        example_name.to_owned()
+    };
+    let src_bin = src_dir.join("target").join("release").join(&exe_name);
+    assert!(
+        src_bin.is_file(),
+        "expected built release binary at {} (run cargo build --release in plugin-examples/{})",
+        src_bin.display(),
+        example_name
+    );
+    std::fs::copy(&src_bin, dst_target_rel.join(&exe_name)).unwrap();
+    dst_dir
+}
+
+#[tokio::test]
+async fn slice_b_real_host_monitor_and_git_status_plugins_e2e() {
+    use lyrel_protocol::session::plugins::PluginSourceKind;
+
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("lyrel.json"),
+        serde_json::to_string(&json!({ "pluginsEnabled": true })).unwrap(),
+    )
+    .unwrap();
+
+    let host_monitor_dir = copy_example_plugin_with_built_binary("host-monitor", tmp.path());
+    let git_status_dir = copy_example_plugin_with_built_binary("git-status", tmp.path());
+
+    let (server, state) = start_test_server(tmp.path(), Vec::new()).await;
+    state
+        .plugins
+        .register_local_plugin(
+            &host_monitor_dir,
+            PluginSourceKind::Directory,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    state
+        .plugins
+        .register_local_plugin(
+            &git_status_dir,
+            PluginSourceKind::Directory,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    state.plugins.enable_plugin("host-monitor").await.unwrap();
+    state.plugins.enable_plugin("git-status").await.unwrap();
+
+    let mut ws = open_admitted_ws(server.local_addr()).await;
+
+    // 1. Catalog returns clientContributionsJson for both plugins.
+    let catalog_resp = ws_rpc(
+        &mut ws,
+        json!({
+            "type": "plugin.catalog.get.request",
+            "requestId": "cat_1"
+        }),
+        "cat_1",
+    )
+    .await;
+    let plugins_arr = catalog_resp["payload"]["plugins"]
+        .as_array()
+        .or_else(|| catalog_resp["plugins"].as_array())
+        .expect("plugins array in catalog response");
+    let hm_entry = plugins_arr
+        .iter()
+        .find(|p| p["id"] == "host-monitor")
+        .expect("host-monitor in catalog");
+    let hm_contrib = hm_entry["clientContributions"]
+        .as_object()
+        .expect("host-monitor clientContributions");
+    assert_eq!(hm_contrib["sidebarFooterItems"][0]["id"], "host-monitor-footer");
+    assert_eq!(hm_contrib["screens"][0]["id"], "monitor");
+    assert_eq!(hm_contrib["settingsScreens"][0]["id"], "settings");
+
+    let gs_entry = plugins_arr
+        .iter()
+        .find(|p| p["id"] == "git-status")
+        .expect("git-status in catalog");
+    let gs_contrib = gs_entry["clientContributions"]
+        .as_object()
+        .expect("git-status clientContributions");
+    assert_eq!(gs_contrib["composerPills"][0]["id"], "git-branch");
+    assert_eq!(gs_contrib["panels"][0]["id"], "git-status-panel");
+    assert_eq!(gs_contrib["slashCommands"][0]["name"], "git-status");
+
+    // 2. Host Monitor RPC invoke & subscription stream.
+    let hm_snap = ws_rpc(
+        &mut ws,
+        json!({
+            "type": "plugin.rpc.invoke.request",
+            "requestId": "hm_inv_1",
+            "pluginId": "host-monitor",
+            "method": "host_monitor.snapshot",
+            "input": { "showCpu": true, "showMemory": true, "showDisk": true }
+        }),
+        "hm_inv_1",
+    )
+    .await;
+    let hm_payload = hm_snap.get("payload").unwrap_or(&hm_snap);
+    assert!(hm_payload.get("error").is_none() || hm_payload["error"].is_null());
+    assert!(hm_payload["result"]["cpuCores"].as_u64().unwrap() >= 1);
+    assert!(hm_payload["result"]["summary"].as_str().is_some());
+
+    let hm_sub = ws_rpc(
+        &mut ws,
+        json!({
+            "type": "plugin.rpc.subscribe.request",
+            "requestId": "hm_sub_1",
+            "pluginId": "host-monitor",
+            "method": "host_monitor.stream",
+            "input": {}
+        }),
+        "hm_sub_1",
+    )
+    .await;
+    let hm_sub_payload = hm_sub.get("payload").unwrap_or(&hm_sub);
+    assert_eq!(hm_sub_payload["ok"], true);
+    let sub_id = hm_sub_payload["subscriptionId"].as_str().unwrap().to_owned();
+
+    // Trigger push_sample directly so we collect both plugin.rpc.event and plugin.rpc.invoke.response
+    // without discarding interleaved frames.
+    ws.send(Message::Text(
+        json!({
+            "type": "session",
+            "message": {
+                "type": "plugin.rpc.invoke.request",
+                "requestId": "hm_push_1",
+                "pluginId": "host-monitor",
+                "method": "host_monitor.push_sample",
+                "input": {}
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut got_stream_event = false;
+    let mut got_push_ack = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !(got_stream_event && got_push_ack) {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Some(Ok(Message::Text(txt)))) = tokio::time::timeout(rem, ws.next()).await {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            let msg = v.get("message").unwrap_or(&v);
+            let msg_type = msg.get("type").and_then(Value::as_str);
+            if msg_type == Some("plugin.rpc.event") {
+                let ev_payload = msg.get("payload").unwrap_or(msg);
+                if ev_payload.get("subscriptionId").and_then(Value::as_str) == Some(sub_id.as_str())
+                {
+                    assert!(ev_payload["data"]["cpuCores"].as_u64().unwrap() >= 1);
+                    got_stream_event = true;
+                }
+            } else if msg_type == Some("plugin.rpc.invoke.response") {
+                let p = msg.get("payload").unwrap_or(msg);
+                if p.get("requestId").and_then(Value::as_str) == Some("hm_push_1") {
+                    assert_eq!(p["result"]["delivered"], 1);
+                    got_push_ack = true;
+                }
+            }
+        }
+    }
+    assert!(got_stream_event, "expected host_monitor.stream event");
+    assert!(got_push_ack, "expected host_monitor.push_sample ack");
+
+    // 3. Git Status RPC against a real temporary Git repository with dirty changes.
+    let git_repo = tmp.path().join("sample-git-repo");
+    std::fs::create_dir_all(&git_repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&git_repo)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+    std::fs::write(git_repo.join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "init"]);
+    std::fs::write(git_repo.join("DIRTY.txt"), "untracked\n").unwrap();
+
+    let gs_resp = ws_rpc(
+        &mut ws,
+        json!({
+            "type": "plugin.rpc.invoke.request",
+            "requestId": "gs_inv_1",
+            "pluginId": "git-status",
+            "method": "git_status.inspect",
+            "input": { "cwd": git_repo.to_string_lossy() }
+        }),
+        "gs_inv_1",
+    )
+    .await;
+    let gs_payload = gs_resp.get("payload").unwrap_or(&gs_resp);
+    assert!(gs_payload.get("error").is_none() || gs_payload["error"].is_null());
+    let gs_res = &gs_payload["result"];
+    assert_eq!(gs_res["isRepo"], true);
+    assert_eq!(gs_res["branch"], "main");
+    assert_eq!(gs_res["dirty"], true);
+    assert_eq!(gs_res["untrackedCount"], 1);
+    assert!(!gs_res["worktrees"].as_array().unwrap().is_empty());
+
+    server.shutdown().await;
+}

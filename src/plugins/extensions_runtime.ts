@@ -74,6 +74,7 @@ import {
   registerPluginSlashCommand,
   registerPluginTimelineRenderer,
   registerPluginTimelineTransformer,
+  registerPluginWorkspaceHeaderButton,
   unregisterPluginDeepSlots,
   type PluginActionContribution,
   type PluginAttachmentSourceContribution,
@@ -89,15 +90,23 @@ import {
   type PluginSlashCommandContribution,
   type PluginTimelineRendererContribution,
   type PluginTimelineTransformerContribution,
+  type PluginWorkspaceHeaderButtonContribution,
+  type PluginWorkspaceHeaderButtonRegistration,
 } from "./deep_slots";
 import {
+  getActivePluginSidebarView,
   getPluginTabHandle,
   registerDeepSlot,
+  registerPluginChatFooterItem,
   registerPluginPanel,
   registerPluginScreen,
   registerPluginSidebarItem,
   registerPluginWorkspaceRowBadge,
+  selectDefaultSidebarView,
+  selectPluginSidebarView,
+  togglePluginSidebarView,
   unregisterPluginSlots,
+  type PluginChatFooterItemContribution,
   type PluginDeepSlotContribution,
   type PluginPanelContribution,
   type PluginPanelTabHandle,
@@ -163,6 +172,12 @@ export interface LyrelPluginClientApi {
     reset(): void;
     active(): string | null;
   };
+  readonly sidebarView: {
+    isActive(viewId: string): boolean;
+    select(viewId: string): boolean;
+    selectDefault(): void;
+    toggle(viewId: string): boolean;
+  };
   readonly slots: {
     registerScreen(def: Omit<PluginScreenContribution, "pluginId">): () => void;
     registerSettingsScreen(def: Omit<PluginScreenContribution, "pluginId" | "isSettings">): () => void;
@@ -170,6 +185,7 @@ export interface LyrelPluginClientApi {
     registerSidebarHeaderItem(def: Omit<PluginSidebarItemContribution, "pluginId" | "slot">): () => void;
     registerSidebarFooterItem(def: Omit<PluginSidebarItemContribution, "pluginId" | "slot">): () => void;
     registerWorkspaceRowBadge(def: Omit<PluginWorkspaceRowBadgeContribution, "pluginId">): () => void;
+    registerChatFooterItem(def: Omit<PluginChatFooterItemContribution, "pluginId">): () => void;
     registerPanel(def: Omit<PluginPanelContribution, "pluginId">): () => void;
     registerDeepSlot(def: Omit<PluginDeepSlotContribution, "pluginId">): () => void;
     registerCommand(def: Omit<PluginCommandContribution, "pluginId">): () => void;
@@ -177,6 +193,9 @@ export interface LyrelPluginClientApi {
     registerKeybinding(def: Omit<PluginKeybindingContribution, "pluginId">): () => void;
     registerSlashCommand(def: Omit<PluginSlashCommandContribution, "pluginId">): () => void;
     registerMarkdownMatcher(def: Omit<PluginMarkdownMatcherContribution, "pluginId">): () => void;
+    registerWorkspaceHeaderButton(
+      def: Omit<PluginWorkspaceHeaderButtonContribution, "pluginId">,
+    ): PluginWorkspaceHeaderButtonRegistration;
     registerComposerHeaderButton(def: Omit<PluginComposerHeaderButtonContribution, "pluginId">): () => void;
     registerComposerPill(def: Omit<PluginComposerPillContribution, "pluginId">): () => void;
     registerComposerPillItem(def: Omit<PluginComposerPillItemContribution, "pluginId">): () => void;
@@ -237,6 +256,11 @@ function trackCleanup(pluginId: string, fn: () => void): void {
   const list = cleanupMap.get(pluginId) ?? [];
   list.push(fn);
   cleanupMap.set(pluginId, list);
+}
+
+/** Registers an external teardown callback executed when `pluginId` is deactivated or reset. */
+export function registerPluginCleanup(pluginId: string, fn: () => void): void {
+  trackCleanup(pluginId.trim(), fn);
 }
 
 function runPluginCleanup(pluginId: string): void {
@@ -301,6 +325,15 @@ export function createPluginClientApi(
       reset: () => resetPluginTheme(),
       active: () => activePluginTheme(),
     }),
+    sidebarView: Object.freeze({
+      isActive: (viewId: string) => {
+        const cur = getActivePluginSidebarView();
+        return Boolean(cur && cur.pluginId === id && cur.viewId === viewId);
+      },
+      select: (viewId: string) => selectPluginSidebarView(id, viewId),
+      selectDefault: () => selectDefaultSidebarView(),
+      toggle: (viewId: string) => togglePluginSidebarView(id, viewId),
+    }),
     slots: Object.freeze({
       registerScreen: (def: Omit<PluginScreenContribution, "pluginId">) =>
         registerWithCleanup(() => registerPluginScreen({ ...def, pluginId: id, isSettings: false })),
@@ -314,6 +347,8 @@ export function createPluginClientApi(
         registerWithCleanup(() => registerPluginSidebarItem({ ...def, pluginId: id, slot: "footer" })),
       registerWorkspaceRowBadge: (def: Omit<PluginWorkspaceRowBadgeContribution, "pluginId">) =>
         registerWithCleanup(() => registerPluginWorkspaceRowBadge({ ...def, pluginId: id })),
+      registerChatFooterItem: (def: Omit<PluginChatFooterItemContribution, "pluginId">) =>
+        registerWithCleanup(() => registerPluginChatFooterItem({ ...def, pluginId: id })),
       registerPanel: (def: Omit<PluginPanelContribution, "pluginId">) =>
         registerWithCleanup(() => registerPluginPanel({ ...def, pluginId: id })),
       registerDeepSlot: (def: Omit<PluginDeepSlotContribution, "pluginId">) =>
@@ -328,6 +363,13 @@ export function createPluginClientApi(
         registerWithCleanup(() => registerPluginSlashCommand({ ...def, pluginId: id })),
       registerMarkdownMatcher: (def: Omit<PluginMarkdownMatcherContribution, "pluginId">) =>
         registerWithCleanup(() => registerPluginMarkdownMatcher({ ...def, pluginId: id })),
+      registerWorkspaceHeaderButton: (
+        def: Omit<PluginWorkspaceHeaderButtonContribution, "pluginId">,
+      ) => {
+        const reg = registerPluginWorkspaceHeaderButton({ ...def, pluginId: id });
+        trackCleanup(id, reg.remove);
+        return reg;
+      },
       registerComposerHeaderButton: (def: Omit<PluginComposerHeaderButtonContribution, "pluginId">) =>
         registerWithCleanup(() => registerPluginComposerHeaderButton({ ...def, pluginId: id })),
       registerComposerPill: (def: Omit<PluginComposerPillContribution, "pluginId">) =>

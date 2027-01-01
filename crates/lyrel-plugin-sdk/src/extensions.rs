@@ -302,8 +302,62 @@ impl PluginNotificationInput {
     }
 }
 
+/// Reserved IPC RPC method prefix for plugin-provided `AgentTool` invocations.
+pub const AGENT_TOOL_RPC_PREFIX: &str = "__lyrel.agent_tool.";
+
+/// Maximum length for an `AgentTool` identifier.
+pub const MAX_AGENT_TOOL_NAME_LEN: usize = 64;
+
+/// Validates an `AgentTool` name against `^[a-z][a-z0-9_]*$` and length `<= 64`.
+pub fn is_valid_agent_tool_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_AGENT_TOOL_NAME_LEN {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Descriptor for a plugin-provided `AgentTool` exposed to agent turns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolDescriptor {
+    /// Tool identifier (`^[a-z][a-z0-9_]*$`, max 64 chars).
+    pub name: String,
+    /// Optional display title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Human/LLM-readable tool description.
+    pub description: String,
+    /// JSON Schema for tool input arguments.
+    pub input_schema: Value,
+}
+
+/// Structured result returned by executing a plugin `AgentTool`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolResult {
+    /// Optional plain text result rendered to the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Optional structured JSON content returned to the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<Value>,
+    /// Whether this result represents a tool-level error.
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+/// Trait implemented by plugin-provided custom **Agent tools**.
+pub trait AgentTool {
+    /// Returns the static descriptor declaring name, description, and JSON Schema.
+    fn descriptor(&self) -> AgentToolDescriptor;
+}
+
 /// Complete registration manifest advertised by a plugin during `PluginHello`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginRegistration {
     /// Registered JSON and binary RPC method names.
@@ -318,6 +372,9 @@ pub struct PluginRegistration {
     /// Registered `AgentProvider` descriptors (protocol v1).
     #[serde(default)]
     pub agent_providers: Vec<AgentProviderDescriptor>,
+    /// Registered `AgentTool` descriptors exposed to agent sessions.
+    #[serde(default)]
+    pub agent_tools: Vec<AgentToolDescriptor>,
     /// Registered `WorktreeManager` descriptors.
     #[serde(default)]
     pub worktree_managers: Vec<WorktreeManagerDescriptor>,

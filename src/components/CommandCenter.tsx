@@ -5,7 +5,13 @@ import { HostRuntime, type ArchivedWorkspaceSummaryDto, type FsEntryDto, type Ho
 import { COMMAND_IDS, commandBus, formatShortcutLabel } from "../actions";
 import type { ComposerModelChoice } from "../composer/RichComposer";
 import { parseForgeStatus } from "../forge/registry";
-import { listPluginCommands } from "../plugins";
+import {
+  activePluginTheme,
+  applyPluginTheme,
+  listPluginCommands,
+  listPluginThemes,
+  resetPluginTheme,
+} from "../plugins";
 import {
   commandCenterOpen,
   getChangeRequestState,
@@ -360,20 +366,66 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
         }
       },
     }));
-    if (pane === "themes") return PASEO_THEME_OPTIONS.map((theme) => ({
-      id: theme.id,
-      label: t(theme.labelKey as Parameters<typeof t>[0]),
-      checked: theme.id === themePreset(),
-      themeAccent: { canvas: theme.preview.canvas, accent: theme.preview.accent },
-      run: () => setThemePreset(theme.id),
-    })).filter((row) => matches(row.label));
+    if (pane === "themes") {
+      const activePlugin = activePluginTheme();
+      const builtins: PaletteItem[] = PASEO_THEME_OPTIONS.map((theme) => ({
+        id: theme.id,
+        label: t(theme.labelKey as Parameters<typeof t>[0]),
+        checked: !activePlugin && theme.id === themePreset(),
+        themeAccent: { canvas: theme.preview.canvas, accent: theme.preview.accent },
+        run: () => {
+          resetPluginTheme();
+          setThemePreset(theme.id);
+        },
+      }));
+      const pluginThemes: PaletteItem[] = listPluginThemes().map((pt) => {
+        const key = `${pt.pluginId}:${pt.id}`;
+        const vars = (pt.cssVars?.dark ?? pt.cssVars?.light ?? pt.cssVars?.theme ?? {}) as Record<string, unknown>;
+        const themeAccent =
+          typeof vars.background === "string" && typeof vars.primary === "string"
+            ? { canvas: vars.background, accent: vars.primary }
+            : undefined;
+        return {
+          id: `plugin-theme:${key}`,
+          label: pt.label,
+          detail: pt.pluginId,
+          group: t("shortcutsV23.groupPlugins"),
+          checked: activePlugin === key,
+          themeAccent,
+          run: () => {
+            applyPluginTheme(pt.pluginId, pt.id);
+          },
+        };
+      });
+      return [...builtins, ...pluginThemes].filter((row) => matches(row.label, row.detail));
+    }
     if (pane === "models") return (props.modelChoices?.() ?? []).filter((model) => matches(model.label, model.provider)).map((model) => ({
       id: model.id, label: model.label, detail: model.provider, provider: model.provider, checked: model.selected, run: model.select,
     }));
-    const pluginCommands = listPluginCommands();
+    commandBus.revision();
+    const busCtx = commandBus.context();
+    const isPluginContextActive = (ctx: "global" | "workspace" | "agent"): boolean => {
+      if (ctx === "workspace") return Boolean(props.activeWorkspace?.() || busCtx.workspace);
+      if (ctx === "agent") return Boolean(busCtx.agent);
+      return true;
+    };
+    const allPluginCommands = listPluginCommands();
+    const pluginCommands = allPluginCommands.filter((row) => {
+      const def = commandBus.getCommand(row.canonicalId);
+      return (!def || def.showInPalette !== false) && isPluginContextActive(row.context);
+    });
     if (pane === "plugins") return pluginCommands.filter((row) => matches(row.label, row.pluginId)).map((row) => {
       const def = commandBus.getCommand(row.canonicalId);
-      return { id: row.canonicalId, label: row.label, group: row.pluginId, icon: "blocks", disabled: !def || !commandBus.canExecute(def.id, "palette"), shortcutLabel: def && formatShortcutLabel(commandBus.effectiveShortcut(def)) };
+      const shortcut = (def ? commandBus.effectiveShortcut(def) : undefined) ?? row.shortcut;
+      return {
+        id: row.canonicalId,
+        label: row.label,
+        group: row.pluginId,
+        icon: "blocks",
+        disabled: !def || !commandBus.canExecute(def.id, "palette"),
+        shortcutLabel: formatShortcutLabel(shortcut),
+        checked: def?.checked?.(),
+      };
     });
     const root = tab();
     const all = root === "all";
@@ -445,17 +497,22 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
           run: () => enterChild(view),
         });
       }
-      const pluginIds = new Set(pluginCommands.map((row) => row.canonicalId));
+      const pluginByCanonical = new Map(allPluginCommands.map((row) => [row.canonicalId, row]));
       for (const def of commandBus.listCommands()) {
-        if (def.showInPalette === false || def.id === COMMAND_IDS.commandCenterOpen || pluginIds.has(def.id) || def.disabled?.()) continue;
+        if (def.showInPalette === false || def.id === COMMAND_IDS.commandCenterOpen || def.disabled?.()) continue;
+        const pluginMeta = pluginByCanonical.get(def.id);
+        if (pluginMeta && !isPluginContextActive(pluginMeta.context)) continue;
         const label = def.label();
-        if (!empty && !matches(label, def.group?.(), ...(def.keywords?.() ?? []))) continue;
-        const scoped = /^(workspace|agent|tab|terminal|file|diff|browser|composer)\./.test(def.id);
+        if (!empty && !matches(label, def.group?.(), pluginMeta?.pluginId, ...(def.keywords?.() ?? []))) continue;
+        const scoped = pluginMeta ? pluginMeta.context !== "global" : /^(workspace|agent|tab|terminal|file|diff|browser|composer)\./.test(def.id);
         (scoped ? workspaceActions : generalActions).push({
           id: def.id,
           label,
+          detail: pluginMeta ? pluginMeta.pluginId : undefined,
           icon:
-            def.id === "nav.plugins"
+            pluginMeta
+              ? "blocks"
+              : def.id === "nav.plugins"
               ? "blocks"
               : def.id === COMMAND_IDS.navSchedules
                 ? "calendar-clock"
@@ -464,7 +521,9 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
                   : def.id === COMMAND_IDS.workspacePin
                     ? "pin"
                     : "command",
-          group: t(scoped ? "shortcutsV23.workspaceActions" : "shortcutsV23.actions"),
+          group: pluginMeta
+            ? t("shortcutsV23.groupPlugins")
+            : t(scoped ? "shortcutsV23.workspaceActions" : "shortcutsV23.actions"),
           shortcutLabel: formatShortcutLabel(commandBus.effectiveShortcut(def)),
           checked: def.checked?.(),
         });

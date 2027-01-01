@@ -59,6 +59,24 @@ impl OpenAiSpeechProvider {
     }
 }
 
+fn is_official_openai_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    trimmed == "https://api.openai.com/v1"
+        || trimmed == "https://api.openai.com"
+        || trimmed.starts_with("https://api.openai.com/")
+}
+
+fn extract_openai_error_detail(body: &[u8]) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let msg = parsed
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .or_else(|| parsed.get("message").and_then(|m| m.as_str()))?;
+    let trimmed = msg.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 impl SpeechProvider for OpenAiSpeechProvider {
     fn kind(&self) -> SpeechProviderKind {
         SpeechProviderKind::OpenAi
@@ -74,13 +92,13 @@ impl SpeechProvider for OpenAiSpeechProvider {
                 .openai_api_key
                 .as_deref()
                 .map(str::trim)
-                .filter(|k| !k.is_empty())
-                .ok_or_else(|| {
-                    SpeechError::fatal(
-                        "missing_api_key",
-                        "OpenAI API key is not configured for speech provider",
-                    )
-                })?;
+                .filter(|k| !k.is_empty());
+            if api_key.is_none() && is_official_openai_base_url(&cfg.openai_base_url) {
+                return Err(SpeechError::fatal(
+                    "missing_api_key",
+                    "OpenAI API key is not configured for speech provider",
+                ));
+            }
 
             let wav_bytes =
                 encode_pcm16_mono_wav(req.sample_rate, &req.audio_pcm16le).map_err(|err| {
@@ -100,16 +118,19 @@ impl SpeechProvider for OpenAiSpeechProvider {
                 cfg.openai_base_url.trim_end_matches('/')
             );
 
+            let mut headers = Vec::with_capacity(2);
+            if let Some(key) = api_key {
+                headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
+            }
+            headers.push((
+                "Content-Type".to_owned(),
+                format!("multipart/form-data; boundary={boundary}"),
+            ));
+
             let http_req = UsageHttpRequest {
                 method: UsageHttpMethod::Post,
                 url,
-                headers: vec![
-                    ("Authorization".to_owned(), format!("Bearer {api_key}")),
-                    (
-                        "Content-Type".to_owned(),
-                        format!("multipart/form-data; boundary={boundary}"),
-                    ),
-                ],
+                headers,
                 body: Some(body),
                 timeout: OPENAI_SPEECH_TIMEOUT,
                 max_response_bytes: 2 * 1024 * 1024,
@@ -119,15 +140,20 @@ impl SpeechProvider for OpenAiSpeechProvider {
                 .http
                 .send(http_req)
                 .await
-                .map_err(|err| map_http_error(err, Some(api_key)))?;
+                .map_err(|err| map_http_error(err, api_key))?;
 
             if !(200..300).contains(&resp.status) {
+                let detail = extract_openai_error_detail(&resp.body);
+                let raw_msg = match detail {
+                    Some(msg) => format!(
+                        "OpenAI transcription failed with HTTP {}: {msg}",
+                        resp.status
+                    ),
+                    None => format!("OpenAI transcription failed with HTTP {}", resp.status),
+                };
                 return Err(SpeechError::retryable(
                     "openai_http_error",
-                    redact_secret(
-                        &format!("OpenAI transcription failed with HTTP {}", resp.status),
-                        Some(api_key),
-                    ),
+                    redact_secret(&raw_msg, api_key),
                 ));
             }
 
@@ -157,13 +183,13 @@ impl SpeechProvider for OpenAiSpeechProvider {
                 .openai_api_key
                 .as_deref()
                 .map(str::trim)
-                .filter(|k| !k.is_empty())
-                .ok_or_else(|| {
-                    SpeechError::fatal(
-                        "missing_api_key",
-                        "OpenAI API key is not configured for speech provider",
-                    )
-                })?;
+                .filter(|k| !k.is_empty());
+            if api_key.is_none() && is_official_openai_base_url(&cfg.openai_base_url) {
+                return Err(SpeechError::fatal(
+                    "missing_api_key",
+                    "OpenAI API key is not configured for speech provider",
+                ));
+            }
 
             let voice = req
                 .voice
@@ -184,13 +210,16 @@ impl SpeechProvider for OpenAiSpeechProvider {
             })?;
             let url = format!("{}/audio/speech", cfg.openai_base_url.trim_end_matches('/'));
 
+            let mut headers = Vec::with_capacity(2);
+            if let Some(key) = api_key {
+                headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
+            }
+            headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+
             let http_req = UsageHttpRequest {
                 method: UsageHttpMethod::Post,
                 url,
-                headers: vec![
-                    ("Authorization".to_owned(), format!("Bearer {api_key}")),
-                    ("Content-Type".to_owned(), "application/json".to_owned()),
-                ],
+                headers,
                 body: Some(body),
                 timeout: OPENAI_SPEECH_TIMEOUT,
                 max_response_bytes: MAX_TTS_RESPONSE_BYTES,
@@ -200,15 +229,22 @@ impl SpeechProvider for OpenAiSpeechProvider {
                 .http
                 .send(http_req)
                 .await
-                .map_err(|err| map_http_error(err, Some(api_key)))?;
+                .map_err(|err| map_http_error(err, api_key))?;
 
             if !(200..300).contains(&resp.status) {
+                let detail = extract_openai_error_detail(&resp.body);
+                let raw_msg = match detail {
+                    Some(msg) => format!(
+                        "OpenAI speech synthesis failed with HTTP {}: {msg}",
+                        resp.status
+                    ),
+                    None => {
+                        format!("OpenAI speech synthesis failed with HTTP {}", resp.status)
+                    }
+                };
                 return Err(SpeechError::retryable(
                     "openai_http_error",
-                    redact_secret(
-                        &format!("OpenAI speech synthesis failed with HTTP {}", resp.status),
-                        Some(api_key),
-                    ),
+                    redact_secret(&raw_msg, api_key),
                 ));
             }
 

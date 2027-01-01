@@ -34,11 +34,20 @@ import {
   type TaskTrackItemDto,
 } from "../composer";
 import {
+  listPluginPanels,
+  PluginPanelHost,
+  resolvePluginTitle,
+  translatePlugin,
+  type PluginPanelContribution,
+} from "../plugins";
+import {
   AlertDialog,
   Badge,
   Button,
   Icon,
   IconButton,
+  Menu,
+  MenuItem,
   StatusPill,
   Surface,
   TextView,
@@ -123,6 +132,8 @@ export interface AgentSessionPaneProps {
   onReplaceWithDraft?: (selection: DraftOptionSelection) => Promise<void>;
   /** Optional handler to jump back to parent agent from a child agent pill. */
   onOpenParentAgent?: (parentAgentId: string) => void;
+  /** Optional handler invoked to open an agent-context plugin panel inside `WorkspaceScreen`. */
+  onOpenPluginPanel?: (panel: PluginPanelContribution, agentId: string) => void;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -258,6 +269,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   const findQuery = signal("");
   const findResult = signal<PaneFindResultDto | null>(null);
   const lastForkNotice = signal<string | null>(null);
+  const inlineAgentPluginPanel = signal<{ pluginId: string; panelId: string } | null>(null);
 
   let listRef: ListRef | null = null;
   let composerHandleRef: import("../composer").RichComposerHandle | null = null;
@@ -1674,6 +1686,54 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
               findOpen.update((v) => !v);
             }}
           />
+          {() => {
+            const agentPanels = listPluginPanels("side");
+            if (agentPanels.length === 0) return null;
+            return (
+              <Menu
+                testID="agent-session-plugin-panels-menu"
+                trigger={
+                  <View
+                    testID="agent-session-plugin-panels-btn"
+                    role="button"
+                    focusable
+                    accessibilityLabel={t("workspaceHeader.sidePlugin")}
+                    class="size-7 items-center justify-center rounded-md hover:bg-surface-hover"
+                  >
+                    <Icon name="blocks" size="sm" tone="muted-foreground" />
+                  </View>
+                }
+              >
+                {agentPanels.map((panel) => (
+                  <MenuItem
+                    testID={`agent-session-plugin-panel-${panel.pluginId}-${panel.id}`}
+                    icon={panel.icon ?? "blocks"}
+                    onSelect={() => {
+                      if (props.onOpenPluginPanel) {
+                        props.onOpenPluginPanel(panel, props.agentId);
+                      } else {
+                        inlineAgentPluginPanel.update((cur) =>
+                          cur && cur.pluginId === panel.pluginId && cur.panelId === panel.id
+                            ? null
+                            : { pluginId: panel.pluginId, panelId: panel.id },
+                        );
+                      }
+                    }}
+                  >
+                    {resolvePluginTitle(
+                      panel.title,
+                      {
+                        hostId: props.hostId,
+                        params: { agentId: props.agentId },
+                        t: (k, p) => translatePlugin(panel.pluginId, k, p),
+                      },
+                      panel.id,
+                    )}
+                  </MenuItem>
+                ))}
+              </Menu>
+            );
+          }}
           <Button
             testID="agent-session-resync-btn"
             variant="ghost"
@@ -1685,6 +1745,36 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         </View>
       </View>
       )}
+
+      {/* Inline agent-context plugin panel when hosted standalone without WorkspaceScreen */}
+      {() => {
+        const active = inlineAgentPluginPanel();
+        if (!active) return null;
+        return (
+          <View
+            testID="agent-session-inline-plugin-panel"
+            class="max-h-72 border-b border-border bg-surface-1"
+          >
+            <View class="flex-row items-center justify-end border-b border-border px-2 py-1">
+              <IconButton
+                testID="agent-session-inline-plugin-panel-close"
+                icon="x"
+                size="sm"
+                variant="ghost"
+                accessibilityLabel={t("ui.dismiss")}
+                onPress={() => inlineAgentPluginPanel.set(null)}
+              />
+            </View>
+            <PluginPanelHost
+              pluginId={active.pluginId}
+              panelId={active.panelId}
+              initialHostId={props.hostId}
+              rawParams={{ agentId: props.agentId }}
+              tabId={`agent-panel:${props.agentId}:${active.pluginId}:${active.panelId}`}
+            />
+          </View>
+        );
+      }}
 
       {/* `pane-find` bar */}
       {() =>
@@ -1783,6 +1873,9 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
 
       <AgentTimeline
         items={renderedTimelineItems()}
+        hostId={props.hostId}
+        workspaceId={props.workspaceId}
+        agentId={props.agentId}
         isRunning={isRunning()}
         activeTurnId={activeTurnId()}
         hasOlder={hasOlder()}
@@ -1869,6 +1962,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
               </View>
             ) : null}
             <RichComposer
+              hostId={props.hostId}
               workspaceId={props.workspaceId ?? props.hostId}
               agentId={props.agentId}
               cwd={props.cwd}

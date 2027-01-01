@@ -13,10 +13,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use lyrel_plugin_sdk::extensions::{
+    AGENT_TOOL_RPC_PREFIX, AgentToolDescriptor, AgentToolResult, is_valid_agent_tool_name,
+};
 use lyrel_plugin_sdk::hooks::{
     HookDecision, LaunchWrap as SdkLaunchWrap, PluginHookName, PluginHookTiming,
 };
-use lyrel_plugin_sdk::protocol::IpcControlMessage;
+use lyrel_plugin_sdk::protocol::{IpcControlMessage, RpcCaller};
 use lyrel_protocol::session::plugins::PluginLogLevel;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -106,6 +109,17 @@ pub struct HookOutcome {
     pub wrap: Option<LaunchWrap>,
     /// Merged `agent.open.before` patch contributions (`env`, `tools`, `mcpServers`, `appendSystemPrompt`).
     pub open_patch: AgentOpenPatch,
+    /// Merged generic `patch` object for hooks like `agent.message.before` / `agent.permission.before`.
+    pub patch: Option<Value>,
+}
+
+/// Plugin-provided `AgentTool` resolved for an agent session (with owning plugin ID when known).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedPluginAgentTool {
+    /// Owning plugin identifier (`None` when injected solely as an anonymous `open_patch` descriptor).
+    pub plugin_id: Option<String>,
+    /// Validated tool descriptor (`name`, `title`, `description`, `inputSchema`).
+    pub descriptor: AgentToolDescriptor,
 }
 
 /// Single-value fail-closed accumulator for `launchWrap` within one launch cycle.
@@ -396,12 +410,19 @@ type PendingHookWaiter = (
     oneshot::Sender<Result<HookDecision, PluginHookError>>,
 );
 
+type PendingToolWaiter = (
+    String,
+    u64,
+    oneshot::Sender<Result<AgentToolResult, PluginHookError>>,
+);
+
 /// Dispatcher correlating `HookInvokeRequest` / `HookInvokeResponse` across all running plugin
 /// subprocesses and enforcing timing and `launchWrap` fail-closed contracts.
 pub struct PluginHookDispatcher {
     runtime: RwLock<Weak<PluginRuntimeService>>,
     next_request_id: AtomicU64,
     pending: Mutex<HashMap<String, PendingHookWaiter>>,
+    pending_tool_invokes: Mutex<HashMap<String, PendingToolWaiter>>,
     blocking_timeout: Duration,
     fire_and_forget_timeout: Duration,
 }
@@ -419,6 +440,7 @@ impl PluginHookDispatcher {
             runtime: RwLock::new(Weak::new()),
             next_request_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            pending_tool_invokes: Mutex::new(HashMap::new()),
             blocking_timeout: DEFAULT_BLOCKING_HOOK_TIMEOUT,
             fire_and_forget_timeout: DEFAULT_FIRE_AND_FORGET_HOOK_TIMEOUT,
         }
@@ -429,7 +451,8 @@ impl PluginHookDispatcher {
         *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(runtime);
     }
 
-    /// Handles incoming `HookInvokeResponse` frames from a plugin subprocess.
+    /// Handles incoming `HookInvokeResponse` (or internal `agent_tool` `RpcInvokeResponse`)
+    /// frames from a plugin subprocess.
     ///
     /// Returns `true` when the message was consumed by this dispatcher.
     pub fn handle_control_message(
@@ -438,41 +461,86 @@ impl PluginHookDispatcher {
         instance_id: u64,
         msg: &IpcControlMessage,
     ) -> bool {
-        let IpcControlMessage::HookInvokeResponse {
-            request_id,
-            decision,
-            error,
-        } = msg
-        else {
-            return false;
-        };
-        let waiter = {
-            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((owner_plugin, owner_instance, _)) = guard.get(request_id)
-                && owner_plugin == plugin_id
-                && *owner_instance == instance_id
-            {
-                guard.remove(request_id)
-            } else {
-                None
+        match msg {
+            IpcControlMessage::HookInvokeResponse {
+                request_id,
+                decision,
+                error,
+            } => {
+                let waiter = {
+                    let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((owner_plugin, owner_instance, _)) = guard.get(request_id)
+                        && owner_plugin == plugin_id
+                        && *owner_instance == instance_id
+                    {
+                        guard.remove(request_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some((_, _, tx)) = waiter {
+                    let outcome = if let Some(sdk_err) = error {
+                        Err(PluginHookError::new(
+                            sdk_err.code.clone(),
+                            sdk_err.message.clone(),
+                            None,
+                        ))
+                    } else {
+                        Ok(decision.clone())
+                    };
+                    let _ = tx.send(outcome);
+                }
+                true
             }
-        };
-        if let Some((_, _, tx)) = waiter {
-            let outcome = if let Some(sdk_err) = error {
-                Err(PluginHookError::new(
-                    sdk_err.code.clone(),
-                    sdk_err.message.clone(),
-                    None,
-                ))
-            } else {
-                Ok(decision.clone())
-            };
-            let _ = tx.send(outcome);
+            IpcControlMessage::RpcInvokeResponse {
+                request_id,
+                result,
+                error,
+                ..
+            } => {
+                let waiter = {
+                    let mut guard = self
+                        .pending_tool_invokes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some((owner_plugin, owner_instance, _)) = guard.get(request_id)
+                        && owner_plugin == plugin_id
+                        && *owner_instance == instance_id
+                    {
+                        guard.remove(request_id)
+                    } else {
+                        None
+                    }
+                };
+                let Some((_, _, tx)) = waiter else {
+                    return false;
+                };
+                let outcome = if let Some(sdk_err) = error {
+                    Err(PluginHookError::new(
+                        sdk_err.code.clone(),
+                        sdk_err.message.clone(),
+                        None,
+                    ))
+                } else {
+                    match result.clone() {
+                        Some(val) => serde_json::from_value::<AgentToolResult>(val).map_err(|e| {
+                            PluginHookError::new(
+                                ERR_HOOK_IPC_ERROR,
+                                format!("invalid agent tool response payload: {e}"),
+                                None,
+                            )
+                        }),
+                        None => Ok(AgentToolResult::default()),
+                    }
+                };
+                let _ = tx.send(outcome);
+                true
+            }
+            _ => false,
         }
-        true
     }
 
-    /// Fails any in-flight hook requests owned by a stopped or crashed plugin instance.
+    /// Fails any in-flight hook or `AgentTool` requests owned by a stopped or crashed plugin instance.
     pub fn handle_plugin_stopped(
         &self,
         plugin_id: &str,
@@ -499,6 +567,248 @@ impl PluginHookDispatcher {
                 ),
                 None,
             )));
+        }
+
+        let drained_tools: Vec<oneshot::Sender<Result<AgentToolResult, PluginHookError>>> = {
+            let mut guard = self
+                .pending_tool_invokes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, (pid, iid, _))| pid == plugin_id && *iid == instance_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| guard.remove(&k).map(|(_, _, tx)| tx))
+                .collect()
+        };
+        for tx in drained_tools {
+            let _ = tx.send(Err(PluginHookError::new(
+                ERR_HOOK_IPC_ERROR,
+                format!(
+                    "plugin '{plugin_id}' stopped during agent tool invocation: {}",
+                    status.detail
+                ),
+                None,
+            )));
+        }
+    }
+
+    /// Lists all valid `AgentToolDescriptor`s declared in `PluginRegistration.agent_tools`
+    /// across currently running plugins, ordered deterministically by plugin ID.
+    pub fn list_registered_agent_tools(&self) -> Vec<(String, AgentToolDescriptor)> {
+        let Some(runtime) = self
+            .runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for handle in runtime.list_running_handles() {
+            for tool in &handle.registration.agent_tools {
+                if is_valid_agent_tool_name(&tool.name) {
+                    out.push((handle.plugin_id.clone(), tool.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Merges globally registered `PluginRegistration.agent_tools` with per-session
+    /// `agent.open.before` `open_patch.tools` into a deduplicated list of resolved tools.
+    pub fn resolve_open_agent_tools(
+        &self,
+        patched_tools: &[Value],
+    ) -> Result<Vec<ResolvedPluginAgentTool>, PluginHookError> {
+        let registered = self.list_registered_agent_tools();
+        let mut by_name: BTreeMap<String, ResolvedPluginAgentTool> = BTreeMap::new();
+
+        for (plugin_id, desc) in registered {
+            by_name.entry(desc.name.clone()).or_insert_with(|| ResolvedPluginAgentTool {
+                plugin_id: Some(plugin_id),
+                descriptor: desc,
+            });
+        }
+
+        for raw in patched_tools {
+            let Some(obj) = raw.as_object() else {
+                return Err(PluginHookError::new(
+                    "invalid_hook_patch",
+                    "agent.open.before patch.tools entries must be objects",
+                    Some(PluginHookName::AgentOpenBefore),
+                ));
+            };
+            let Some(name) = obj.get("name").and_then(Value::as_str).map(str::trim) else {
+                return Err(PluginHookError::new(
+                    "invalid_hook_patch",
+                    "agent.open.before patch.tools entry is missing 'name'",
+                    Some(PluginHookName::AgentOpenBefore),
+                ));
+            };
+            if !is_valid_agent_tool_name(name) {
+                return Err(PluginHookError::new(
+                    "invalid_agent_tool_name",
+                    format!("invalid plugin agent tool name '{name}'"),
+                    Some(PluginHookName::AgentOpenBefore),
+                ));
+            }
+            let explicit_plugin = obj
+                .get("pluginId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let title = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let description = obj
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let input_schema = obj
+                .get("inputSchema")
+                .or_else(|| obj.get("input_schema"))
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let matched_plugin = explicit_plugin.or_else(|| {
+                by_name
+                    .get(name)
+                    .and_then(|existing| existing.plugin_id.clone())
+            });
+            by_name.insert(
+                name.to_owned(),
+                ResolvedPluginAgentTool {
+                    plugin_id: matched_plugin,
+                    descriptor: AgentToolDescriptor {
+                        name: name.to_owned(),
+                        title,
+                        description,
+                        input_schema,
+                    },
+                },
+            );
+        }
+
+        Ok(by_name.into_values().collect())
+    }
+
+    /// Invokes a plugin-provided `AgentTool` via the reserved `__lyrel.agent_tool.<name>` RPC.
+    pub async fn invoke_agent_tool(
+        &self,
+        plugin_id: Option<&str>,
+        agent_id: &str,
+        tool_name: &str,
+        input: Value,
+    ) -> Result<AgentToolResult, PluginHookError> {
+        if !is_valid_agent_tool_name(tool_name) {
+            return Err(PluginHookError::new(
+                "invalid_agent_tool_name",
+                format!("invalid agent tool name '{tool_name}'"),
+                None,
+            ));
+        }
+        let Some(runtime) = self
+            .runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+        else {
+            return Err(PluginHookError::new(
+                ERR_HOOK_IPC_ERROR,
+                "plugin runtime is not attached",
+                None,
+            ));
+        };
+
+        let target_handle = if let Some(pid) = plugin_id {
+            runtime.get_running_handle(pid)
+        } else {
+            let handles = runtime.list_running_handles();
+            handles
+                .iter()
+                .find(|h| h.registration.agent_tools.iter().any(|t| t.name == tool_name))
+                .cloned()
+                .or_else(|| {
+                    handles
+                        .into_iter()
+                        .find(|h| h.registration.hooks.contains(&PluginHookName::AgentOpenBefore))
+                })
+        };
+
+        let Some(handle) = target_handle else {
+            return Err(PluginHookError::new(
+                "agent_tool_unavailable",
+                format!("no running plugin provides agent tool '{tool_name}'"),
+                None,
+            ));
+        };
+
+        let req_id = format!(
+            "agent_tool_{}",
+            self.next_request_id.fetch_add(1, Ordering::Relaxed)
+        );
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self
+                .pending_tool_invokes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                req_id.clone(),
+                (handle.plugin_id.clone(), handle.instance_id, tx),
+            );
+        }
+
+        let send_res = handle
+            .send_control(IpcControlMessage::RpcInvokeRequest {
+                request_id: req_id.clone(),
+                method: format!("{AGENT_TOOL_RPC_PREFIX}{tool_name}"),
+                input: Some(input),
+                caller: RpcCaller {
+                    account_id: format!("agent:{agent_id}"),
+                    client_id: Some(agent_id.to_owned()),
+                    is_local: true,
+                },
+            })
+            .await;
+
+        if let Err(err) = send_res {
+            self.pending_tool_invokes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id);
+            return Err(PluginHookError::new(ERR_HOOK_IPC_ERROR, err, None));
+        }
+
+        match tokio::time::timeout(self.blocking_timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(PluginHookError::new(
+                ERR_HOOK_IPC_ERROR,
+                format!(
+                    "plugin '{}' dropped agent tool response channel",
+                    handle.plugin_id
+                ),
+                None,
+            )),
+            Err(_) => {
+                self.pending_tool_invokes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req_id);
+                Err(PluginHookError::new(
+                    ERR_HOOK_TIMEOUT,
+                    format!(
+                        "plugin '{}' timed out executing agent tool '{tool_name}'",
+                        handle.plugin_id
+                    ),
+                    None,
+                ))
+            }
         }
     }
 
@@ -571,6 +881,17 @@ impl PluginHookDispatcher {
                         for (k, v) in env_map {
                             if let Some(s) = v.as_str() {
                                 outcome.open_patch.env.insert(k.clone(), s.to_owned());
+                            }
+                        }
+                    } else if let Some(ref p) = patch {
+                        match (&mut outcome.patch, p.as_object()) {
+                            (Some(Value::Object(dst)), Some(src)) => {
+                                for (k, v) in src {
+                                    dst.insert(k.clone(), v.clone());
+                                }
+                            }
+                            _ => {
+                                outcome.patch = Some(p.clone());
                             }
                         }
                     }

@@ -95,6 +95,7 @@ import {
   AttachmentSourcesPluginList,
   ComposerPluginSlotsBar,
   createControlledComposerDraftHandle,
+  executePluginSlashCommand,
   listPluginAttachmentSources,
   listPluginComposerHeaderButtons,
   listPluginComposerItems,
@@ -190,6 +191,8 @@ export interface RichComposerHandle {
 }
 
 export interface RichComposerProps {
+  /** Owning host identifier for plugin slash command execution context. */
+  hostId?: string | null;
   /** Owning workspace identifier used to key drafts `(workspaceId, agentId | draftId)`. */
   workspaceId?: string;
   /** Target agent session ID (or omit when composing a new draft using `draftId`). */
@@ -566,18 +569,39 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   };
 
   const injectDictatedText = (text: string) => {
-    if (!text) return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    let charBefore = "";
+    let charAfter = "";
+    try {
+      const sel = session.selection;
+      const anchor = typeof sel.anchor === "number" ? sel.anchor : 0;
+      const head = typeof sel.head === "number" ? sel.head : anchor;
+      const from = Math.min(anchor, head);
+      const to = Math.max(anchor, head);
+      const textBefore = from > 0 ? session.textBetween(0, from, "\n") : "";
+      charBefore = textBefore.slice(-1);
+      const afterSlice = session.textBetween(to, null, "\n");
+      charAfter = afterSlice.slice(0, 1);
+    } catch {
+      // Fallback to raw insertion if selection offsets are mid-transition.
+    }
+    const needsLeading = charBefore.length > 0 && !/\s/.test(charBefore);
+    const needsTrailing = charAfter.length > 0 && !/\s/.test(charAfter);
+    const insertion = `${needsLeading ? " " : ""}${trimmed}${needsTrailing ? " " : ""}`;
+
     hasLocalEdits = true;
     if (activeRef) {
-      activeRef.insertText(text);
+      activeRef.insertText(insertion);
+      activeRef.focus();
     } else {
-      session.insertContent(text, "text");
+      session.insertContent(insertion, "text");
     }
     const doc = session.getJSON();
     const plain = extractPlainTextFromRichDoc(doc) || session.getText();
     draftTextMirror.set(plain);
     draftStore.updateDraft(currentDraftKey, { text: plain, doc });
-    scheduleDraftPersistence();
+    flushDraftPersistence();
     if (errorMessage()) {
       errorMessage.set(null);
     }
@@ -940,11 +964,36 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     }
   };
 
+  const listAvailablePluginSlashCommands = () => {
+    if (props.agentId && props.workspaceId) {
+      const merged = [
+        ...listPluginSlashCommands("agent"),
+        ...listPluginSlashCommands("workspace"),
+      ];
+      const seen = new Set<string>();
+      return merged.filter((cmd) => {
+        const key = `${cmd.pluginId}:${cmd.id}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+    return listPluginSlashCommands(props.agentId ? "agent" : "workspace");
+  };
+
+  const resolvePluginSlashCommandScope = (
+    cmd: ReturnType<typeof listPluginSlashCommands>[number],
+  ): "workspace" | "agent" =>
+    Array.isArray(cmd.scope)
+      ? props.agentId && cmd.scope.includes("agent")
+        ? "agent"
+        : "workspace"
+      : (cmd.scope as "workspace" | "agent");
+
   const refreshSlashItems = (query: string) => {
     const activeCat = findProviderCatalog(catalogs(), options().provider);
     const providerCmds = activeCat?.slashCommands ?? [];
-    const scope = props.agentId ? "agent" : "workspace";
-    const pluginCmds: ClientSlashCommand[] = listPluginSlashCommands(scope).map((cmd) => ({
+    const pluginCmds: ClientSlashCommand[] = listAvailablePluginSlashCommands().map((cmd) => ({
       id: `plugin:${cmd.pluginId}:${cmd.id}`,
       name: cmd.name,
       description: cmd.description,
@@ -1034,11 +1083,24 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
 
     // Plugin client slash command — execute immediately instead of sending to AI model!
     if (cmd.id.startsWith("plugin:")) {
-      const pluginCmds = listPluginSlashCommands();
+      const pluginCmds = listAvailablePluginSlashCommands();
       const matched = pluginCmds.find(
-        (pc) => `plugin:${pc.pluginId}:${pc.name}` === cmd.id || `/${pc.name}` === cmd.label,
+        (pc) => `plugin:${pc.pluginId}:${pc.id}` === cmd.id || `/${pc.name}` === cmd.label,
       );
       if (matched) {
+        let trailingArgs = "";
+        try {
+          const rawDraft = (session.getText() || draftTextMirror()).trim();
+          const prefix = `/${matched.name}`;
+          if (rawDraft.toLowerCase().startsWith(prefix)) {
+            const remainder = rawDraft.slice(prefix.length);
+            if (remainder.length === 0 || /^\s/.test(remainder)) {
+              trailingArgs = remainder.trim();
+            }
+          }
+        } catch {
+          // Ignore transient draft read errors.
+        }
         session.run(exitSuggestion("slash"));
         slashOpen.set(false);
         slashItems.set([]);
@@ -1053,15 +1115,19 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
           session.setContent(EMPTY_RICH_DOC, "json");
         }
         draftTextMirror.set("");
+        const resolvedHostId = props.hostId ?? props.getApi?.()?.hostId ?? null;
         try {
-          await matched.run({
-            args: "",
-            scope: props.agentId ? "agent" : "workspace",
-            hostId: null,
+          const res = await executePluginSlashCommand(matched.pluginId, matched.id, {
+            args: trailingArgs,
+            scope: resolvePluginSlashCommandScope(matched),
+            hostId: resolvedHostId,
             workspaceId: props.workspaceId ?? null,
             agentId: props.agentId ?? null,
             draft: pluginDraftHandle,
           });
+          if (!res.ok) {
+            errorMessage.set(res.message);
+          }
         } catch (err) {
           errorMessage.set(String(err));
         }
@@ -1438,6 +1504,62 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     if (builtInCmd === "help") {
       noticeMessage.set(t("composerDeep.commandHelp"));
       return;
+    }
+
+    // Intercept plugin client slash commands (`/name` or `/name args`) before sending to the LLM.
+    if (text.startsWith("/")) {
+      const body = text.slice(1);
+      const spaceIdx = body.search(/\s/);
+      const cmdName = (spaceIdx === -1 ? body : body.slice(0, spaceIdx)).toLowerCase();
+      if (cmdName) {
+        const matchedPluginCmd = listAvailablePluginSlashCommands().find(
+          (pc) => pc.name.toLowerCase() === cmdName,
+        );
+        if (matchedPluginCmd) {
+          if (activeAttachments.length > 0) {
+            errorMessage.set("Remove attachments before running a client command.");
+            return;
+          }
+          const args = spaceIdx === -1 ? "" : body.slice(spaceIdx).trim();
+          session.run(exitSuggestion("slash"));
+          slashOpen.set(false);
+          slashItems.set([]);
+          syncEnterCapturing();
+          recall.reset();
+          hasLocalEdits = true;
+          draftStore.clearDraft(currentDraftKey);
+          flushDraftPersistence();
+          errorMessage.set(null);
+          lastSendFailed.set(false);
+          draftTextMirror.set("");
+          if (activeRef) {
+            await activeRef.setDocJson(EMPTY_RICH_DOC);
+          } else {
+            session.setContent(EMPTY_RICH_DOC, "json");
+          }
+          const resolvedHostId = props.hostId ?? props.getApi?.()?.hostId ?? null;
+          try {
+            const res = await executePluginSlashCommand(
+              matchedPluginCmd.pluginId,
+              matchedPluginCmd.id,
+              {
+                args,
+                scope: resolvePluginSlashCommandScope(matchedPluginCmd),
+                hostId: resolvedHostId,
+                workspaceId: props.workspaceId ?? null,
+                agentId: props.agentId ?? null,
+                draft: pluginDraftHandle,
+              },
+            );
+            if (!res.ok) {
+              errorMessage.set(res.message);
+            }
+          } catch (err) {
+            errorMessage.set(String(err));
+          }
+          return;
+        }
+      }
     }
 
     sending.set(true);

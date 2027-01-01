@@ -51,8 +51,13 @@ import {
 import {
   applyPluginTimelineTransformers,
   hasAnyPluginCodeBlockRenderer,
+  listPluginChatFooterItems,
+  listPluginMarkdownMatchers,
+  matchPluginMarkdownText,
   PluginCodeBlock,
   TimelinePluginCard,
+  translatePlugin,
+  useLyrel,
 } from "../plugins";
 import { AttachmentLightbox } from "./AttachmentLightbox";
 import {
@@ -96,6 +101,12 @@ function toolKindDisplayLabel(kind: string): string {
 export interface AgentTimelineProps {
   /** Stable ordered timeline items emitted by Rust `TimelineReducer`. */
   items: readonly TimelineItemDto[];
+  /** Owning host ID (forwarded to plugin chat footer items). */
+  hostId?: string | null;
+  /** Owning workspace ID (forwarded to plugin chat footer items). */
+  workspaceId?: string;
+  /** Owning agent ID (forwarded to plugin chat footer items). */
+  agentId?: string;
   /** Whether the agent is actively streaming a turn. */
   isRunning: boolean;
   /** Currently active turn ID (when running), used to distinguish completed vs live Fork. */
@@ -844,6 +855,28 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                     }}
                   />
                 </View>
+                {() => {
+                  if (listPluginMarkdownMatchers().length === 0) return null;
+                  const md = getMarkdown();
+                  if (!md) return null;
+                  const matches = matchPluginMarkdownText(md);
+                  if (matches.length === 0) return null;
+                  const itemId = getEntry()?.id ?? "";
+                  return (
+                    <View
+                      testID={`timeline-markdown-matches-${itemId}`}
+                      class="flex-row flex-wrap items-center gap-1.5 pt-1"
+                    >
+                      {matches.map((m) => {
+                        try {
+                          return m.render(m);
+                        } catch {
+                          return null;
+                        }
+                      })}
+                    </View>
+                  );
+                }}
               </View>
             );
           }
@@ -1404,6 +1437,25 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                     }}
                   />
                 </View>
+                {() => {
+                  if (listPluginMarkdownMatchers().length === 0 || !markdown) return null;
+                  const matches = matchPluginMarkdownText(markdown);
+                  if (matches.length === 0) return null;
+                  return (
+                    <View
+                      testID={`timeline-markdown-matches-${entry.id}`}
+                      class="flex-row flex-wrap items-center gap-1.5 pt-1"
+                    >
+                      {matches.map((m) => {
+                        try {
+                          return m.render(m);
+                        } catch {
+                          return null;
+                        }
+                      })}
+                    </View>
+                  );
+                }}
               </View>
             );
           }
@@ -1820,6 +1872,44 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                   class="w-full"
                   style={colMax ? { maxWidth: colMax } : undefined}
                 >
+                  {() => {
+                    const footerItems = listPluginChatFooterItems();
+                    if (footerItems.length === 0) return null;
+                    return (
+                      <View testID="plugin-chat-footer-items" class="w-full min-w-0 gap-1.5 pb-2">
+                        {footerItems.map((item) => {
+                          let rendered: JSX.Element | null = null;
+                          try {
+                            rendered = item.render({
+                              pluginId: item.pluginId,
+                              hostId: props.hostId ?? null,
+                              workspaceId: props.workspaceId,
+                              agentId: props.agentId ?? "",
+                              lyrel: () => useLyrel(),
+                              t: (key, params) => translatePlugin(item.pluginId, key, params),
+                            });
+                          } catch (err) {
+                            rendered = (
+                              <View
+                                testID={`plugin-chat-footer-error-${item.pluginId}-${item.id}`}
+                                class="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5"
+                              >
+                                <Text class="text-xs text-destructive">
+                                  {err instanceof Error ? err.message : String(err)}
+                                </Text>
+                              </View>
+                            );
+                          }
+                          if (rendered === null || rendered === undefined) return null;
+                          return (
+                            <View testID={`plugin-chat-footer-item-${item.pluginId}-${item.id}`}>
+                              {rendered}
+                            </View>
+                          );
+                        })}
+                      </View>
+                    );
+                  }}
                   {props.isRunning ? (
                     <View
                       testID="timeline-running-indicator"

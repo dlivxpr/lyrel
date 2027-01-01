@@ -1,6 +1,12 @@
 import { signal, Text, View, windowSize, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import {
+  activePluginTheme,
+  applyPluginTheme,
+  listPluginThemes,
+  resetPluginTheme,
+} from "../../plugins";
+import {
   codeFontFamily,
   codeFontSize,
   contentFontSize,
@@ -89,7 +95,7 @@ export function AppearanceSection(): JSX.Element {
         <SettingsCard>
           <View class="flex-row flex-wrap p-3">
             {PASEO_THEME_OPTIONS.map((opt) => {
-              const isSelected = () => themePreset() === opt.id;
+              const isSelected = () => !activePluginTheme() && themePreset() === opt.id;
               return (
                 <View
                   style={{ width: windowSize().width < 600 ? "33.3333%" : "20%" }}
@@ -102,7 +108,10 @@ export function AppearanceSection(): JSX.Element {
                     accessibilityState={{ selected: isSelected() }}
                     accessibilityLabel={t(opt.labelKey as Parameters<typeof t>[0])}
                     class="h-auto w-full flex-col items-start gap-1.5 rounded-lg bg-transparent p-1 hover:bg-surface-2/30 active:bg-transparent"
-                    onPress={() => setThemePreset(opt.id)}
+                    onPress={() => {
+                      resetPluginTheme();
+                      setThemePreset(opt.id);
+                    }}
                   >
                     <View class="w-full gap-1.5">
                       <View
@@ -189,6 +198,90 @@ export function AppearanceSection(): JSX.Element {
               );
             })}
           </View>
+          {() => {
+            const pluginThemes = listPluginThemes();
+            if (pluginThemes.length === 0) return null;
+            const activeKey = activePluginTheme();
+            return (
+              <View
+                testID="settings-plugin-themes-section"
+                class="gap-2 border-t border-border/60 px-3 py-3"
+              >
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-xs font-medium text-muted-foreground">
+                    {t("settings.appearance.sidebar.plugins.title")}
+                  </Text>
+                  {activeKey ? (
+                    <Button
+                      testID="settings-plugin-theme-reset-btn"
+                      variant="ghost"
+                      size="sm"
+                      onPress={() => {
+                        resetPluginTheme();
+                        setThemePreset(themePreset());
+                      }}
+                    >
+                      {t("shortcutsV23.reset")}
+                    </Button>
+                  ) : null}
+                </View>
+                <View class="flex-row flex-wrap">
+                  {pluginThemes.map((pt) => {
+                    const key = `${pt.pluginId}:${pt.id}`;
+                    const isSelected = () => activePluginTheme() === key;
+                    return (
+                      <View
+                        style={{ width: windowSize().width < 600 ? "33.3333%" : "20%" }}
+                        class="p-1"
+                      >
+                        <Button
+                          testID={`settings-plugin-theme-card-${pt.pluginId}-${pt.id}`}
+                          variant="ghost"
+                          size="sm"
+                          accessibilityState={{ selected: isSelected() }}
+                          accessibilityLabel={pt.label}
+                          class="h-auto w-full flex-col items-start gap-1.5 rounded-lg bg-transparent p-1 hover:bg-surface-2/30 active:bg-transparent"
+                          onPress={() => {
+                            applyPluginTheme(pt.pluginId, pt.id);
+                          }}
+                        >
+                          <View class="w-full gap-1.5">
+                            <View
+                              class={
+                                isSelected()
+                                  ? "w-full rounded-lg border-2 border-ring p-0.5"
+                                  : "w-full rounded-lg border-2 border-transparent p-0.5"
+                              }
+                            >
+                              <View class="h-14 w-full flex-row overflow-hidden rounded-md border border-border/60 bg-card">
+                                <View class="h-full w-7 gap-1 bg-sidebar p-1.5">
+                                  <View class="h-1 w-4 rounded-full bg-sidebar-foreground/60" />
+                                  <View class="h-1 w-3.5 rounded-full bg-muted-foreground/40" />
+                                </View>
+                                <View class="flex-1 justify-between p-1.5">
+                                  <View class="gap-1">
+                                    <View class="h-1 w-10 rounded-full bg-foreground/60" />
+                                    <View class="h-1 w-8 rounded-full bg-muted-foreground/40" />
+                                  </View>
+                                  <View class="h-1.5 w-5 self-end rounded-full bg-primary" />
+                                </View>
+                              </View>
+                            </View>
+                            <Text class="px-1 text-xs font-medium text-foreground">
+                              {pt.label}
+                            </Text>
+                            <Text class="px-1 text-[10px] text-muted-foreground">
+                              {pt.pluginId}
+                            </Text>
+                          </View>
+                        </Button>
+                      </View>
+                    );
+                  })}
+                </View>
+              </View>
+            );
+          }}
         </SettingsCard>
       </SettingsSection>
 

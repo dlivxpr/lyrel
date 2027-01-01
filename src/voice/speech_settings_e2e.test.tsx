@@ -437,3 +437,30 @@ test("Mobile (ios & android): responsive toggles, Sheet Select, download, and de
   expect(androidDialogTitle).toBe("Delete local speech model?");
   await androidApp.waitFor("text:Deleted Silero VAD.");
 });
+
+test("Desktop (windows): custom OpenAI-compatible local STT endpoint summarizes cleanly without requiring API key", async () => {
+  const app = await open("./SpeechSettingsTestFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 900,
+  });
+  await app.waitFor("id:speech-site-dictation-stt");
+  await app.press("id:speech-site-dictation-stt");
+  await app.waitFor("id:speech-dictation-provider-select");
+  await app.press("OpenAI");
+  await app.waitFor("id:speech-openai-base-url-input");
+
+  await app.clear("id:speech-openai-base-url-input");
+  await app.type("id:speech-openai-base-url-input", "http://127.0.0.1:8080/v1");
+  await app.clear("id:speech-openai-stt-model-input");
+  await app.type("id:speech-openai-stt-model-input", "whisper-local-v3");
+  await app.press("id:speech-openai-save-btn");
+
+  await app.waitUntil(() =>
+    textOf(app, "id:audit-updates").includes('"openaiBaseUrl":"http://127.0.0.1:8080/v1"'),
+  );
+  await app.waitUntil(() =>
+    textOf(app, "id:speech-site-dictation-stt").includes("OpenAI-compatible · whisper-local-v3"),
+  );
+  expect(textOf(app, "id:speech-site-dictation-stt")).not.toContain("API key missing");
+});

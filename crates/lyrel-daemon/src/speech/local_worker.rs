@@ -36,6 +36,9 @@ use crate::speech::provider::{
     TurnDetectionProvider, VadEvent, VadStepRequest, VadStepResult,
 };
 
+/// Environment variable naming an isolated external local STT command (`shell: false`).
+pub const SPEECH_STT_CMD_ENV_VAR: &str = "LYREL_SPEECH_STT_CMD";
+
 /// Default per-request IPC timeout for the local speech worker (`30s`).
 pub const DEFAULT_WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -178,6 +181,7 @@ pub struct LocalSpeechWorkerClient {
     home: PathBuf,
     ledger: Arc<ManagedProcessLedger>,
     launch_spec: Option<SpeechWorkerLaunchSpec>,
+    stt_command: Option<String>,
     request_timeout: Duration,
     inner: Mutex<Option<WorkerProcess>>,
 }
@@ -189,6 +193,7 @@ impl LocalSpeechWorkerClient {
             home,
             ledger,
             launch_spec: None,
+            stt_command: None,
             request_timeout: DEFAULT_WORKER_REQUEST_TIMEOUT,
             inner: Mutex::new(None),
         }
@@ -205,9 +210,19 @@ impl LocalSpeechWorkerClient {
             home,
             ledger,
             launch_spec: Some(launch_spec),
+            stt_command: None,
             request_timeout: DEFAULT_WORKER_REQUEST_TIMEOUT,
             inner: Mutex::new(None),
         }
+    }
+
+    /// Configures an explicit external local STT command passed to `--speech-worker` via
+    /// [`SPEECH_STT_CMD_ENV_VAR`] without mutating the parent daemon's global environment.
+    pub fn with_stt_command(mut self, command: Option<String>) -> Self {
+        self.stt_command = command
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     /// Overrides the per-request IPC timeout.
@@ -374,6 +389,9 @@ impl LocalSpeechWorkerClient {
         // Strictly `shell: false`, zero daemon proxy environment mutation.
         let std_cmd = self.ledger.build_command(&spec.program, &spec.args);
         let mut cmd = tokio::process::Command::from(std_cmd);
+        if let Some(stt_cmd) = &self.stt_command {
+            cmd.env(SPEECH_STT_CMD_ENV_VAR, stt_cmd);
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -593,6 +611,10 @@ pub fn run_speech_worker_cli(args: &[String]) -> Result<(), String> {
         resolve_lyrel_home().map_err(|e| e.to_string())?
     };
     let models_dir = speech_models_dir(&home);
+    let stt_cmd = std::env::var(SPEECH_STT_CMD_ENV_VAR)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut writer = io::BufWriter::new(stdout.lock());
@@ -634,8 +656,9 @@ pub fn run_speech_worker_cli(args: &[String]) -> Result<(), String> {
                     &SpeechWorkerResponse::Ok {
                         id,
                         result: json!({
-                            "backend": "sherpa-onnx-stub",
+                            "backend": if stt_cmd.is_some() { "external-stt-cmd" } else { "sherpa-onnx-stub" },
                             "sherpaLinked": false,
+                            "sttCmdConfigured": stt_cmd.is_some(),
                             "home": home.to_string_lossy(),
                             "modelsDir": models_dir.to_string_lossy(),
                             "modelsReady": Value::Object(models_ready),
@@ -643,7 +666,13 @@ pub fn run_speech_worker_cli(args: &[String]) -> Result<(), String> {
                     },
                 )?;
             }
-            SpeechWorkerRequest::Stt { id, audio_b64, .. } => {
+            SpeechWorkerRequest::Stt {
+                id,
+                audio_b64,
+                sample_rate,
+                language,
+                prompt,
+            } => {
                 if STANDARD.decode(audio_b64.as_bytes()).is_err() {
                     write_worker_response(
                         &mut writer,
@@ -657,26 +686,45 @@ pub fn run_speech_worker_cli(args: &[String]) -> Result<(), String> {
                     continue;
                 }
                 let stt_model = models_dir.join("parakeet-stt.onnx");
-                let (code, message) = if !stt_model.is_file() {
-                    (
-                        "model_not_downloaded",
-                        "local STT model 'parakeet-stt' is not downloaded",
-                    )
-                } else {
-                    (
-                        "sherpa_runtime_unavailable",
-                        "sherpa-onnx FFI runtime is not linked in this build; attach native inference at the --speech-worker boundary",
-                    )
+                if !stt_model.is_file() {
+                    write_worker_response(
+                        &mut writer,
+                        &SpeechWorkerResponse::Error {
+                            id,
+                            code: "model_not_downloaded".to_owned(),
+                            message: "local STT model 'parakeet-stt' is not downloaded".to_owned(),
+                            retryable: false,
+                        },
+                    )?;
+                    continue;
+                }
+                let Some(cmd_raw) = stt_cmd.as_deref() else {
+                    write_worker_response(
+                        &mut writer,
+                        &SpeechWorkerResponse::Error {
+                            id,
+                            code: "sherpa_runtime_unavailable".to_owned(),
+                            message: "sherpa-onnx FFI runtime is not linked in this build; attach native inference at the --speech-worker boundary or configure LYREL_SPEECH_STT_CMD".to_owned(),
+                            retryable: false,
+                        },
+                    )?;
+                    continue;
                 };
-                write_worker_response(
-                    &mut writer,
-                    &SpeechWorkerResponse::Error {
-                        id,
-                        code: code.to_owned(),
-                        message: message.to_owned(),
-                        retryable: false,
+                let resp = run_external_stt_command(
+                    cmd_raw,
+                    &home,
+                    &models_dir,
+                    &stt_model,
+                    &SpeechWorkerRequest::Stt {
+                        id: id.clone(),
+                        audio_b64,
+                        sample_rate,
+                        language,
+                        prompt,
                     },
-                )?;
+                    &id,
+                );
+                write_worker_response(&mut writer, &resp)?;
             }
             SpeechWorkerRequest::Tts { id, .. } => {
                 let tts_model = models_dir.join("sherpa-tts.onnx");
@@ -781,4 +829,155 @@ fn write_worker_response(
     serde_json::to_writer(&mut *writer, resp).map_err(|e| e.to_string())?;
     writer.write_all(b"\n").map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())
+}
+
+fn parse_command_argv(raw: &str) -> Result<(String, Vec<String>), String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                in_token = true;
+            }
+            Some(_) => {
+                current.push(ch);
+                in_token = true;
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quote in LYREL_SPEECH_STT_CMD".to_owned());
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    let Some(program) = tokens.first().cloned() else {
+        return Err("LYREL_SPEECH_STT_CMD is empty".to_owned());
+    };
+    Ok((program, tokens.into_iter().skip(1).collect()))
+}
+
+fn run_external_stt_command(
+    cmd_raw: &str,
+    home: &Path,
+    models_dir: &Path,
+    model_path: &Path,
+    req: &SpeechWorkerRequest,
+    id: &str,
+) -> SpeechWorkerResponse {
+    let (program, args) = match parse_command_argv(cmd_raw) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            return SpeechWorkerResponse::Error {
+                id: id.to_owned(),
+                code: "sherpa_runtime_unavailable".to_owned(),
+                message,
+                retryable: false,
+            };
+        }
+    };
+
+    let mut child = match std::process::Command::new(&program)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("LYREL_SPEECH_HOME", home)
+        .env("LYREL_SPEECH_MODELS_DIR", models_dir)
+        .env("LYREL_SPEECH_MODEL_PATH", model_path)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            return SpeechWorkerResponse::Error {
+                id: id.to_owned(),
+                code: "sherpa_runtime_unavailable".to_owned(),
+                message: format!("failed spawning external STT command '{program}': {err}"),
+                retryable: false,
+            };
+        }
+    };
+
+    if let Some(mut child_stdin) = child.stdin.take()
+        && let Ok(mut payload) = serde_json::to_string(req)
+    {
+        payload.push('\n');
+        let _ = child_stdin.write_all(payload.as_bytes());
+        let _ = child_stdin.flush();
+    }
+
+    let output = match child.wait_with_output() {
+        Ok(out) => out,
+        Err(err) => {
+            return SpeechWorkerResponse::Error {
+                id: id.to_owned(),
+                code: "worker_internal_error".to_owned(),
+                message: format!("failed waiting for external STT command: {err}"),
+                retryable: true,
+            };
+        }
+    };
+
+    let stdout_text = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stdout_text.trim();
+    if let Ok(parsed) = serde_json::from_str::<SpeechWorkerResponse>(trimmed) {
+        return parsed;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(text) = val.get("text").and_then(Value::as_str)
+    {
+        let language = val
+            .get("language")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        return SpeechWorkerResponse::Ok {
+            id: id.to_owned(),
+            result: json!({
+                "text": text,
+                "language": language,
+            }),
+        };
+    }
+
+    let stderr_snippet = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let msg = if !output.status.success() {
+        if stderr_snippet.is_empty() {
+            format!("external STT command exited with status {}", output.status)
+        } else {
+            format!(
+                "external STT command exited with status {}: {stderr_snippet}",
+                output.status
+            )
+        }
+    } else {
+        "external STT command returned malformed JSON output".to_owned()
+    };
+    SpeechWorkerResponse::Error {
+        id: id.to_owned(),
+        code: if output.status.success() {
+            "sherpa_runtime_unavailable".to_owned()
+        } else {
+            "worker_internal_error".to_owned()
+        },
+        message: msg,
+        retryable: !output.status.success(),
+    }
 }
