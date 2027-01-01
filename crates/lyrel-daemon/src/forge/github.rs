@@ -500,10 +500,11 @@ impl ForgeService for GitHubForgeService {
         args.push("--json".to_owned());
         args.push("number,title,url,state,isDraft,headRefName,headRefOid,baseRefName,mergeable,autoMergeRequest,author,statusCheckRollup".to_owned());
 
-        let (pull_request, error) = match runner.run("gh", &args, Some(cwd), &env, None) {
+        let (pull_request, error, authenticated) = match runner.run("gh", &args, Some(cwd), &env, None)
+        {
             Ok(out) if out.success() => match serde_json::from_slice::<Value>(&out.stdout) {
-                Ok(val) => (Self::parse_pr_value(&val), None),
-                Err(e) => (None, Some(format!("invalid gh pr view JSON: {e}"))),
+                Ok(val) => (Self::parse_pr_value(&val), None, true),
+                Err(e) => (None, Some(format!("invalid gh pr view JSON: {e}")), true),
             },
             Ok(out) => {
                 let stderr = out.stderr_lossy();
@@ -511,12 +512,19 @@ impl ForgeService for GitHubForgeService {
                 if lower.contains("no pull requests found")
                     || lower.contains("could not find pull request")
                 {
-                    (None, None)
+                    (None, None, true)
                 } else {
-                    (None, Some(stderr.trim().to_owned()))
+                    let trimmed = stderr.trim().to_owned();
+                    let unauth = super::is_unauthenticated_cli_error(&trimmed);
+                    (None, Some(trimmed), !unauth)
                 }
             }
-            Err(err) => (None, Some(err.to_string())),
+            Err(err) => {
+                let msg = err.to_string();
+                let unauth = matches!(err, ForgeError::CliUnavailable { .. })
+                    || super::is_unauthenticated_cli_error(&msg);
+                (None, Some(msg), !unauth)
+            }
         };
 
         let mut status = ForgeStatusPayload {
@@ -528,7 +536,7 @@ impl ForgeService for GitHubForgeService {
             host: Some(remote.host.clone()),
             repository: Some(remote.repository.clone()),
             forge_web: Some(forge_web),
-            authenticated: true,
+            authenticated,
             probe_blocked: false,
             pull_request,
             forge_specific: Some(json!({

@@ -32,7 +32,7 @@ use crate::daemon_cmds::{
     resolve_home,
 };
 use crate::exit_code::{CliError, EXIT_OK, EXIT_SIGINT, EXIT_USAGE};
-use crate::output::OutputContext;
+use crate::output::{OutputContext, OutputFormat};
 use crate::signal::{install_sigint_handler, is_interrupted};
 use crate::workflow_cmds::{
     classify_implicit_dir, cmd_agent, cmd_agent_archive, cmd_agent_attach, cmd_agent_delete,
@@ -88,13 +88,12 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     install_sigint_handler();
-    let json_hint = args.iter().any(|a| a == "--json");
-    let out = OutputContext::detect(json_hint);
+    let out_hint = detect_output_hint(args);
 
     // Clap overwrites global `ArgAction::Append` flags when passed both before and after a
     // subcommand (`--host A status --host B`), so count raw occurrences explicitly first.
     if count_host_flags(args) > 1 {
-        out.print_error(&CliError::ambiguous_target(
+        out_hint.print_error(&CliError::ambiguous_target(
             "multiple --host flags provided; specify at most one target host",
         ));
         return EXIT_USAGE;
@@ -103,7 +102,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     // Implicit `<dir>` classifier: when the first non-flag positional arg is not a known
     // command/alias and points to an existing directory, route through `open-project` wakeup.
     if let Some(raw_dir) = classify_implicit_dir(args) {
-        return match dispatch_open_project(&raw_dir, &out) {
+        return match dispatch_open_project(&raw_dir, &out_hint) {
             Ok(()) => {
                 if is_interrupted() {
                     EXIT_SIGINT
@@ -112,7 +111,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
             }
             Err(err) => {
-                out.print_error(&err);
+                out_hint.print_error(&err);
                 err.exit_code
             }
         };
@@ -127,8 +126,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return EXIT_OK;
             }
             _ => {
-                if out.json {
-                    out.print_error(&CliError::usage("INVALID_ARGS", err.to_string().trim()));
+                if out_hint.format != OutputFormat::Table {
+                    out_hint.print_error(&CliError::usage("INVALID_ARGS", err.to_string().trim()));
                 } else {
                     let _ = err.print();
                 }
@@ -137,7 +136,19 @@ pub fn run_cli(args: &[String]) -> i32 {
         },
     };
 
-    let out = OutputContext::detect(parsed.json);
+    let out = match OutputContext::from_flags(
+        parsed.format,
+        parsed.json,
+        parsed.quiet,
+        parsed.no_headers,
+        parsed.no_color,
+    ) {
+        Ok(o) => o,
+        Err(err) => {
+            out_hint.print_error(&err);
+            return err.exit_code;
+        }
+    };
     match execute_parsed(parsed, &out) {
         Ok(code) => {
             if is_interrupted() {
@@ -346,6 +357,58 @@ fn run_daemon_role(args: &[String]) -> i32 {
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn detect_output_hint(args: &[String]) -> OutputContext {
+    let mut format: Option<OutputFormat> = None;
+    let mut json_flag = false;
+    let mut quiet = false;
+    let mut no_headers = false;
+    let mut no_color = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        match arg {
+            "--json" => json_flag = true,
+            "-q" | "--quiet" => quiet = true,
+            "--no-headers" => no_headers = true,
+            "--no-color" => no_color = true,
+            "-o" | "--format" => {
+                if let Some(val) = args.get(i + 1) {
+                    format = parse_format_hint(val);
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {
+                if let Some(val) = arg.strip_prefix("--format=") {
+                    format = parse_format_hint(val);
+                } else if let Some(val) = arg.strip_prefix("-o=") {
+                    format = parse_format_hint(val);
+                }
+            }
+        }
+        i += 1;
+    }
+    let resolved = if json_flag {
+        Some(OutputFormat::Json)
+    } else {
+        format
+    };
+    OutputContext::from_flags(resolved, false, quiet, no_headers, no_color)
+        .unwrap_or_else(|_| OutputContext::detect(json_flag))
+}
+
+fn parse_format_hint(raw: &str) -> Option<OutputFormat> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "table" => Some(OutputFormat::Table),
+        "json" => Some(OutputFormat::Json),
+        "yaml" => Some(OutputFormat::Yaml),
+        _ => None,
+    }
 }
 
 fn count_host_flags(args: &[String]) -> usize {

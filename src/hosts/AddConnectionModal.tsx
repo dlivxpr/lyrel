@@ -15,7 +15,7 @@ import {
   SettingsCard,
   SettingsDetailRow,
 } from "../ui";
-import { isSshTunnelSupportedOnPlatform } from "./helpers";
+import { classifyClientHostError, isSshTunnelSupportedOnPlatform } from "./helpers";
 
 export type AddConnectionStep = "choose" | "direct" | "ssh" | "link";
 export type DirectConnectionMode = "form" | "uri";
@@ -182,10 +182,13 @@ export function AddConnectionModal(props: AddConnectionModalProps): JSX.Element 
     saving.set(true);
     try {
       if (isOffer) {
-        const res = await HostRuntime.pairAndConnect(null, label, uriInput().trim());
+        const parsedOffer = QrCodec.parsePairingLink(uriInput().trim());
+        const offerLabel =
+          parsedOffer.serverId?.trim() || parsedOffer.endpoint?.trim() || "Remote Host";
+        const res = await HostRuntime.pairAndConnect(null, offerLabel, uriInput().trim());
         await refreshDirectoryMirror();
         props.onOpenChange(false);
-        props.onAdded?.({ hostId: res.hostId, label: res.label ?? label });
+        props.onAdded?.({ hostId: res.hostId, label: res.label ?? offerLabel });
         return;
       }
       const id = `host_${Date.now()}`;
@@ -201,7 +204,11 @@ export function AddConnectionModal(props: AddConnectionModalProps): JSX.Element 
       props.onOpenChange(false);
       props.onAdded?.({ hostId: id, label });
     } catch (err) {
-      errorMsg.set(err instanceof Error ? err.message : String(err));
+      const classified = classifyClientHostError(err);
+      const summary = classified.descriptionKey
+        ? t(classified.descriptionKey, { hostName: label })
+        : classified.detail;
+      errorMsg.set(summary || classified.detail);
     } finally {
       saving.set(false);
     }
@@ -232,7 +239,7 @@ export function AddConnectionModal(props: AddConnectionModalProps): JSX.Element 
         hostId: id,
         label,
         url: uri,
-        transport: "directWs",
+        transport: "sshTunnel",
       });
       const pw = sshPassword().trim();
       await HostRuntime.connect(id, pw ? pw : undefined);
@@ -240,9 +247,12 @@ export function AddConnectionModal(props: AddConnectionModalProps): JSX.Element 
       props.onOpenChange(false);
       props.onAdded?.({ hostId: id, label });
     } catch (err) {
+      const classified = classifyClientHostError(err);
       errorMsg.set(
         t("pairing.remoteSsh.errors.failedToConnect", {
-          detail: err instanceof Error ? err.message : String(err),
+          detail: classified.descriptionKey
+            ? t(classified.descriptionKey, { hostName: raw })
+            : classified.detail,
         }),
       );
     } finally {
@@ -258,20 +268,28 @@ export function AddConnectionModal(props: AddConnectionModalProps): JSX.Element 
       errorMsg.set(t("pairing.link.errors.required"));
       return;
     }
+    let pairLabel = "Remote Host";
     try {
-      QrCodec.parsePairingLink(raw);
+      const parsed = QrCodec.parsePairingLink(raw);
+      pairLabel = parsed.serverId?.trim() || parsed.endpoint?.trim() || "Remote Host";
     } catch (err) {
-      errorMsg.set(err instanceof Error ? err.message : t("pairing.link.errors.invalid"));
+      const classified = classifyClientHostError(err);
+      errorMsg.set(classified.detail || t("pairing.link.errors.invalid"));
       return;
     }
     saving.set(true);
     try {
-      const res = await HostRuntime.pairAndConnect(null, "", raw);
+      const res = await HostRuntime.pairAndConnect(null, pairLabel, raw);
       await refreshDirectoryMirror();
       props.onOpenChange(false);
-      props.onAdded?.({ hostId: res.hostId, label: res.label ?? res.hostId });
+      props.onAdded?.({ hostId: res.hostId, label: res.label ?? pairLabel });
     } catch (err) {
-      errorMsg.set(err instanceof Error ? err.message : t("pairing.link.errors.unableToPair"));
+      const classified = classifyClientHostError(err);
+      errorMsg.set(
+        (classified.descriptionKey
+          ? t(classified.descriptionKey, { hostName: pairLabel })
+          : classified.detail) || t("pairing.link.errors.unableToPair"),
+      );
     } finally {
       saving.set(false);
     }

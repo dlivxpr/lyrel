@@ -43,7 +43,10 @@ import {
 } from "../ui";
 import {
   createHostBrowserClient,
+  extractScreenshotPayload,
+  formatBrowserAutomationResponse,
   normalizeBrowserUrl,
+  parseBrowserAutomationRequest,
   resolveBrowserPlatformMode,
   type BrowserClient,
   type BrowserShellShortcut,
@@ -60,6 +63,7 @@ import {
   getBrowserProfiles,
   getBrowserProxyStatus,
   getBrowserTab,
+  getBrowserTabs,
   pickNextBrowserProfileColor,
   refreshBrowserProfiles,
   refreshBrowserProxyStatus,
@@ -119,6 +123,12 @@ export interface BrowserTabPaneProps {
   onOpenDevTools?: () => void;
   /** Optional handler invoked when element annotation is enabled and submitted. */
   onAnnotateElement?: (payload: { url: string; comment: string }) => void;
+  /** Optional handler invoked when an in-app UI screenshot capture succeeds. */
+  onScreenshotCaptured?: (payload: {
+    url: string;
+    dataBase64: string;
+    mimeType: string;
+  }) => void;
   /** Called when a new browser Tab should open (inheriting `profileId`). */
   onOpenNewTab?: (opts: { url: string; profileId: string }) => void;
   /** Called when a desktop shell shortcut is handled. */
@@ -131,12 +141,354 @@ function isHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test(url.trim());
 }
 
+export interface ColdNavigationController {
+  queueOrSend(
+    tabId: string,
+    url: string,
+    surfaceReady: boolean,
+  ): { action: "queue" | "dispatch"; url: string };
+  onReady(
+    tabId: string,
+    currentUrl: string,
+  ): { flushUrl: string | null; needsColdFallbackCheck: boolean };
+  checkColdFallback(
+    tabId: string,
+    currentUrl: string,
+    loading: boolean,
+    hasError: boolean,
+  ): string | null;
+  onNavigationEvent(
+    tabId: string,
+    eventUrl: string | undefined,
+    currentTabUrl: string,
+  ): { ignoreUrlChange: boolean };
+  onBlocked(tabId: string): void;
+  onProfileReset(tabId: string): void;
+}
+
+/**
+ * Coordinates cold WebView2/WebView initialization navigation so pending or initial URLs
+ * flush once when ready without double-loading, looping, or letting transient `about:blank`
+ * startup events overwrite an `http(s)://` target URL.
+ */
+export function createColdNavigationController(): ColdNavigationController {
+  const pendingByTab = new Map<string, string>();
+  const observedByTab = new Map<string, string>();
+  const dispatchedByTab = new Map<string, string>();
+
+  return {
+    queueOrSend(tabId, url, surfaceReady) {
+      if (!surfaceReady) {
+        pendingByTab.set(tabId, url);
+        return { action: "queue", url };
+      }
+      pendingByTab.delete(tabId);
+      dispatchedByTab.set(tabId, url);
+      return { action: "dispatch", url };
+    },
+    onReady(tabId, currentUrl) {
+      const queued = pendingByTab.get(tabId);
+      if (queued) {
+        pendingByTab.delete(tabId);
+        if (observedByTab.get(tabId) !== queued && dispatchedByTab.get(tabId) !== queued) {
+          dispatchedByTab.set(tabId, queued);
+          return { flushUrl: queued, needsColdFallbackCheck: false };
+        }
+        return { flushUrl: null, needsColdFallbackCheck: false };
+      }
+      if (
+        isHttpUrl(currentUrl) &&
+        observedByTab.get(tabId) !== currentUrl &&
+        dispatchedByTab.get(tabId) !== currentUrl
+      ) {
+        return { flushUrl: null, needsColdFallbackCheck: true };
+      }
+      return { flushUrl: null, needsColdFallbackCheck: false };
+    },
+    checkColdFallback(tabId, currentUrl, loading, hasError) {
+      if (loading || hasError || !isHttpUrl(currentUrl)) {
+        return null;
+      }
+      if (
+        observedByTab.get(tabId) === currentUrl ||
+        dispatchedByTab.get(tabId) === currentUrl
+      ) {
+        return null;
+      }
+      dispatchedByTab.set(tabId, currentUrl);
+      return currentUrl;
+    },
+    onNavigationEvent(tabId, eventUrl, currentTabUrl) {
+      const isTransientBlank = eventUrl === "about:blank" && isHttpUrl(currentTabUrl);
+      if (!isTransientBlank && eventUrl && eventUrl !== "about:blank") {
+        observedByTab.set(tabId, eventUrl);
+        if (pendingByTab.get(tabId) === eventUrl) {
+          pendingByTab.delete(tabId);
+        }
+      }
+      return { ignoreUrlChange: isTransientBlank };
+    },
+    onBlocked(tabId) {
+      pendingByTab.delete(tabId);
+      dispatchedByTab.delete(tabId);
+    },
+    onProfileReset(tabId) {
+      observedByTab.delete(tabId);
+      dispatchedByTab.delete(tabId);
+    },
+  };
+}
+
 function sanitizeBannerText(raw: string): string {
   return redactSecretsInMessage(raw.replace(/((?:https?|wss?):\/\/)[^/@\s]+@/gi, "$1***@"));
 }
 
 function identityIconTone(colorId: IdentityColorId): IconTone {
   return `identity-${colorId}` as IconTone;
+}
+
+const IMPLEMENTED_WEBVIEW_COMMANDS = [
+  "list_tabs",
+  "new_tab",
+  "snapshot",
+  "click",
+  "fill",
+  "wait",
+  "type",
+  "keypress",
+  "navigate",
+  "back",
+  "forward",
+  "reload",
+  "screenshot",
+  "select",
+  "hover",
+  "logs",
+  "evaluate",
+  "scroll",
+  "resize",
+];
+
+interface AutomationPaneEntry {
+  tabId: string;
+  workspaceId: string;
+  profileId: () => string;
+  dispatchNative: (command: string, args: Record<string, unknown>) => boolean;
+  openNewTab: (url: string) => string;
+}
+
+interface AutomationHostCoordinator {
+  api: HostApi;
+  subId: string | null;
+  unsub: (() => void) | null;
+  panes: Map<string, AutomationPaneEntry>;
+  handledRequests: Set<string>;
+}
+
+const automationCoordinators = new Map<string, AutomationHostCoordinator>();
+
+function recordHandledRequest(coord: AutomationHostCoordinator, requestId: string): boolean {
+  if (coord.handledRequests.has(requestId)) {
+    return false;
+  }
+  coord.handledRequests.add(requestId);
+  if (coord.handledRequests.size > 256) {
+    const oldest = coord.handledRequests.values().next().value;
+    if (oldest) coord.handledRequests.delete(oldest);
+  }
+  return true;
+}
+
+function sendCoordResponse(
+  coord: AutomationHostCoordinator,
+  input: Parameters<typeof formatBrowserAutomationResponse>[0],
+): void {
+  try {
+    coord.api.sendBrowserAutomationResponse(formatBrowserAutomationResponse(input));
+  } catch {
+    // Ignore disconnected response channel.
+  }
+}
+
+function acquireAutomationCoordinator(
+  hostId: string,
+  workspaceId: string,
+  pane: AutomationPaneEntry,
+): () => void {
+  const key = `${hostId}\0${workspaceId}`;
+  let coord = automationCoordinators.get(key);
+  if (!coord) {
+    const api = HostRuntime.getApi(hostId);
+    coord = {
+      api,
+      subId: null,
+      unsub: null,
+      panes: new Map(),
+      handledRequests: new Set(),
+    };
+    automationCoordinators.set(key, coord);
+    const activeCoord = coord;
+
+    void api
+      .registerBrowserHost(
+        "desktop_webview",
+        "Lyrel Desktop Browser",
+        pane.tabId,
+        "main",
+        workspaceId || null,
+        IMPLEMENTED_WEBVIEW_COMMANDS,
+      )
+      .then((res) => {
+        if (automationCoordinators.get(key) !== activeCoord) {
+          if (res?.subscriptionId) {
+            void api.unregisterBrowserHost(res.subscriptionId).catch(() => {});
+          }
+          return;
+        }
+        activeCoord.subId = res?.subscriptionId ?? null;
+      })
+      .catch(() => {});
+
+    activeCoord.unsub = api.onBrowserAutomationRequest((evt) => {
+      const parsed = parseBrowserAutomationRequest(evt);
+      if (!parsed || !recordHandledRequest(activeCoord, parsed.requestId)) {
+        return;
+      }
+      const { requestId, command, args } = parsed;
+      if (!IMPLEMENTED_WEBVIEW_COMMANDS.includes(command)) {
+        sendCoordResponse(activeCoord, {
+          requestId,
+          ok: false,
+          error: {
+            code: "browser_command_not_supported",
+            message: `Unsupported WebView command: ${command}`,
+          },
+        });
+        return;
+      }
+
+      if (command === "list_tabs") {
+        const tabs = getBrowserTabs()
+          .filter((t) => !workspaceId || t.workspaceId === workspaceId)
+          .map((t, index) => ({
+            browserId: t.tabId,
+            workspaceId: t.workspaceId,
+            url: t.url,
+            title: t.url,
+            isActive: index === 0,
+            isLoading: t.loading,
+            canGoBack: t.canGoBack,
+            canGoForward: t.canGoForward,
+          }));
+        sendCoordResponse(activeCoord, {
+          requestId,
+          ok: true,
+          result: { command: "list_tabs", tabs },
+        });
+        return;
+      }
+
+      if (command === "new_tab") {
+        const rawUrl = typeof args.url === "string" ? args.url : "about:blank";
+        const normalized = normalizeBrowserUrl(rawUrl);
+        if (!normalized.ok) {
+          sendCoordResponse(activeCoord, {
+            requestId,
+            ok: false,
+            error: { code: "invalid_browser_url", message: "URL must use http or https" },
+          });
+          return;
+        }
+        const firstPane = activeCoord.panes.values().next().value;
+        const newTabId = firstPane ? firstPane.openNewTab(normalized.url) : `browser:${Date.now()}`;
+        sendCoordResponse(activeCoord, {
+          requestId,
+          ok: true,
+          result: {
+            command: "new_tab",
+            browserId: newTabId,
+            workspaceId,
+            url: normalized.url,
+          },
+        });
+        return;
+      }
+
+      const browserId = typeof args.browserId === "string" ? args.browserId.trim() : "";
+      if (command === "resize") {
+        const width = typeof args.width === "number" ? Math.round(args.width) : 0;
+        const height = typeof args.height === "number" ? Math.round(args.height) : 0;
+        if (!browserId || !getBrowserTab(browserId)) {
+          sendCoordResponse(activeCoord, {
+            requestId,
+            ok: false,
+            error: { code: "browser_tab_not_found", message: `No browser tab found for ID: ${browserId}` },
+          });
+          return;
+        }
+        if (width < 240 || width > 3840 || height < 240 || height > 3840) {
+          sendCoordResponse(activeCoord, {
+            requestId,
+            ok: false,
+            error: { code: "invalid_browser_arguments", message: "width and height must be 240..3840" },
+          });
+          return;
+        }
+        setBrowserTabCustomViewport(browserId, width, height);
+        sendCoordResponse(activeCoord, {
+          requestId,
+          ok: true,
+          result: { command: "resize", browserId, width, height },
+        });
+        return;
+      }
+
+      const targetPane = activeCoord.panes.get(browserId);
+      if (!targetPane) {
+        sendCoordResponse(activeCoord, {
+          requestId,
+          ok: false,
+          error: {
+            code: "browser_tab_not_found",
+            message: `No active WebView tab found for ID: ${browserId}`,
+          },
+        });
+        return;
+      }
+
+      const ok = targetPane.dispatchNative(command, {
+        requestId,
+        ...args,
+      });
+      if (!ok) {
+        sendCoordResponse(activeCoord, {
+          requestId,
+          ok: false,
+          error: {
+            code: "browser_tab_not_ready",
+            message: `WebView surface is not ready for tab: ${browserId}`,
+          },
+        });
+      }
+    });
+  }
+
+  coord.panes.set(pane.tabId, pane);
+
+  return () => {
+    const current = automationCoordinators.get(key);
+    if (!current) return;
+    current.panes.delete(pane.tabId);
+    if (current.panes.size === 0) {
+      automationCoordinators.delete(key);
+      current.unsub?.();
+      current.unsub = null;
+      if (current.subId) {
+        void current.api.unregisterBrowserHost(current.subId).catch(() => {});
+      }
+      current.api.dispose();
+    }
+  };
 }
 
 function ProfileIdentityBadge(props: {
@@ -355,6 +707,14 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   let urlInputRef: InputRef | null = null;
   let disposed = false;
   const useWindowsNativeView = platform.os === "windows";
+  const coldNav = createColdNavigationController();
+  let coldKickTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearColdKickTimer = () => {
+    if (coldKickTimer !== null) {
+      clearTimeout(coldKickTimer);
+      coldKickTimer = null;
+    }
+  };
 
   const storeUrlDraft = computed(() => getBrowserTab(props.tabId)?.urlDraft ?? "");
   const urlDraft = linkedSignal(() => storeUrlDraft());
@@ -381,6 +741,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   const screenshotState = signal<"idle" | "pending" | "captured" | "failed">("idle");
   const annotateCardOpen = signal(false);
   const annotateComment = signal("");
+  const annotateContext = signal<{ title?: string; element?: string } | null>(null);
 
   const loadDesktopState = () => {
     if (!resolvedClient) return;
@@ -397,6 +758,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
 
   cleanup(() => {
     disposed = true;
+    clearColdKickTimer();
     ownedHandle?.dispose();
   });
 
@@ -452,106 +814,72 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   };
   const proxyStatus = () => (hostId ? getBrowserProxyStatus(hostId) : null);
 
-  // DIV-023: Register this desktop WebView2 tab as a daemon Browser Automation Host (fail-closed command set).
-  const IMPLEMENTED_WEBVIEW_COMMANDS = [
-    "navigate",
-    "back",
-    "forward",
-    "reload",
-    "clearProfileData",
-    "keypress",
-    "evaluate",
-    "snapshot",
-    "screenshot",
-  ];
-  let automationHostApi: HostApi | null = null;
-  let automationSubId: string | null = null;
-  let unsubAutomationReq: (() => void) | null = null;
-
   if (useWindowsNativeView && hostId && !props.client) {
+    let releaseCoordinator: (() => void) | null = null;
     queueMicrotask(() => {
       if (disposed) return;
       try {
-        const api = HostRuntime.getApi(hostId);
-        automationHostApi = api;
-        void api
-          .registerBrowserHost(
-            "desktop_webview",
-            "Lyrel Desktop Browser",
-            props.tabId,
-            "main",
-            null,
-            IMPLEMENTED_WEBVIEW_COMMANDS,
-          )
-          .then((res) => {
-            if (disposed) {
-              if (res?.subscriptionId) {
-                void api.unregisterBrowserHost(res.subscriptionId).catch(() => {});
-              }
-              return;
-            }
-            automationSubId = res?.subscriptionId ?? null;
-          })
-          .catch(() => {});
-        unsubAutomationReq = api.onBrowserAutomationRequest((evt) => {
-          if (disposed || !nativeRef) return;
-          const payload = evt as unknown as {
-            requestId?: string;
-            command?: string;
-            args?: Record<string, unknown>;
-          };
-          if (!payload.requestId || !payload.command) return;
-          if (!IMPLEMENTED_WEBVIEW_COMMANDS.includes(payload.command)) {
+        releaseCoordinator = acquireAutomationCoordinator(hostId, workspaceId, {
+          tabId: props.tabId,
+          workspaceId,
+          profileId: activeProfileId,
+          dispatchNative: (command, args) => {
+            if (!nativeRef) return false;
             try {
-              api.sendBrowserAutomationResponse(
-                JSON.stringify({
-                  requestId: payload.requestId,
-                  ok: false,
-                  error: `Unsupported command: ${payload.command}`,
-                }),
-              );
+              nativeRef.command(command, args);
+              return true;
             } catch {
-              // Ignore disconnected response channel.
+              return false;
             }
-            return;
-          }
-          try {
-            nativeRef.command(payload.command, {
-              requestId: payload.requestId,
-              ...(payload.args ?? {}),
-            });
-          } catch (err) {
-            try {
-              api.sendBrowserAutomationResponse(
-                JSON.stringify({
-                  requestId: payload.requestId,
-                  ok: false,
-                  error: String(err),
-                }),
-              );
-            } catch {
-              // Ignore disconnected response channel.
-            }
-          }
+          },
+          openNewTab: (url) => {
+            triggerNewTab(url);
+            return `browser:${activeProfileId()}:${Date.now()}`;
+          },
         });
       } catch {
         // Fail-open when HostApi is unavailable in headless/stubbed tests.
       }
     });
+    cleanup(() => {
+      releaseCoordinator?.();
+      releaseCoordinator = null;
+    });
   }
 
-  cleanup(() => {
-    unsubAutomationReq?.();
-    unsubAutomationReq = null;
-    if (automationHostApi && automationSubId) {
-      void automationHostApi.unregisterBrowserHost(automationSubId).catch(() => {});
+  const dispatchNavigateImmediate = (url: string) => {
+    if (!useWindowsNativeView) {
+      try {
+        webViewRef?.load({ src: url });
+      } catch {
+        // Ignore command dispatch when WebView ref is unmounted (e.g. headless test).
+      }
+      return;
     }
-    automationHostApi?.dispose();
-    automationHostApi = null;
-    automationSubId = null;
-  });
+    try {
+      nativeRef?.command("navigate", {
+        requestId: `ui-${Date.now()}`,
+        browserId: props.tabId,
+        url,
+      });
+    } catch {
+      // Ignore command dispatch when native view is unmounted (e.g. headless test).
+    }
+  };
 
   const sendCommand = (name: string, args?: Record<string, unknown>) => {
+    if (name === "navigate" && typeof args?.url === "string") {
+      const targetTabId = props.tabId;
+      const surfaceReady =
+        Boolean(getBrowserTab(targetTabId)?.ready) &&
+        (useWindowsNativeView ? Boolean(nativeRef) : Boolean(webViewRef));
+      const decision = coldNav.queueOrSend(targetTabId, args.url, surfaceReady);
+      if (decision.action === "queue") {
+        return;
+      }
+      dispatchNavigateImmediate(decision.url);
+      return;
+    }
     if (!useWindowsNativeView) {
       try {
         switch (name) {
@@ -566,11 +894,6 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
             return;
           case "stop":
             webViewRef?.stopLoading();
-            return;
-          case "navigate":
-            if (typeof args?.url === "string") {
-              webViewRef?.load({ src: args.url });
-            }
             return;
           default:
             return;
@@ -594,6 +917,29 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
     if (!featureCapabilities.screenshot || screenshotState() === "pending") return;
     screenshotState.set("pending");
     sendCommand("screenshot");
+  };
+
+  const triggerAnnotateContextCapture = () => {
+    if (!useWindowsNativeView || !nativeRef) return;
+    try {
+      nativeRef.command("evaluate", {
+        requestId: `ui-annotate-${Date.now()}`,
+        browserId: props.tabId,
+        script: `(function(){
+          var el = document.activeElement;
+          var info = null;
+          if (el && el !== document.body && el !== document.documentElement) {
+            var tag = el.tagName ? el.tagName.toLowerCase() : 'el';
+            var id = el.id ? '#' + el.id : '';
+            var txt = String(el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 80);
+            info = tag + id + (txt ? ' "' + txt + '"' : '');
+          }
+          return JSON.stringify({ title: document.title || '', url: location.href || '', element: info });
+        })()`,
+      });
+    } catch {
+      // Ignore when WebView2 is not mounted (e.g. headless test).
+    }
   };
 
   const focusUrlBar = () => {
@@ -696,6 +1042,8 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   };
 
   const handleSelectProfile = (profileId: string) => {
+    coldNav.onProfileReset(props.tabId);
+    clearColdKickTimer();
     setBrowserTabProfile(props.tabId, profileId);
     profileError.set(null);
     profilePopoverOpen.set(false);
@@ -760,7 +1108,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
               icon="arrow-left"
               size="sm"
               variant="ghost"
-              disabled={tab()?.canGoBack === false}
+              disabled={!tab()?.canGoBack}
               accessibilityLabel={t("browser.toolbar.back")}
               onPress={() => sendCommand("back")}
             />
@@ -771,7 +1119,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
               icon="arrow-right"
               size="sm"
               variant="ghost"
-              disabled={tab()?.canGoForward === false}
+              disabled={!tab()?.canGoForward}
               accessibilityLabel={t("browser.toolbar.forward")}
               onPress={() => sendCommand("forward")}
             />
@@ -1247,7 +1595,12 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
               accessibilityLabel={t("browser.toolbar.annotate")}
               onPress={() => {
                 if (!featureCapabilities.elementAnnotation) return;
-                annotateCardOpen.update((v) => !v);
+                const next = !annotateCardOpen();
+                annotateCardOpen.set(next);
+                if (next) {
+                  annotateContext.set(null);
+                  triggerAnnotateContextCapture();
+                }
               }}
             />
           </View>
@@ -1378,19 +1731,47 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
                 onPress={() => annotateCardOpen.set(false)}
               />
             </View>
+            {() => {
+              const ctx = annotateContext();
+              const summaryParts = [ctx?.title, ctx?.element].filter(Boolean);
+              if (summaryParts.length === 0) return null;
+              return (
+                <Text testID="browser-annotate-context" class="truncate text-xs text-muted-foreground">
+                  {summaryParts.join(" · ")}
+                </Text>
+              );
+            }}
             <Input
               testID="browser-annotate-input"
               size="sm"
               value={annotateComment()}
               placeholder={t("workspace.browser.annotate.placeholder")}
               onChange={({ value }) => annotateComment.set(value)}
+              onSubmit={() => {
+                const ctx = annotateContext();
+                const userNote = annotateComment().trim();
+                const contextLines = [
+                  ctx?.title ? `title: ${ctx.title}` : null,
+                  ctx?.element ? `element: ${ctx.element}` : null,
+                  userNote || null,
+                ].filter((line): line is string => Boolean(line));
+                props.onAnnotateElement?.({
+                  url: currentUrl(),
+                  comment: contextLines.join("\n"),
+                });
+                annotateComment.set("");
+                annotateContext.set(null);
+                annotateCardOpen.set(false);
+              }}
             />
             <View class="flex-row justify-end gap-1.5">
               <Button
+                testID="browser-annotate-cancel"
                 variant="ghost"
                 size="sm"
                 onPress={() => {
                   annotateComment.set("");
+                  annotateContext.set(null);
                   annotateCardOpen.set(false);
                 }}
               >
@@ -1401,11 +1782,19 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
                 variant="primary"
                 size="sm"
                 onPress={() => {
+                  const ctx = annotateContext();
+                  const userNote = annotateComment().trim();
+                  const contextLines = [
+                    ctx?.title ? `title: ${ctx.title}` : null,
+                    ctx?.element ? `element: ${ctx.element}` : null,
+                    userNote || null,
+                  ].filter((line): line is string => Boolean(line));
                   props.onAnnotateElement?.({
                     url: currentUrl(),
-                    comment: annotateComment().trim(),
+                    comment: contextLines.join("\n"),
                   });
                   annotateComment.set("");
+                  annotateContext.set(null);
                   annotateCardOpen.set(false);
                 }}
               >
@@ -1439,12 +1828,59 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
               partitionDir={activeProfile()?.dataDir || undefined}
               proxyPort={proxyStatus()?.active ? (proxyStatus()?.localPort ?? undefined) : undefined}
               url={currentUrl()}
-              onReady={() => updateBrowserTab(props.tabId, { ready: true, error: null })}
+              onReady={() => {
+                const activeId = props.tabId;
+                updateBrowserTab(activeId, { ready: true, error: null });
+                const readyPlan = coldNav.onReady(activeId, currentUrl());
+                if (readyPlan.flushUrl) {
+                  updateBrowserTab(activeId, { loading: true, error: null });
+                  dispatchNavigateImmediate(readyPlan.flushUrl);
+                  return;
+                }
+                if (readyPlan.needsColdFallbackCheck) {
+                  clearColdKickTimer();
+                  coldKickTimer = setTimeout(() => {
+                    coldKickTimer = null;
+                    if (disposed || props.tabId !== activeId) return;
+                    const latest = getBrowserTab(activeId);
+                    if (!latest?.ready) return;
+                    const kickUrl = coldNav.checkColdFallback(
+                      activeId,
+                      latest.url,
+                      latest.loading,
+                      Boolean(latest.error),
+                    );
+                    if (kickUrl) {
+                      updateBrowserTab(activeId, { loading: true, error: null });
+                      dispatchNavigateImmediate(kickUrl);
+                    }
+                  }, 60);
+                }
+              }}
               onNavigationStateChange={(event) => {
+                clearColdKickTimer();
                 const current = getBrowserTab(props.tabId);
-                const urlChanged = Boolean(event.url && event.url !== current?.url);
+                const { ignoreUrlChange } = coldNav.onNavigationEvent(
+                  props.tabId,
+                  event.url,
+                  current?.url ?? "about:blank",
+                );
+                const urlChanged = Boolean(!ignoreUrlChange && event.url && event.url !== current?.url);
+                const nextLoading =
+                  typeof event.loading === "boolean"
+                    ? event.loading
+                    : event.ok !== undefined
+                      ? false
+                      : (current?.loading ?? false);
+                const nextError =
+                  typeof event.error === "string" && event.error.trim().length > 0
+                    ? sanitizeBannerText(event.error)
+                    : event.ok === true
+                      ? null
+                      : current?.error;
                 updateBrowserTab(props.tabId, {
-                  loading: false,
+                  loading: nextLoading,
+                  ...(nextError !== undefined ? { error: nextError } : {}),
                   ...(typeof event.canGoBack === "boolean" ? { canGoBack: event.canGoBack } : {}),
                   ...(typeof event.canGoForward === "boolean" ? { canGoForward: event.canGoForward } : {}),
                   ...(urlChanged && event.url
@@ -1469,6 +1905,8 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
                 }
               }}
               onBlockedNavigation={(event) => {
+                clearColdKickTimer();
+                coldNav.onBlocked(props.tabId);
                 setBrowserTabBlockedBanner(
                   props.tabId,
                   t("browser.banners.blockedScheme", { url: sanitizeBannerText(event.url ?? "") }),
@@ -1476,14 +1914,52 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
               }}
               onShellShortcut={(event) => handleShellShortcut(event.shortcut)}
               onCommandResult={(event) => {
-                if (event.command === "screenshot" && event.requestId?.startsWith("ui-")) {
-                  screenshotState.set(event.ok ? "captured" : "failed");
+                if (event.command === "evaluate" && event.requestId?.startsWith("ui-annotate-")) {
+                  if (event.ok) {
+                    const rawRes =
+                      event.result && typeof event.result === "object" && "result" in event.result
+                        ? (event.result as { result?: unknown }).result
+                        : event.result;
+                    let parsed = rawRes;
+                    if (typeof parsed === "string") {
+                      try {
+                        parsed = JSON.parse(parsed);
+                      } catch {
+                        parsed = null;
+                      }
+                    }
+                    if (parsed && typeof parsed === "object") {
+                      const obj = parsed as Record<string, unknown>;
+                      const title = typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : undefined;
+                      const element = typeof obj.element === "string" && obj.element.trim() ? obj.element.trim() : undefined;
+                      if (title || element) {
+                        annotateContext.set({ title, element });
+                      }
+                    }
+                  }
+                  return;
                 }
-                if (automationHostApi && event.requestId && !event.requestId.startsWith("ui-")) {
-                  try {
-                    automationHostApi.sendBrowserAutomationResponse(JSON.stringify(event));
-                  } catch {
-                    // Ignore disconnected response channel.
+                if (event.command === "screenshot" && event.requestId?.startsWith("ui-")) {
+                  const extracted = event.ok ? extractScreenshotPayload(event.result) : null;
+                  screenshotState.set(event.ok && extracted ? "captured" : "failed");
+                  if (extracted && props.onScreenshotCaptured) {
+                    props.onScreenshotCaptured({
+                      url: currentUrl(),
+                      dataBase64: extracted.dataBase64,
+                      mimeType: extracted.mimeType,
+                    });
+                  }
+                  return;
+                }
+                if (hostId && event.requestId && !event.requestId.startsWith("ui-")) {
+                  const coord = automationCoordinators.get(`${hostId}\0${workspaceId}`);
+                  if (coord) {
+                    sendCoordResponse(coord, {
+                      requestId: event.requestId,
+                      ok: Boolean(event.ok),
+                      result: event.result,
+                      error: event.error,
+                    });
                   }
                 }
               }}
@@ -1510,6 +1986,8 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
               desktop={{ allowsBackForwardNavigationGestures: true }}
               zoomable
               onLoadStart={(event) => {
+                const current = getBrowserTab(props.tabId);
+                coldNav.onNavigationEvent(props.tabId, event.url, current?.url ?? "about:blank");
                 updateBrowserTab(props.tabId, {
                   ready: true,
                   loading: true,
@@ -1521,11 +1999,20 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
                 });
               }}
               onLoad={(event) => {
-                const current = getBrowserTab(props.tabId);
-                const urlChanged = Boolean(
-                  event.url && event.url !== "about:blank" && event.url !== current?.url,
+                const activeId = props.tabId;
+                const current = getBrowserTab(activeId);
+                const { ignoreUrlChange } = coldNav.onNavigationEvent(
+                  activeId,
+                  event.url,
+                  current?.url ?? "about:blank",
                 );
-                updateBrowserTab(props.tabId, {
+                const urlChanged = Boolean(
+                  !ignoreUrlChange &&
+                    event.url &&
+                    event.url !== "about:blank" &&
+                    event.url !== current?.url,
+                );
+                updateBrowserTab(activeId, {
                   ready: true,
                   loading: false,
                   error: null,
@@ -1537,10 +2024,20 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
                     ? { url: event.url, urlDraft: event.url }
                     : {}),
                 });
+                const readyPlan = coldNav.onReady(activeId, currentUrl());
+                if (readyPlan.flushUrl) {
+                  updateBrowserTab(activeId, { loading: true, error: null });
+                  dispatchNavigateImmediate(readyPlan.flushUrl);
+                }
               }}
               onNavigationStateChange={(event) => {
                 const current = getBrowserTab(props.tabId);
-                const urlChanged = Boolean(event.url && event.url !== current?.url);
+                const { ignoreUrlChange } = coldNav.onNavigationEvent(
+                  props.tabId,
+                  event.url,
+                  current?.url ?? "about:blank",
+                );
+                const urlChanged = Boolean(!ignoreUrlChange && event.url && event.url !== current?.url);
                 updateBrowserTab(props.tabId, {
                   loading: event.loading,
                   ...(typeof event.canGoBack === "boolean" ? { canGoBack: event.canGoBack } : {}),

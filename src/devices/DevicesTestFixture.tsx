@@ -102,6 +102,7 @@ function DevicesFixtureApp(): JSX.Element {
     },
   ];
 
+  let passwordConfiguredState = false;
   let sessionsState: ActiveSessionEntry[] = [
     {
       sessionId: "sess_live_42",
@@ -248,7 +249,7 @@ function DevicesFixtureApp(): JSX.Element {
         startedAt: "2026-12-27T00:00:00Z",
         listen: "127.0.0.1:6789",
         desktopManaged: true,
-        passwordConfigured: false,
+        passwordConfigured: passwordConfiguredState,
         passwordManagedByEnv: false,
         tailscale: tsOn
           ? {
@@ -286,9 +287,10 @@ function DevicesFixtureApp(): JSX.Element {
       };
     },
     async setDaemonPassword(password) {
+      passwordConfiguredState = Boolean(password && password.length > 0);
       return {
-        passwordConfigured: Boolean(password && password.length > 0),
-        disconnectedSessionCount: 0,
+        passwordConfigured: passwordConfiguredState,
+        disconnectedSessionCount: passwordConfiguredState ? 1 : 0,
         enrolledCredentialId: null,
       };
     },

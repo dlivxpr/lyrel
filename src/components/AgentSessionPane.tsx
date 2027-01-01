@@ -199,6 +199,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     return unreconciled.length === 0 ? canonical : [...canonical, ...unreconciled];
   });
   let useScheduleBackedHeartbeats = false;
+  let scheduleBackedHeartbeatIds = new Set<string>();
 
   const sentMessages = (): string[] => {
     const rows = items();
@@ -535,35 +536,50 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   const refreshHeartbeats = async (): Promise<void> => {
     if (!activeApi || disposed) return;
     const seq = ++heartbeatSeq;
-    const loadFromSchedules = async () => {
+    const loadScheduleHeartbeats = async (): Promise<HeartbeatDto[]> => {
       const list = await activeApi!.listSchedules();
-      if (!disposed && seq === heartbeatSeq) {
-        heartbeats.set(
-          list.schedules
-            .filter((s) => s.targetKind === "existing_agent" && s.targetAgentId === props.agentId)
-            .map(scheduleToHeartbeatDto),
-        );
-      }
+      return list.schedules
+        .filter(
+          (s) =>
+            s.targetKind === "existing_agent" &&
+            s.targetAgentId === props.agentId &&
+            s.status !== "completed",
+        )
+        .map(scheduleToHeartbeatDto);
     };
-    try {
-      if (useScheduleBackedHeartbeats) {
-        await loadFromSchedules();
-        return;
-      }
-      const resp = await activeApi.manageHeartbeat(props.agentId, "list", {});
-      if (!disposed && seq === heartbeatSeq) {
-        heartbeats.set(parseHeartbeatListResponse(resp));
-      }
-    } catch (err) {
-      if (isUnsupportedMethodError(err)) {
-        useScheduleBackedHeartbeats = true;
-        try {
-          await loadFromSchedules();
-        } catch {
-          // Ignore fallback errors.
+
+    let nativeItems: HeartbeatDto[] = [];
+    if (!useScheduleBackedHeartbeats) {
+      try {
+        const resp = await activeApi.manageHeartbeat(props.agentId, "list", {});
+        nativeItems = parseHeartbeatListResponse(resp);
+      } catch (err) {
+        if (isUnsupportedMethodError(err)) {
+          useScheduleBackedHeartbeats = true;
         }
       }
     }
+
+    let scheduleItems: HeartbeatDto[] = [];
+    try {
+      scheduleItems = await loadScheduleHeartbeats();
+    } catch {
+      // Ignore if schedules are unavailable or viewer lacks AutomationManage permission.
+    }
+
+    if (disposed || seq !== heartbeatSeq) return;
+    const nextScheduleIds = new Set<string>();
+    const merged: HeartbeatDto[] = [...nativeItems];
+    const seen = new Set(nativeItems.map((hb) => hb.id));
+    for (const item of scheduleItems) {
+      nextScheduleIds.add(item.id);
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        merged.push(item);
+      }
+    }
+    scheduleBackedHeartbeatIds = nextScheduleIds;
+    heartbeats.set(merged);
   };
 
   const hydrateTracksFromTimeline = (rows: readonly TimelineItemDto[]): void => {
@@ -1059,7 +1075,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         await activeApi!.pauseSchedule(heartbeatId);
       }
     };
-    if (useScheduleBackedHeartbeats) {
+    if (useScheduleBackedHeartbeats || scheduleBackedHeartbeatIds.has(heartbeatId)) {
       await updateViaSchedule();
     } else {
       try {
@@ -1079,7 +1095,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   const handleDeleteHeartbeat = async (heartbeatId: string): Promise<void> => {
     if (!activeApi) return;
     heartbeatSeq += 1;
-    if (useScheduleBackedHeartbeats) {
+    if (useScheduleBackedHeartbeats || scheduleBackedHeartbeatIds.has(heartbeatId)) {
       await activeApi.deleteSchedule(heartbeatId);
     } else {
       try {
@@ -1097,7 +1113,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     if (!activeApi) return;
     heartbeatSeq += 1;
     const target = heartbeats().find((h) => h.id === heartbeatId);
-    if (useScheduleBackedHeartbeats) {
+    if (useScheduleBackedHeartbeats || scheduleBackedHeartbeatIds.has(heartbeatId)) {
       await activeApi.runScheduleOnce(heartbeatId);
     } else {
       try {
@@ -1441,6 +1457,11 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           }
           void refreshQueue();
           void refreshSubagents();
+          if (heartbeats().length > 0) {
+            void refreshHeartbeats();
+          }
+        } else if (evTag === "heartbeat_triggered") {
+          void refreshHeartbeats();
         } else if (evTag === "permission_requested" || evTag === "permission_resolved") {
           void fetchPendingPermissions();
         } else if (evTag === "model_changed") {

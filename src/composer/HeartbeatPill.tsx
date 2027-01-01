@@ -357,6 +357,12 @@ export function HeartbeatPill(props: HeartbeatPillProps): JSX.Element {
                                   {hb.prompt}
                                 </Text>
 
+                                {hb.lastTriggeredAt ? (
+                                  <Text class="text-xs text-muted-foreground tabular-nums">
+                                    {t("schedules.meta.lastRunAt", { time: hb.lastTriggeredAt })}
+                                  </Text>
+                                ) : null}
+
                                 <View class="flex-row flex-wrap items-center justify-end gap-1.5 pt-1">
                                   <Button
                                     testID={`heartbeat-toggle-${hb.id}`}

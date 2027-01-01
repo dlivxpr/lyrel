@@ -1452,3 +1452,115 @@ async fn slice6_t02_timeout_config_toggle_tool_policy_and_external_mcp_hard_excl
     host_ws.close(None).await.unwrap();
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn slice6_t02_normalizes_cdp_screenshot_data_and_stringified_snapshot_results() {
+    let home = TempDir::new().unwrap();
+    let (server, state, provider) = start_server(&home).await;
+    let addr = server.local_addr();
+
+    let mut host_ws = connect_owner_ws(addr, &state, "host-cdp-norm", [7u8; 32]).await;
+    let _reg = register_browser_host(
+        &mut host_ws,
+        "reg-cdp-norm",
+        "CDP Norm",
+        Some("inst-cdp"),
+        Some("win-cdp"),
+        Some("ws-cdp"),
+        &BROWSER_AUTOMATION_COMMANDS,
+    )
+    .await;
+
+    let (_a, token) = create_agent_with_token(
+        &state,
+        &provider,
+        &home,
+        Some("ws-cdp"),
+        allow_all_browser_policy(),
+    )
+    .await;
+
+    // 1. Screenshot returning raw CDP `{"data":"<b64>"}` (string or object) is normalized to `dataBase64` + inline image/png.
+    let fake_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let tok_shot = token.clone();
+    let shot_task = tokio::spawn(async move {
+        mcp_call(
+            addr,
+            &tok_shot,
+            10,
+            "browser_screenshot",
+            json!({ "browserId": "tab-cdp" }),
+        )
+        .await
+    });
+    let shot_req = recv_execute_request(&mut host_ws).await;
+    send_session(
+        &mut host_ws,
+        json!({
+            "type": "browser.automation.execute.response",
+            "payload": {
+                "requestId": shot_req["requestId"],
+                "ok": true,
+                "result": serde_json::to_string(&json!({ "data": fake_png })).unwrap()
+            }
+        }),
+    )
+    .await;
+    let (st, shot_resp) = shot_task.await.unwrap();
+    assert_eq!(st, 200);
+    assert_eq!(shot_resp["result"]["isError"], false);
+    assert!(shot_resp["result"]["structuredContent"].get("dataBase64").is_none());
+    let img = shot_resp["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "image")
+        .expect("image block from normalized data field");
+    assert_eq!(img["mimeType"], "image/png");
+    assert_eq!(img["data"], fake_png);
+
+    // 2. Snapshot returning stringified JSON is unwrapped cleanly into structuredContent.
+    let tok_snap = token.clone();
+    let snap_task = tokio::spawn(async move {
+        mcp_call(
+            addr,
+            &tok_snap,
+            11,
+            "browser_snapshot",
+            json!({ "browserId": "tab-cdp" }),
+        )
+        .await
+    });
+    let snap_req = recv_execute_request(&mut host_ws).await;
+    send_session(
+        &mut host_ws,
+        json!({
+            "type": "browser.automation.execute.response",
+            "payload": {
+                "requestId": snap_req["requestId"],
+                "ok": true,
+                "result": serde_json::to_string(&json!({
+                    "url": "http://127.0.0.1:8080/app",
+                    "title": "Dev App",
+                    "text": "Hello World",
+                    "snapshot": "- button \"Save\" [ref=@e1]"
+                })).unwrap()
+            }
+        }),
+    )
+    .await;
+    let (st, snap_resp) = snap_task.await.unwrap();
+    assert_eq!(st, 200);
+    assert_eq!(snap_resp["result"]["isError"], false);
+    assert_eq!(
+        snap_resp["result"]["structuredContent"]["url"],
+        "http://127.0.0.1:8080/app"
+    );
+    assert_eq!(
+        snap_resp["result"]["structuredContent"]["title"],
+        "Dev App"
+    );
+
+    host_ws.close(None).await.unwrap();
+    server.shutdown().await;
+}

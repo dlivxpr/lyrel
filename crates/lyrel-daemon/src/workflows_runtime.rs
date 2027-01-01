@@ -48,8 +48,8 @@ use crate::database::{DaemonDatabase, DatabaseError};
 use crate::file_guard::CODE_PATH_FORBIDDEN;
 use crate::http_server::SharedDaemonState;
 use crate::triggers::{
-    MAX_TRIGGER_YAML_BYTES, TriggerSourceDir, is_forbidden_trigger_project_root,
-    resolve_triggers_dir, validate_trigger_file_name,
+    MAX_TRIGGER_YAML_BYTES, TriggerSourceDir, delete_trigger, deploy_trigger,
+    is_forbidden_trigger_project_root, resolve_triggers_dir, validate_trigger_file_name,
 };
 use crate::ws_transport::{OutboundSender, send_rpc_error_pub, send_session_json_pub};
 
@@ -167,6 +167,8 @@ struct StoredWorkflowDefinition {
     source: WorkflowDefinitionSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_yaml: Option<String>,
     registered_at_ms: u64,
 }
 
@@ -199,6 +201,14 @@ fn meta_put_batch(db: &DaemonDatabase, pairs: Vec<(String, String)>) -> Result<(
             )?;
         }
         Ok(())
+    })
+    .map_err(|e| MachineError::Store(e.to_string()))
+}
+
+fn meta_delete(db: &DaemonDatabase, key: String) -> Result<bool, MachineError> {
+    db.write(move |tx| {
+        let count = tx.execute("DELETE FROM agent_storage_meta WHERE key = ?1", params![key])?;
+        Ok(count > 0)
     })
     .map_err(|e| MachineError::Store(e.to_string()))
 }
@@ -857,7 +867,7 @@ impl WorkflowRuntime {
             let _ = machine.register_workflow(ir);
         }
         let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
-        Ok(Self {
+        let runtime = Self {
             config,
             store_shared,
             machine: Mutex::new(machine),
@@ -865,7 +875,124 @@ impl WorkflowRuntime {
             updates_tx,
             wake_notify: Notify::new(),
             scheduler_started: AtomicBool::new(false),
-        })
+        };
+        let _ = runtime.recover_interrupted_runs();
+        Ok(runtime)
+    }
+
+    /// Recovers workflow runs whose in-flight execution (`AttemptStatus::Running` or
+    /// `RunStatus::Running`) was interrupted by a daemon restart, without disturbing
+    /// durably parked waits (`Gate`, `Sleep`, `WaitWorkflow`, `Integration`, `Pending`).
+    pub fn recover_interrupted_runs(&self) -> Result<usize, WorkflowRuntimeError> {
+        let (recovered_count, updates) = {
+            let mut m = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ms = m.clock_mut().now_ms();
+            let interrupted: Vec<WorkflowRunSnapshot> = {
+                let s = self.store_shared.lock().unwrap_or_else(|e| e.into_inner());
+                s.runs
+                    .values()
+                    .filter(|r| {
+                        !r.status.is_terminal()
+                            && (r.status == RunStatus::Running
+                                || r.attempts.iter().any(|a| a.status == AttemptStatus::Running))
+                    })
+                    .cloned()
+                    .collect()
+            };
+            if interrupted.is_empty() {
+                return Ok(0);
+            }
+            let db = m.store().db();
+            let mut count = 0usize;
+            let mut subject_keys_to_dequeue: Vec<(String, String)> = Vec::new();
+            let mut recovered_summaries = Vec::new();
+
+            for mut run in interrupted {
+                for attempt in &mut run.attempts {
+                    if attempt.status == AttemptStatus::Running {
+                        attempt.status = AttemptStatus::Failed;
+                        attempt.error = Some("Interrupted by daemon restart".to_owned());
+                        attempt.ended_at_ms = Some(now_ms);
+                    }
+                }
+                run.status = RunStatus::Failed;
+                run.terminal_reason = Some("interrupted_by_restart".to_owned());
+                run.updated_at_ms = now_ms;
+
+                let key = format!("{KEY_RUN_PREFIX}{}", run.id);
+                let json = serde_json::to_string(&run)
+                    .map_err(|e| WorkflowRuntimeError::Serialization(e.to_string()))?;
+                meta_put(&db, key, json)?;
+                {
+                    let mut s = self.store_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    s.runs.insert(run.id.clone(), run.clone());
+                }
+                // Close any open gates belonging to the failed run.
+                let open_gate_ids: Vec<String> = m
+                    .list_open_gates(Some(&run.workflow_id))
+                    .into_iter()
+                    .filter(|g| g.run_id == run.id)
+                    .map(|g| g.id)
+                    .collect();
+                for gid in open_gate_ids {
+                    if let Ok(Some(raw)) = db.read(|conn| {
+                        Ok(conn
+                            .query_row(
+                                "SELECT value FROM agent_storage_meta WHERE key = ?1",
+                                params![format!("{KEY_GATE_PREFIX}{gid}")],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok())
+                    }) && let Ok(mut gate) = serde_json::from_str::<GateRecord>(&raw)
+                    {
+                        gate.status = GateStatus::Cancelled;
+                        if let Ok(gjson) = serde_json::to_string(&gate) {
+                            let _ = meta_put(&db, format!("{KEY_GATE_PREFIX}{gid}"), gjson);
+                        }
+                    }
+                }
+                if let Some(ref sk) = run.subject_key {
+                    subject_keys_to_dequeue.push((run.workflow_id.clone(), sk.clone()));
+                }
+                recovered_summaries.push(project_run(m.store(), &run));
+                count += 1;
+            }
+
+            // Dequeue next queued runs behind recovered runs when their workflow is registered.
+            for (wf_id, sk) in subject_keys_to_dequeue {
+                let next_queued = {
+                    let s = self.store_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    s.runs
+                        .values()
+                        .filter(|r| {
+                            r.workflow_id == wf_id
+                                && r.subject_key.as_deref() == Some(sk.as_str())
+                                && r.status == RunStatus::Queued
+                        })
+                        .min_by_key(|r| (r.created_at_ms, r.id.clone()))
+                        .cloned()
+                };
+                if let Some(mut next_run) = next_queued {
+                    next_run.status = RunStatus::Running;
+                    next_run.updated_at_ms = now_ms;
+                    if let Ok(json) = serde_json::to_string(&next_run) {
+                        let _ = meta_put(&db, format!("{KEY_RUN_PREFIX}{}", next_run.id), json);
+                    }
+                    {
+                        let mut s = self.store_shared.lock().unwrap_or_else(|e| e.into_inner());
+                        s.runs.insert(next_run.id.clone(), next_run.clone());
+                    }
+                    if let Ok(advanced) = m.advance(&next_run.id) {
+                        recovered_summaries.push(project_run(m.store(), &advanced));
+                    }
+                }
+            }
+            (count, recovered_summaries)
+        };
+        if !updates.is_empty() {
+            self.broadcast_updates(updates);
+        }
+        Ok(recovered_count)
     }
 
     /// Overrides the clock source (used for deterministic retry/sleep/expiry testing).
@@ -949,12 +1076,61 @@ impl WorkflowRuntime {
         self.register_workflow_with_source(ir, WorkflowDefinitionSource::Daemon, None)
     }
 
+    /// Compiles and persists a daemon-owned workflow from raw YAML, preserving `raw_yaml` for editing.
+    pub fn register_daemon_workflow_yaml(
+        &self,
+        yaml: &str,
+        overwrite: bool,
+    ) -> Result<WorkflowDefinitionSummary, WorkflowRuntimeError> {
+        let compiled = compile_workflow_yaml(yaml).map_err(MachineError::InvalidWorkflow)?;
+        let id = compiled.ir.id.clone();
+        if !overwrite && self.load_persisted_definition(&id)?.is_some() {
+            return Err(WorkflowRuntimeError::Machine(MachineError::InvalidState(
+                format!("Workflow '{id}' already exists"),
+            )));
+        }
+        self.register_workflow_with_source_yaml(
+            compiled.ir.clone(),
+            WorkflowDefinitionSource::Daemon,
+            None,
+            Some(yaml.to_owned()),
+        )?;
+        Ok(WorkflowDefinitionSummary {
+            id: id.clone(),
+            name: Some(id),
+            source: WorkflowDefinitionSource::Daemon,
+            source_path: None,
+            on_conflict: compiled
+                .ir
+                .subject
+                .as_ref()
+                .map(|s| map_conflict_policy(s.on_conflict)),
+            valid: true,
+            diagnostics: compiled
+                .warnings
+                .into_iter()
+                .map(project_diagnostic)
+                .collect(),
+        })
+    }
+
     /// Registers a validated [`WorkflowIR`] with explicit origin metadata.
     pub fn register_workflow_with_source(
         &self,
         ir: WorkflowIR,
         source: WorkflowDefinitionSource,
         source_path: Option<String>,
+    ) -> Result<(), WorkflowRuntimeError> {
+        self.register_workflow_with_source_yaml(ir, source, source_path, None)
+    }
+
+    /// Registers a validated [`WorkflowIR`] with explicit origin metadata and optional raw YAML.
+    pub fn register_workflow_with_source_yaml(
+        &self,
+        ir: WorkflowIR,
+        source: WorkflowDefinitionSource,
+        source_path: Option<String>,
+        raw_yaml: Option<String>,
     ) -> Result<(), WorkflowRuntimeError> {
         let mut m = self.machine.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = m.clock_mut().now_ms();
@@ -964,6 +1140,7 @@ impl WorkflowRuntime {
             ir,
             source,
             source_path,
+            raw_yaml,
             registered_at_ms: now_ms,
         };
         let key = format!("{KEY_DEF_PREFIX}{}", def.ir.id);
@@ -972,6 +1149,171 @@ impl WorkflowRuntime {
         let db = m.store().db();
         meta_put(&db, key, json)?;
         Ok(())
+    }
+
+    /// Retrieves the editable YAML source and summary for a workflow definition.
+    pub fn get_definition_yaml(
+        &self,
+        workflow_id: &str,
+        project_root: Option<&Path>,
+    ) -> Result<Option<(WorkflowDefinitionSummary, String)>, WorkflowRuntimeError> {
+        if let Some(root) = project_root
+            && let Some((source_dir, dir_path)) = resolve_triggers_dir(root)
+            && let Ok(entries) = fs::read_dir(&dir_path)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if validate_trigger_file_name(&name).is_err() {
+                    continue;
+                }
+                let Ok(raw_yaml) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let yaml = raw_yaml.strip_prefix('\u{FEFF}').unwrap_or(&raw_yaml).to_owned();
+                let rel_path = format!("{}/{}", source_dir.relative_path(), name);
+                let source = match source_dir {
+                    TriggerSourceDir::Lyrel => WorkflowDefinitionSource::LyrelTriggers,
+                    TriggerSourceDir::PaseoCompat => WorkflowDefinitionSource::PaseoTriggers,
+                };
+                match compile_workflow_yaml(&yaml) {
+                    Ok(compiled) if compiled.ir.id == workflow_id => {
+                        return Ok(Some((
+                            WorkflowDefinitionSummary {
+                                id: compiled.ir.id.clone(),
+                                name: Some(compiled.ir.id),
+                                source,
+                                source_path: Some(rel_path),
+                                on_conflict: compiled
+                                    .ir
+                                    .subject
+                                    .as_ref()
+                                    .map(|s| map_conflict_policy(s.on_conflict)),
+                                valid: true,
+                                diagnostics: compiled
+                                    .warnings
+                                    .into_iter()
+                                    .map(project_diagnostic)
+                                    .collect(),
+                            },
+                            yaml,
+                        )));
+                    }
+                    Err(diags) if name == workflow_id => {
+                        return Ok(Some((
+                            WorkflowDefinitionSummary {
+                                id: name.clone(),
+                                name: Some(name),
+                                source,
+                                source_path: Some(rel_path),
+                                on_conflict: None,
+                                valid: false,
+                                diagnostics: diags.into_iter().map(project_diagnostic).collect(),
+                            },
+                            yaml,
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some(def) = self.load_persisted_definition(workflow_id)?
+            && let Some(yaml) = def.raw_yaml
+        {
+            let summary = WorkflowDefinitionSummary {
+                id: def.ir.id.clone(),
+                name: Some(def.ir.id),
+                source: def.source,
+                source_path: def.source_path,
+                on_conflict: def
+                    .ir
+                    .subject
+                    .as_ref()
+                    .map(|s| map_conflict_policy(s.on_conflict)),
+                valid: true,
+                diagnostics: Vec::new(),
+            };
+            return Ok(Some((summary, yaml)));
+        }
+
+        Ok(None)
+    }
+
+    /// Deletes a workflow definition from daemon storage and (when `project_root` is provided)
+    /// removes any matching `.lyrel/triggers/*.yml` / `.paseo/triggers/*.yml` file.
+    pub fn delete_definition(
+        &self,
+        workflow_id: &str,
+        project_root: Option<&Path>,
+    ) -> Result<bool, WorkflowRuntimeError> {
+        let persisted = self.load_persisted_definition(workflow_id)?;
+        let mut removed = false;
+
+        if let Some(root) = project_root {
+            if let Some(ref def) = persisted
+                && let Some(ref sp) = def.source_path
+                && let Some(file_name) = Path::new(sp).file_name().and_then(|s| s.to_str())
+                && delete_trigger(root, file_name).unwrap_or(false)
+            {
+                removed = true;
+            }
+            if validate_trigger_file_name(workflow_id).is_ok()
+                && delete_trigger(root, workflow_id).unwrap_or(false)
+            {
+                removed = true;
+            }
+            if !removed
+                && let Some((_, dir_path)) = resolve_triggers_dir(root)
+                && let Ok(entries) = fs::read_dir(&dir_path)
+            {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if validate_trigger_file_name(&name).is_err() {
+                        continue;
+                    }
+                    let Ok(raw_yaml) = fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let yaml = raw_yaml.strip_prefix('\u{FEFF}').unwrap_or(&raw_yaml);
+                    if let Ok(compiled) = compile_workflow_yaml(yaml)
+                        && compiled.ir.id == workflow_id
+                        && delete_trigger(root, &name).unwrap_or(false)
+                    {
+                        removed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let db_removed = {
+            let mut m = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+            let unregistered = m.unregister_workflow(workflow_id);
+            let db = m.store().db();
+            let deleted_meta = meta_delete(&db, format!("{KEY_DEF_PREFIX}{workflow_id}"))?;
+            unregistered || deleted_meta
+        };
+
+        self.step_specs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(wf, _), _| wf != workflow_id);
+
+        Ok(removed || db_removed)
     }
 
     /// Lists all registered definitions plus optional project triggers from `.lyrel/triggers/`
@@ -984,8 +1326,14 @@ impl WorkflowRuntime {
         let mut extras: Vec<WorkflowDefinitionSummary> = Vec::new();
 
         // Load persisted definitions from agent_storage_meta.
+        // When `project_root` is provided, only keep Daemon definitions unconditionally;
+        // trigger-sourced definitions are verified against the active project directory below
+        // so deleted `.lyrel/triggers/*.yml` files never remain as stale ghosts.
         let persisted = self.load_persisted_definitions()?;
         for def in persisted {
+            if project_root.is_some() && def.source != WorkflowDefinitionSource::Daemon {
+                continue;
+            }
             by_id.insert(
                 def.ir.id.clone(),
                 WorkflowDefinitionSummary {
@@ -1056,9 +1404,13 @@ impl WorkflowRuntime {
                         });
                         continue;
                     }
-                    let Ok(yaml) = String::from_utf8(bytes) else {
+                    let Ok(raw_yaml) = String::from_utf8(bytes) else {
                         continue;
                     };
+                    let yaml = raw_yaml
+                        .strip_prefix('\u{FEFF}')
+                        .unwrap_or(&raw_yaml)
+                        .to_owned();
                     match compile_workflow_yaml(&yaml) {
                         Ok(compiled) => {
                             let id = compiled.ir.id.clone();
@@ -1072,10 +1424,11 @@ impl WorkflowRuntime {
                                 .into_iter()
                                 .map(project_diagnostic)
                                 .collect();
-                            let _ = self.register_workflow_with_source(
+                            let _ = self.register_workflow_with_source_yaml(
                                 compiled.ir,
                                 source,
                                 Some(rel_path.clone()),
+                                Some(yaml),
                             );
                             by_id.insert(
                                 id.clone(),
@@ -1407,6 +1760,29 @@ impl WorkflowRuntime {
             .filter_map(|s| serde_json::from_str::<StoredWorkflowDefinition>(&s).ok())
             .collect())
     }
+
+    fn load_persisted_definition(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<StoredWorkflowDefinition>, WorkflowRuntimeError> {
+        let db = self
+            .store_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .db
+            .clone();
+        let key = format!("{KEY_DEF_PREFIX}{workflow_id}");
+        let raw: Option<String> = db.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM agent_storage_meta WHERE key = ?1",
+                    params![key],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok())
+        })?;
+        Ok(raw.and_then(|s| serde_json::from_str::<StoredWorkflowDefinition>(&s).ok()))
+    }
 }
 
 fn record_step_specs(step_specs: &StepSpecsMap, ir: &WorkflowIR) {
@@ -1620,6 +1996,139 @@ pub fn try_handle_lyrel_workflow_extension(
         return true;
     }
 
+    match tag {
+        "lyrel.workflow.definition.get.request" => {
+            if !allows_workflow_read(authz) {
+                send_rpc_error_pub(
+                    sender,
+                    &request_id,
+                    Some(tag),
+                    "permission_denied",
+                    "workspace.read, daemon.read, or automation.manage permission is required",
+                );
+                return true;
+            }
+            let Some(workflow_id) = raw_json
+                .get("workflowId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                send_rpc_error_pub(
+                    sender,
+                    &request_id,
+                    Some(tag),
+                    "invalid_message",
+                    "workflowId is required",
+                );
+                return true;
+            };
+            let project_root = match validate_optional_project_root(
+                raw_json.get("projectRoot").and_then(Value::as_str),
+                &request_id,
+                tag,
+                state,
+                sender,
+            ) {
+                Ok(root) => root,
+                Err(()) => return true,
+            };
+            match state
+                .workflows
+                .get_definition_yaml(workflow_id, project_root.as_deref())
+            {
+                Ok(Some((definition, yaml))) => send_session_json_pub(
+                    sender,
+                    &serde_json::json!({
+                        "type": "lyrel.workflow.definition.get.response",
+                        "payload": {
+                            "requestId": request_id,
+                            "definition": definition,
+                            "yaml": yaml,
+                        }
+                    }),
+                ),
+                Ok(None) => send_rpc_error_pub(
+                    sender,
+                    &request_id,
+                    Some(tag),
+                    "workflow_not_found",
+                    &format!("Workflow definition '{workflow_id}' not found or has no editable YAML"),
+                ),
+                Err(err) => send_rpc_error_pub(
+                    sender,
+                    &request_id,
+                    Some(tag),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+            return true;
+        }
+        "lyrel.workflow.definition.delete.request" => {
+            if !allows_workflow_manage(authz) {
+                send_rpc_error_pub(
+                    sender,
+                    &request_id,
+                    Some(tag),
+                    "permission_denied",
+                    "automation.manage permission is required to delete workflow definitions",
+                );
+                return true;
+            }
+            let Some(workflow_id) = raw_json
+                .get("workflowId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                send_rpc_error_pub(
+                    sender,
+                    &request_id,
+                    Some(tag),
+                    "invalid_message",
+                    "workflowId is required",
+                );
+                return true;
+            };
+            let project_root = match validate_optional_project_root(
+                raw_json.get("projectRoot").and_then(Value::as_str),
+                &request_id,
+                tag,
+                state,
+                sender,
+            ) {
+                Ok(root) => root,
+                Err(()) => return true,
+            };
+            match state
+                .workflows
+                .delete_definition(workflow_id, project_root.as_deref())
+            {
+                Ok(deleted) => send_session_json_pub(
+                    sender,
+                    &serde_json::json!({
+                        "type": "lyrel.workflow.definition.delete.response",
+                        "payload": {
+                            "requestId": request_id,
+                            "workflowId": workflow_id,
+                            "deleted": deleted,
+                        }
+                    }),
+                ),
+                Err(err) => send_rpc_error_pub(
+                    sender,
+                    &request_id,
+                    Some(tag),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+            return true;
+        }
+        _ => {}
+    }
+
     let raw_str = raw_json.to_string();
     let msg = match decode_inbound(tag, &raw_str) {
         Ok(Some(msg)) => msg,
@@ -1736,24 +2245,13 @@ pub fn try_handle_lyrel_workflow_extension(
                 return true;
             }
             let raw_root = req.project_root.trim();
-            if raw_root.is_empty() || raw_root.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            if raw_root.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 send_rpc_error_pub(
                     sender,
                     &req.request_id,
                     Some(tag),
                     "invalid_trigger_path",
-                    "projectRoot is required and must not contain control characters",
-                );
-                return true;
-            }
-            let filename = req.filename.trim();
-            if validate_trigger_file_name(filename).is_err() {
-                send_rpc_error_pub(
-                    sender,
-                    &req.request_id,
-                    Some(tag),
-                    "invalid_trigger_path",
-                    "filename must be a safe single segment ending in .yml or .yaml",
+                    "projectRoot must not contain control characters",
                 );
                 return true;
             }
@@ -1764,6 +2262,65 @@ pub fn try_handle_lyrel_workflow_extension(
                     Some(tag),
                     "trigger_too_large",
                     &format!("workflow YAML exceeds {MAX_TRIGGER_YAML_BYTES} bytes"),
+                );
+                return true;
+            }
+            if raw_root.is_empty() {
+                if let Err(diags) = compile_workflow_yaml(&req.yaml) {
+                    let msg = diags
+                        .first()
+                        .map(|d| d.message.clone())
+                        .unwrap_or_else(|| "invalid workflow YAML".to_owned());
+                    send_rpc_error_pub(
+                        sender,
+                        &req.request_id,
+                        Some(tag),
+                        "invalid_workflow_yaml",
+                        &msg,
+                    );
+                    return true;
+                }
+                match state
+                    .workflows
+                    .register_daemon_workflow_yaml(&req.yaml, req.overwrite)
+                {
+                    Ok(summary) => send_session_json_pub(
+                        sender,
+                        &WorkflowsOutbound::DefinitionSaveResponse {
+                            payload: WorkflowDefinitionSaveResponsePayload {
+                                request_id: req.request_id,
+                                definition: summary,
+                            },
+                        },
+                    ),
+                    Err(WorkflowRuntimeError::Machine(MachineError::InvalidState(msg))) => {
+                        send_rpc_error_pub(
+                            sender,
+                            &req.request_id,
+                            Some(tag),
+                            "already_exists",
+                            &msg,
+                        );
+                    }
+                    Err(err) => send_rpc_error_pub(
+                        sender,
+                        &req.request_id,
+                        Some(tag),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                }
+                return true;
+            }
+
+            let filename = req.filename.trim();
+            if validate_trigger_file_name(filename).is_err() {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some(tag),
+                    "invalid_trigger_path",
+                    "filename must be a safe single segment ending in .yml or .yaml",
                 );
                 return true;
             }
@@ -1802,48 +2359,27 @@ pub fn try_handle_lyrel_workflow_extension(
                 );
                 return true;
             }
-            let triggers_dir = root_path.join(".lyrel").join("triggers");
-            if let Err(err) = fs::create_dir_all(&triggers_dir) {
+            let target_path = root_path.join(".lyrel").join("triggers").join(filename);
+            if target_path.exists() && !req.overwrite {
                 send_rpc_error_pub(
                     sender,
                     &req.request_id,
                     Some(tag),
-                    "io_error",
-                    &err.to_string(),
+                    "already_exists",
+                    &format!("Workflow file '{filename}' already exists"),
                 );
                 return true;
             }
-            let target_path = triggers_dir.join(filename);
-            if let Ok(meta) = fs::symlink_metadata(&target_path) {
-                if meta.file_type().is_symlink() {
-                    send_rpc_error_pub(
-                        sender,
-                        &req.request_id,
-                        Some(tag),
-                        CODE_PATH_FORBIDDEN,
-                        "refusing to write through a symlink in .lyrel/triggers",
-                    );
-                    return true;
-                }
-                if !req.overwrite {
-                    send_rpc_error_pub(
-                        sender,
-                        &req.request_id,
-                        Some(tag),
-                        "already_exists",
-                        &format!("Workflow file '{filename}' already exists"),
-                    );
-                    return true;
-                }
-            }
-            if let Err(err) = fs::write(&target_path, req.yaml.as_bytes()) {
-                send_rpc_error_pub(
-                    sender,
-                    &req.request_id,
-                    Some(tag),
-                    "io_error",
-                    &err.to_string(),
-                );
+            if let Err(err) = deploy_trigger(root_path, filename, &req.yaml) {
+                let code = match err {
+                    crate::triggers::TriggerError::InvalidPath(_) => CODE_PATH_FORBIDDEN,
+                    crate::triggers::TriggerError::TooLarge => "trigger_too_large",
+                    crate::triggers::TriggerError::ValidationFailed { .. } => {
+                        "invalid_workflow_yaml"
+                    }
+                    _ => "io_error",
+                };
+                send_rpc_error_pub(sender, &req.request_id, Some(tag), code, &err.to_string());
                 return true;
             }
             let rel_path = format!(".lyrel/triggers/{filename}");
@@ -1864,7 +2400,12 @@ pub fn try_handle_lyrel_workflow_extension(
                     .map(project_diagnostic)
                     .collect(),
             };
-            let _ = state.workflows.list_definitions(Some(root_path));
+            let _ = state.workflows.register_workflow_with_source_yaml(
+                compiled.ir,
+                WorkflowDefinitionSource::LyrelTriggers,
+                Some(rel_path),
+                Some(req.yaml),
+            );
             send_session_json_pub(
                 sender,
                 &WorkflowsOutbound::DefinitionSaveResponse {
@@ -2114,4 +2655,54 @@ pub fn try_handle_lyrel_workflow_extension(
         }
     }
     true
+}
+
+fn validate_optional_project_root(
+    raw_opt: Option<&str>,
+    request_id: &str,
+    tag: &str,
+    state: &Arc<SharedDaemonState>,
+    sender: &OutboundSender,
+) -> Result<Option<PathBuf>, ()> {
+    let Some(raw) = raw_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        send_rpc_error_pub(
+            sender,
+            request_id,
+            Some(tag),
+            "invalid_trigger_path",
+            "projectRoot must not contain control characters",
+        );
+        return Err(());
+    }
+    let path = PathBuf::from(raw);
+    let paseo_home = user_paseo_home();
+    if is_forbidden_trigger_project_root(
+        &path,
+        &state.file_guard,
+        &state.lyrel_home,
+        paseo_home.as_deref(),
+    ) {
+        send_rpc_error_pub(
+            sender,
+            request_id,
+            Some(tag),
+            CODE_PATH_FORBIDDEN,
+            "projectRoot path is forbidden",
+        );
+        return Err(());
+    }
+    if !path.is_dir() {
+        send_rpc_error_pub(
+            sender,
+            request_id,
+            Some(tag),
+            "invalid_trigger_path",
+            "projectRoot must refer to an existing directory",
+        );
+        return Err(());
+    }
+    Ok(Some(path))
 }

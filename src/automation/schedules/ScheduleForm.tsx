@@ -151,6 +151,9 @@ function ScheduleFormModalContent(props: {
   const useCustomTz = signal(
     !(COMMON_TIMEZONES as readonly string[]).includes(initial.timezone),
   );
+  let customTzInitial = (COMMON_TIMEZONES as readonly string[]).includes(initial.timezone)
+    ? ""
+    : initial.timezone;
   const errors = signal<ScheduleFormErrors>({});
   const localSubmitting = signal(false);
 
@@ -375,6 +378,27 @@ function ScheduleFormModalContent(props: {
                     cwd: props.editing.targetCwd ?? "—",
                   })}
             </Text>
+            {props.editing.targetKind === "new_agent" && props.editing.targetProvider ? (
+              <Text class="text-xs text-muted-foreground">
+                {t("schedules.target.providerLabel", {
+                  provider: props.editing.targetProvider,
+                })}
+              </Text>
+            ) : null}
+            {props.editing.targetKind === "new_agent" && props.editing.targetModel ? (
+              <Text class="text-xs text-muted-foreground">
+                {t("schedules.target.modelLabel", {
+                  model: props.editing.targetModel,
+                })}
+              </Text>
+            ) : null}
+            {props.editing.targetKind === "new_agent" && props.editing.targetModeId ? (
+              <Text class="text-xs text-muted-foreground">
+                {t("schedules.target.modeLabel", {
+                  mode: props.editing.targetModeId,
+                })}
+              </Text>
+            ) : null}
             <Text class="text-xs text-muted-foreground">
               {t("schedules.form.targetReadOnlyNote")}
             </Text>
@@ -477,6 +501,51 @@ function ScheduleFormModalContent(props: {
                       }
                     </View>
                   </Field>
+
+                  <View class="flex-row flex-wrap gap-2">
+                    <View class="min-w-36 flex-1">
+                      <Field
+                        label={t("schedules.form.targetProviderLabel")}
+                        disabled={isBusy()}
+                      >
+                        <Input
+                          testID="schedule-form-provider-input"
+                          defaultValue={initial.targetProvider}
+                          placeholder={t("schedules.form.targetProviderPlaceholder")}
+                          accessibilityLabel={t("schedules.form.targetProviderLabel")}
+                          onChange={({ value }) => targetProvider.set(value)}
+                        />
+                      </Field>
+                    </View>
+                    <View class="min-w-36 flex-1">
+                      <Field
+                        label={t("schedules.form.targetModelLabel")}
+                        disabled={isBusy()}
+                      >
+                        <Input
+                          testID="schedule-form-model-input"
+                          defaultValue={initial.targetModel}
+                          placeholder={t("schedules.form.targetModelPlaceholder")}
+                          accessibilityLabel={t("schedules.form.targetModelLabel")}
+                          onChange={({ value }) => targetModel.set(value)}
+                        />
+                      </Field>
+                    </View>
+                    <View class="min-w-32 flex-1">
+                      <Field
+                        label={t("schedules.form.targetModeIdLabel")}
+                        disabled={isBusy()}
+                      >
+                        <Input
+                          testID="schedule-form-mode-input"
+                          defaultValue={initial.targetModeId}
+                          placeholder={t("schedules.form.targetModeIdPlaceholder")}
+                          accessibilityLabel={t("schedules.form.targetModeIdLabel")}
+                          onChange={({ value }) => targetModeId.set(value)}
+                        />
+                      </Field>
+                    </View>
+                  </View>
                 </View>
               )
             }
@@ -550,10 +619,13 @@ function ScheduleFormModalContent(props: {
               onChange={({ value }) => {
                 if (!value) return;
                 if (value === CUSTOM_TIMEZONE_OPTION) {
-                  useCustomTz.set(true);
                   if ((COMMON_TIMEZONES as readonly string[]).includes(timezone())) {
                     timezone.set("");
+                    customTzInitial = "";
+                  } else {
+                    customTzInitial = timezone();
                   }
+                  useCustomTz.set(true);
                 } else {
                   useCustomTz.set(false);
                   timezone.set(value);
@@ -565,7 +637,7 @@ function ScheduleFormModalContent(props: {
               useCustomTz() ? (
                 <Input
                   testID="schedule-form-timezone-custom-input"
-                  defaultValue={initial.timezone}
+                  defaultValue={customTzInitial}
                   placeholder={t("schedules.form.timezoneCustomPlaceholder")}
                   accessibilityLabel={t("schedules.form.timezoneCustomLabel")}
                   onChange={({ value }) => {
@@ -617,18 +689,22 @@ function ScheduleFormModalContent(props: {
           </View>
         </View>
 
-        <View class="flex-row items-center justify-between gap-2 py-1">
-          <Text class="flex-1 text-xs font-medium text-foreground">
-            {t("schedules.archive")}
-          </Text>
-          <Switch
-            testID="schedule-form-archive-switch"
-            checked={archiveOnFinish()}
-            disabled={isBusy()}
-            accessibilityLabel={t("schedules.archive")}
-            onChange={({ checked }) => archiveOnFinish.set(checked)}
-          />
-        </View>
+        {() =>
+          targetKind() === "new_agent" ? (
+            <View class="flex-row items-center justify-between gap-2 py-1">
+              <Text class="flex-1 text-xs font-medium text-foreground">
+                {t("schedules.archive")}
+              </Text>
+              <Switch
+                testID="schedule-form-archive-switch"
+                checked={archiveOnFinish()}
+                disabled={isBusy()}
+                accessibilityLabel={t("schedules.archive")}
+                onChange={({ checked }) => archiveOnFinish.set(checked)}
+              />
+            </View>
+          ) : null
+        }
       </View>
     </AdaptiveModalSheet>
   );

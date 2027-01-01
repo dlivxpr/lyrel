@@ -301,11 +301,28 @@ export function WorkflowsTestFixture(): JSX.Element {
 
   let runListeners: Array<(ev: WorkflowRunSummaryDto) => void> = [];
   let defs = buildSampleDefinitions();
+  const yamlById = new Map<string, string>([
+    ["pr-pipeline", SAMPLE_VALID_WORKFLOW_YAML],
+    [
+      "nightly-audit",
+      `id: nightly-audit
+on:
+  manual: {}
+initial: audit
+states:
+  audit:
+    kind: agent
+    prompt: "Run nightly audit"
+    on:
+      ok: done
+`,
+    ],
+  ]);
   let runs = buildSampleRuns();
 
   const buildClient = (activeMode: WorkflowsFixtureMode): WorkflowClient => ({
     validateWorkflowYaml: (yaml, sourcePath) =>
-      WorkflowValidator.validateYaml(yaml, sourcePath ?? null),
+      WorkflowValidator.validateYaml(yaml, srcPathOrNull(sourcePath)),
     listWorkflowDefinitions: async () => {
       if (activeMode === "loading") {
         return new Promise<WorkflowDefinitionDto[]>(() => {});
@@ -315,8 +332,16 @@ export function WorkflowsTestFixture(): JSX.Element {
       }
       return activeMode === "empty" ? [] : defs;
     },
-    saveWorkflowDefinition: async (_projectRoot, filename, _yaml) => {
-      const id = filename.replace(/\.(ya?ml)$/i, "");
+    getWorkflowDefinitionYaml: async (workflowId) => {
+      const def = defs.find((d) => d.id === workflowId);
+      const yaml = yamlById.get(workflowId);
+      if (!def || yaml === undefined) return null;
+      return { yaml, definition: def };
+    },
+    saveWorkflowDefinition: async (_projectRoot, filename, yaml) => {
+      const validated = WorkflowValidator.validateYaml(yaml, filename);
+      const id = validated.workflowId ?? filename.replace(/\.(ya?ml)$/i, "");
+      yamlById.set(id, yaml);
       defs = [
         ...defs.filter((d) => d.id !== id),
         {
@@ -324,12 +349,36 @@ export function WorkflowsTestFixture(): JSX.Element {
           name: id,
           source: "lyrel_triggers",
           sourcePath: `.lyrel/triggers/${filename}`,
-          onConflict: "queue",
+          onConflict: (validated.conflictPolicy as WorkflowDefinitionDto["onConflict"]) ?? "queue",
           valid: true,
           diagnostics: [],
         },
       ];
       return { ok: true };
+    },
+    saveDaemonWorkflowDefinition: async (yaml) => {
+      const validated = WorkflowValidator.validateYaml(yaml, null);
+      const id = validated.workflowId ?? "daemon-wf";
+      yamlById.set(id, yaml);
+      defs = [
+        ...defs.filter((d) => d.id !== id),
+        {
+          id,
+          name: id,
+          source: "daemon",
+          sourcePath: null,
+          onConflict: (validated.conflictPolicy as WorkflowDefinitionDto["onConflict"]) ?? null,
+          valid: true,
+          diagnostics: [],
+        },
+      ];
+      return { ok: true };
+    },
+    deleteWorkflowDefinition: async (workflowId) => {
+      const before = defs.length;
+      defs = defs.filter((d) => d.id !== workflowId);
+      yamlById.delete(workflowId);
+      return defs.length < before;
     },
     listWorkflowRuns: async () => {
       if (activeMode === "loading") {
@@ -467,6 +516,10 @@ export function WorkflowsTestFixture(): JSX.Element {
       }}
     </View>
   );
+}
+
+function srcPathOrNull(p?: string | null): string | null {
+  return p ?? null;
 }
 
 mount(() => WorkflowsTestFixture);

@@ -25,6 +25,18 @@ export interface WorkflowClient {
     yaml: string,
     overwrite?: boolean,
   ): Promise<unknown>;
+  getWorkflowDefinitionYaml?(
+    workflowId: string,
+    projectRoot?: string | null,
+  ): Promise<{ yaml: string; definition?: WorkflowDefinitionDto } | null>;
+  saveDaemonWorkflowDefinition?(
+    yaml: string,
+    overwrite?: boolean,
+  ): Promise<unknown>;
+  deleteWorkflowDefinition?(
+    workflowId: string,
+    projectRoot?: string | null,
+  ): Promise<boolean>;
   listWorkflowRuns(
     workflowId?: string | null,
     status?: string | null,
@@ -46,6 +58,44 @@ export function createHostApiWorkflowClient(api: HostApi): WorkflowClient {
       api.listWorkflowDefinitions(projectRoot ?? null),
     saveWorkflowDefinition: (projectRoot, filename, yaml, overwrite) =>
       api.saveWorkflowDefinition(projectRoot, filename, yaml, overwrite ?? true),
+    getWorkflowDefinitionYaml: async (workflowId, projectRoot) => {
+      const resp = (await api.rawRpc(
+        {
+          type: "lyrel.workflow.definition.get.request",
+          workflowId,
+          ...(projectRoot ? { projectRoot } : {}),
+        },
+        true,
+        10_000,
+      )) as { payload?: { yaml?: string; definition?: WorkflowDefinitionDto } } | null;
+      const yaml = resp?.payload?.yaml;
+      if (typeof yaml !== "string") return null;
+      return { yaml, definition: resp?.payload?.definition };
+    },
+    saveDaemonWorkflowDefinition: async (yaml, overwrite) =>
+      api.rawRpc(
+        {
+          type: "lyrel.workflow.definition.save.request",
+          projectRoot: "",
+          filename: "daemon.yaml",
+          yaml,
+          overwrite: overwrite ?? true,
+        },
+        false,
+        10_000,
+      ),
+    deleteWorkflowDefinition: async (workflowId, projectRoot) => {
+      const resp = (await api.rawRpc(
+        {
+          type: "lyrel.workflow.definition.delete.request",
+          workflowId,
+          ...(projectRoot ? { projectRoot } : {}),
+        },
+        false,
+        10_000,
+      )) as { payload?: { deleted?: boolean } } | null;
+      return Boolean(resp?.payload?.deleted);
+    },
     listWorkflowRuns: (workflowId, status, limit) =>
       api.listWorkflowRuns(workflowId ?? null, status ?? null, limit ?? null),
     inspectWorkflowRun: (runId) => api.inspectWorkflowRun(runId),
@@ -111,8 +161,22 @@ export interface WorkflowStore {
   isCancelPending: (runId: string) => boolean;
   cancelErrorFor: (runId: string) => string | null;
   openGateCount: () => number;
+  projectRoot: () => string | null;
+  editingWorkflowId: () => string | null;
   canSaveDefinition: () => boolean;
-  saveDefinition: (filename: string, yaml: string, overwrite?: boolean) => Promise<void>;
+  canSaveProjectDefinition: () => boolean;
+  canSaveDaemonDefinition: () => boolean;
+  canEditDefinitions: () => boolean;
+  canDeleteDefinitions: () => boolean;
+  saveDefinition: (
+    filename: string,
+    yaml: string,
+    overwrite?: boolean,
+    target?: "project" | "daemon",
+  ) => Promise<void>;
+  startNewWorkflow: (sampleYaml?: string) => void;
+  editWorkflow: (def: WorkflowDefinitionDto) => Promise<void>;
+  deleteDefinition: (workflowId: string) => Promise<boolean>;
   setActiveTab: (tab: WorkflowsTab) => void;
   setYamlDraft: (yaml: string, sourcePath?: string | null) => WorkflowYamlValidationDto;
   clearYamlDraft: () => void;
@@ -159,6 +223,12 @@ export function createWorkflowStore(): WorkflowStore {
   const pendingCancelsSignal = signal<Record<string, boolean>>({});
   const cancelErrorsSignal = signal<Record<string, string | null>>({});
   const canSaveDefinitionSignal = signal(false);
+  const canSaveProjectSignal = signal(false);
+  const canSaveDaemonSignal = signal(false);
+  const canEditDefinitionsSignal = signal(false);
+  const canDeleteDefinitionsSignal = signal(false);
+  const projectRootSignal = signal<string | null>(null);
+  const editingWorkflowIdSignal = signal<string | null>(null);
 
   let currentClient: WorkflowClient | null = null;
   let currentProjectRoot: string | null = null;
@@ -284,9 +354,16 @@ export function createWorkflowStore(): WorkflowStore {
     disposed = false;
     currentClient = client;
     currentProjectRoot = options?.projectRoot ?? null;
-    canSaveDefinitionSignal.set(
-      Boolean(currentProjectRoot && typeof client.saveWorkflowDefinition === "function"),
+    projectRootSignal.set(currentProjectRoot);
+    const hasProjectSave = Boolean(
+      currentProjectRoot && typeof client.saveWorkflowDefinition === "function",
     );
+    const hasDaemonSave = typeof client.saveDaemonWorkflowDefinition === "function";
+    canSaveProjectSignal.set(hasProjectSave);
+    canSaveDaemonSignal.set(hasDaemonSave);
+    canSaveDefinitionSignal.set(hasProjectSave || hasDaemonSave);
+    canEditDefinitionsSignal.set(typeof client.getWorkflowDefinitionYaml === "function");
+    canDeleteDefinitionsSignal.set(typeof client.deleteWorkflowDefinition === "function");
     try {
       stopRunListener = client.onWorkflowRunUpdate((ev) => {
         if (disposed) return;
@@ -424,19 +501,101 @@ export function createWorkflowStore(): WorkflowStore {
   const clearYamlDraft = () => {
     batch(() => {
       yamlDraftSignal.set("");
+      yamlSourcePathSignal.set(null);
       yamlValidationSignal.set(null);
+      editingWorkflowIdSignal.set(null);
     });
+  };
+
+  const startNewWorkflow = (sampleYaml?: string) => {
+    batch(() => {
+      editingWorkflowIdSignal.set(null);
+      yamlSourcePathSignal.set(null);
+      if (sampleYaml !== undefined) {
+        const result = validateLocally(sampleYaml, null);
+        yamlDraftSignal.set(sampleYaml);
+        yamlValidationSignal.set(result);
+      } else {
+        yamlDraftSignal.set("");
+        yamlValidationSignal.set(null);
+      }
+      activeTabSignal.set("validator");
+    });
+  };
+
+  const editWorkflow = async (def: WorkflowDefinitionDto): Promise<void> => {
+    const client = currentClient;
+    if (!client?.getWorkflowDefinitionYaml || disposed) return;
+    errorSignal.set(null);
+    try {
+      const loaded = await client.getWorkflowDefinitionYaml(def.id, currentProjectRoot);
+      if (disposed || !loaded) {
+        errorSignal.set(`Unable to load editable YAML for workflow '${def.id}'.`);
+        return;
+      }
+      const sourcePath = loaded.definition?.sourcePath ?? def.sourcePath ?? null;
+      const result = validateLocally(loaded.yaml, sourcePath);
+      batch(() => {
+        editingWorkflowIdSignal.set(def.id);
+        yamlDraftSignal.set(loaded.yaml);
+        yamlSourcePathSignal.set(sourcePath);
+        yamlValidationSignal.set(result);
+        activeTabSignal.set("validator");
+      });
+    } catch (err) {
+      if (!disposed) {
+        errorSignal.set(sanitizeError(err));
+      }
+    }
+  };
+
+  const deleteDefinition = async (workflowId: string): Promise<boolean> => {
+    const client = currentClient;
+    if (!client?.deleteWorkflowDefinition || disposed) return false;
+    errorSignal.set(null);
+    try {
+      const deleted = await client.deleteWorkflowDefinition(workflowId, currentProjectRoot);
+      if (disposed) return false;
+      if (deleted) {
+        definitionsSignal.update((prev) => prev.filter((d) => d.id !== workflowId));
+        if (editingWorkflowIdSignal() === workflowId) {
+          editingWorkflowIdSignal.set(null);
+        }
+      }
+      await refresh();
+      return deleted;
+    } catch (err) {
+      if (!disposed) {
+        errorSignal.set(sanitizeError(err));
+      }
+      return false;
+    }
   };
 
   const saveDefinition = async (
     filename: string,
     yaml: string,
     overwrite = true,
+    target?: "project" | "daemon",
   ): Promise<void> => {
     const client = currentClient;
     const root = currentProjectRoot;
-    if (!client?.saveWorkflowDefinition || !root || disposed) return;
-    await client.saveWorkflowDefinition(root, filename, yaml, overwrite);
+    if (!client || disposed) return;
+    const saveToDaemon =
+      target === "daemon" || (!root && typeof client.saveDaemonWorkflowDefinition === "function");
+    if (saveToDaemon) {
+      if (typeof client.saveDaemonWorkflowDefinition === "function") {
+        await client.saveDaemonWorkflowDefinition(yaml, overwrite);
+      } else if (typeof client.saveWorkflowDefinition === "function") {
+        await client.saveWorkflowDefinition("", filename, yaml, overwrite);
+      } else {
+        return;
+      }
+    } else {
+      if (!client.saveWorkflowDefinition || !root) return;
+      await client.saveWorkflowDefinition(root, filename, yaml, overwrite);
+    }
+    editingWorkflowIdSignal.set(null);
     await refresh();
   };
 
@@ -450,7 +609,13 @@ export function createWorkflowStore(): WorkflowStore {
     }
     currentClient = null;
     currentProjectRoot = null;
+    projectRootSignal.set(null);
+    editingWorkflowIdSignal.set(null);
+    canSaveProjectSignal.set(false);
+    canSaveDaemonSignal.set(false);
     canSaveDefinitionSignal.set(false);
+    canEditDefinitionsSignal.set(false);
+    canDeleteDefinitionsSignal.set(false);
   };
 
   return {
@@ -494,8 +659,17 @@ export function createWorkflowStore(): WorkflowStore {
       }
       return count;
     },
+    projectRoot: () => projectRootSignal(),
+    editingWorkflowId: () => editingWorkflowIdSignal(),
     canSaveDefinition: () => canSaveDefinitionSignal(),
+    canSaveProjectDefinition: () => canSaveProjectSignal(),
+    canSaveDaemonDefinition: () => canSaveDaemonSignal(),
+    canEditDefinitions: () => canEditDefinitionsSignal(),
+    canDeleteDefinitions: () => canDeleteDefinitionsSignal(),
     saveDefinition,
+    startNewWorkflow,
+    editWorkflow,
+    deleteDefinition,
     setActiveTab: (tab) => activeTabSignal.set(tab),
     setYamlDraft,
     clearYamlDraft,

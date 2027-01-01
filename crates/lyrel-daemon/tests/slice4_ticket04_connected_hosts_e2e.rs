@@ -1832,3 +1832,138 @@ async fn connected_host_over_relay_noise_nk_roundtrip_and_zero_knowledge() {
     b.shutdown().await;
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn password_set_evicts_password_only_sessions_and_notifies_daemon_clients_changed() {
+    let daemon = start_real_daemon("srv_pw_evict").await;
+    let (mut owner_ws, _) = open_owner_session(daemon.addr, "owner-pw-mgmt").await;
+
+    // Observe live daemon clients.
+    send_session(
+        &mut owner_ws,
+        json!({
+            "type": "daemon.clients.list.request",
+            "requestId": "clients_sub",
+            "observe": true,
+        }),
+    )
+    .await;
+    let sub_resp = recv_session_matching(&mut owner_ws, |m| {
+        m.get("type").and_then(Value::as_str) == Some("daemon.clients.list.response")
+    })
+    .await;
+    assert_eq!(sub_resp["payload"]["requestId"], "clients_sub");
+
+    // Set initial host password (length >= 8).
+    send_session(
+        &mut owner_ws,
+        json!({
+            "type": "daemon.auth.password.set.request",
+            "requestId": "pw_set_1",
+            "password": "initial-secret-pw",
+        }),
+    )
+    .await;
+    let pw_resp_1 = recv_session_matching(&mut owner_ws, |m| {
+        m.get("type").and_then(Value::as_str) == Some("daemon.auth.password.set.response")
+    })
+    .await;
+    assert_eq!(pw_resp_1["payload"]["passwordConfigured"], true);
+
+    // Connect a password-only client session.
+    let mut pw_ws = connect_ws(daemon.addr).await;
+    let pw_hello = json!({
+        "type": "hello",
+        "clientId": "pw-only-client",
+        "clientType": "browser",
+        "protocolVersion": WS_PROTOCOL_VERSION,
+        "auth": {
+            "kind": "password",
+            "password": "initial-secret-pw",
+        }
+    });
+    pw_ws
+        .send(Message::Text(pw_hello.to_string().into()))
+        .await
+        .expect("send password hello");
+    let pw_info = recv_session_matching(&mut pw_ws, |m| {
+        m.get("type").and_then(Value::as_str) == Some("status")
+            && m.get("payload")
+                .and_then(|p| p.get("status"))
+                .and_then(Value::as_str)
+                == Some("server_info")
+    })
+    .await;
+    assert_eq!(pw_info["payload"]["serverId"], "srv_pw_evict");
+
+    // Wait for daemon.clients.changed including pw-only-client.
+    let joined_evt = recv_session_matching(&mut owner_ws, |m| {
+        m.get("type").and_then(Value::as_str) == Some("daemon.clients.changed")
+            && m.get("payload")
+                .and_then(|p| p.get("sessions"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|s| s["clientId"].as_str() == Some("pw-only-client"))
+                })
+    })
+    .await;
+    assert!(joined_evt["payload"]["sessions"].is_array());
+
+    // Rotate host password -> password-only session MUST be evicted immediately.
+    send_session(
+        &mut owner_ws,
+        json!({
+            "type": "daemon.auth.password.set.request",
+            "requestId": "pw_set_2",
+            "password": "rotated-secret-pw",
+        }),
+    )
+    .await;
+    let pw_resp_2 = recv_session_matching(&mut owner_ws, |m| {
+        m.get("type").and_then(Value::as_str) == Some("daemon.auth.password.set.response")
+            && m.get("payload")
+                .and_then(|p| p.get("requestId"))
+                .and_then(Value::as_str)
+                == Some("pw_set_2")
+    })
+    .await;
+    assert_eq!(pw_resp_2["payload"]["passwordConfigured"], true);
+    assert!(
+        pw_resp_2["payload"]["disconnectedSessionCount"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // Owner receives daemon.clients.changed without pw-only-client.
+    let evicted_evt = recv_session_matching(&mut owner_ws, |m| {
+        m.get("type").and_then(Value::as_str) == Some("daemon.clients.changed")
+            && m.get("payload")
+                .and_then(|p| p.get("sessions"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    !arr.iter()
+                        .any(|s| s["clientId"].as_str() == Some("pw-only-client"))
+                })
+    })
+    .await;
+    assert!(evicted_evt["payload"]["sessions"].is_array());
+
+    // Password-only socket should be closed or receive close frame.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut pw_closed = false;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(250), pw_ws.next()).await {
+            Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) => {
+                pw_closed = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => continue,
+            Err(_) => continue,
+        }
+    }
+    assert!(pw_closed, "expected password-only session socket to close after rotation");
+
+    daemon.shutdown().await;
+}

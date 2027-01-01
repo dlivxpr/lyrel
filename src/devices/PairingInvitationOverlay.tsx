@@ -183,6 +183,8 @@ export function PairingInvitationOverlay(props: PairingInvitationOverlayProps): 
 
   const closeOverlay = () => {
     copiedKey.set(null);
+    formError.set(null);
+    actionNotice.set(null);
     props.onOpenChange(false);
   };
 

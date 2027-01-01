@@ -289,7 +289,10 @@ test("Configurable Sidebar connects to isolated lyrel-daemon, displays Service s
       await app.press("label:Display preferences");
     }
     await app.waitUntil(
-      () => !app.shows("id:sidebar-meta-services") && !app.shows("id:sidebar-search-input"),
+      () =>
+        !app.shows("id:sidebar-meta-services") &&
+        !app.shows("id:sidebar-meta-labels") &&
+        !app.shows("id:sidebar-search-input"),
       { timeout: 5_000 },
     );
     await app.wait(100);
@@ -314,12 +317,18 @@ test("Configurable Sidebar connects to isolated lyrel-daemon, displays Service s
     await app.keyboard.press("mod+shift+f");
     await app.waitFor("id:focus-mode-exit-btn", { timeout: 10_000 });
     await app.waitUntil(
-      () =>
-        app.count("id:side-pane-header-bar") === 0 &&
-        app.count("id:workspace-header-bar") === 0 &&
-        !app.shows("id:sidebar-panel") &&
-        (app.layout("id:workspace-main-column")?.x ?? 999) === 0 &&
-        (app.layout("id:focus-mode-exit-btn")?.y ?? 999) < 30,
+      () => {
+        const exitLayout = app.layout("id:focus-mode-exit-btn");
+        return (
+          app.count("id:side-pane-header-bar") === 0 &&
+          app.count("id:workspace-header-bar") === 0 &&
+          !app.shows("id:sidebar-panel") &&
+          (app.layout("id:workspace-main-column")?.x ?? 999) === 0 &&
+          (exitLayout?.width ?? 0) > 0 &&
+          (exitLayout?.height ?? 0) > 0 &&
+          (exitLayout?.y ?? 999) < 30
+        );
+      },
       { timeout: 10_000 },
     );
     await app.press("id:focus-mode-exit-btn");

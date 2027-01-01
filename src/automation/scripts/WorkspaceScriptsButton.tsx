@@ -1,6 +1,7 @@
 import {
   cleanup,
   Clipboard,
+  computed,
   effect,
   openUrl,
   signal,
@@ -28,14 +29,19 @@ import {
   isServiceEntry,
   loadWorkspaceScripts,
   openServiceTunnel,
+  resolveLocalServiceLink,
   restartScript,
+  scriptActionError,
   scriptPendingAction,
   scriptsForWorkspace,
+  scriptsLoadError,
   scriptsLoading,
   startScript,
   stopScript,
   subscribeWorkspaceScripts,
+  tunnelActionError,
   tunnelPendingAction,
+  workspaceHasUnhealthyService,
   type ScriptsHostClient,
   type TunnelProviderOption,
 } from "./store";
@@ -55,6 +61,10 @@ export interface WorkspaceScriptsButtonProps {
   hideLabels?: boolean;
   /** Optional stable test identifier. */
   testID?: string;
+  /** Optional injected client boundary (defaults to `HostRuntime.getApi(hostId)`). */
+  client?: ScriptsHostClient;
+  /** Optional host endpoint URL for resolving direct-TCP local service links. */
+  hostUrl?: string | null;
 }
 
 export interface WorkspaceScriptsMenuItem {
@@ -111,20 +121,11 @@ function stripProtocol(url: string): string {
   return url.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
 }
 
-function localServiceUrl(entry: ScriptStatusEntryDto): string | null {
-  if (!isServiceEntry(entry) || !entry.port || entry.port <= 0) return null;
-  return `http://127.0.0.1:${entry.port}`;
-}
-
-function localServiceLabel(entry: ScriptStatusEntryDto): string | null {
-  if (!isServiceEntry(entry) || !entry.port || entry.port <= 0) return null;
-  return `localhost:${entry.port}`;
-}
-
 /** Compact Workspace Scripts control for the workspace header (aligned 1:1 with Paseo). */
 export function WorkspaceScriptsButton(props: WorkspaceScriptsButtonProps): JSX.Element {
   const menuOpen = signal(false);
   const tunnelPickerScript = signal<string | null>(null);
+  let componentDisposed = false;
   let activeClient: ScriptsHostClient | null = null;
   let ownedDispose: (() => void) | null = null;
   let stopSubscription: (() => void) | null = null;
@@ -138,7 +139,9 @@ export function WorkspaceScriptsButton(props: WorkspaceScriptsButtonProps): JSX.
   };
 
   const ensureClient = (): ScriptsHostClient | null => {
-    if (activeClient) return activeClient;
+    if (componentDisposed) return null;
+    if (props.client) return props.client.isDisposed?.() ? null : props.client;
+    if (activeClient && !activeClient.isDisposed?.()) return activeClient;
     if (!props.hostId) return null;
     try {
       const created = createScriptsHostClient(props.hostId);
@@ -153,22 +156,29 @@ export function WorkspaceScriptsButton(props: WorkspaceScriptsButtonProps): JSX.
   effect(() => {
     const hostId = props.hostId;
     const workspaceId = props.workspaceId;
+    const injected = props.client;
     releaseClient();
-    if (!hostId || !workspaceId) return;
+    if (componentDisposed || !workspaceId) return;
 
     let active = true;
-    let client: ScriptsHostClient | null = null;
-    try {
-      const created = createScriptsHostClient(hostId);
-      client = created.client;
-      activeClient = created.client;
-      ownedDispose = created.dispose;
-    } catch {
-      return;
+    let client: ScriptsHostClient | null = injected ?? null;
+    if (!client && hostId) {
+      try {
+        const created = createScriptsHostClient(hostId);
+        client = created.client;
+        activeClient = created.client;
+        ownedDispose = created.dispose;
+      } catch {
+        return;
+      }
     }
-    stopSubscription = subscribeWorkspaceScripts(client, workspaceId);
+    if (!client || client.isDisposed?.()) return;
+
+    const targetClient = client;
+    stopSubscription = subscribeWorkspaceScripts(targetClient, workspaceId);
     queueMicrotask(() => {
-      if (active) void loadWorkspaceScripts(client!, workspaceId, hostId);
+      if (!active || componentDisposed || targetClient.isDisposed?.()) return;
+      void loadWorkspaceScripts(targetClient, workspaceId, hostId);
     });
     cleanup(() => {
       active = false;
@@ -176,7 +186,10 @@ export function WorkspaceScriptsButton(props: WorkspaceScriptsButtonProps): JSX.
     });
   });
 
-  cleanup(releaseClient);
+  cleanup(() => {
+    componentDisposed = true;
+    releaseClient();
+  });
 
   const runAction = (entry: WorkspaceScriptsMenuItem, action: "start" | "stop" | "restart") => {
     const client = ensureClient();
@@ -224,11 +237,39 @@ export function WorkspaceScriptsButton(props: WorkspaceScriptsButtonProps): JSX.
 
   const baseId = () => props.testID ?? "workspace-scripts";
 
+  const showTrigger = computed(() => {
+    const entries = scriptsForWorkspace(props.workspaceId, props.hostId);
+    const loadErr = scriptsLoadError(props.workspaceId, props.hostId);
+    return (
+      scriptsLoading(props.workspaceId, props.hostId) ||
+      entries.length > 0 ||
+      loadErr !== null
+    );
+  });
+
+  const triggerIconName = computed<IconName>(() =>
+    scriptsLoading(props.workspaceId, props.hostId) ? "loader" : "play",
+  );
+
+  const triggerTone = computed<IconTone>(() => {
+    if (scriptsLoading(props.workspaceId, props.hostId)) {
+      return "muted-foreground";
+    }
+    if (workspaceHasUnhealthyService(props.workspaceId, props.hostId)) {
+      return "destructive";
+    }
+    const entries = scriptsForWorkspace(props.workspaceId, props.hostId);
+    return entries.some((entry) => isScriptActiveStatus(entry.status))
+      ? "info"
+      : "foreground";
+  });
+
   return (
     <View class="shrink-0">
       {() => {
-        const entries = scriptsForWorkspace(props.workspaceId, props.hostId);
-        if (!scriptsLoading(props.workspaceId, props.hostId) && entries.length === 0) return null;
+        if (!showTrigger()) {
+          return null;
+        }
         return (
           <Popover
             testID={`${baseId()}-menu`}
@@ -253,13 +294,9 @@ export function WorkspaceScriptsButton(props: WorkspaceScriptsButtonProps): JSX.
                 <View class="flex-row items-center gap-1.5">
                   <View class="w-3.5 shrink-0 items-center justify-center">
                     <Icon
-                      name={scriptsLoading(props.workspaceId, props.hostId) ? "loader" : "play"}
+                      name={triggerIconName()}
                       size="xs"
-                      tone={
-                        scriptsLoading(props.workspaceId, props.hostId)
-                          ? "muted-foreground"
-                          : "foreground"
-                      }
+                      tone={triggerTone()}
                     />
                   </View>
                   {props.hideLabels ? null : (
@@ -275,6 +312,28 @@ export function WorkspaceScriptsButton(props: WorkspaceScriptsButtonProps): JSX.
             <View testID={`${baseId()}-popover-content`} class="w-64 gap-1 py-0.5">
               {() => {
                 const rawEntries = scriptsForWorkspace(props.workspaceId, props.hostId);
+                const err = scriptsLoadError(props.workspaceId, props.hostId);
+                if (err && rawEntries.length === 0) {
+                  return (
+                    <View testID={`${baseId()}-load-error`} class="gap-1.5 px-2.5 py-2">
+                      <Text class="text-xs font-medium text-destructive">{err.userTitle}</Text>
+                      <Text class="text-xs text-muted-foreground">{err.userDetail}</Text>
+                      <Button
+                        testID={`${baseId()}-retry`}
+                        variant="outline"
+                        size="sm"
+                        class="h-6 self-start px-2"
+                        onPress={() => {
+                          const client = ensureClient();
+                          if (client) void loadWorkspaceScripts(client, props.workspaceId, props.hostId);
+                        }}
+                      >
+                        <Text class="text-xs">{t("scripts.retry")}</Text>
+                      </Button>
+                    </View>
+                  );
+                }
+
                 const projected = projectWorkspaceScriptsMenu(rawEntries);
                 if (projected.length === 0) {
                   return (
@@ -292,8 +351,13 @@ export function WorkspaceScriptsButton(props: WorkspaceScriptsButtonProps): JSX.
                       const raw = rawEntries[idx];
                       const pending = () =>
                         scriptPendingAction(props.workspaceId, entry.name, props.hostId);
-                      const localUrl = localServiceUrl(raw);
-                      const localHost = localServiceLabel(raw);
+                      const actErr = () =>
+                        scriptActionError(props.workspaceId, entry.name, props.hostId);
+                      const tunErr = () =>
+                        tunnelActionError(props.workspaceId, entry.name, props.hostId);
+                      const localLink = resolveLocalServiceLink(raw, props.hostUrl);
+                      const localUrl = localLink?.url ?? null;
+                      const localHost = localLink?.label ?? null;
                       const tunnel = raw.tunnel ?? null;
                       const tunnelPending = () =>
                         tunnelPendingAction(props.workspaceId, entry.name, props.hostId);
@@ -651,11 +715,61 @@ export function WorkspaceScriptsButton(props: WorkspaceScriptsButtonProps): JSX.
                                   </View>
                                 )
                               ) : null}
+
+                              {() => {
+                                const err = tunErr();
+                                if (!err) return null;
+                                return (
+                                  <Text
+                                    testID={`${baseId()}-tunnel-error-${entry.name}`}
+                                    class="text-xs text-destructive"
+                                  >
+                                    {err.userDetail}
+                                  </Text>
+                                );
+                              }}
                             </View>
                           ) : null}
+
+                          {() => {
+                            const err = actErr();
+                            const runtimeErr =
+                              !entry.active && raw.status.toLowerCase() === "failed"
+                                ? raw.error
+                                : null;
+                            const message = err?.userDetail ?? runtimeErr;
+                            if (!message) return null;
+                            return (
+                              <Text
+                                testID={`${baseId()}-error-${entry.name}`}
+                                class="pl-5.5 text-xs text-destructive"
+                              >
+                                {message}
+                              </Text>
+                            );
+                          }}
                         </View>
                       );
                     })}
+                    <View class="mt-0.5 border-t border-border pt-1">
+                      <Button
+                        testID={`${baseId()}-open-panel`}
+                        variant="ghost"
+                        size="sm"
+                        class="h-6 w-full justify-between px-2"
+                        onPress={() => {
+                          menuOpen.set(false);
+                          props.onOpenPanel();
+                        }}
+                      >
+                        <View class="w-full flex-row items-center justify-between gap-1.5">
+                          <Text class="text-xs text-muted-foreground">
+                            {t("scripts.topBar.openPanel")}
+                          </Text>
+                          <Icon name="square-terminal" size="xs" tone="muted-foreground" />
+                        </View>
+                      </Button>
+                    </View>
                   </View>
                 );
               }}

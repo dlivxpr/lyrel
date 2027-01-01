@@ -20,11 +20,15 @@ use lyrel_daemon::access::{
     AccessService, ActiveSessionRegistry, DaemonKeyPair, NoopSignInPluginHook,
 };
 use lyrel_daemon::database::DaemonDatabase;
+use lyrel_daemon::git_cli::{GitRunOptions, run_git_checked};
 use lyrel_daemon::http_server::{DaemonHttpServer, HttpServerConfig, SharedDaemonState};
 use lyrel_daemon::owned_subscriptions::SessionDelivery;
 use lyrel_daemon::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
 use lyrel_daemon::tunnels::{CloudflaredConfig, CloudflaredTunnelProvider, TunnelManager};
 use lyrel_daemon::workspace_scripts::{HealthMonitorConfig, WorkspaceScriptManager};
+use lyrel_daemon::worktrees::{
+    BranchAction, CreateWorkspaceOptions, WorkspaceIsolation, create_workspace,
+};
 use lyrel_daemon::ws_transport::ServerTimingConfig;
 use lyrel_protocol::envelope::DaemonPermission;
 use lyrel_protocol::limits::WS_PROTOCOL_VERSION;
@@ -1256,6 +1260,538 @@ async fn service_tunnels_enforce_dual_permissions_and_auto_close_on_stop_and_exi
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn script_output_rpc_failed_exit_and_archive_cleanup() {
+    let temp = TempDir::new().unwrap();
+    let bin = compile_fake_bin(temp.path(), "fake_script_out_arch", FAKE_SCRIPT_SRC);
+    let (range_start, range_end) = find_free_port_range(2);
+
+    let ws_dir = temp.path().join("repo-output-archive");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let mut scripts_json = serde_json::Map::new();
+    scripts_json.insert(
+        "fail_cmd".to_owned(),
+        json!({
+            "command": format!("{} print_and_exit 42", quote_path(&bin))
+        }),
+    );
+    scripts_json.insert(
+        "empty_cmd".to_owned(),
+        json!({
+            "command": "   "
+        }),
+    );
+    scripts_json.insert(
+        "svc".to_owned(),
+        json!({
+            "type": "service",
+            "command": format!("{} serve_tcp", quote_path(&bin))
+        }),
+    );
+    #[cfg(windows)]
+    {
+        fs::write(
+            ws_dir.join("hello.cmd"),
+            "@echo off\r\necho WIN_CMD_OUTPUT\r\n",
+        )
+        .unwrap();
+        scripts_json.insert(
+            "win_cmd".to_owned(),
+            json!({
+                "command": "./hello"
+            }),
+        );
+    }
+
+    let cfg = json!({
+        "worktree": { "servicePorts": { "range": format!("{range_start}-{range_end}") } },
+        "scripts": scripts_json
+    });
+    fs::write(
+        ws_dir.join("lyrel.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let (server, state) = setup_daemon(&temp, HealthMonitorConfig::default(), None).await;
+    let ws_rec = state
+        .workspaces
+        .create_directory_workspace(None, &ws_dir, Some("out-arch-ws".into()), false, false)
+        .unwrap();
+    let (mut ws, _) = connect_open_ws(server.local_addr(), "out-arch-client").await;
+
+    // 1. Failing finite script reports status=failed, exitCode=42, error message, and live output via RPC.
+    send_rpc(
+        &mut ws,
+        json!({
+            "type": "workspace.script.start.request",
+            "workspaceId": ws_rec.workspace_id,
+            "scriptName": "fail_cmd",
+            "requestId": "start-fail"
+        }),
+    )
+    .await;
+    let start_fail = read_until_type(&mut ws, "workspace.script.start.response").await;
+    assert_eq!(start_fail["payload"]["ok"], json!(true), "{start_fail:?}");
+
+    let fail_update = read_until_script_update(&mut ws, |p| {
+        p["workspaceId"] == ws_rec.workspace_id
+            && p["scripts"].as_array().is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s["name"] == "fail_cmd"
+                        && s["status"]
+                            == serde_json::to_value(ScriptLifecycleState::Failed).unwrap()
+                })
+            })
+    })
+    .await;
+    let fail_entry = find_script(fail_update["scripts"].as_array().unwrap(), "fail_cmd");
+    assert_eq!(fail_entry["exitCode"], json!(42));
+    assert!(
+        fail_entry["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("42")),
+        "{fail_entry:?}"
+    );
+
+    // Query output via both `workspace.script.output.request` and `lyrel.script.output.request`.
+    send_rpc(
+        &mut ws,
+        json!({
+            "type": "workspace.script.output.request",
+            "workspaceId": ws_rec.workspace_id,
+            "scriptName": "fail_cmd",
+            "requestId": "out-ws-1"
+        }),
+    )
+    .await;
+    let out1 = read_until_type(&mut ws, "workspace.script.output.response").await;
+    assert_eq!(out1["payload"]["ok"], json!(true), "{out1:?}");
+    assert!(
+        out1["payload"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("STDERR:hello-from-script") && t.contains("ENV:LYREL_SCRIPT_NAME=fail_cmd")),
+        "{out1:?}"
+    );
+
+    send_rpc(
+        &mut ws,
+        json!({
+            "type": "lyrel.script.output.request",
+            "workspaceId": ws_rec.workspace_id,
+            "scriptName": "fail_cmd",
+            "requestId": "out-lyrel-1"
+        }),
+    )
+    .await;
+    let out2 = read_until_type(&mut ws, "lyrel.script.output.response").await;
+    assert_eq!(out2["payload"]["ok"], json!(true), "{out2:?}");
+    assert_eq!(out2["payload"]["text"], out1["payload"]["text"]);
+
+    // Empty command was rejected with warning and is not runnable.
+    send_rpc(
+        &mut ws,
+        json!({
+            "type": "workspace.script.start.request",
+            "workspaceId": ws_rec.workspace_id,
+            "scriptName": "empty_cmd",
+            "requestId": "start-empty"
+        }),
+    )
+    .await;
+    let empty_resp = read_until_type(&mut ws, "workspace.script.start.response").await;
+    assert_eq!(empty_resp["payload"]["ok"], json!(false), "{empty_resp:?}");
+
+    // 2. Windows `.cmd` execution via `shell: false` PATHEXT resolution.
+    #[cfg(windows)]
+    {
+        send_rpc(
+            &mut ws,
+            json!({
+                "type": "workspace.script.start.request",
+                "workspaceId": ws_rec.workspace_id,
+                "scriptName": "win_cmd",
+                "requestId": "start-win-cmd"
+            }),
+        )
+        .await;
+        let win_start = read_until_type(&mut ws, "workspace.script.start.response").await;
+        assert_eq!(win_start["payload"]["ok"], json!(true), "{win_start:?}");
+        let _ = read_until_script_update(&mut ws, |p| {
+            p["scripts"].as_array().is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s["name"] == "win_cmd"
+                        && s["status"]
+                            == serde_json::to_value(ScriptLifecycleState::Exited).unwrap()
+                })
+            })
+        })
+        .await;
+        send_rpc(
+            &mut ws,
+            json!({
+                "type": "workspace.script.output.request",
+                "workspaceId": ws_rec.workspace_id,
+                "scriptName": "win_cmd",
+                "requestId": "out-win-cmd"
+            }),
+        )
+        .await;
+        let win_out = read_until_type(&mut ws, "workspace.script.output.response").await;
+        assert!(
+            win_out["payload"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("WIN_CMD_OUTPUT")),
+            "{win_out:?}"
+        );
+    }
+
+    // 3. Start service, then archive workspace -> running service stops, port & ledger released!
+    send_rpc(
+        &mut ws,
+        json!({
+            "type": "workspace.script.start.request",
+            "workspaceId": ws_rec.workspace_id,
+            "scriptName": "svc",
+            "requestId": "start-svc-before-arch"
+        }),
+    )
+    .await;
+    let svc_resp = read_until_type(&mut ws, "workspace.script.start.response").await;
+    assert_eq!(svc_resp["payload"]["ok"], json!(true), "{svc_resp:?}");
+    let svc_port = svc_resp["payload"]["script"]["port"].as_u64().unwrap() as u16;
+    let svc_pid = svc_resp["payload"]["script"]["pid"].as_u64().unwrap() as u32;
+
+    send_rpc(
+        &mut ws,
+        json!({
+            "type": "archive_workspace_request",
+            "workspaceId": ws_rec.workspace_id,
+            "force": true,
+            "requestId": "arch-1"
+        }),
+    )
+    .await;
+    let arch_resp = read_until_type(&mut ws, "archive_workspace_response").await;
+    assert!(
+        arch_resp["payload"]["workspace"]["archivedAt"].is_string(),
+        "{arch_resp:?}"
+    );
+    assert!(
+        !state
+            .managed_processes
+            .list()
+            .iter()
+            .any(|r| r.pid == svc_pid),
+        "archived workspace must remove running service PID {svc_pid} from ledger"
+    );
+    // Released port must be bindable again.
+    let rebind = TcpListener::bind(("127.0.0.1", svc_port));
+    assert!(
+        rebind.is_ok(),
+        "archived service port {svc_port} should be released: {rebind:?}"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscribe_output_events_streams_chunks_and_stop_all_for_workspace_stops_removed_script() {
+    let temp = TempDir::new().unwrap();
+    let bin = compile_fake_bin(temp.path(), "fake_script_stream_stopall", FAKE_SCRIPT_SRC);
+    let (range_start, range_end) = find_free_port_range(2);
+
+    let ws_dir = temp.path().join("repo-stream-stopall");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let cfg = json!({
+        "worktree": { "servicePorts": { "range": format!("{range_start}-{range_end}") } },
+        "scripts": {
+            "svc": {
+                "type": "service",
+                "command": format!("{} serve_tcp", quote_path(&bin))
+            }
+        }
+    });
+    fs::write(
+        ws_dir.join("lyrel.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let (server, state) = setup_daemon(&temp, HealthMonitorConfig::default(), None).await;
+    let ws_rec = state
+        .workspaces
+        .create_directory_workspace(None, &ws_dir, Some("stream-ws".into()), false, false)
+        .unwrap();
+
+    let mut out_rx = state.workspace_scripts.subscribe_output_events();
+    let started = state
+        .workspace_scripts
+        .start_script(&ws_rec.workspace_id, "svc")
+        .await
+        .expect("start svc");
+    let svc_port = started.port.expect("allocated port");
+    let svc_pid = started.pid.expect("pid");
+
+    // 1. Verify live ScriptOutputUpdatePayload arrives via subscribe_output_events().
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_ready = false;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if ev.workspace_id == ws_rec.workspace_id
+                    && ev.script_name == "svc"
+                    && ev.text.contains(&format!("READY:{svc_port}"))
+                {
+                    assert!(!ev.chunk.is_empty());
+                    saw_ready = true;
+                    break;
+                }
+            }
+            Ok(Err(_)) => continue,
+            Err(_) => continue,
+        }
+    }
+    assert!(saw_ready, "expected live ScriptOutputUpdatePayload with READY:{svc_port}");
+
+    // 2. Delete script definition from lyrel.json while running, then call stop_all_for_workspace.
+    fs::write(ws_dir.join("lyrel.json"), "{}").unwrap();
+    state
+        .workspace_scripts
+        .stop_all_for_workspace(&ws_rec.workspace_id)
+        .await;
+
+    assert!(
+        !state
+            .managed_processes
+            .list()
+            .iter()
+            .any(|r| r.pid == svc_pid),
+        "stop_all_for_workspace must clean up ledger PID {svc_pid} even after lyrel.json removal"
+    );
+    assert!(
+        TcpListener::bind(("127.0.0.1", svc_port)).is_ok(),
+        "stop_all_for_workspace must release port {svc_port}"
+    );
+
+    server.shutdown().await;
+}
+
+async fn read_until_script_output_update<F>(ws: &mut WsStream, mut pred: F) -> Value
+where
+    F: FnMut(&Value) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let frame = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .expect("timed out waiting for lyrel.script.output.update")
+            .expect("WS stream ended")
+            .expect("WS error");
+        if let Message::Text(text) = frame {
+            let env: Value = serde_json::from_str(&text).expect("valid JSON");
+            if env["type"] == "session" && env["message"]["type"] == "lyrel.script.output.update" {
+                let payload = &env["message"]["payload"];
+                if pred(payload) {
+                    return payload.clone();
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ws_streams_lyrel_script_output_update_and_archive_stops_removed_script_cleanly() {
+    let temp = TempDir::new().unwrap();
+    let bin = compile_fake_bin(temp.path(), "fake_script_ws_e2e_stream", FAKE_SCRIPT_SRC);
+    let (range_start, range_end) = find_free_port_range(2);
+
+    // Initialize a real Git repo with lyrel.json so archive creates & removes a managed worktree.
+    let repo_dir = temp.path().join("repo-ws-e2e");
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git_checked(
+        ["init", "-b", "main"],
+        GitRunOptions {
+            cwd: Some(&repo_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    run_git_checked(
+        ["config", "user.name", "Test"],
+        GitRunOptions {
+            cwd: Some(&repo_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    run_git_checked(
+        ["config", "user.email", "test@local"],
+        GitRunOptions {
+            cwd: Some(&repo_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let cfg = json!({
+        "worktree": { "servicePorts": { "range": format!("{range_start}-{range_end}") } },
+        "scripts": {
+            "finite": {
+                "command": format!("{} print_and_exit 0", quote_path(&bin))
+            },
+            "svc": {
+                "type": "service",
+                "command": format!("{} serve_tcp", quote_path(&bin))
+            }
+        }
+    });
+    fs::write(
+        repo_dir.join("lyrel.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    run_git_checked(
+        ["add", "."],
+        GitRunOptions {
+            cwd: Some(&repo_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    run_git_checked(
+        ["commit", "-m", "init"],
+        GitRunOptions {
+            cwd: Some(&repo_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let (server, state) = setup_daemon(&temp, HealthMonitorConfig::default(), None).await;
+    let created = create_workspace(
+        state.file_guard.lyrel_home(),
+        &state.workspaces,
+        CreateWorkspaceOptions {
+            explicit_id: None,
+            project_id: None,
+            isolation: WorkspaceIsolation::NewWorktree {
+                repo_root: repo_dir.clone(),
+                base_ref: "main".to_owned(),
+                branch_action: BranchAction::BranchOff,
+                branch_name: Some("feat/ws-stream-archive".to_owned()),
+            },
+            title: Some("WS Stream & Archive".to_owned()),
+            background: false,
+            internal: false,
+        },
+    )
+    .expect("create managed worktree");
+    let ws_id = created.workspace.workspace_id.clone();
+    let wt_path = PathBuf::from(&created.workspace.cwd);
+
+    let (mut ws, _) = connect_open_ws(server.local_addr(), "ws-stream-client").await;
+
+    // 1. Start finite script -> WS receives real `lyrel.script.output.update` stdout+stderr frames.
+    send_rpc(
+        &mut ws,
+        json!({
+            "type": "workspace.script.start.request",
+            "workspaceId": ws_id,
+            "scriptName": "finite",
+            "requestId": "start-finite-stream"
+        }),
+    )
+    .await;
+    let finite_start = read_until_type(&mut ws, "workspace.script.start.response").await;
+    assert_eq!(finite_start["payload"]["ok"], json!(true), "{finite_start:?}");
+
+    let finite_out = read_until_script_output_update(&mut ws, |p| {
+        p["workspaceId"] == ws_id
+            && p["scriptName"] == "finite"
+            && p["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("STDERR:hello-from-script"))
+    })
+    .await;
+    assert!(
+        finite_out["chunk"]
+            .as_str()
+            .is_some_and(|c| !c.is_empty()),
+        "{finite_out:?}"
+    );
+
+    // 2. Start long-running service -> WS receives `lyrel.script.output.update` with `READY:<port>`.
+    send_rpc(
+        &mut ws,
+        json!({
+            "type": "workspace.script.start.request",
+            "workspaceId": ws_id,
+            "scriptName": "svc",
+            "requestId": "start-svc-stream"
+        }),
+    )
+    .await;
+    let svc_start = read_until_type(&mut ws, "workspace.script.start.response").await;
+    assert_eq!(svc_start["payload"]["ok"], json!(true), "{svc_start:?}");
+    let svc_port = svc_start["payload"]["script"]["port"].as_u64().unwrap() as u16;
+    let svc_pid = svc_start["payload"]["script"]["pid"].as_u64().unwrap() as u32;
+
+    let svc_out = read_until_script_output_update(&mut ws, |p| {
+        p["workspaceId"] == ws_id
+            && p["scriptName"] == "svc"
+            && p["text"]
+                .as_str()
+                .is_some_and(|t| t.contains(&format!("READY:{svc_port}")))
+    })
+    .await;
+    assert!(
+        svc_out["chunk"]
+            .as_str()
+            .is_some_and(|c| !c.is_empty()),
+        "{svc_out:?}"
+    );
+
+    // 3. Remove `svc` from worktree's lyrel.json while it is STILL running, then archive over WS.
+    fs::write(wt_path.join("lyrel.json"), "{}\n").unwrap();
+    send_rpc(
+        &mut ws,
+        json!({
+            "type": "archive_workspace_request",
+            "workspaceId": ws_id,
+            "force": true,
+            "requestId": "archive-removed-script"
+        }),
+    )
+    .await;
+    let arch_resp = read_until_type(&mut ws, "archive_workspace_response").await;
+    assert_eq!(
+        arch_resp["payload"]["directoryRemoved"],
+        json!(true),
+        "{arch_resp:?}"
+    );
+    assert_eq!(
+        arch_resp["payload"]["directoryLeftBehind"],
+        json!(false),
+        "{arch_resp:?}"
+    );
+    assert!(!wt_path.exists(), "managed worktree must be removed cleanly");
+    assert!(
+        !state
+            .managed_processes
+            .list()
+            .iter()
+            .any(|r| r.pid == svc_pid),
+        "WS archive must stop removed script PID {svc_pid} and remove it from ledger"
+    );
+    assert!(
+        TcpListener::bind(("127.0.0.1", svc_port)).is_ok(),
+        "WS archive must release port {svc_port}"
+    );
 
     server.shutdown().await;
 }

@@ -1,6 +1,14 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
-import { isRemoteHostUrl, normalizeBrowserUrl, resolveBrowserPlatformMode } from "./api";
+import {
+  extractScreenshotPayload,
+  formatBrowserAutomationResponse,
+  isRemoteHostUrl,
+  normalizeBrowserUrl,
+  parseBrowserAutomationRequest,
+  resolveBrowserPlatformMode,
+} from "./api";
+import { createColdNavigationController } from "./BrowserTabPane";
 import { BROWSER_FIXTURE_MODE_KEY } from "./BrowserTestFixture";
 
 function textOf(app: App, selector: string): string {
@@ -24,6 +32,18 @@ test("normalizeBrowserUrl enforces http/https/about:blank and rejects disallowed
     ok: true,
     url: "http://localhost:5173",
   });
+  expect(normalizeBrowserUrl("127.0.0.1:8080")).toEqual({
+    ok: true,
+    url: "http://127.0.0.1:8080",
+  });
+  expect(normalizeBrowserUrl("localhost:3000/page?tab=1")).toEqual({
+    ok: true,
+    url: "http://localhost:3000/page?tab=1",
+  });
+  expect(normalizeBrowserUrl("[::1]:3000/app")).toEqual({
+    ok: true,
+    url: "http://[::1]:3000/app",
+  });
   expect(normalizeBrowserUrl("example.com")).toEqual({
     ok: true,
     url: "https://example.com",
@@ -36,10 +56,108 @@ test("normalizeBrowserUrl enforces http/https/about:blank and rejects disallowed
     "vbscript:msgbox(1)",
     "lyrel://settings",
     "paseo://settings",
+    "https://example.com/a b",
     "   ",
   ]) {
     expect(normalizeBrowserUrl(bad).ok).toBe(false);
   }
+});
+
+test("parseBrowserAutomationRequest and formatBrowserAutomationResponse handle reverse-RPC envelopes", () => {
+  const parsed = parseBrowserAutomationRequest({
+    requestId: "req-99",
+    commandName: "click",
+    rawRequestJson: JSON.stringify({
+      type: "browser.automation.execute.request",
+      requestId: "req-99",
+      command: { command: "click", args: { browserId: "tab-1", ref: "@e2" } },
+    }),
+  });
+  expect(parsed).toEqual({
+    requestId: "req-99",
+    command: "click",
+    args: { browserId: "tab-1", ref: "@e2" },
+  });
+
+  const okResp = JSON.parse(
+    formatBrowserAutomationResponse({
+      requestId: "req-99",
+      ok: true,
+      result: { command: "click", browserId: "tab-1", ref: "@e2" },
+    }),
+  );
+  expect(okResp.type).toBe("browser.automation.execute.response");
+  expect(okResp.payload.requestId).toBe("req-99");
+  expect(okResp.payload.ok).toBe(true);
+  expect(okResp.payload.result.ref).toBe("@e2");
+
+  const errResp = JSON.parse(
+    formatBrowserAutomationResponse({
+      requestId: "req-99",
+      ok: false,
+      error: { code: "browser_stale_ref", message: "stale" },
+    }),
+  );
+  expect(errResp.payload.ok).toBe(false);
+  expect(errResp.payload.error.code).toBe("browser_stale_ref");
+
+  expect(extractScreenshotPayload({ dataBase64: "abc123", mimeType: "image/png" })).toEqual({
+    dataBase64: "abc123",
+    mimeType: "image/png",
+  });
+  expect(extractScreenshotPayload(JSON.stringify({ data: "cdp456" }))).toEqual({
+    dataBase64: "cdp456",
+    mimeType: "image/png",
+  });
+  expect(extractScreenshotPayload({ data: "" })).toBeNull();
+});
+
+test("createColdNavigationController queues pre-ready navigation, guards transient about:blank, and prevents double-loading", () => {
+  const ctrl = createColdNavigationController();
+  const tabId = "browser:default:cold-1";
+
+  // 1. Navigating before WebView2 signals ready queues without dropping.
+  expect(ctrl.queueOrSend(tabId, "http://127.0.0.1:5173", false)).toEqual({
+    action: "queue",
+    url: "http://127.0.0.1:5173",
+  });
+  // Later queued navigation supersedes earlier queued URL before ready.
+  expect(ctrl.queueOrSend(tabId, "http://127.0.0.1:3000/app", false)).toEqual({
+    action: "queue",
+    url: "http://127.0.0.1:3000/app",
+  });
+
+  // 2. Transient `about:blank` during cold boot does not clobber target http URL.
+  expect(
+    ctrl.onNavigationEvent(tabId, "about:blank", "http://127.0.0.1:3000/app"),
+  ).toEqual({ ignoreUrlChange: true });
+
+  // 3. When WebView2 fires `onReady`, queued URL flushes exactly once and is not re-dispatched.
+  expect(ctrl.onReady(tabId, "http://127.0.0.1:3000/app")).toEqual({
+    flushUrl: "http://127.0.0.1:3000/app",
+    needsColdFallbackCheck: false,
+  });
+  expect(
+    ctrl.checkColdFallback(tabId, "http://127.0.0.1:3000/app", false, false),
+  ).toBeNull();
+
+  // 4. Brand-new tab opened with initialUrl when WebView2 already started navigating does not double-load.
+  const tab2 = "browser:default:cold-2";
+  const plan2 = ctrl.onReady(tab2, "http://127.0.0.1:4173");
+  expect(plan2).toEqual({ flushUrl: null, needsColdFallbackCheck: true });
+  ctrl.onNavigationEvent(tab2, "http://127.0.0.1:4173", "http://127.0.0.1:4173");
+  expect(ctrl.checkColdFallback(tab2, "http://127.0.0.1:4173", false, false)).toBeNull();
+
+  // 5. Cold WebView2 that finished init without starting initialUrl load kicks off once and never loops.
+  const tab3 = "browser:default:cold-3";
+  expect(ctrl.onReady(tab3, "http://127.0.0.1:8080")).toEqual({
+    flushUrl: null,
+    needsColdFallbackCheck: true,
+  });
+  expect(ctrl.checkColdFallback(tab3, "http://127.0.0.1:8080", false, false)).toBe(
+    "http://127.0.0.1:8080",
+  );
+  expect(ctrl.checkColdFallback(tab3, "http://127.0.0.1:8080", false, false)).toBeNull();
 });
 
 test("resolveBrowserPlatformMode maps desktop, mobile, and web accurately", () => {
@@ -89,11 +207,13 @@ test("Desktop (windows 1280x800): URL bar, blocked scheme banner, Profile switch
   await app.press("id:browser-blocked-dismiss-btn");
   await app.waitUntil(() => !app.shows("id:browser-blocked-banner"));
 
-  // Valid URL navigation clears draft and updates active address.
+  // Valid URL navigation before ready sets loading state, clears blocked banner, and preserves address.
   await app.clear("id:browser-url-input");
-  await app.type("id:browser-url-input", "https://example.org/docs");
+  await app.type("id:browser-url-input", "http://127.0.0.1:3000/docs");
   await app.press("id:browser-go-btn");
   await app.waitUntil(() => !app.shows("id:browser-blocked-banner"));
+  await app.waitFor("id:browser-url-loading");
+  expect(app.value("id:browser-url-input")).toBe("http://127.0.0.1:3000/docs");
 
   // Open Profile switcher Popover, create a named profile, and switch to it.
   await app.press("id:browser-profile-trigger");
@@ -107,15 +227,34 @@ test("Desktop (windows 1280x800): URL bar, blocked scheme banner, Profile switch
   expect(textOf(app, "id:browser-audit-log")).toContain("CREATE:staging");
   expect(textOf(app, "id:browser-profile-trigger")).toContain("staging");
 
+  // Back and Forward buttons start disabled (`false`, not `undefined`).
+  expect(app.enabled("id:browser-back-btn")).toBe(false);
+  expect(app.enabled("id:browser-forward-btn")).toBe(false);
+  await app.press("id:browser-fixture-history-ready");
+  await app.waitUntil(() => app.enabled("id:browser-back-btn"));
+  expect(app.enabled("id:browser-forward-btn")).toBe(false);
+
+  // Navigation error surfaces visible error banner without leaking secrets.
+  await app.press("id:browser-fixture-nav-error");
+  await app.waitFor("id:browser-error-banner");
+  expect(textOf(app, "id:browser-error-banner")).toContain("ERR_CONNECTION_REFUSED");
+
   // New Tab button inherits active profile (`staging`).
   await app.press("id:browser-new-tab-btn");
   await app.waitUntil(() => textOf(app, "id:browser-new-tabs").includes("staging:"));
 
-  // DevTools and Element Annotation remain honestly gated (disabled) on Windows WebView2.
+  // DevTools remains disabled on Windows WebView2 while Element Annotation is enabled and invokes onAnnotateElement.
   await app.waitFor("id:browser-devtools-btn");
   await app.waitFor("id:browser-annotate-btn");
   expect(app.enabled("id:browser-devtools-btn")).toBe(false);
-  expect(app.enabled("id:browser-annotate-btn")).toBe(false);
+  expect(app.enabled("id:browser-annotate-btn")).toBe(true);
+
+  await app.press("id:browser-annotate-btn");
+  await app.waitFor("id:browser-annotate-card");
+  await app.type("id:browser-annotate-input", "Fix button alignment");
+  await app.press("id:browser-annotate-submit");
+  await app.waitUntil(() => !app.shows("id:browser-annotate-card"));
+  expect(textOf(app, "id:browser-annotations")).toContain("Fix button alignment");
 
   // Viewport popover: 14 presets + custom dimensions + zoom controls.
   await app.press("id:browser-viewport-trigger");

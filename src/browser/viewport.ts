@@ -160,7 +160,7 @@ export function resolveBrowserFeatureCapabilities(os: string): {
   nativeSurface: boolean;
   viewportPresets: boolean;
   screenshot: boolean;
-  elementAnnotation: false;
+  elementAnnotation: boolean;
   devtools: false;
 } {
   const nativeSurface = os === "windows" || os === "macos" || os === "linux";
@@ -168,7 +168,7 @@ export function resolveBrowserFeatureCapabilities(os: string): {
     nativeSurface,
     viewportPresets: nativeSurface,
     screenshot: os === "windows",
-    elementAnnotation: false,
+    elementAnnotation: os === "windows",
     devtools: false,
   };
 }

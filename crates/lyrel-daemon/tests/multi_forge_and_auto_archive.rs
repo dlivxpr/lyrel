@@ -1205,3 +1205,71 @@ fn auto_archive_fails_closed_when_history_json_is_corrupt() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn unauthenticated_cloud_host_and_missing_cli_report_authenticated_false() {
+    let home = TempDir::new().unwrap();
+    let repos = TempDir::new().unwrap();
+    let bin_dir = TempDir::new().unwrap();
+
+    // Fake `gh` returning empty `auth status` and `gh auth login` prompt on `pr view`.
+    let unauth_gh_src = r#"
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() >= 2 && args[0] == "auth" && args[1] == "status" {
+        eprintln!("You are not logged into any GitHub hosts. To log in, run: gh auth login");
+        std::process::exit(1);
+    }
+    if args.len() >= 2 && args[0] == "pr" && args[1] == "view" {
+        eprintln!("To get started with GitHub CLI, please run:  gh auth login");
+        std::process::exit(4);
+    }
+    if args.len() >= 1 && args[0] == "api" {
+        std::process::exit(1);
+    }
+    std::process::exit(2);
+}
+"#;
+    let fake_unauth_gh = compile_fake_bin(bin_dir.path(), "fake_unauth_gh", unauth_gh_src);
+    let mut cfg = forge_config_with_fakes(GraphQlBudgetConfig::default());
+    cfg.gh = ForgeCliExecutable::with_prefix(fake_unauth_gh, Vec::new());
+    // Non-existent glab executable -> CliUnavailable must also yield authenticated: false.
+    cfg.glab = ForgeCliExecutable::with_prefix(
+        bin_dir.path().join("definitely-missing-glab-cli"),
+        Vec::new(),
+    );
+    let registry = Arc::new(ForgeRegistry::new(cfg));
+    let (server, _state) = start_server(&home, registry).await;
+    let mut ws = connect_ws(server.local_addr()).await;
+
+    let gh_repo = repos.path().join("gh-unauth");
+    init_git_repo(&gh_repo, "https://github.com/upstream/core.git");
+    let gh_status = send_rpc(
+        &mut ws,
+        json!({
+            "type": "checkout_pr_status_request",
+            "requestId": "unauth_gh",
+            "cwd": gh_repo.to_string_lossy()
+        }),
+        "unauth_gh",
+    )
+    .await;
+    assert_eq!(gh_status["payload"]["forge"], "github");
+    assert_eq!(gh_status["payload"]["authenticated"], false);
+    assert_eq!(gh_status["payload"]["probeBlocked"], false);
+
+    let gl_repo = repos.path().join("gl-missing-cli");
+    init_git_repo(&gl_repo, "https://gitlab.com/upstream/app.git");
+    let gl_status = send_rpc(
+        &mut ws,
+        json!({
+            "type": "checkout_pr_status_request",
+            "requestId": "unauth_gl",
+            "cwd": gl_repo.to_string_lossy()
+        }),
+        "unauth_gl",
+    )
+    .await;
+    assert_eq!(gl_status["payload"]["forge"], "gitlab");
+    assert_eq!(gl_status["payload"]["authenticated"], false);
+}

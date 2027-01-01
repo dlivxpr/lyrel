@@ -476,8 +476,8 @@ export const CONNECT_APPS: readonly ConnectAppSpec[] = [
     category: "remote",
     requiresPublicUrl: true,
     requiresOAuth: true,
-    openUrl: "https://chatgpt.com",
-    docsUrl: "https://platform.openai.com/docs/guides/tools-connectors-mcp",
+    openUrl: "https://chatgpt.com/plugins",
+    docsUrl: "https://developers.openai.com/plugins/deploy/connect-chatgpt",
   },
   {
     id: "poke",
@@ -486,6 +486,7 @@ export const CONNECT_APPS: readonly ConnectAppSpec[] = [
     requiresPublicUrl: true,
     requiresOAuth: true,
     openUrl: "https://poke.com/settings/integrations",
+    docsUrl: "https://poke.com/docs/mcp-servers",
   },
   {
     id: "grok",
@@ -493,7 +494,8 @@ export const CONNECT_APPS: readonly ConnectAppSpec[] = [
     category: "remote",
     requiresPublicUrl: true,
     requiresOAuth: true,
-    openUrl: "https://grok.com",
+    openUrl: "https://x.ai/bot",
+    docsUrl: "https://docs.grok.com/grok-bot/mcp",
   },
   {
     id: "claude-code",
@@ -502,6 +504,7 @@ export const CONNECT_APPS: readonly ConnectAppSpec[] = [
     category: "local",
     requiresPublicUrl: false,
     requiresOAuth: false,
+    docsUrl: "https://code.claude.com/docs/en/mcp",
     snippetClient: "claude-code",
   },
   {
@@ -511,6 +514,7 @@ export const CONNECT_APPS: readonly ConnectAppSpec[] = [
     category: "local",
     requiresPublicUrl: false,
     requiresOAuth: false,
+    docsUrl: "https://learn.chatgpt.com/docs/extend/mcp?surface=cli",
     snippetClient: "codex",
   },
   {
@@ -520,6 +524,7 @@ export const CONNECT_APPS: readonly ConnectAppSpec[] = [
     category: "local",
     requiresPublicUrl: false,
     requiresOAuth: false,
+    docsUrl: "https://cursor.com/docs/context/mcp",
     snippetClient: "cursor",
   },
   {
@@ -529,6 +534,7 @@ export const CONNECT_APPS: readonly ConnectAppSpec[] = [
     category: "local",
     requiresPublicUrl: false,
     requiresOAuth: false,
+    docsUrl: "https://docs.openclaw.ai/tools/mcp",
     snippetClient: "openclaw",
   },
   {
@@ -538,6 +544,7 @@ export const CONNECT_APPS: readonly ConnectAppSpec[] = [
     category: "local",
     requiresPublicUrl: false,
     requiresOAuth: false,
+    docsUrl: "https://hermesagent.com/docs/user-guide/features/mcp",
     snippetClient: "hermes",
   },
   {

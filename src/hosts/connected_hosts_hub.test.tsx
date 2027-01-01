@@ -522,3 +522,106 @@ test("Desktop & Mobile: AddConnectionModal presents Direct (Form | URI), Remote 
   await mobile.press("id:add-host-method-remote-ssh");
   await mobile.waitFor("id:remote-ssh-unavailable");
 });
+
+test("Desktop (windows): ClientHostsPage switching, latency probe, error refusal banner, and AddConnectionModal SSH transport", async () => {
+  const home = isolatedTempHome("lyrel-s4-client-hosts");
+  const bin = daemonBinaryPath();
+  const hostA = `ch_a_${Date.now()}`;
+  const hostB = `ch_b_${Date.now()}`;
+  let started = false;
+
+  try {
+    const probe = await DesktopDaemon.startManaged({
+      home,
+      executable: bin,
+      listen: "127.0.0.1:0",
+      timeoutMs: 15_000,
+    });
+    started = true;
+    const wsUrlA = `ws://${probe.listen}/ws`;
+
+    await HostRuntime.addHost({
+      hostId: hostA,
+      label: "Primary Workstation",
+      url: wsUrlA,
+      transport: "directWs",
+    });
+    await HostRuntime.connect(hostA);
+
+    await HostRuntime.addHost({
+      hostId: hostB,
+      label: "Unreachable Lab",
+      url: "ws://127.0.0.1:1/ws",
+      transport: "directWs",
+    });
+    await HostRuntime.connect(hostB).catch(() => {});
+
+    const app = await open("./HostsAndHubFixture.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      storage: {
+        [FIXTURE_STORAGE_KEY]: JSON.stringify({
+          scenario: "client_hosts",
+          activeHostId: hostB,
+        }),
+      },
+    });
+
+    await app.waitFor("id:client-hosts-section");
+    await app.waitFor(`id:client-host-row-${hostA}`);
+    await app.waitFor(`id:client-host-row-${hostB}`);
+
+    // Open hostA detail -> probe latency & switch active host from hostB -> hostA.
+    await app.press(`id:client-host-row-${hostA}`);
+    await app.waitFor("id:client-host-detail-page");
+    await app.waitFor("id:client-host-probe-btn");
+    await app.press("id:client-host-probe-btn");
+    await app.waitFor("id:client-host-detail-switch-btn");
+    await app.press("id:client-host-detail-switch-btn");
+    await app.waitUntil(() => app.texts("id:fixture-active-host")[0] === `ACTIVE=${hostA}`);
+
+    // Navigate back and open unreachable hostB -> lastError surfaces structured Alert banner.
+    await app.press("id:client-host-back-breadcrumb");
+    await app.waitFor(`id:client-host-row-${hostB}`);
+    await app.press(`id:client-host-row-${hostB}`);
+    await app.waitFor("id:host-connection-error");
+    await app.waitFor("id:client-host-connect-btn");
+
+    // Verify SSH form registers host with transport === "sshTunnel" (never "directWs").
+    const sshApp = await open("./HostsAndHubFixture.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      storage: {
+        [FIXTURE_STORAGE_KEY]: JSON.stringify({
+          scenario: "add_modal",
+          sshSupported: true,
+        }),
+      },
+    });
+    await sshApp.waitFor("id:fixture-open-add-connection-btn");
+    await sshApp.press("id:fixture-open-add-connection-btn");
+    await sshApp.press("id:add-host-method-remote-ssh");
+    await sshApp.type("id:remote-ssh-target-input", "ssh://dev@127.0.0.1:1?remotePort=6789");
+    await sshApp.press("id:remote-ssh-submit");
+    await sshApp.waitUntil(() =>
+      HostRuntime.listHosts().some((h) => h.url.startsWith("ssh://dev@127.0.0.1:1")),
+    );
+    const sshHost = HostRuntime.listHosts().find((h) => h.url.startsWith("ssh://dev@127.0.0.1:1"));
+    expect(sshHost?.transport).toBe("sshTunnel");
+    if (sshHost) {
+      await HostRuntime.removeHost(sshHost.hostId, true).catch(() => {});
+    }
+  } finally {
+    await HostRuntime.removeHost(hostA, true).catch(() => {});
+    await HostRuntime.removeHost(hostB, true).catch(() => {});
+    if (started) {
+      try {
+        DesktopDaemon.stop(home, false);
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+});

@@ -973,7 +973,7 @@ async fn schedule_authorization_and_mcp_tools_are_enforced() {
     assert_eq!(v_err["message"]["type"], "rpc_error");
     assert_eq!(v_err["message"]["payload"]["code"], "permission_denied");
 
-    // External MCP tool wiring: DaemonRead can call schedules_list; AutomationManage can call schedules_create.
+    // External MCP tool wiring: canonical `create_schedule` / `list_schedules` both enforce AutomationManage.
     let reader = ExternalMcpCaller {
         credential_id: Some("cred-r".to_owned()),
         auth_kind: None,
@@ -988,8 +988,8 @@ async fn schedule_authorization_and_mcp_tools_are_enforced() {
         ],
     };
 
-    // Reader cannot invoke schedules_create.
-    let denied = handle_external_mcp_json_rpc(
+    // Reader (DaemonRead only) cannot invoke create_schedule or list_schedules.
+    let denied_create = handle_external_mcp_json_rpc(
         &state.tool_catalog,
         &reader,
         &json!({
@@ -997,37 +997,57 @@ async fn schedule_authorization_and_mcp_tools_are_enforced() {
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "schedules_create",
+                "name": "create_schedule",
                 "arguments": {
                     "cron": "0 9 * * *",
                     "prompt": "hello",
+                    "provider": "claude",
                     "cwd": project_dir.path().to_string_lossy()
                 }
             }
         }),
     );
-    let lyrel_daemon::tool_catalog::McpHttpReply::Json(denied_val) = denied else {
+    let lyrel_daemon::tool_catalog::McpHttpReply::Json(denied_create_val) = denied_create else {
         panic!("expected JSON reply");
     };
     assert!(
-        denied_val.get("error").is_some(),
-        "expected denied: {denied_val}"
+        denied_create_val.get("error").is_some(),
+        "expected reader denied on create_schedule: {denied_create_val}"
     );
 
-    // Manager creates via schedules_create -> real file on disk!
+    let denied_list = handle_external_mcp_json_rpc(
+        &state.tool_catalog,
+        &reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "list_schedules", "arguments": {} }
+        }),
+    );
+    let lyrel_daemon::tool_catalog::McpHttpReply::Json(denied_list_val) = denied_list else {
+        panic!("expected JSON reply");
+    };
+    assert!(
+        denied_list_val.get("error").is_some(),
+        "expected reader denied on list_schedules: {denied_list_val}"
+    );
+
+    // Manager creates via canonical create_schedule -> real file on disk!
     let created = handle_external_mcp_json_rpc(
         &state.tool_catalog,
         &manager,
         &json!({
             "jsonrpc": "2.0",
-            "id": 2,
+            "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "schedules_create",
+                "name": "create_schedule",
                 "arguments": {
                     "name": "MCP Schedule",
                     "cron": "0 9 * * *",
                     "prompt": "check status",
+                    "provider": "claude",
                     "cwd": project_dir.path().to_string_lossy()
                 }
             }
@@ -1040,20 +1060,20 @@ async fn schedule_authorization_and_mcp_tools_are_enforced() {
         created_val["result"]["isError"], false,
         "unexpected: {created_val}"
     );
-    let created_id = created_val["result"]["structuredContent"]["schedule"]["id"]
+    let created_id = created_val["result"]["structuredContent"]["id"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    // Reader lists via schedules_list -> sees the real persisted schedule!
+    // Manager lists via canonical list_schedules -> sees the real persisted schedule!
     let listed = handle_external_mcp_json_rpc(
         &state.tool_catalog,
-        &reader,
+        &manager,
         &json!({
             "jsonrpc": "2.0",
-            "id": 3,
+            "id": 4,
             "method": "tools/call",
-            "params": { "name": "schedules_list", "arguments": {} }
+            "params": { "name": "list_schedules", "arguments": {} }
         }),
     );
     let lyrel_daemon::tool_catalog::McpHttpReply::Json(listed_val) = listed else {
@@ -1068,6 +1088,209 @@ async fn schedule_authorization_and_mcp_tools_are_enforced() {
 
     // Ensure ScheduleService::new works standalone without SQLite.
     let _standalone = ScheduleService::new(home.path().to_path_buf());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn heartbeat_scheduler_fires_on_cron_survives_restart_and_disables_on_archive() {
+    let home = TempDir::new().unwrap();
+    let project_dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new("2026-07-01T10:00:00Z"));
+    let (server, state, mut ws) =
+        setup_owner_ws(&home, None, Some(clock.clone()), Some(Duration::from_millis(20))).await;
+    state.agents.set_heartbeat_clock_for_test(clock.clone());
+    state
+        .agents
+        .set_heartbeat_tick_interval_for_test(Duration::from_millis(20));
+
+    let agent_id = create_mock_agent(&state, &project_dir.path().to_string_lossy()).await;
+
+    // 1. Create an enabled every-minute heartbeat via lyrel.heartbeat.create.request
+    send_session_msg(
+        &mut ws,
+        json!({
+            "type": "lyrel.heartbeat.create.request",
+            "requestId": "hb-create-1",
+            "agentId": agent_id,
+            "label": "Progress Pulse",
+            "cron": "* * * * *",
+            "prompt": "Report status",
+            "enabled": true
+        }),
+    )
+    .await;
+    let hb_resp = recv_for_request_id(&mut ws, "hb-create-1").await;
+    assert_eq!(hb_resp["message"]["type"], "lyrel.heartbeat.create.response");
+    let hb_id = hb_resp["message"]["payload"]["heartbeat"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        hb_resp["message"]["payload"]["heartbeat"]["nextTriggerAt"].as_str(),
+        Some("2026-07-01T10:01:00.000Z"),
+        "nextTriggerAt should be computed on create"
+    );
+
+    // 2. Advance clock past the next minute boundary and tick deterministically
+    clock.set("2026-07-01T10:01:05Z");
+    let fired = state.agents.tick_heartbeats_once(clock.now()).await.unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].id, hb_id);
+    assert_eq!(fired[0].trigger_count, 1);
+
+    // Re-ticking within the same minute slot must NOT double-fire
+    let fired_again = state.agents.tick_heartbeats_once(clock.now()).await.unwrap();
+    assert!(fired_again.is_empty());
+
+    // Verify persisted state via lyrel.heartbeat.list.request
+    send_session_msg(
+        &mut ws,
+        json!({
+            "type": "lyrel.heartbeat.list.request",
+            "requestId": "hb-list-1",
+            "agentId": agent_id
+        }),
+    )
+    .await;
+    let list_resp = recv_for_request_id(&mut ws, "hb-list-1").await;
+    let hbs = list_resp["message"]["payload"]["heartbeats"]
+        .as_array()
+        .unwrap();
+    assert_eq!(hbs.len(), 1);
+    assert_eq!(hbs[0]["triggerCount"], 1);
+    assert!(hbs[0]["lastTriggeredAt"].is_string());
+
+    server.shutdown().await;
+
+    // 3. Restart daemon against the same home/db -> heartbeat survives and background scheduler fires next slot!
+    let clock2 = Arc::new(ManualClock::new("2026-07-01T10:02:05Z"));
+    let db2 = Arc::new(DaemonDatabase::open(&home.path().join("lyrel.db")).unwrap());
+    let keypair2 = DaemonKeyPair::load_or_generate(home.path()).unwrap();
+    let limiter2 = Arc::new(PasswordAttemptLimiter::new(
+        PasswordAttemptLimiterConfig::default(),
+    ));
+    let access2 = Arc::new(AccessService::new(
+        Arc::clone(&db2),
+        home.path().to_path_buf(),
+        "srv_slice6_schedules".to_owned(),
+        keypair2,
+        limiter2,
+        Arc::new(NoopSignInPluginHook),
+    ));
+    let state2 = Arc::new(
+        SharedDaemonState::initialize(
+            db2,
+            access2,
+            Arc::new(ActiveSessionRegistry::new()),
+            Arc::new(SessionDelivery::new()),
+            home.path().to_path_buf(),
+        )
+        .unwrap(),
+    );
+    state2.agents.set_heartbeat_clock_for_test(clock2.clone());
+    state2
+        .agents
+        .set_heartbeat_tick_interval_for_test(Duration::from_millis(20));
+    let server2 = DaemonHttpServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state2),
+        HttpServerConfig {
+            server_id: "srv_slice6_schedules".to_owned(),
+            worker_pid: std::process::id(),
+            allowed_hosts: HashSet::new(),
+            allowed_origins: HashSet::new(),
+            bearer_token: None,
+            internal_token: None,
+            ws_timing: ServerTimingConfig::default(),
+            static_dir: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let items = state2.agents.heartbeats().list(&agent_id).unwrap();
+        if items[0].trigger_count >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for background heartbeat scheduler after restart: {items:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 4. Archiving the agent disables its heartbeats so they stop firing
+    state2.agents.archive_agent(&agent_id).await.unwrap();
+    let after_archive = state2.agents.heartbeats().list(&agent_id).unwrap();
+    assert!(!after_archive[0].enabled);
+    assert!(after_archive[0].next_trigger_at.is_none());
+
+    server2.shutdown().await;
+}
+
+#[tokio::test]
+async fn schedule_dedup_skips_completed_and_new_agent_archive_on_finish_completes_cleanly() {
+    let home = TempDir::new().unwrap();
+    let project_dir = TempDir::new().unwrap();
+    let (server, state) = start_server_with_options(&home, None, None, None).await;
+
+    // 1. Create new_agent schedule with maxRuns=1 and archiveOnFinish=true
+    let first = state
+        .schedules
+        .create(lyrel_daemon::schedules::CreateScheduleInput {
+            name: Some("One Shot Build".to_owned()),
+            prompt: "Run checks".to_owned(),
+            cadence: ScheduleCadence::Cron {
+                expression: "0 9 * * *".to_owned(),
+                timezone: Some("UTC".to_owned()),
+            },
+            target: ScheduleTarget::NewAgent {
+                cwd: project_dir.path().to_string_lossy().into_owned(),
+                provider: Some("mock".to_owned()),
+                model: None,
+                mode_id: None,
+            },
+            max_runs: Some(1),
+            expires_at: None,
+            archive_on_finish: Some(true),
+        })
+        .unwrap();
+    assert!(!first.deduplicated);
+
+    let run = state.schedules.run_once(&first.record.id).await.unwrap();
+    assert_eq!(run.run.status, "succeeded");
+    assert_eq!(run.record.status, ScheduleStatus::Completed);
+    let spawned_agent_id = run.run.agent_id.expect("spawned agentId");
+    let spawned_agent = state.agents.get_agent(&spawned_agent_id).unwrap().unwrap();
+    assert!(spawned_agent.archived_at.is_some());
+
+    // 2. Creating with the same (name, target) after completion MUST create a new schedule (not update Completed)
+    let second = state
+        .schedules
+        .create(lyrel_daemon::schedules::CreateScheduleInput {
+            name: Some("One Shot Build".to_owned()),
+            prompt: "Run checks again".to_owned(),
+            cadence: ScheduleCadence::Cron {
+                expression: "0 9 * * *".to_owned(),
+                timezone: Some("UTC".to_owned()),
+            },
+            target: ScheduleTarget::NewAgent {
+                cwd: project_dir.path().to_string_lossy().into_owned(),
+                provider: Some("mock".to_owned()),
+                model: None,
+                mode_id: None,
+            },
+            max_runs: Some(2),
+            expires_at: None,
+            archive_on_finish: Some(false),
+        })
+        .unwrap();
+    assert!(!second.deduplicated);
+    assert_ne!(second.record.id, first.record.id);
+    assert_eq!(second.record.status, ScheduleStatus::Active);
 
     server.shutdown().await;
 }

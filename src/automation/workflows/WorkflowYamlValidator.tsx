@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, View, type JSX } from "nsh";
+import { computed, linkedSignal, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type {
   WorkflowDiagnosticDto,
@@ -14,6 +14,8 @@ import {
   StatusPill,
   Surface,
   Textarea,
+  Toggle,
+  ToggleGroup,
 } from "../../ui";
 
 /** Built-in valid multi-state sample demonstrating agent, gate, and subject conflict policy. */
@@ -58,8 +60,18 @@ export interface WorkflowYamlValidatorProps {
   onLoadSample?: () => void;
   /** Optional callback to clear the editor. */
   onClear?: () => void;
-  /** Optional callback to save validated YAML to `.lyrel/triggers/<filename>` (`DIV-024`). */
-  onSave?: (filename: string, yaml: string) => Promise<void> | void;
+  /** Whether saving to project `.lyrel/triggers/` is available. */
+  canSaveProject?: boolean;
+  /** Whether saving to Daemon storage is available. */
+  canSaveDaemon?: boolean;
+  /** Optional workflow ID currently being edited. */
+  editingWorkflowId?: string | null;
+  /** Optional callback to save validated YAML to `.lyrel/triggers/<filename>` (`DIV-024`) or Daemon. */
+  onSave?: (
+    filename: string,
+    yaml: string,
+    target: "project" | "daemon",
+  ) => Promise<void> | void;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -123,7 +135,40 @@ function DiagnosticRow(props: { diag: WorkflowDiagnosticDto }): JSX.Element {
  * engine (`WorkflowValidator.validateYaml`, zero daemon round-trip).
  */
 export function WorkflowYamlValidator(props: WorkflowYamlValidatorProps): JSX.Element {
-  const filenameDraft = signal("custom-workflow.yaml");
+  const allowProject = () => props.canSaveProject ?? Boolean(props.onSave);
+  const allowDaemon = () => props.canSaveDaemon ?? false;
+  const defaultFilename = computed(() => {
+    const sp = props.sourcePath;
+    if (sp && sp.trim()) {
+      const normalized = sp.replace(/[\\/]+$/, "");
+      const parts = normalized.split(/[\\/]/).filter(Boolean);
+      const base = parts[parts.length - 1];
+      if (base && (base.endsWith(".yml") || base.endsWith(".yaml"))) {
+        return base;
+      }
+    }
+    return "custom-workflow.yaml";
+  });
+  const filenameDraft = linkedSignal(() => defaultFilename());
+  const defaultSaveTarget = computed<"project" | "daemon">(() => {
+    const sp = props.sourcePath;
+    if (sp && sp.trim()) {
+      const normalized = sp.replace(/[\\/]+$/, "");
+      const parts = normalized.split(/[\\/]/).filter(Boolean);
+      const base = parts[parts.length - 1];
+      if (base && (base.endsWith(".yml") || base.endsWith(".yaml"))) {
+        return "project";
+      }
+    }
+    if (props.editingWorkflowId && !sp && allowDaemon()) {
+      return "daemon";
+    }
+    if (!allowProject() && allowDaemon()) {
+      return "daemon";
+    }
+    return "project";
+  });
+  const saveTarget = linkedSignal(() => defaultSaveTarget());
   const saving = signal(false);
   const saveFeedback = signal<{ ok: boolean; text: string } | null>(null);
   const validation = () => props.validation;
@@ -135,18 +180,27 @@ export function WorkflowYamlValidator(props: WorkflowYamlValidatorProps): JSX.El
 
   const handleSave = async () => {
     if (!props.onSave || saving()) return;
+    const target: "project" | "daemon" =
+      saveTarget() === "daemon" && allowDaemon()
+        ? "daemon"
+        : allowProject()
+          ? "project"
+          : "daemon";
     const fname = filenameDraft().trim();
-    if (!fname || (!fname.endsWith(".yml") && !fname.endsWith(".yaml"))) {
+    if (target === "project" && (!fname || (!fname.endsWith(".yml") && !fname.endsWith(".yaml")))) {
       saveFeedback.set({ ok: false, text: t("workflows.validator.saveExtensionError") });
       return;
     }
     saving.set(true);
     saveFeedback.set(null);
     try {
-      await props.onSave(fname, props.yaml);
+      await props.onSave(fname || "daemon.yaml", props.yaml, target);
       saveFeedback.set({
         ok: true,
-        text: t("workflows.validator.savedNotice", { filename: fname }),
+        text:
+          target === "daemon"
+            ? `${t("workflows.sources.daemon")}: ${validation()?.workflowId ?? fname}`
+            : t("workflows.validator.savedNotice", { filename: fname }),
       });
     } catch (err) {
       saveFeedback.set({ ok: false, text: String(err) });
@@ -204,31 +258,59 @@ export function WorkflowYamlValidator(props: WorkflowYamlValidatorProps): JSX.El
         </View>
 
         {props.onSave ? (
-          <View class="flex-row flex-wrap items-end gap-2">
-            <View class="min-w-44 flex-1">
-              <Field label={t("workflows.validator.saveFilenameLabel")}>
-                <Input
-                  testID="workflow-yaml-filename-input"
+          <View class="gap-2">
+            {() =>
+              allowProject() && allowDaemon() ? (
+                <ToggleGroup
+                  testID="workflow-yaml-save-target"
                   size="sm"
-                  value={filenameDraft()}
-                  placeholder="my-workflow.yaml"
+                  value={saveTarget()}
                   onChange={({ value }) => {
-                    filenameDraft.set(value);
-                    if (saveFeedback()) saveFeedback.set(null);
+                    if (value === "project" || value === "daemon") {
+                      saveTarget.set(value);
+                      if (saveFeedback()) saveFeedback.set(null);
+                    }
                   }}
-                />
-              </Field>
+                >
+                  <Toggle testID="workflow-save-target-project" value="project">
+                    {t("workflows.sources.lyrelTriggers")}
+                  </Toggle>
+                  <Toggle testID="workflow-save-target-daemon" value="daemon">
+                    {t("workflows.sources.daemon")}
+                  </Toggle>
+                </ToggleGroup>
+              ) : null
+            }
+            <View class="flex-row flex-wrap items-end gap-2">
+              {() =>
+                saveTarget() === "project" && allowProject() ? (
+                  <View class="min-w-44 flex-1">
+                    <Field label={t("workflows.validator.saveFilenameLabel")}>
+                      <Input
+                        testID="workflow-yaml-filename-input"
+                        size="sm"
+                        value={filenameDraft()}
+                        placeholder="my-workflow.yaml"
+                        onChange={({ value }) => {
+                          filenameDraft.set(value);
+                          if (saveFeedback()) saveFeedback.set(null);
+                        }}
+                      />
+                    </Field>
+                  </View>
+                ) : null
+              }
+              <Button
+                testID="workflow-yaml-save-btn"
+                variant="primary"
+                size="sm"
+                loading={saving()}
+                disabled={saving() || !validation()?.valid}
+                onPress={() => void handleSave()}
+              >
+                {t("workflows.validator.saveButton")}
+              </Button>
             </View>
-            <Button
-              testID="workflow-yaml-save-btn"
-              variant="primary"
-              size="sm"
-              loading={saving()}
-              disabled={saving() || !validation()?.valid}
-              onPress={() => void handleSave()}
-            >
-              {t("workflows.validator.saveButton")}
-            </Button>
           </View>
         ) : null}
 

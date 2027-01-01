@@ -596,7 +596,7 @@ impl BrowserHostRegistry {
             Ok(Ok(Ok(payload))) => payload,
         };
 
-        decode_execute_response_payload(response_payload)
+        decode_execute_response_payload(command_name, response_payload)
     }
 
     /// Sends a serialized envelope through `send_session_json_pub` (used by unit helpers).
@@ -1068,10 +1068,42 @@ pub fn parse_browser_command(
     }
 }
 
-fn decode_execute_response_payload(payload: Value) -> Result<Value, BrowserToolError> {
+fn decode_execute_response_payload(
+    command_name: &str,
+    payload: Value,
+) -> Result<Value, BrowserToolError> {
     let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
     if ok {
         let mut result = payload.get("result").cloned().unwrap_or(Value::Null);
+        if let Value::String(raw) = &result {
+            let trimmed = raw.trim();
+            if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                result = parsed;
+            }
+        }
+        if command_name == "screenshot"
+            && let Some(obj) = result.as_object_mut()
+        {
+            if !obj.contains_key("dataBase64")
+                && let Some(raw_data) = obj
+                    .remove("data")
+                    .and_then(|v| match v {
+                        Value::String(s) if !s.trim().is_empty() => Some(s),
+                        _ => None,
+                    })
+            {
+                obj.insert("dataBase64".to_owned(), Value::String(raw_data));
+            }
+            if !obj.contains_key("mimeType") {
+                obj.insert("mimeType".to_owned(), Value::String("image/png".to_owned()));
+            }
+            if !obj.contains_key("command") {
+                obj.insert("command".to_owned(), Value::String("screenshot".to_owned()));
+            }
+        }
         if let Some(dialogs) = payload.get("dialogs")
             && let Some(obj) = result.as_object_mut()
             && !obj.contains_key("dialogs")

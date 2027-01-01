@@ -1,6 +1,8 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { WorkflowValidator } from "lyrel-native";
+import { seedDirectoryMirrorForTest } from "../../components/directory_state";
+import { resolveWorkspaceWorkflowProjectRoot } from "../../components/WorkspaceScreen";
 import { createWorkflowStore, type WorkflowClient } from "./store";
 import {
   buildSampleDefinitions,
@@ -366,4 +368,105 @@ test("Mobile (ios 390x844 & android 412x915): responsive runs navigation, gate r
     await app.press("id:workflow-yaml-load-sample-btn");
     await app.waitFor("id:workflow-yaml-valid-pill");
   }
+});
+
+test("Desktop (windows 1280x800): creates Daemon workflow, edits existing definition, and deletes with AlertDialog confirmation", async () => {
+  const app = await open("./WorkflowsTestFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: { [WORKFLOWS_FIXTURE_MODE_KEY]: "default" },
+  });
+
+  await app.waitFor("id:workflows-panel");
+  await app.waitFor("id:workflow-def-pr-pipeline");
+
+  // 1. Create a new Daemon-persisted workflow from header CTA
+  await app.press("id:workflows-new-btn");
+  await app.waitFor("id:workflow-yaml-validator");
+  await app.waitFor("id:workflow-save-target-daemon");
+  await app.press("id:workflow-save-target-daemon");
+  await app.clear("id:workflow-yaml-input");
+  await app.type(
+    "id:workflow-yaml-input",
+    `id: custom-daemon-flow
+on:
+  manual: {}
+initial: check
+states:
+  check:
+    kind: agent
+    prompt: "Check"
+    on:
+      ok: done
+`,
+  );
+  await app.waitFor("id:workflow-yaml-valid-pill");
+  await app.press("id:workflow-yaml-save-btn");
+  await app.waitFor("id:workflow-yaml-save-feedback");
+
+  // Switch back to Definitions tab and see the new Daemon workflow
+  await app.press("id:workflows-tab-definitions");
+  await app.waitFor("id:workflow-def-custom-daemon-flow");
+  expect(textOf(app, "id:workflow-def-source-custom-daemon-flow")).toContain("Daemon");
+
+  // 2. Edit an existing .lyrel/triggers/ definition -> opens validator pre-filled with filename & YAML
+  await app.press("id:workflow-def-edit-pr-pipeline");
+  await app.waitFor("id:workflow-yaml-validator");
+  expect(app.value("id:workflow-yaml-filename-input")).toBe("pr-pipeline.yml");
+  expect(app.value("id:workflow-yaml-input")).toContain("id: pr-pipeline");
+
+  // 3. Delete definition -> Cancel preserves, Delete removes
+  await app.press("id:workflows-tab-definitions");
+  await app.waitFor("id:workflow-def-delete-custom-daemon-flow");
+  app.onDialog(() => "Cancel");
+  await app.press("id:workflow-def-delete-custom-daemon-flow");
+  expect(app.shows("id:workflow-def-custom-daemon-flow")).toBe(true);
+
+  app.onDialog(() => "Delete");
+  await app.press("id:workflow-def-delete-custom-daemon-flow");
+  await app.waitUntil(() => !app.shows("id:workflow-def-custom-daemon-flow"));
+});
+
+test("resolveWorkspaceWorkflowProjectRoot resolves owning project rootPath for managed worktree workspaces", () => {
+  seedDirectoryMirrorForTest({
+    projects: [
+      {
+        hostId: "local",
+        projectId: "proj_1",
+        displayName: "Lyrel",
+        rootPath: "/repo/lyrel",
+      },
+    ],
+    workspaces: [
+      {
+        hostId: "local",
+        hostLabel: "Local",
+        workspaceId: "ws_wt",
+        projectId: "proj_1",
+        displayName: "feat/workflows",
+        cwd: "/Users/test/.lyrel/worktrees/proj_1/wt_1",
+        labels: [],
+        pinned: false,
+        fromCache: false,
+        serviceHealth: "idle",
+      },
+      {
+        hostId: "local",
+        hostLabel: "Local",
+        workspaceId: "ws_orphan",
+        projectId: null,
+        displayName: "scratch",
+        cwd: "/tmp/scratch-dir",
+        labels: [],
+        pinned: false,
+        fromCache: false,
+        serviceHealth: "idle",
+      },
+    ],
+  });
+
+  expect(resolveWorkspaceWorkflowProjectRoot("local", "ws_wt")).toBe("/repo/lyrel");
+  expect(resolveWorkspaceWorkflowProjectRoot("local", "ws_orphan")).toBe("/tmp/scratch-dir");
+  expect(resolveWorkspaceWorkflowProjectRoot("local", "ws_missing")).toBeNull();
 });

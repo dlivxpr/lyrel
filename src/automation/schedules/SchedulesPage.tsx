@@ -332,6 +332,11 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
           max: record.maxRuns,
         }),
       );
+    } else if (record.runCount > 0) {
+      metaParts.push(t("schedules.meta.runCount", { count: record.runCount }));
+    }
+    if (record.expiresAt) {
+      metaParts.push(t("schedules.meta.expiresAt", { time: record.expiresAt }));
     }
 
     return (
@@ -410,13 +415,15 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
                   : t("schedules.actions.resume")}
               </MenuItem>
             ) : null}
-            <MenuItem
-              testID={`schedule-run-once-${record.id}`}
-              icon="play"
-              onSelect={() => void handleRunOnce(record)}
-            >
-              {t("schedules.actions.runOnce")}
-            </MenuItem>
+            {record.status !== "completed" ? (
+              <MenuItem
+                testID={`schedule-run-once-${record.id}`}
+                icon="play"
+                onSelect={() => void handleRunOnce(record)}
+              >
+                {t("schedules.actions.runOnce")}
+              </MenuItem>
+            ) : null}
             <MenuItem
               testID={`schedule-logs-${record.id}`}
               icon="file-text"

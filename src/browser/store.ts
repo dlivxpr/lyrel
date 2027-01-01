@@ -31,8 +31,8 @@ export interface BrowserTabState {
   zoom: BrowserZoomLevel;
   url: string;
   urlDraft: string;
-  canGoBack: boolean | null;
-  canGoForward: boolean | null;
+  canGoBack: boolean;
+  canGoForward: boolean;
   ready: boolean;
   loading: boolean;
   error: string | null;
@@ -106,8 +106,8 @@ export function ensureBrowserTab(init: {
     zoom: DEFAULT_BROWSER_ZOOM,
     url: initialUrl,
     urlDraft: initialUrl === "about:blank" ? "" : initialUrl,
-    canGoBack: null,
-    canGoForward: null,
+    canGoBack: false,
+    canGoForward: false,
     ready: false,
     loading: false,
     error: null,
@@ -145,8 +145,8 @@ export function setBrowserUrlDraft(tabId: string, urlDraft: string): void {
 export function setBrowserTabProfile(tabId: string, profileId: string): void {
   updateBrowserTab(tabId, {
     profileId: profileId.trim() || "default",
-    canGoBack: null,
-    canGoForward: null,
+    canGoBack: false,
+    canGoForward: false,
     error: null,
   });
 }

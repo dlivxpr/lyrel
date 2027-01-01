@@ -170,6 +170,31 @@ impl ForgeError {
     }
 }
 
+/// Returns `true` when companion CLI stderr/error output indicates missing or invalid auth.
+pub(crate) fn is_unauthenticated_cli_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "not logged in",
+        "not logged into",
+        "gh auth login",
+        "glab auth login",
+        "tea login",
+        "no logins found",
+        "authentication failed",
+        "authentication required",
+        "not authenticated",
+        "must be authenticated",
+        "invalid token",
+        "missing token",
+        "no token",
+        "bad credentials",
+        "unauthorized",
+        "401",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// Parsed Git remote coordinates pointing at a **Forge** host and repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1346,7 +1371,7 @@ impl ForgeRegistry {
         preferred_remote: Option<&str>,
     ) -> Result<(ForgeStatusPayload, Option<String>), ForgeError> {
         let remote = self.detect_remote(cwd, preferred_remote)?;
-        let (adapter, _) = match self.resolve_adapter(&remote) {
+        let (adapter, auth_hosts) = match self.resolve_adapter(&remote) {
             Ok(pair) => pair,
             Err(ForgeError::ProbeBlocked(host)) => {
                 let msg = format!("refused to probe unauthenticated remote host: {host}");
@@ -1357,6 +1382,11 @@ impl ForgeRegistry {
         };
         let branch = crate::git_cli::current_branch(cwd);
         let mut status = adapter.pr_status(cwd, &remote, branch.as_deref(), &self.runner)?;
+        if status.pull_request.is_none()
+            && !host_matches_list(&remote.host, &remote.hostname, &auth_hosts)
+        {
+            status.authenticated = false;
+        }
         if status.forge.is_none() {
             status = status.with_manifest_brand(adapter.brand_id());
         }

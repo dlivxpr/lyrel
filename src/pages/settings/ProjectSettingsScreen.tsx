@@ -2,7 +2,9 @@ import { cleanup, effect, openUrl, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type {
   HostApi,
+  ProjectConfigReadResultDto,
   ProjectConfigRevisionDto,
+  ProjectConfigWriteResultDto,
 } from "lyrel-native";
 import { HostRuntime } from "lyrel-native";
 import {
@@ -35,41 +37,127 @@ import {
 } from "../../ui";
 
 const WORKTREE_DOCS_URL = "https://lyrel.dev/docs/worktrees";
+const MAX_TEARDOWN_TIMEOUT_MS = 2_147_483_647;
+const PORT_RANGE_RE = /^(\d{1,5})-(\d{1,5})$/;
 
-interface ProjectScriptDraft {
+export type LifecycleOriginalKind = "string" | "array" | "missing";
+
+export interface ProjectScriptDraft {
   id: string;
   name: string;
   command: string;
+  commandOriginalKind: LifecycleOriginalKind;
   isService: boolean;
+  portText: string;
+  rawEntry: Record<string, unknown>;
 }
 
-interface ParsedProjectConfigDraft {
+export interface ParsedProjectConfigDraft {
   baseObject: Record<string, unknown>;
   setupText: string;
+  setupOriginalKind: LifecycleOriginalKind;
   teardownText: string;
+  teardownOriginalKind: LifecycleOriginalKind;
+  teardownTimeoutText: string;
+  servicePortsRange: string;
+  servicePortsScript: string;
   scripts: ProjectScriptDraft[];
   branchNamePrompt: string;
   commitMessagePrompt: string;
   pullRequestPrompt: string;
 }
 
-function parseCommandsField(raw: unknown): string {
-  if (typeof raw === "string") return raw;
-  if (Array.isArray(raw)) {
-    return raw.filter((item): item is string => typeof item === "string").join("\n");
+function projectLifecycle(raw: unknown): { text: string; kind: LifecycleOriginalKind } {
+  if (typeof raw === "string") {
+    return { text: raw, kind: "string" };
   }
-  return "";
+  if (Array.isArray(raw)) {
+    const lines = raw.filter((item): item is string => typeof item === "string");
+    return { text: lines.join("\n"), kind: "array" };
+  }
+  return { text: "", kind: "missing" };
 }
 
-function serializeCommandsField(text: string): string[] | undefined {
+function serializeLifecycleField(
+  text: string,
+  originalKind: LifecycleOriginalKind,
+): string | string[] | undefined {
   const lines = text
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
-  return lines.length > 0 ? lines : undefined;
+  if (lines.length === 0) return undefined;
+  if (originalKind === "string") return lines.join("\n");
+  if (originalKind === "array") return lines;
+  return lines.length === 1 ? lines[0] : lines;
 }
 
-function parseProjectConfigJson(rawJson: string | null | undefined): ParsedProjectConfigDraft {
+export function validateTeardownTimeoutMs(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^\d+$/.test(trimmed)) {
+    return t("settings.project.worktree.teardownTimeoutInvalid");
+  }
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num < 1 || num > MAX_TEARDOWN_TIMEOUT_MS) {
+    return t("settings.project.worktree.teardownTimeoutInvalid");
+  }
+  return null;
+}
+
+export function validateServicePortsRange(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const m = PORT_RANGE_RE.exec(trimmed);
+  if (!m) {
+    return t("settings.project.worktree.servicePortsRangeFormatInvalid");
+  }
+  const start = Number(m[1]);
+  const end = Number(m[2]);
+  if (start < 1 || end > 65_535 || start > end) {
+    return t("settings.project.worktree.servicePortsRangeBoundsInvalid");
+  }
+  return null;
+}
+
+export function validateScriptPort(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^\d+$/.test(trimmed)) {
+    return t("settings.project.scripts.portInvalid");
+  }
+  const port = Number(trimmed);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) {
+    return t("settings.project.scripts.portInvalid");
+  }
+  return null;
+}
+
+function parsePortText(raw: unknown): string {
+  if (typeof raw === "number" && Number.isFinite(raw)) return String(raw);
+  if (typeof raw === "string") return raw.trim();
+  return "";
+}
+
+function readMetadataPrompt(
+  mg: Record<string, unknown>,
+  legacyPrompts: Record<string, unknown>,
+  key: "branchName" | "commitMessage" | "pullRequest",
+): string {
+  const entry = mg[key];
+  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+    const inst = (entry as Record<string, unknown>).instructions;
+    if (typeof inst === "string") return inst;
+  }
+  if (typeof legacyPrompts[key] === "string") {
+    return legacyPrompts[key] as string;
+  }
+  return "";
+}
+
+export function parseProjectConfigJson(
+  rawJson: string | null | undefined,
+): ParsedProjectConfigDraft {
   let obj: Record<string, unknown> = {};
   if (rawJson && rawJson.trim().length > 0) {
     try {
@@ -82,60 +170,127 @@ function parseProjectConfigJson(rawJson: string | null | undefined): ParsedProje
     }
   }
 
-  const worktree = (obj.worktree && typeof obj.worktree === "object" ? obj.worktree : {}) as Record<string, unknown>;
-  const setupText = parseCommandsField(worktree.setup ?? obj.setup);
-  const teardownText = parseCommandsField(worktree.teardown ?? obj.teardown);
+  const worktree = (
+    obj.worktree && typeof obj.worktree === "object" && !Array.isArray(obj.worktree)
+      ? obj.worktree
+      : {}
+  ) as Record<string, unknown>;
+  const setup = projectLifecycle(worktree.setup ?? obj.setup);
+  const teardown = projectLifecycle(worktree.teardown ?? obj.teardown);
+  const teardownTimeoutText =
+    typeof worktree.teardownTimeoutMs === "number" && Number.isFinite(worktree.teardownTimeoutMs)
+      ? String(worktree.teardownTimeoutMs)
+      : "";
+  const servicePorts =
+    worktree.servicePorts &&
+    typeof worktree.servicePorts === "object" &&
+    !Array.isArray(worktree.servicePorts)
+      ? (worktree.servicePorts as Record<string, unknown>)
+      : {};
+  const servicePortsRange = typeof servicePorts.range === "string" ? servicePorts.range : "";
+  const servicePortsScript =
+    typeof servicePorts.portScript === "string" ? servicePorts.portScript : "";
 
-  const scriptsObj = obj.scripts && typeof obj.scripts === "object" && !Array.isArray(obj.scripts)
-    ? (obj.scripts as Record<string, unknown>)
-    : {};
+  const scriptsObj =
+    obj.scripts && typeof obj.scripts === "object" && !Array.isArray(obj.scripts)
+      ? (obj.scripts as Record<string, unknown>)
+      : {};
   const scripts: ProjectScriptDraft[] = [];
   let seq = 1;
   for (const [key, val] of Object.entries(scriptsObj)) {
     if (typeof val === "string") {
-      scripts.push({ id: `sc_${seq++}_${key}`, name: key, command: val, isService: false });
+      scripts.push({
+        id: `sc_${seq++}_${key}`,
+        name: key,
+        command: val,
+        commandOriginalKind: "string",
+        isService: false,
+        portText: "",
+        rawEntry: { command: val },
+      });
     } else if (val && typeof val === "object" && !Array.isArray(val)) {
       const rec = val as Record<string, unknown>;
-      const cmd = typeof rec.command === "string" ? rec.command : typeof rec.run === "string" ? rec.run : "";
+      const cmdField = projectLifecycle(rec.command ?? rec.run);
       scripts.push({
         id: `sc_${seq++}_${key}`,
         name: typeof rec.name === "string" && rec.name.trim() ? rec.name : key,
-        command: cmd,
+        command: cmdField.text,
+        commandOriginalKind: cmdField.kind === "missing" ? "string" : cmdField.kind,
         isService: rec.type === "service" || rec.service === true,
+        portText: parsePortText(rec.port),
+        rawEntry: { ...rec },
       });
     }
   }
 
-  const mg = (obj.metadataGeneration && typeof obj.metadataGeneration === "object"
-    ? obj.metadataGeneration
-    : {}) as Record<string, unknown>;
-  const prompts = (mg.prompts && typeof mg.prompts === "object"
-    ? mg.prompts
-    : mg) as Record<string, unknown>;
+  const mg = (
+    obj.metadataGeneration &&
+    typeof obj.metadataGeneration === "object" &&
+    !Array.isArray(obj.metadataGeneration)
+      ? obj.metadataGeneration
+      : {}
+  ) as Record<string, unknown>;
+  const legacyPrompts = (
+    mg.prompts && typeof mg.prompts === "object" && !Array.isArray(mg.prompts) ? mg.prompts : {}
+  ) as Record<string, unknown>;
 
   return {
     baseObject: obj,
-    setupText,
-    teardownText,
+    setupText: setup.text,
+    setupOriginalKind: setup.kind,
+    teardownText: teardown.text,
+    teardownOriginalKind: teardown.kind,
+    teardownTimeoutText,
+    servicePortsRange,
+    servicePortsScript,
     scripts,
-    branchNamePrompt: typeof prompts.branchName === "string" ? prompts.branchName : "",
-    commitMessagePrompt: typeof prompts.commitMessage === "string" ? prompts.commitMessage : "",
-    pullRequestPrompt: typeof prompts.pullRequest === "string" ? prompts.pullRequest : "",
+    branchNamePrompt: readMetadataPrompt(mg, legacyPrompts, "branchName"),
+    commitMessagePrompt: readMetadataPrompt(mg, legacyPrompts, "commitMessage"),
+    pullRequestPrompt: readMetadataPrompt(mg, legacyPrompts, "pullRequest"),
   };
 }
 
-function buildUpdatedConfigJson(draft: ParsedProjectConfigDraft): string {
+export function buildUpdatedConfigJson(draft: ParsedProjectConfigDraft): string {
   const next: Record<string, unknown> = { ...draft.baseObject };
-  const setupArr = serializeCommandsField(draft.setupText);
-  const teardownArr = serializeCommandsField(draft.teardownText);
+  delete next.setup;
+  delete next.teardown;
+
+  const setupVal = serializeLifecycleField(draft.setupText, draft.setupOriginalKind);
+  const teardownVal = serializeLifecycleField(draft.teardownText, draft.teardownOriginalKind);
   const prevWorktree =
     next.worktree && typeof next.worktree === "object" && !Array.isArray(next.worktree)
       ? { ...(next.worktree as Record<string, unknown>) }
       : {};
-  if (setupArr) prevWorktree.setup = setupArr;
+  if (setupVal !== undefined) prevWorktree.setup = setupVal;
   else delete prevWorktree.setup;
-  if (teardownArr) prevWorktree.teardown = teardownArr;
+  if (teardownVal !== undefined) prevWorktree.teardown = teardownVal;
   else delete prevWorktree.teardown;
+
+  const timeoutTrimmed = draft.teardownTimeoutText.trim();
+  if (timeoutTrimmed && validateTeardownTimeoutMs(timeoutTrimmed) === null) {
+    prevWorktree.teardownTimeoutMs = Number(timeoutTrimmed);
+  } else if (!timeoutTrimmed) {
+    delete prevWorktree.teardownTimeoutMs;
+  }
+
+  const prevServicePorts =
+    prevWorktree.servicePorts &&
+    typeof prevWorktree.servicePorts === "object" &&
+    !Array.isArray(prevWorktree.servicePorts)
+      ? { ...(prevWorktree.servicePorts as Record<string, unknown>) }
+      : {};
+  const rangeTrimmed = draft.servicePortsRange.trim();
+  const portScriptTrimmed = draft.servicePortsScript.trim();
+  if (rangeTrimmed) prevServicePorts.range = rangeTrimmed;
+  else delete prevServicePorts.range;
+  if (portScriptTrimmed) prevServicePorts.portScript = portScriptTrimmed;
+  else delete prevServicePorts.portScript;
+  if (Object.keys(prevServicePorts).length > 0) {
+    prevWorktree.servicePorts = prevServicePorts;
+  } else {
+    delete prevWorktree.servicePorts;
+  }
+
   if (Object.keys(prevWorktree).length > 0) next.worktree = prevWorktree;
   else delete next.worktree;
 
@@ -145,9 +300,25 @@ function buildUpdatedConfigJson(draft: ParsedProjectConfigDraft): string {
       const name = s.name.trim();
       const command = s.command.trim();
       if (!name || !command) continue;
-      scriptsMap[name] = s.isService
-        ? { command, type: "service" }
-        : command;
+      const entry: Record<string, unknown> = { ...s.rawEntry };
+      delete entry.run;
+      delete entry.service;
+      entry.command =
+        s.commandOriginalKind === "array"
+          ? serializeLifecycleField(command, "array") ?? command
+          : command;
+      if (s.isService) {
+        entry.type = "service";
+      } else {
+        delete entry.type;
+      }
+      const portTrimmed = s.portText.trim();
+      if (portTrimmed && validateScriptPort(portTrimmed) === null) {
+        entry.port = Number(portTrimmed);
+      } else if (!portTrimmed) {
+        delete entry.port;
+      }
+      scriptsMap[name] = entry;
     }
     if (Object.keys(scriptsMap).length > 0) next.scripts = scriptsMap;
     else delete next.scripts;
@@ -155,35 +326,54 @@ function buildUpdatedConfigJson(draft: ParsedProjectConfigDraft): string {
     delete next.scripts;
   }
 
-  const branchName = draft.branchNamePrompt.trim();
-  const commitMessage = draft.commitMessagePrompt.trim();
-  const pullRequest = draft.pullRequestPrompt.trim();
   const prevMg =
-    next.metadataGeneration && typeof next.metadataGeneration === "object" && !Array.isArray(next.metadataGeneration)
+    next.metadataGeneration &&
+    typeof next.metadataGeneration === "object" &&
+    !Array.isArray(next.metadataGeneration)
       ? { ...(next.metadataGeneration as Record<string, unknown>) }
       : {};
-  const prevPrompts =
-    prevMg.prompts && typeof prevMg.prompts === "object" && !Array.isArray(prevMg.prompts)
-      ? { ...(prevMg.prompts as Record<string, unknown>) }
-      : {};
-  if (branchName) prevPrompts.branchName = branchName;
-  else delete prevPrompts.branchName;
-  if (commitMessage) prevPrompts.commitMessage = commitMessage;
-  else delete prevPrompts.commitMessage;
-  if (pullRequest) prevPrompts.pullRequest = pullRequest;
-  else delete prevPrompts.pullRequest;
-  if (Object.keys(prevPrompts).length > 0) prevMg.prompts = prevPrompts;
-  else delete prevMg.prompts;
+  delete prevMg.prompts;
+
+  const metaEntries: Array<["branchName" | "commitMessage" | "pullRequest", string]> = [
+    ["branchName", draft.branchNamePrompt],
+    ["commitMessage", draft.commitMessagePrompt],
+    ["pullRequest", draft.pullRequestPrompt],
+  ];
+  for (const [key, rawText] of metaEntries) {
+    const baseEntry =
+      prevMg[key] && typeof prevMg[key] === "object" && !Array.isArray(prevMg[key])
+        ? { ...(prevMg[key] as Record<string, unknown>) }
+        : {};
+    if (rawText.trim().length === 0) {
+      delete baseEntry.instructions;
+      if (Object.keys(baseEntry).length === 0) delete prevMg[key];
+      else prevMg[key] = baseEntry;
+    } else {
+      prevMg[key] = { ...baseEntry, instructions: rawText };
+    }
+  }
   if (Object.keys(prevMg).length > 0) next.metadataGeneration = prevMg;
   else delete next.metadataGeneration;
 
   return JSON.stringify(next, null, 2);
 }
 
+export interface ProjectConfigClient {
+  readProjectConfig(repoRoot: string): Promise<ProjectConfigReadResultDto>;
+  writeProjectConfig(
+    repoRoot: string,
+    configJson: string,
+    expectedRevision?: ProjectConfigRevisionDto | null,
+  ): Promise<ProjectConfigWriteResultDto>;
+}
+
 export interface ProjectSettingsScreenProps {
   readonly hostId: string;
   readonly projectId: string;
   readonly onBackToProjects: () => void;
+  readonly configClient?: ProjectConfigClient;
+  readonly projectOverride?: DirectoryProjectView | null;
+  readonly hostConnectedOverride?: boolean;
 }
 
 /**
@@ -204,7 +394,12 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
 
   const baseObject = signal<Record<string, unknown>>({});
   const setupText = signal("");
+  const setupOriginalKind = signal<LifecycleOriginalKind>("missing");
   const teardownText = signal("");
+  const teardownOriginalKind = signal<LifecycleOriginalKind>("missing");
+  const teardownTimeoutText = signal("");
+  const servicePortsRange = signal("");
+  const servicePortsScript = signal("");
   const scripts = signal<ProjectScriptDraft[]>([]);
   const branchPrompt = signal("");
   const commitPrompt = signal("");
@@ -223,6 +418,7 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
   const scriptNameDraft = signal("");
   const scriptCmdDraft = signal("");
   const scriptServiceDraft = signal(false);
+  const scriptPortDraft = signal("");
   const scriptFormError = signal<string | null>(null);
 
   let disposed = false;
@@ -231,17 +427,26 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
   });
 
   const project = (): DirectoryProjectView | null =>
-    projectsMirror().find(
-      (p) => p.hostId === props.hostId && p.projectId === props.projectId,
-    ) ?? null;
+    props.projectOverride !== undefined
+      ? props.projectOverride
+      : projectsMirror().find(
+          (p) => p.hostId === props.hostId && p.projectId === props.projectId,
+        ) ?? null;
 
   const isHostConnected = () =>
-    hostsMirror().some((h) => h.hostId === props.hostId && h.state === "connected");
+    props.hostConnectedOverride !== undefined
+      ? props.hostConnectedOverride
+      : hostsMirror().some((h) => h.hostId === props.hostId && h.state === "connected");
 
   const applyParsedDraft = (parsed: ParsedProjectConfigDraft) => {
     baseObject.set(parsed.baseObject);
     setupText.set(parsed.setupText);
+    setupOriginalKind.set(parsed.setupOriginalKind);
     teardownText.set(parsed.teardownText);
+    teardownOriginalKind.set(parsed.teardownOriginalKind);
+    teardownTimeoutText.set(parsed.teardownTimeoutText);
+    servicePortsRange.set(parsed.servicePortsRange);
+    servicePortsScript.set(parsed.servicePortsScript);
     scripts.set(parsed.scripts);
     branchPrompt.set(parsed.branchNamePrompt);
     commitPrompt.set(parsed.commitMessagePrompt);
@@ -259,8 +464,8 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
     savedNotice.set(false);
     let api: HostApi | null = null;
     try {
-      api = HostRuntime.getApi(props.hostId);
-      const res = await api.readProjectConfig(proj.rootPath);
+      const client: ProjectConfigClient = props.configClient ?? (api = HostRuntime.getApi(props.hostId));
+      const res = await client.readProjectConfig(proj.rootPath);
       if (disposed) return;
       if (!res.ok) {
         readErrorCode.set(res.errorCode ?? "read_failed");
@@ -285,25 +490,34 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
     });
   });
 
+  const timeoutError = () => validateTeardownTimeoutMs(teardownTimeoutText());
+  const rangeError = () => validateServicePortsRange(servicePortsRange());
+  const hasValidationError = () => Boolean(timeoutError() || rangeError());
+
   const handleSave = async () => {
     const proj = project();
-    if (!proj || !isHostConnected() || saving() || staleConflict()) return;
+    if (!proj || !isHostConnected() || saving() || staleConflict() || hasValidationError()) return;
     saving.set(true);
     writeError.set(null);
     savedNotice.set(false);
     let api: HostApi | null = null;
     try {
-      api = HostRuntime.getApi(props.hostId);
+      const client: ProjectConfigClient = props.configClient ?? (api = HostRuntime.getApi(props.hostId));
       const configJson = buildUpdatedConfigJson({
         baseObject: baseObject(),
         setupText: setupText(),
+        setupOriginalKind: setupOriginalKind(),
         teardownText: teardownText(),
+        teardownOriginalKind: teardownOriginalKind(),
+        teardownTimeoutText: teardownTimeoutText(),
+        servicePortsRange: servicePortsRange(),
+        servicePortsScript: servicePortsScript(),
         scripts: scripts(),
         branchNamePrompt: branchPrompt(),
         commitMessagePrompt: commitPrompt(),
         pullRequestPrompt: prPrompt(),
       });
-      const res = await api.writeProjectConfig(proj.rootPath, configJson, revision());
+      const res = await client.writeProjectConfig(proj.rootPath, configJson, revision());
       if (disposed) return;
       if (!res.ok) {
         if (res.staleConflict || res.errorCode === "stale_project_config") {
@@ -381,6 +595,7 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
     scriptNameDraft.set("");
     scriptCmdDraft.set("");
     scriptServiceDraft.set(false);
+    scriptPortDraft.set("");
     scriptFormError.set(null);
     scriptModalOpen.set(true);
   };
@@ -390,6 +605,7 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
     scriptNameDraft.set(item.name);
     scriptCmdDraft.set(item.command);
     scriptServiceDraft.set(item.isService);
+    scriptPortDraft.set(item.portText);
     scriptFormError.set(null);
     scriptModalOpen.set(true);
   };
@@ -397,6 +613,7 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
   const saveScriptDraft = () => {
     const name = scriptNameDraft().trim();
     const command = scriptCmdDraft().trim();
+    const portText = scriptPortDraft().trim();
     if (!name) {
       scriptFormError.set(t("settings.project.scripts.nameRequired"));
       return;
@@ -405,17 +622,43 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
       scriptFormError.set(t("settings.project.scripts.commandRequired"));
       return;
     }
+    const portErr = validateScriptPort(portText);
+    if (portErr) {
+      scriptFormError.set(portErr);
+      return;
+    }
     const editId = editingScriptId();
+    const duplicate = scripts().some((s) => s.id !== editId && s.name.trim() === name);
+    if (duplicate) {
+      scriptFormError.set(t("settings.project.scripts.duplicateName", { name }));
+      return;
+    }
     if (editId) {
       scripts.update((prev) =>
         prev.map((s) =>
-          s.id === editId ? { ...s, name, command, isService: scriptServiceDraft() } : s,
+          s.id === editId
+            ? {
+                ...s,
+                name,
+                command,
+                isService: scriptServiceDraft(),
+                portText,
+              }
+            : s,
         ),
       );
     } else {
       scripts.update((prev) => [
         ...prev,
-        { id: `sc_${Date.now()}`, name, command, isService: scriptServiceDraft() },
+        {
+          id: `sc_${Date.now()}`,
+          name,
+          command,
+          commandOriginalKind: "string",
+          isService: scriptServiceDraft(),
+          portText,
+          rawEntry: {},
+        },
       ]);
     }
     dirty.set(true);
@@ -507,7 +750,7 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
                     variant="primary"
                     size="sm"
                     loading={saving()}
-                    disabled={offline || saving() || staleConflict() || !dirty()}
+                    disabled={offline || saving() || staleConflict() || !dirty() || hasValidationError()}
                     onPress={() => void handleSave()}
                   >
                     {saving()
@@ -636,6 +879,54 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
                       }}
                     />
                   </Field>
+                  <Field
+                    label={t("settings.project.worktree.teardownTimeoutMs")}
+                    error={timeoutError() ?? undefined}
+                  >
+                    <Input
+                      testID="project-teardown-timeout-input"
+                      value={teardownTimeoutText()}
+                      placeholder="30000"
+                      disabled={offline || saving()}
+                      accessibilityLabel={t("settings.project.worktree.teardownTimeoutAccessibility")}
+                      onChange={({ value }) => {
+                        teardownTimeoutText.set(value);
+                        dirty.set(true);
+                        savedNotice.set(false);
+                      }}
+                    />
+                  </Field>
+                  <Field
+                    label={t("settings.project.worktree.servicePortsRange")}
+                    error={rangeError() ?? undefined}
+                  >
+                    <Input
+                      testID="project-service-ports-range-input"
+                      value={servicePortsRange()}
+                      placeholder="4000-4999"
+                      disabled={offline || saving()}
+                      accessibilityLabel={t("settings.project.worktree.servicePortsRangeAccessibility")}
+                      onChange={({ value }) => {
+                        servicePortsRange.set(value);
+                        dirty.set(true);
+                        savedNotice.set(false);
+                      }}
+                    />
+                  </Field>
+                  <Field label={t("settings.project.worktree.servicePortsScript")}>
+                    <Input
+                      testID="project-service-ports-script-input"
+                      value={servicePortsScript()}
+                      placeholder="./scripts/alloc-port.sh"
+                      disabled={offline || saving()}
+                      accessibilityLabel={t("settings.project.worktree.servicePortsScriptAccessibility")}
+                      onChange={({ value }) => {
+                        servicePortsScript.set(value);
+                        dirty.set(true);
+                        savedNotice.set(false);
+                      }}
+                    />
+                  </Field>
                 </View>
               </SettingsCard>
             </SettingsSection>
@@ -668,40 +959,49 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
                       </View>
                     );
                   }
-                  return list.map((s) => (
-                    <SettingsRow
-                      testID={`project-script-row-${s.name}`}
-                      label={s.name || t("settings.project.scripts.untitled")}
-                      hint={s.command}
-                      labelAccessory={
-                        s.isService ? (
-                          <Badge variant="outline" size="sm">
-                            {t("settings.project.scripts.runAsService")}
-                          </Badge>
-                        ) : undefined
-                      }
-                      control={
-                        <View class="flex-row items-center gap-1">
-                          <IconButton
-                            icon="pencil"
-                            size="sm"
-                            variant="ghost"
-                            disabled={offline}
-                            accessibilityLabel={t("settings.project.scripts.actions.edit")}
-                            onPress={() => openEditScript(s)}
-                          />
-                          <IconButton
-                            icon="trash"
-                            size="sm"
-                            variant="ghost"
-                            disabled={offline}
-                            accessibilityLabel={t("settings.project.scripts.actions.remove")}
-                            onPress={() => void removeScript(s)}
-                          />
-                        </View>
-                      }
-                    />
-                  ));
+                  return list.map((s) => {
+                    const hintParts: string[] = [];
+                    if (s.portText) {
+                      hintParts.push(t("settings.project.scripts.port", { port: s.portText }));
+                    }
+                    if (s.command) hintParts.push(s.command);
+                    return (
+                      <SettingsRow
+                        testID={`project-script-row-${s.name}`}
+                        label={s.name || t("settings.project.scripts.untitled")}
+                        hint={hintParts.join(" · ")}
+                        labelAccessory={
+                          s.isService ? (
+                            <Badge variant="outline" size="sm">
+                              {t("settings.project.scripts.runAsService")}
+                            </Badge>
+                          ) : undefined
+                        }
+                        control={
+                          <View class="flex-row items-center gap-1">
+                            <IconButton
+                              testID={`project-script-edit-${s.name}`}
+                              icon="pencil"
+                              size="sm"
+                              variant="ghost"
+                              disabled={offline}
+                              accessibilityLabel={t("settings.project.scripts.actions.edit")}
+                              onPress={() => openEditScript(s)}
+                            />
+                            <IconButton
+                              testID={`project-script-remove-${s.name}`}
+                              icon="trash"
+                              size="sm"
+                              variant="ghost"
+                              disabled={offline}
+                              accessibilityLabel={t("settings.project.scripts.actions.remove")}
+                              onPress={() => void removeScript(s)}
+                            />
+                          </View>
+                        }
+                      />
+                    );
+                  });
                 }}
               </SettingsCard>
             </SettingsSection>
@@ -855,10 +1155,15 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
         }}
         footer={
           <View class="flex-row justify-end gap-2">
-            <Button variant="ghost" size="sm" onPress={() => scriptModalOpen.set(false)}>
+            <Button
+              testID="project-script-cancel-btn"
+              variant="ghost"
+              size="sm"
+              onPress={() => scriptModalOpen.set(false)}
+            >
               {t("settings.project.actions.cancel")}
             </Button>
-            <Button variant="primary" size="sm" onPress={saveScriptDraft}>
+            <Button testID="project-script-save-btn" variant="primary" size="sm" onPress={saveScriptDraft}>
               {t("settings.project.actions.save")}
             </Button>
           </View>
@@ -870,6 +1175,7 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
             error={scriptFormError() ?? undefined}
           >
             <Input
+              testID="project-script-name-input"
               autoFocus
               value={scriptNameDraft()}
               accessibilityLabel={t("settings.project.scripts.nameAccessibility")}
@@ -881,6 +1187,7 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
           </Field>
           <Field label={t("settings.project.scripts.command")}>
             <Input
+              testID="project-script-command-input"
               value={scriptCmdDraft()}
               accessibilityLabel={t("settings.project.scripts.commandAccessibility")}
               onChange={({ value }) => {
@@ -890,6 +1197,7 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
             />
           </Field>
           <Switch
+            testID="project-script-service-switch"
             checked={scriptServiceDraft()}
             accessibilityLabel={t("settings.project.scripts.runAsService")}
             onChange={({ checked }) => scriptServiceDraft.set(checked)}
@@ -903,6 +1211,18 @@ export function ProjectSettingsScreen(props: ProjectSettingsScreenProps): JSX.El
               </Text>
             </View>
           </Switch>
+          <Field label={t("settings.project.scripts.portOptional")}>
+            <Input
+              testID="project-script-port-input"
+              value={scriptPortDraft()}
+              placeholder="3000"
+              accessibilityLabel={t("settings.project.scripts.portAccessibility")}
+              onChange={({ value }) => {
+                scriptPortDraft.set(value);
+                if (scriptFormError()) scriptFormError.set(null);
+              }}
+            />
+          </Field>
         </View>
       </AdaptiveModalSheet>
     </View>

@@ -42,6 +42,7 @@ pub fn compile_workflow_yaml_with_integrations(
     source: &str,
     integrations: Option<IntegrationOutcomeLookup<'_>>,
 ) -> Result<CompiledWorkflow, Vec<Diagnostic>> {
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     let raw: YamlValue = serde_yaml_ng::from_str(source).map_err(|err| {
         let loc = err.location();
         vec![Diagnostic::error_at(
@@ -1581,5 +1582,17 @@ fn read_bool_val(val: &YamlValue, path: &str, errors: &mut Vec<Diagnostic>) -> O
             ));
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compile_workflow_yaml;
+
+    #[test]
+    fn compile_workflow_yaml_strips_utf8_bom() {
+        let yaml = "\u{FEFF}id: bom-flow\non:\n  manual: {}\ninitial: ask\nstates:\n  ask:\n    kind: gate\n    title: \"BOM gate\"\n    choices:\n      - id: ok\n        label: \"OK\"\n    on:\n      ok: done\n";
+        let compiled = compile_workflow_yaml(yaml).expect("BOM-prefixed YAML should compile");
+        assert_eq!(compiled.ir.id, "bom-flow");
     }
 }

@@ -4,6 +4,9 @@
  * platform transport gating, and Triggers-as-Code summaries.
  */
 
+import type { TranslationKey } from "nsh/i18n";
+import { parseClientError, redactSecretsInMessage } from "../runtime/errors";
+
 export type ConnectedHostTransportCandidate = "directWs" | "relay" | "sshTunnel";
 
 export type ConnectedHostStatusKey =
@@ -359,4 +362,238 @@ export function classifyHubStatus(status: HubStatusLike): HubBannerClassificatio
   }
 
   return { kind: "none", reason: null };
+}
+
+export interface ClientHostErrorClassification {
+  readonly kind:
+    | "password_required"
+    | "incorrect_password"
+    | "invite_required"
+    | "invite_expired"
+    | "invite_used"
+    | "invalid_invite"
+    | "device_revoked"
+    | "access_revoked"
+    | "device_not_verified"
+    | "pin_mismatch"
+    | "update_required"
+    | "ssh_unavailable"
+    | "timeout"
+    | "refused"
+    | "unreachable"
+    | "unknown";
+  readonly titleKey: TranslationKey;
+  readonly descriptionKey?: TranslationKey;
+  readonly needsPassword: boolean;
+  readonly isPinConflict: boolean;
+  readonly retryable: boolean;
+  readonly detail: string;
+}
+
+/**
+ * Classifies connection/handshake errors from `HostRuntime` or `Daemon` into
+ * structured, secret-redacted UI refusal guidance (`hostRefusal.*` & `pairing.*`).
+ */
+export function classifyClientHostError(err: unknown): ClientHostErrorClassification {
+  const parsed = parseClientError(err);
+  const detail = redactSecretsInMessage(parsed.message || parsed.userDetail);
+  const lower = detail.toLowerCase();
+
+  if (lower.includes("incorrect_password") || lower.includes("wrong password")) {
+    return {
+      kind: "incorrect_password",
+      titleKey: "hostRefusal.incorrectPassword.title",
+      descriptionKey: "hostRefusal.incorrectPassword.description",
+      needsPassword: true,
+      isPinConflict: false,
+      retryable: true,
+      detail,
+    };
+  }
+  if (lower.includes("password_required") || lower.includes("password required")) {
+    return {
+      kind: "password_required",
+      titleKey: "hostRefusal.passwordRequired.title",
+      descriptionKey: "hostRefusal.passwordRequired.description",
+      needsPassword: true,
+      isPinConflict: false,
+      retryable: true,
+      detail,
+    };
+  }
+  if (
+    lower.includes("daemon_pin_mismatch") ||
+    lower.includes("pin_mismatch") ||
+    lower.includes("public key did not match")
+  ) {
+    return {
+      kind: "pin_mismatch",
+      titleKey: "pairing.hostConfirmation.keyChanged.title",
+      descriptionKey: "pairing.hostConfirmation.keyChanged.description",
+      needsPassword: false,
+      isPinConflict: true,
+      retryable: false,
+      detail,
+    };
+  }
+  if (lower.includes("device_revoked")) {
+    return {
+      kind: "device_revoked",
+      titleKey: "hostRefusal.deviceRevoked.title",
+      descriptionKey: "hostRefusal.deviceRevoked.description",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: false,
+      detail,
+    };
+  }
+  if (lower.includes("access_revoked")) {
+    return {
+      kind: "access_revoked",
+      titleKey: "hostRefusal.accessRevoked.title",
+      descriptionKey: "hostRefusal.accessRevoked.description",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: false,
+      detail,
+    };
+  }
+  if (lower.includes("device_not_verified")) {
+    return {
+      kind: "device_not_verified",
+      titleKey: "hostRefusal.deviceNotVerified.title",
+      descriptionKey: "hostRefusal.deviceNotVerified.description",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: false,
+      detail,
+    };
+  }
+  if (lower.includes("invite_used")) {
+    return {
+      kind: "invite_used",
+      titleKey: "hostRefusal.inviteUsed.title",
+      descriptionKey: "hostRefusal.inviteUsed.description",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: false,
+      detail,
+    };
+  }
+  if (lower.includes("invite_expired")) {
+    return {
+      kind: "invite_expired",
+      titleKey: "hostRefusal.inviteExpired.title",
+      descriptionKey: "hostRefusal.inviteExpired.description",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: false,
+      detail,
+    };
+  }
+  if (lower.includes("invalid_invite")) {
+    return {
+      kind: "invalid_invite",
+      titleKey: "hostRefusal.invalidInvite.title",
+      descriptionKey: "hostRefusal.invalidInvite.description",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: false,
+      detail,
+    };
+  }
+  if (lower.includes("pairing_required")) {
+    return {
+      kind: "invite_required",
+      titleKey: "hostRefusal.pairingRequired.title",
+      descriptionKey: "hostRefusal.pairingRequired.description",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: false,
+      detail,
+    };
+  }
+  if (lower.includes("invite_required")) {
+    return {
+      kind: "invite_required",
+      titleKey: "hostRefusal.inviteRequired.title",
+      descriptionKey: "hostRefusal.inviteRequired.description",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: false,
+      detail,
+    };
+  }
+  if (lower.includes("update_required") || lower.includes("unsupported_auth")) {
+    return {
+      kind: "update_required",
+      titleKey: "hostRefusal.updateRequired.title",
+      descriptionKey: "hostRefusal.updateRequired.incompatibleDescription",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: false,
+      detail,
+    };
+  }
+  if (
+    parsed.code === "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" ||
+    lower.includes("ssh tunnel unavailable")
+  ) {
+    return {
+      kind: "ssh_unavailable",
+      titleKey: "hosts.form.sshUnavailableTitle",
+      descriptionKey: "hosts.form.sshUnavailableBody",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: false,
+      detail,
+    };
+  }
+  if (lower.includes("timed out") || lower.includes("timeout")) {
+    return {
+      kind: "timeout",
+      titleKey: "pairing.direct.errors.failedTitle",
+      descriptionKey: "pairing.direct.errors.timedOut",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: true,
+      detail,
+    };
+  }
+  if (lower.includes("connection refused") || lower.includes("econnrefused")) {
+    return {
+      kind: "refused",
+      titleKey: "pairing.direct.errors.failedTitle",
+      descriptionKey: "pairing.direct.errors.refused",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: true,
+      detail,
+    };
+  }
+  if (
+    lower.includes("unreachable") ||
+    lower.includes("dns") ||
+    lower.includes("failed to connect") ||
+    lower.includes("socket closed") ||
+    lower.includes("connection lost")
+  ) {
+    return {
+      kind: "unreachable",
+      titleKey: "pairing.direct.errors.failedTitle",
+      descriptionKey: "pairing.direct.errors.unableToConnect",
+      needsPassword: false,
+      isPinConflict: false,
+      retryable: true,
+      detail,
+    };
+  }
+  return {
+    kind: "unknown",
+    titleKey: "pairing.direct.errors.failedTitle",
+    needsPassword: false,
+    isPinConflict: false,
+    retryable: true,
+    detail,
+  };
 }

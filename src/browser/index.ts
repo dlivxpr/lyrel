@@ -1,11 +1,15 @@
 export {
   createHostBrowserClient,
+  extractScreenshotPayload,
+  formatBrowserAutomationResponse,
   isRemoteHostUrl,
   normalizeBrowserUrl,
+  parseBrowserAutomationRequest,
   resolveBrowserPlatformMode,
   type BrowserClient,
   type BrowserPlatformMode,
   type BrowserShellShortcut,
+  type ParsedBrowserAutomationRequest,
 } from "./api";
 export {
   BrowserNativeView,

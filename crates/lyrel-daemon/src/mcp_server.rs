@@ -52,7 +52,7 @@ use tokio_util::sync::CancellationToken;
 use crate::daemon_config::{DaemonConfigError, DaemonConfigStore};
 use crate::database::{DaemonDatabase, DatabaseError};
 use crate::tool_catalog::{
-    ExternalMcpCaller, LyrelToolCatalog, McpHttpReply, handle_external_mcp_json_rpc,
+    ExternalMcpCaller, LyrelToolCatalog, McpHttpReply, handle_external_mcp_json_rpc_async,
 };
 use crate::tunnels::{BoxFuture, TunnelManager};
 
@@ -1672,7 +1672,7 @@ async fn tunnel_not_found_handler() -> Response {
 /// 3. Non-`POST` method -> `405` with `Allow: POST`
 /// 4. Dual-toggle authentication -> `401` with `WWW-Authenticate` on failure
 /// 5. Body size limit `MCP_BODY_LIMIT` (`4 MiB`) -> `413`
-/// 6. JSON-RPC 2.0 dispatch through [`handle_external_mcp_json_rpc`]
+/// 6. JSON-RPC 2.0 dispatch through [`handle_external_mcp_json_rpc_async`]
 pub async fn handle_external_mcp_http_request(
     service: &McpServerService,
     req: Request,
@@ -1762,7 +1762,7 @@ pub async fn handle_external_mcp_http_request(
         }
     };
 
-    match handle_external_mcp_json_rpc(service.tool_catalog(), &caller, &payload) {
+    match handle_external_mcp_json_rpc_async(service.tool_catalog(), &caller, &payload).await {
         McpHttpReply::Accepted => StatusCode::ACCEPTED.into_response(),
         McpHttpReply::Json(val) => (StatusCode::OK, Json(val)).into_response(),
     }

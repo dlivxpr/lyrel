@@ -20,7 +20,7 @@ export interface ForgeFixtureConfig {
   readonly forgeDefinitions: readonly ForgeDefinitionDto[];
 }
 
-type FixtureMode = "github" | "gitlab" | "empty" | "no_remote";
+type FixtureMode = "github" | "gitlab" | "empty" | "no_remote" | "unauthenticated" | "timeline_error";
 
 const SAMPLE_PATCH = [
   "diff --git a/src/demo.ts b/src/demo.ts",
@@ -138,6 +138,7 @@ export function ForgePanelFixture(): JSX.Element {
 
   let autoMergeState = false;
   let mergedState = false;
+  let failTimelineOnce = true;
 
   void Storage.getItem(FORGE_FIXTURE_STORAGE_KEY).then((raw) => {
     if (!raw) return;
@@ -160,6 +161,20 @@ export function ForgePanelFixture(): JSX.Element {
             'RPC_ERROR: {"code":"RPC_ERROR","message":"no supported forge remote found for repository","serverId":"srv_mock","requestId":"req_47","daemonCode":"forge_not_detected","retryable":false}',
           );
         }
+        if (m === "unauthenticated") {
+          return {
+            forge: "github",
+            displayName: "GitHub",
+            changeRequestAbbrev: "PR",
+            changeRequestNumberPrefix: "#",
+            host: "github.com",
+            repository: "upstream/core",
+            authenticated: false,
+            probeBlocked: false,
+            pullRequest: null,
+            error: null,
+          };
+        }
         if (m === "empty") {
           return {
             forge: "github",
@@ -179,6 +194,10 @@ export function ForgePanelFixture(): JSX.Element {
         return makeGithubStatusPayload(autoMergeState, mergedState ? "merged" : "open");
       },
       pullRequestTimeline: async (_cwd: string, number: number) => {
+        if (mode() === "timeline_error" && failTimelineOnce) {
+          failTimelineOnce = false;
+          throw new Error("RPC_ERROR: transient timeline fetch error");
+        }
         if (mode() === "gitlab") {
           return {
             forge: "gitlab",
@@ -376,6 +395,29 @@ export function ForgePanelFixture(): JSX.Element {
           No Remote
         </Button>
         <Button
+          testID="fixture-mode-unauthenticated"
+          variant={mode() === "unauthenticated" ? "primary" : "outline"}
+          size="sm"
+          onPress={() => {
+            diffTarget.set(null);
+            mode.set("unauthenticated");
+          }}
+        >
+          Unauthenticated
+        </Button>
+        <Button
+          testID="fixture-mode-timeline-error"
+          variant={mode() === "timeline_error" ? "primary" : "outline"}
+          size="sm"
+          onPress={() => {
+            failTimelineOnce = true;
+            diffTarget.set(null);
+            mode.set("timeline_error");
+          }}
+        >
+          Timeline Error
+        </Button>
+        <Button
           testID="fixture-open-new-ws"
           variant="secondary"
           size="sm"
@@ -441,7 +483,11 @@ export function ForgePanelFixture(): JSX.Element {
             ? `${c.repoRoot}::gitlab`
             : mode() === "empty"
               ? `${c.repoRoot}::empty`
-              : c.repoRoot;
+              : mode() === "unauthenticated"
+                ? `${c.repoRoot}::unauthenticated`
+                : mode() === "timeline_error"
+                  ? `${c.repoRoot}::timeline_error`
+                  : c.repoRoot;
 
         return (
           <ChangeRequestPanel

@@ -1,4 +1,4 @@
-import { signal, View, type JSX } from "nsh";
+import { signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { AdaptiveModalSheet, Alert, Button, Field, Input } from "../ui";
 import { redactSecretsInMessage } from "./permissions";
@@ -84,17 +84,27 @@ export function DaemonPasswordDialog(props: DaemonPasswordDialogProps): JSX.Elem
           ) : null
         }
 
-        {props.configured ? (
-          <Field label={t("devices.access.currentPasswordLabel")}>
-            <Input
-              testID="devices-current-password-input"
-              size="sm"
-              masked
-              value={currentPassword()}
-              onChange={({ value }) => currentPassword.set(value)}
-            />
-          </Field>
-        ) : null}
+        {() => (
+          <Text testID="devices-password-intro" class="text-xs text-muted-foreground">
+            {props.configured
+              ? t("devices.password.intro.change")
+              : t("devices.password.intro.set")}
+          </Text>
+        )}
+
+        {() =>
+          props.configured ? (
+            <Field label={t("devices.access.currentPasswordLabel")}>
+              <Input
+                testID="devices-current-password-input"
+                size="sm"
+                masked
+                value={currentPassword()}
+                onChange={({ value }) => currentPassword.set(value)}
+              />
+            </Field>
+          ) : null
+        }
 
         <Field label={t("devices.access.newPasswordLabel")} onSubmit={() => void handleSave()}>
           <Input
@@ -107,19 +117,21 @@ export function DaemonPasswordDialog(props: DaemonPasswordDialogProps): JSX.Elem
         </Field>
 
         <View class="flex-row items-center justify-between gap-2">
-          {props.configured ? (
-            <Button
-              testID="devices-remove-password-btn"
-              variant="destructive"
-              size="sm"
-              disabled={busy()}
-              onPress={() => void handleRemove()}
-            >
-              {t("devices.access.removePassword")}
-            </Button>
-          ) : (
-            <View />
-          )}
+          {() =>
+            props.configured ? (
+              <Button
+                testID="devices-remove-password-btn"
+                variant="destructive"
+                size="sm"
+                disabled={busy()}
+                onPress={() => void handleRemove()}
+              >
+                {t("devices.access.removePassword")}
+              </Button>
+            ) : (
+              <View />
+            )
+          }
           <View class="flex-row items-center gap-2">
             <Button variant="outline" size="sm" onPress={() => props.onOpenChange(false)}>
               {t("devices.cancel")}

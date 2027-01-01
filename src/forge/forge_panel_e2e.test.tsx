@@ -158,6 +158,19 @@ test("Desktop 1280x800 E2E: Forge PR/MR switching, CI check disclosure, DiffView
       app.texts("id:fixture-action-log")[0].startsWith("create:New PR from Lyrel:"),
     );
 
+    // 8b. Unauthenticated host with null error still shows sign-in hint banner.
+    await app.press("id:fixture-mode-unauthenticated");
+    await app.waitFor("id:forge-unauthenticated-banner");
+    await app.waitFor("id:forge-signin-hint");
+    expect(app.texts("id:forge-signin-hint")[0]).toContain("gh auth login");
+
+    // 8c. Transient timeline failure shows retry button and recovers when clicked.
+    await app.press("id:fixture-mode-timeline-error");
+    await app.waitFor("id:forge-timeline-error");
+    await app.waitFor("id:forge-timeline-retry-btn");
+    await app.press("id:forge-timeline-retry-btn");
+    await app.waitFor("Looks great");
+
     // 8. Unlocked `forge_checkout` in NewWorkspaceDialog -> search, select, Branch off, submit!
     await app.press("id:fixture-open-new-ws");
     await app.waitFor("id:new-workspace-dialog");

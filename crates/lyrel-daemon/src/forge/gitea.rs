@@ -296,14 +296,24 @@ impl ForgeService for GiteaForgeService {
             "--output".to_owned(),
             "json".to_owned(),
         ];
-        let (pull_request, error) = match runner.run("tea", &args, Some(cwd), &[], None) {
-            Ok(out) if out.success() => match serde_json::from_slice::<Value>(&out.stdout) {
-                Ok(val) => (self.parse_pr_value(&val, branch), None),
-                Err(e) => (None, Some(format!("invalid tea pulls list JSON: {e}"))),
-            },
-            Ok(out) => (None, Some(out.stderr_lossy().trim().to_owned())),
-            Err(err) => (None, Some(err.to_string())),
-        };
+        let (pull_request, error, authenticated) =
+            match runner.run("tea", &args, Some(cwd), &[], None) {
+                Ok(out) if out.success() => match serde_json::from_slice::<Value>(&out.stdout) {
+                    Ok(val) => (self.parse_pr_value(&val, branch), None, true),
+                    Err(e) => (None, Some(format!("invalid tea pulls list JSON: {e}")), true),
+                },
+                Ok(out) => {
+                    let trimmed = out.stderr_lossy().trim().to_owned();
+                    let unauth = super::is_unauthenticated_cli_error(&trimmed);
+                    (None, Some(trimmed), !unauth)
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let unauth = matches!(err, ForgeError::CliUnavailable { .. })
+                        || super::is_unauthenticated_cli_error(&msg);
+                    (None, Some(msg), !unauth)
+                }
+            };
 
         Ok(ForgeStatusPayload {
             forge: None,
@@ -314,7 +324,7 @@ impl ForgeService for GiteaForgeService {
             host: Some(remote.host.clone()),
             repository: Some(remote.repository.clone()),
             forge_web: Some(forge_web),
-            authenticated: true,
+            authenticated,
             probe_blocked: false,
             pull_request,
             // Contract invariant: `forgeSpecific.forge` is ALWAYS "gitea" while top-level

@@ -79,20 +79,16 @@ pub fn cmd_daemon_start(
     out: &OutputContext,
 ) -> Result<(), CliError> {
     let payload = start_daemon_inner(home, args)?;
-    if out.json {
-        out.print_json(&payload);
+    let listen = payload["listen"].as_str().unwrap_or("unknown");
+    let pid = payload["pid"].as_u64().unwrap_or(0);
+    let already = payload["alreadyRunning"].as_bool().unwrap_or(false);
+    let msg = if already {
+        format!("Daemon already running (PID {pid}, listen {listen})")
     } else {
-        let listen = payload["listen"].as_str().unwrap_or("unknown");
-        let pid = payload["pid"].as_u64().unwrap_or(0);
-        let already = payload["alreadyRunning"].as_bool().unwrap_or(false);
-        if already {
-            out.print_text(&format!(
-                "Daemon already running (PID {pid}, listen {listen})"
-            ));
-        } else {
-            out.print_text(&format!("Daemon started (PID {pid}, listen {listen})"));
-        }
-    }
+        format!("Daemon started (PID {pid}, listen {listen})")
+    };
+    let quiet_id = payload["serverId"].as_str().or(Some(listen));
+    out.emit_single(&payload, quiet_id, &msg);
     Ok(())
 }
 
@@ -367,28 +363,42 @@ pub fn cmd_daemon_status(
     host_override: Option<&str>,
     out: &OutputContext,
 ) -> Result<(), CliError> {
+    let configured_listen = resolve_listen_addr(home, None);
     let payload = if let Some(host) = host_override {
         probe_remote_health(host)?
     } else {
         match read_live_lock(home)? {
-            Some(lock) => query_lock_status(home, &lock)?,
+            Some(lock) => {
+                let mut st = query_lock_status(home, &lock)?;
+                if let Some(obj) = st.as_object_mut() {
+                    obj.insert("configuredListen".to_owned(), json!(configured_listen));
+                    obj.insert("localDaemon".to_owned(), json!("running"));
+                    obj.insert("connectedDaemon".to_owned(), json!("reachable"));
+                }
+                st
+            }
             None => json!({
                 "running": false,
                 "status": "stopped",
                 "home": home.to_string_lossy(),
+                "configuredListen": configured_listen,
+                "localDaemon": "stopped",
+                "connectedDaemon": "not_probed",
             }),
         }
     };
 
-    if out.json {
-        out.print_json(&payload);
-    } else if payload["running"].as_bool() == Some(true) {
+    let human = if payload["running"].as_bool() == Some(true) {
         let listen = payload["listen"].as_str().unwrap_or("unknown");
         let server_id = payload["serverId"].as_str().unwrap_or("unknown");
-        out.print_text(&format!("running ({listen}, serverId: {server_id})"));
+        format!("running ({listen}, serverId: {server_id})")
     } else {
-        out.print_text("stopped");
-    }
+        "stopped".to_owned()
+    };
+    let quiet_id = payload["serverId"]
+        .as_str()
+        .or_else(|| payload["status"].as_str());
+    out.emit_single(&payload, quiet_id, &human);
     Ok(())
 }
 
@@ -399,11 +409,8 @@ pub fn cmd_daemon_stop(
     out: &OutputContext,
 ) -> Result<(), CliError> {
     let payload = stop_daemon_inner(home, args.keep_terminals)?;
-    if out.json {
-        out.print_json(&payload);
-    } else {
-        out.print_text("Daemon stopped");
-    }
+    let quiet_id = payload["serverId"].as_str();
+    out.emit_single(&payload, quiet_id, "Daemon stopped");
     Ok(())
 }
 
@@ -481,12 +488,13 @@ pub fn cmd_daemon_reload(
     out: &OutputContext,
 ) -> Result<(), CliError> {
     let payload = reload_daemon_inner(home, args.keep_terminals, "cli_reload")?;
-    if out.json {
-        out.print_json(&payload);
-    } else {
-        let worker_pid = payload["workerPid"].as_u64().unwrap_or(0);
-        out.print_text(&format!("Daemon reloaded (worker PID {worker_pid})"));
-    }
+    let worker_pid = payload["workerPid"].as_u64().unwrap_or(0);
+    let quiet_id = payload["serverId"].as_str();
+    out.emit_single(
+        &payload,
+        quiet_id,
+        &format!("Daemon reloaded (worker PID {worker_pid})"),
+    );
     Ok(())
 }
 
@@ -547,13 +555,14 @@ pub fn cmd_daemon_restart(
         web_dir: args.web_dir.clone(),
     };
     let payload = start_daemon_inner(home, &start_args)?;
-    if out.json {
-        out.print_json(&payload);
-    } else {
-        let listen = payload["listen"].as_str().unwrap_or("unknown");
-        let pid = payload["pid"].as_u64().unwrap_or(0);
-        out.print_text(&format!("Daemon restarted (PID {pid}, listen {listen})"));
-    }
+    let listen = payload["listen"].as_str().unwrap_or("unknown");
+    let pid = payload["pid"].as_u64().unwrap_or(0);
+    let quiet_id = payload["serverId"].as_str();
+    out.emit_single(
+        &payload,
+        quiet_id,
+        &format!("Daemon restarted (PID {pid}, listen {listen})"),
+    );
     Ok(())
 }
 
@@ -564,17 +573,15 @@ pub fn cmd_daemon_pair(
     out: &OutputContext,
 ) -> Result<(), CliError> {
     let payload = pair_daemon_inner(home, args)?;
-    if out.json {
-        out.print_json(&payload);
-    } else {
-        let id = payload["invitationId"].as_str().unwrap_or("");
-        let token = payload["token"].as_str().unwrap_or("");
-        let listen = payload["listen"].as_str().unwrap_or("");
-        let expires = payload["expiresAt"].as_str().unwrap_or("");
-        out.print_text(&format!(
-            "Invitation: {id}\nListen: {listen}\nExpires: {expires}\nToken: {token}"
-        ));
-    }
+    let id = payload["invitationId"].as_str().unwrap_or("");
+    let token = payload["token"].as_str().unwrap_or("");
+    let listen = payload["listen"].as_str().unwrap_or("");
+    let expires = payload["expiresAt"].as_str().unwrap_or("");
+    out.emit_single(
+        &payload,
+        Some(id),
+        &format!("Invitation: {id}\nListen: {listen}\nExpires: {expires}\nToken: {token}"),
+    );
     Ok(())
 }
 
@@ -662,13 +669,10 @@ pub fn cmd_daemon_config(
             let cfg = store.get();
             match path {
                 None => {
-                    if out.json {
-                        out.print_json(&json!({ "ok": true, "config": cfg }));
-                    } else {
-                        out.print_text(
-                            &serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".to_owned()),
-                        );
-                    }
+                    let payload = json!({ "ok": true, "config": cfg });
+                    let human =
+                        serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".to_owned());
+                    out.emit_single(&payload, None, &human);
                     Ok(())
                 }
                 Some(raw_path) => {
@@ -679,17 +683,17 @@ pub fn cmd_daemon_config(
                             format!("configuration key '{raw_path}' not found"),
                         ));
                     };
-                    if out.json {
-                        out.print_json(&json!({
-                            "ok": true,
-                            "path": raw_path,
-                            "value": value,
-                        }));
-                    } else if let Some(s) = value.as_str() {
-                        out.print_text(s);
+                    let payload = json!({
+                        "ok": true,
+                        "path": raw_path,
+                        "value": value,
+                    });
+                    let human = if let Some(s) = value.as_str() {
+                        s.to_owned()
                     } else {
-                        out.print_text(&value.to_string());
-                    }
+                        value.to_string()
+                    };
+                    out.emit_single(&payload, Some(&human), &human);
                     Ok(())
                 }
             }
@@ -701,16 +705,13 @@ pub fn cmd_daemon_config(
             let updated = store
                 .apply_patch(&patch)
                 .map_err(|err| CliError::from_daemon_code(err.code(), err.to_string()))?;
-            if out.json {
-                out.print_json(&json!({
-                    "ok": true,
-                    "path": path,
-                    "value": parsed_value,
-                    "config": updated,
-                }));
-            } else {
-                out.print_text(&format!("Set {path} = {parsed_value}"));
-            }
+            let payload = json!({
+                "ok": true,
+                "path": path,
+                "value": parsed_value,
+                "config": updated,
+            });
+            out.emit_single(&payload, Some(path), &format!("Set {path} = {parsed_value}"));
             Ok(())
         }
         DaemonConfigCommand::Unset { path } => {
@@ -724,15 +725,12 @@ pub fn cmd_daemon_config(
             }
             write_json_atomic(store.path(), &cfg)
                 .map_err(|err| CliError::runtime("CONFIG_WRITE_ERROR", err.to_string()))?;
-            if out.json {
-                out.print_json(&json!({
-                    "ok": true,
-                    "path": path,
-                    "unset": true,
-                }));
-            } else {
-                out.print_text(&format!("Unset {path}"));
-            }
+            let payload = json!({
+                "ok": true,
+                "path": path,
+                "unset": true,
+            });
+            out.emit_single(&payload, Some(path), &format!("Unset {path}"));
             Ok(())
         }
     }
@@ -785,17 +783,17 @@ pub fn cmd_daemon_set_password(
     };
 
     let password_set = new_password.is_some();
-    if out.json {
-        out.print_json(&json!({
-            "ok": true,
-            "passwordSet": password_set,
-            "daemonReloaded": reloaded,
-        }));
-    } else if password_set {
-        out.print_text("Host password updated");
+    let payload = json!({
+        "ok": true,
+        "passwordSet": password_set,
+        "daemonReloaded": reloaded,
+    });
+    let human = if password_set {
+        "Host password updated"
     } else {
-        out.print_text("Host password removed");
-    }
+        "Host password removed"
+    };
+    out.emit_single(&payload, None, human);
     Ok(())
 }
 
@@ -868,17 +866,17 @@ pub fn cmd_onboard(home: &Path, args: &OnboardArgs, out: &OutputContext) -> Resu
         "daemon": daemon_info,
         "pairing": pair_info,
     });
-    if out.json {
-        out.print_json(&payload);
-    } else {
-        let token = pair_info["token"].as_str().unwrap_or("");
-        let inv = pair_info["invitationId"].as_str().unwrap_or("");
-        out.print_text(&format!(
+    let token = pair_info["token"].as_str().unwrap_or("");
+    let inv = pair_info["invitationId"].as_str().unwrap_or("");
+    out.emit_single(
+        &payload,
+        Some(inv),
+        &format!(
             "{}\nHome: {}\nListen: {listen}\nInvitation: {inv}\nToken: {token}\nRelay requested: {relay_requested}",
             out.bold("Lyrel onboard complete"),
             home.display()
-        ));
-    }
+        ),
+    );
     Ok(())
 }
 

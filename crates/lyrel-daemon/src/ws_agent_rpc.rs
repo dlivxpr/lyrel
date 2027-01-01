@@ -138,7 +138,11 @@ pub fn try_handle_lyrel_heartbeat_extension(
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
             };
-            match state.agents.heartbeats().create(input) {
+            match state
+                .agents
+                .heartbeats()
+                .create_at(input, state.agents.heartbeat_now())
+            {
                 Ok(hb) => send_session_json_pub(
                     sender,
                     &json!({
@@ -171,7 +175,12 @@ pub fn try_handle_lyrel_heartbeat_extension(
                     .map(ToOwned::to_owned),
                 enabled: raw_json.get("enabled").and_then(Value::as_bool),
             };
-            match state.agents.heartbeats().update(&agent_id, hb_id, patch) {
+            match state.agents.heartbeats().update_at(
+                &agent_id,
+                hb_id,
+                patch,
+                state.agents.heartbeat_now(),
+            ) {
                 Ok(hb) => send_session_json_pub(
                     sender,
                     &json!({

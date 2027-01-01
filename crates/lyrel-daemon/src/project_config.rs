@@ -210,12 +210,20 @@ pub fn write_project_config(
 }
 
 /// Runs `worktree.setup` commands sequentially inside `worktree_path`.
+///
+/// Reads `lyrel.json` / `paseo.json` from `worktree_path` first (matching the checked-out
+/// base branch), falling back to `repo_root` when absent in `worktree_path`.
 pub fn run_worktree_setup_commands(
     repo_root: &Path,
     worktree_path: &Path,
     workspace_id: &str,
 ) -> Vec<HookCommandResult> {
-    let Ok(loaded) = read_project_config(repo_root) else {
+    let config_root = if resolve_active_config_file(worktree_path).is_some() {
+        worktree_path
+    } else {
+        repo_root
+    };
+    let Ok(loaded) = read_project_config(config_root) else {
         return Vec::new();
     };
     let Some(wt) = loaded.normalized.and_then(|n| n.worktree) else {
@@ -229,13 +237,19 @@ pub fn run_worktree_setup_commands(
 }
 
 /// Runs `worktree.teardown` commands sequentially inside `worktree_path`, honoring
-/// `worktree.teardownTimeoutMs` (capped at `MAX_TIMER_DELAY_MS = 2_147_483_647ms`).
+/// a single shared `worktree.teardownTimeoutMs` deadline across all commands
+/// (capped at `MAX_TIMER_DELAY_MS = 2_147_483_647ms`).
 pub fn run_worktree_teardown_commands(
     repo_root: &Path,
     worktree_path: &Path,
     workspace_id: &str,
 ) -> Vec<HookCommandResult> {
-    let Ok(loaded) = read_project_config(repo_root) else {
+    let config_root = if resolve_active_config_file(worktree_path).is_some() {
+        worktree_path
+    } else {
+        repo_root
+    };
+    let Ok(loaded) = read_project_config(config_root) else {
         return Vec::new();
     };
     let Some(wt) = loaded.normalized.and_then(|n| n.worktree) else {
@@ -248,7 +262,7 @@ pub fn run_worktree_teardown_commands(
         .teardown_timeout_ms
         .unwrap_or(DEFAULT_TEARDOWN_TIMEOUT_MS)
         .clamp(1, MAX_TIMER_DELAY_MS);
-    run_hook_commands(
+    run_hook_commands_with_shared_deadline(
         &wt.teardown,
         repo_root,
         worktree_path,
@@ -257,7 +271,8 @@ pub fn run_worktree_teardown_commands(
     )
 }
 
-/// Executes lifecycle commands directly (`shell: false`) with bounded timeout and output capture.
+/// Executes lifecycle commands directly (`shell: false`) with bounded per-command timeout
+/// and output capture.
 pub fn run_hook_commands(
     commands: &[String],
     repo_root: &Path,
@@ -268,6 +283,40 @@ pub fn run_hook_commands(
     let mut results = Vec::with_capacity(commands.len());
     for raw in commands {
         let res = run_single_hook_command(raw, repo_root, worktree_path, workspace_id, timeout);
+        let failed = !res.ok;
+        results.push(res);
+        if failed {
+            break;
+        }
+    }
+    results
+}
+
+fn run_hook_commands_with_shared_deadline(
+    commands: &[String],
+    repo_root: &Path,
+    worktree_path: &Path,
+    workspace_id: &str,
+    total_timeout: Duration,
+) -> Vec<HookCommandResult> {
+    let start = Instant::now();
+    let total = total_timeout.min(Duration::from_millis(MAX_TIMER_DELAY_MS));
+    let mut results = Vec::with_capacity(commands.len());
+    for raw in commands {
+        let elapsed = start.elapsed();
+        if elapsed >= total {
+            results.push(HookCommandResult {
+                command: raw.to_owned(),
+                ok: false,
+                exit_code: None,
+                timed_out: true,
+                stdout: String::new(),
+                stderr: format!("teardown timeout of {}ms exceeded", total.as_millis()),
+            });
+            break;
+        }
+        let remaining = total.saturating_sub(elapsed);
+        let res = run_single_hook_command(raw, repo_root, worktree_path, workspace_id, remaining);
         let failed = !res.ok;
         results.push(res);
         if failed {
@@ -296,16 +345,26 @@ fn run_single_hook_command(
         };
     };
 
-    let mut cmd = Command::new(program);
+    let resolved_program = resolve_command_program(program, worktree_path);
+    let branch_name = crate::git_cli::current_branch(worktree_path);
+
+    let mut cmd = Command::new(&resolved_program);
     cmd.args(args)
         .current_dir(worktree_path)
         .env("LYREL_WORKTREE_PATH", worktree_path)
         .env("LYREL_REPO_ROOT", repo_root)
+        .env("LYREL_SOURCE_CHECKOUT_PATH", repo_root)
         .env("LYREL_WORKSPACE_ID", workspace_id)
         .env("PASEO_WORKTREE_PATH", worktree_path)
+        .env("PASEO_SOURCE_CHECKOUT_PATH", repo_root)
+        .env("PASEO_ROOT_PATH", repo_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(ref branch) = branch_name {
+        cmd.env("LYREL_BRANCH_NAME", branch)
+            .env("PASEO_BRANCH_NAME", branch);
+    }
 
     #[cfg(windows)]
     {
@@ -365,6 +424,140 @@ fn run_single_hook_command(
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     }
+}
+
+/// Resolves an executable program path for `shell: false` execution across platforms.
+///
+/// On Windows, `CreateProcessW` ignores `PATHEXT` for bare command names like `npm` or `pnpm`
+/// (which resolve to `.cmd` wrappers) and resolves relative paths against the daemon's CWD
+/// rather than `cmd.current_dir(cwd)`. This helper resolves relative paths against `cwd` and
+/// probes runnable `PATHEXT` extensions (`.exe`, `.com`, `.cmd`, `.bat`) along `PATH` while
+/// skipping extensionless POSIX shell shims (such as `node_modules/.bin/vite`).
+pub fn resolve_command_program(program: &str, cwd: &Path) -> String {
+    resolve_command_program_with_env(
+        program,
+        cwd,
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("PATHEXT").as_deref(),
+    )
+}
+
+fn resolve_command_program_with_env(
+    program: &str,
+    cwd: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    pathext_var: Option<&std::ffi::OsStr>,
+) -> String {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return program.to_owned();
+    }
+
+    #[cfg(windows)]
+    {
+        resolve_windows_program(trimmed, cwd, path_var, pathext_var)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (path_var, pathext_var);
+        if trimmed.contains('/') && !Path::new(trimmed).is_absolute() {
+            let candidate = cwd.join(trimmed);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+        trimmed.to_owned()
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_runnable_extensions(pathext_var: Option<&std::ffi::OsStr>) -> Vec<String> {
+    const SUPPORTED: &[&str] = &[".exe", ".com", ".cmd", ".bat"];
+    let raw = pathext_var
+        .and_then(|v| v.to_str())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let mut exts = Vec::new();
+    for part in raw.split(';') {
+        let norm = part.trim().to_ascii_lowercase();
+        if SUPPORTED.contains(&norm.as_str()) && !exts.contains(&norm) {
+            exts.push(norm);
+        }
+    }
+    if exts.is_empty() {
+        for ext in SUPPORTED {
+            exts.push((*ext).to_owned());
+        }
+    }
+    exts
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn has_windows_runnable_extension(name: &str, runnable_exts: &[String]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    runnable_exts.iter().any(|ext| lower.ends_with(ext))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn probe_windows_candidate(base: &Path, runnable_exts: &[String]) -> Option<PathBuf> {
+    let base_str = base.to_string_lossy();
+    if has_windows_runnable_extension(&base_str, runnable_exts) {
+        if base.is_file() {
+            return Some(base.to_path_buf());
+        }
+        return None;
+    }
+    // Probe PATHEXT suffixes BEFORE checking extensionless file so `node_modules/.bin/vite`
+    // resolves to `vite.cmd` rather than the POSIX sh script `vite` (which fails with os error 193).
+    for ext in runnable_exts {
+        let with_ext = PathBuf::from(format!("{base_str}{ext}"));
+        if with_ext.is_file() {
+            return Some(with_ext);
+        }
+    }
+    if base.is_file() {
+        return Some(base.to_path_buf());
+    }
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_windows_program(
+    program: &str,
+    cwd: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    pathext_var: Option<&std::ffi::OsStr>,
+) -> String {
+    let runnable_exts = windows_runnable_extensions(pathext_var);
+    let has_separator = program.contains('/')
+        || program.contains('\\')
+        || (program.len() >= 2 && program.as_bytes()[1] == b':');
+
+    if has_separator {
+        let base = if Path::new(program).is_absolute() {
+            PathBuf::from(program)
+        } else {
+            cwd.join(program)
+        };
+        if let Some(found) = probe_windows_candidate(&base, &runnable_exts) {
+            return found.to_string_lossy().into_owned();
+        }
+        return program.to_owned();
+    }
+
+    if let Some(path_os) = path_var {
+        for dir in std::env::split_paths(path_os) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let base = dir.join(program);
+            if let Some(found) = probe_windows_candidate(&base, &runnable_exts) {
+                return found.to_string_lossy().into_owned();
+            }
+        }
+    }
+
+    program.to_owned()
 }
 
 /// Splits a command string into argv tokens respecting quotes (`shell: false`).
@@ -600,4 +793,184 @@ fn read_pipe_bounded<R: Read>(mut pipe: Option<R>, limit: usize) -> Vec<u8> {
         }
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    #[test]
+    fn write_and_read_project_config_enforces_expected_revision_and_preserves_fields() {
+        let tmp = TempDir::new().expect("temp dir");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+
+        let cfg_v1: ProjectConfigWire = serde_json::from_value(json!({
+            "worktree": {
+                "setup": ["echo setup"],
+                "teardown": ["echo teardown"],
+                "teardownTimeoutMs": 12000,
+                "servicePorts": { "range": "4100-4199" }
+            },
+            "scripts": {
+                "dev": { "type": "service", "command": "npm run dev", "port": 4123, "customFlag": true }
+            },
+            "customTopLevel": { "keep": 1 }
+        }))
+        .expect("parse cfg_v1");
+
+        // Writing with non-empty expectedRevision when file does not exist -> StaleProjectConfig.
+        let stale_missing = write_project_config(
+            &repo,
+            &cfg_v1,
+            Some(&ProjectConfigRevision {
+                mtime_ms: 1.0,
+                size: 10,
+            }),
+        )
+        .expect_err("expected stale error when file missing");
+        assert!(matches!(
+            stale_missing,
+            ProjectConfigRpcError::StaleProjectConfig {
+                current_revision: None
+            }
+        ));
+
+        // Initial write with expectedRevision = None succeeds.
+        let saved1 = write_project_config(&repo, &cfg_v1, None).expect("save v1");
+        assert!(saved1.path.ends_with("lyrel.json"));
+
+        // Writing again with None fails as stale with current_revision.
+        let stale_exists = write_project_config(&repo, &cfg_v1, None)
+            .expect_err("expected stale error when file exists");
+        assert!(matches!(
+            stale_exists,
+            ProjectConfigRpcError::StaleProjectConfig {
+                current_revision: Some(_)
+            }
+        ));
+
+        // Read back and verify lossless fields + normalized servicePorts / teardownTimeoutMs.
+        let loaded = read_project_config(&repo).expect("read v1");
+        let norm = loaded.normalized.expect("normalized");
+        let wt = norm.worktree.expect("worktree");
+        assert_eq!(wt.teardown_timeout_ms, Some(12000));
+        assert_eq!(
+            wt.service_ports.as_ref().and_then(|s| s.range.as_deref()),
+            Some("4100-4199")
+        );
+        let wire = loaded.config.expect("wire");
+        assert_eq!(wire.extra.get("customTopLevel"), Some(&json!({ "keep": 1 })));
+
+        // Save v2 with matching revision succeeds.
+        let mut cfg_v2 = cfg_v1;
+        cfg_v2
+            .extra
+            .insert("customTopLevel".to_owned(), json!({ "keep": "updated" }));
+        let saved2 = write_project_config(&repo, &cfg_v2, Some(&saved1.revision)).expect("save v2");
+        assert_ne!(saved2.revision.size, saved1.revision.size);
+    }
+
+    #[test]
+    fn windows_command_resolution_picks_cmd_over_posix_shim_and_searches_path() {
+        let tmp = TempDir::new().expect("temp dir");
+        let cwd = tmp.path().join("worktree");
+        let bin_dir = tmp.path().join("bin");
+        let node_bin = cwd.join("node_modules").join(".bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::create_dir_all(&node_bin).expect("mkdir node_bin");
+
+        // 1. Bare `npm` resolves to `npm.cmd` along PATH via PATHEXT.
+        let npm_cmd = bin_dir.join("npm.cmd");
+        fs::write(&npm_cmd, "@echo off\r\necho NPM_CMD:%*\r\n").expect("write npm.cmd");
+        let path_env = std::env::join_paths([&bin_dir]).expect("join paths");
+        let resolved_npm = resolve_windows_program(
+            "npm",
+            &cwd,
+            Some(path_env.as_os_str()),
+            Some(std::ffi::OsStr::new(".COM;.EXE;.BAT;.CMD")),
+        );
+        assert_eq!(PathBuf::from(&resolved_npm), npm_cmd);
+
+        // 2. Relative `./node_modules/.bin/vite` picks `vite.cmd` rather than POSIX shell shim `vite`.
+        let posix_shim = node_bin.join("vite");
+        let vite_cmd = node_bin.join("vite.cmd");
+        fs::write(&posix_shim, "#!/bin/sh\necho posix\n").expect("write shim");
+        fs::write(&vite_cmd, "@echo off\r\necho VITE_CMD\r\n").expect("write vite.cmd");
+        let resolved_vite = resolve_windows_program(
+            "./node_modules/.bin/vite",
+            &cwd,
+            Some(path_env.as_os_str()),
+            Some(std::ffi::OsStr::new(".COM;.EXE;.BAT;.CMD;.PS1")),
+        );
+        assert_eq!(PathBuf::from(&resolved_vite), vite_cmd);
+
+        // 3. On Windows, executing a relative `.cmd` hook via run_worktree_setup_commands actually works.
+        #[cfg(windows)]
+        {
+            fs::write(
+                cwd.join("lyrel.json"),
+                serde_json::to_vec(&json!({
+                    "worktree": {
+                        "setup": ["./node_modules/.bin/vite --port 5173"]
+                    }
+                }))
+                .unwrap(),
+            )
+            .expect("write lyrel.json");
+            let results = run_worktree_setup_commands(tmp.path(), &cwd, "ws_win_cmd");
+            assert_eq!(results.len(), 1);
+            assert!(results[0].ok, "cmd setup failed: {:?}", results[0]);
+            assert!(results[0].stdout.contains("VITE_CMD"));
+        }
+    }
+
+    #[test]
+    fn setup_prefers_worktree_config_and_teardown_enforces_shared_deadline() {
+        let tmp = TempDir::new().expect("temp dir");
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&wt).expect("mkdir wt");
+
+        // Repo has one setup command; worktree overrides with its own (base-branch) lyrel.json.
+        fs::write(
+            repo.join("lyrel.json"),
+            serde_json::to_vec(&json!({
+                "worktree": { "setup": ["nonexistent_repo_cmd"] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            wt.join("lyrel.json"),
+            serde_json::to_vec(&json!({
+                "worktree": {
+                    "setup": ["git --version"],
+                    "teardown": ["git --version", "git --version"],
+                    "teardownTimeoutMs": 5000
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let setup_res = run_worktree_setup_commands(&repo, &wt, "ws_wt_cfg");
+        assert_eq!(setup_res.len(), 1);
+        assert!(setup_res[0].ok, "expected worktree lyrel.json to win: {:?}", setup_res);
+
+        // Shared deadline expiration marks timeout cleanly without spawning past deadline.
+        let timed_out = run_hook_commands_with_shared_deadline(
+            &["git --version".to_owned()],
+            &repo,
+            &wt,
+            "ws_wt_cfg",
+            Duration::from_millis(0),
+        );
+        assert_eq!(timed_out.len(), 1);
+        assert!(!timed_out[0].ok);
+        assert!(timed_out[0].timed_out);
+    }
 }

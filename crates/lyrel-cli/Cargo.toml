@@ -25,6 +25,7 @@ lyrel-protocol = { path = "../lyrel-protocol" }
 lyrel-terminal-worker = { path = "../lyrel-terminal-worker" }
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }

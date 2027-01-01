@@ -38,7 +38,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::agent_manager::AgentManager;
+use crate::agent_manager::{AgentManager, AgentManagerEvent};
 use crate::agent_types::{AgentPromptInput, AgentStatus, BoxFuture, ToolPolicy};
 use crate::atomic_fs::{ensure_private_dir, read_file_with_retry, write_file_atomic};
 use crate::http_server::SharedDaemonState;
@@ -292,6 +292,7 @@ impl ScheduleTargetExecutor for AgentManagerScheduleExecutor {
                         })
                         .await
                         .map_err(|e| ScheduleRunError::Transient(e.to_string()))?;
+                    let mut rx = self.agents.subscribe();
                     let prompt = AgentPromptInput {
                         text: schedule.prompt.clone(),
                         client_message_id: None,
@@ -300,11 +301,69 @@ impl ScheduleTargetExecutor for AgentManagerScheduleExecutor {
                         author: Some(json!({ "kind": "schedule", "scheduleId": schedule.id })),
                     };
                     let send_res = self.agents.send_message(&created.id, prompt, None).await;
+                    if let Err(err) = send_res {
+                        if schedule.archive_on_finish == Some(true) {
+                            let _ = self.agents.archive_agent(&created.id).await;
+                        }
+                        return Err(ScheduleRunError::Transient(err.to_string()));
+                    }
+
+                    // Wait for the spawned agent turn to settle before evaluating failure
+                    // or archiving on finish so the turn is never aborted mid-flight.
+                    let wait_res = tokio::time::timeout(Duration::from_secs(300), async {
+                        loop {
+                            match rx.recv().await {
+                                Ok(AgentManagerEvent::AgentStatus { agent_id, status })
+                                    if agent_id == created.id =>
+                                {
+                                    match status {
+                                        AgentStatus::Idle => return Ok(()),
+                                        AgentStatus::Error => {
+                                            return Err(ScheduleRunError::Transient(format!(
+                                                "scheduled agent '{}' failed",
+                                                created.id
+                                            )));
+                                        }
+                                        AgentStatus::Closed => return Ok(()),
+                                        _ => {}
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    if let Ok(Some(rec)) = self.agents.get_agent(&created.id) {
+                                        match rec.status {
+                                            AgentStatus::Idle | AgentStatus::Closed => {
+                                                return Ok(());
+                                            }
+                                            AgentStatus::Error => {
+                                                return Err(ScheduleRunError::Transient(format!(
+                                                    "scheduled agent '{}' failed",
+                                                    created.id
+                                                )));
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    return Ok(());
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                    })
+                    .await;
+
                     if schedule.archive_on_finish == Some(true) {
                         let _ = self.agents.archive_agent(&created.id).await;
                     }
-                    send_res.map_err(|e| ScheduleRunError::Transient(e.to_string()))?;
-                    Ok(Some(created.id))
+                    match wait_res {
+                        Ok(Ok(())) => Ok(Some(created.id)),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Err(ScheduleRunError::Transient(format!(
+                            "scheduled agent '{}' timed out after 300s",
+                            created.id
+                        ))),
+                    }
                 }
             }
         })
@@ -415,6 +474,10 @@ pub struct UpdateScheduleInput {
     pub expires_at: Option<String>,
     /// Optional updated `archiveOnFinish` flag.
     pub archive_on_finish: Option<bool>,
+    /// Explicitly clears `max_runs` when set to `true`.
+    pub clear_max_runs: bool,
+    /// Explicitly clears `expires_at` when set to `true`.
+    pub clear_expires_at: bool,
 }
 
 /// Result returned by [`ScheduleService::run_once`] or one executed tick trigger.
@@ -1128,7 +1191,9 @@ impl ScheduleService {
         if let Some(ref norm_name) = req_name_norm {
             let existing = self.list_files_unlocked()?;
             if let Some(mut matched) = existing.into_iter().find(|f| {
-                normalized_name(f.record.name.as_deref()).as_deref() == Some(norm_name.as_str())
+                f.record.status != ScheduleStatus::Completed
+                    && normalized_name(f.record.name.as_deref()).as_deref()
+                        == Some(norm_name.as_str())
                     && target_identity(&f.record.target) == req_target_id
             }) {
                 matched.record.name = input.name.map(|s| s.trim().to_owned());
@@ -1138,10 +1203,10 @@ impl ScheduleService {
                 matched.record.max_runs = input.max_runs;
                 matched.record.expires_at = input.expires_at;
                 matched.record.archive_on_finish = input.archive_on_finish;
-                if matched.record.status == ScheduleStatus::Active {
-                    matched.record.next_run_at =
-                        compute_next_run_at(&matched.record.cadence, now, true)?.map(format_iso);
-                }
+                matched.record.status = ScheduleStatus::Active;
+                matched.record.next_run_at =
+                    compute_next_run_at(&matched.record.cadence, now, true)?.map(format_iso);
+                apply_convergence(&mut matched.record, now);
                 matched.updated_at = now_s;
                 self.save_file_unlocked(&matched)?;
                 return Ok(CreateScheduleResult {
@@ -1340,10 +1405,14 @@ impl ScheduleService {
                 *mode_id = v.as_str().map(ToOwned::to_owned);
             }
         }
-        if let Some(max_runs) = patch.max_runs {
+        if patch.clear_max_runs {
+            file.record.max_runs = None;
+        } else if let Some(max_runs) = patch.max_runs {
             file.record.max_runs = Some(max_runs);
         }
-        if let Some(expires_at) = patch.expires_at {
+        if patch.clear_expires_at {
+            file.record.expires_at = None;
+        } else if let Some(expires_at) = patch.expires_at {
             file.record.expires_at = Some(expires_at);
         }
         if let Some(archive_on_finish) = patch.archive_on_finish {
@@ -1931,6 +2000,8 @@ pub(crate) fn handle_legacy_slash_schedule_message(
                     max_runs: req.max_runs,
                     expires_at: req.expires_at,
                     archive_on_finish: req.archive_on_finish,
+                    clear_max_runs: false,
+                    clear_expires_at: false,
                 },
             );
             match res {
@@ -2048,6 +2119,10 @@ pub fn execute_schedule_tool(
             } else {
                 return Err("either 'agentId', 'cwd', or 'target' is required".to_owned());
             };
+            let run_on_create = arguments
+                .get("runOnCreate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let res = service
                 .create(CreateScheduleInput {
                     name,
@@ -2062,10 +2137,37 @@ pub fn execute_schedule_tool(
                     archive_on_finish: arguments.get("archiveOnFinish").and_then(Value::as_bool),
                 })
                 .map_err(|e| e.to_string())?;
-            Ok(json!({
-                "schedule": res.record,
-                "deduplicated": res.deduplicated,
-            }))
+            if run_on_create {
+                let svc = Arc::clone(service);
+                let id = res.record.id.clone();
+                let run_res = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                        tokio::task::block_in_place(|| handle.block_on(svc.run_once(&id)))
+                    } else {
+                        Err(ScheduleError::Invalid(
+                            "runOnCreate requires multi-threaded runtime or WS schedule/create"
+                                .to_owned(),
+                        ))
+                    }
+                } else {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    rt.block_on(svc.run_once(&id))
+                }
+                .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "schedule": run_res.record,
+                    "run": run_res.run,
+                    "deduplicated": res.deduplicated,
+                }))
+            } else {
+                Ok(json!({
+                    "schedule": res.record,
+                    "deduplicated": res.deduplicated,
+                }))
+            }
         }
         "schedules_update" => {
             let id = required_str(&arguments, "scheduleId")?;
@@ -2086,6 +2188,8 @@ pub fn execute_schedule_tool(
                             .map(ToOwned::to_owned),
                     })
             };
+            let clear_max_runs = arguments.get("maxRuns") == Some(&Value::Null);
+            let clear_expires_at = arguments.get("expiresAt") == Some(&Value::Null);
             let schedule = service
                 .update(
                     id,
@@ -2108,6 +2212,8 @@ pub fn execute_schedule_tool(
                         archive_on_finish: arguments
                             .get("archiveOnFinish")
                             .and_then(Value::as_bool),
+                        clear_max_runs,
+                        clear_expires_at,
                     },
                 )
                 .map_err(|e| e.to_string())?;

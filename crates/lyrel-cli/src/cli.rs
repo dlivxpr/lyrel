@@ -9,6 +9,7 @@ use crate::extended_cmds::{
     AccessCommand, AuthCommand, HeartbeatCommand, HostCommand, HubCommand, PermitCommand,
     PluginCommand, ProviderCommand, ScheduleCommand, SpeechCommand, UsageCommand,
 };
+use crate::output::OutputFormat;
 
 /// Top-level `lyrel` CLI parser.
 #[derive(Debug, Parser)]
@@ -19,17 +20,33 @@ use crate::extended_cmds::{
     about = "Lyrel ADE unified multi-role CLI and daemon binary"
 )]
 pub struct Cli {
-    /// Override `$LYREL_HOME` (default: `~/.lyrel`).
+    /// Output format: table, json, yaml (default: "table").
+    #[arg(short = 'o', long = "format", global = true, value_enum)]
+    pub format: Option<OutputFormat>,
+
+    /// Output in JSON format (alias for --format json).
     #[arg(long, global = true)]
-    pub home: Option<PathBuf>,
+    pub json: bool,
+
+    /// Minimal output (IDs only).
+    #[arg(short = 'q', long = "quiet", global = true)]
+    pub quiet: bool,
+
+    /// Omit table headers.
+    #[arg(long = "no-headers", global = true)]
+    pub no_headers: bool,
+
+    /// Disable colored output.
+    #[arg(long = "no-color", global = true)]
+    pub no_color: bool,
 
     /// Target daemon host (duplicate or conflicting values fail with `TARGET_AMBIGUOUS`).
     #[arg(long, global = true, action = ArgAction::Append)]
     pub host: Vec<String>,
 
-    /// Emit machine-readable JSON output without ANSI formatting.
+    /// Override `$LYREL_HOME` (default: `~/.lyrel`).
     #[arg(long, global = true)]
-    pub json: bool,
+    pub home: Option<PathBuf>,
 
     /// Print version information and exit.
     #[arg(short = 'v', long = "version", action = ArgAction::Version)]
@@ -99,6 +116,7 @@ pub enum Commands {
     Clone(CloneArgs),
     // ── 11 top-level agent shortcut aliases ──
     /// List agent sessions (alias for `agent ls`).
+    #[command(alias = "list")]
     Ls(AgentLsArgs),
     /// Create and optionally prompt an agent session (alias for `agent run`).
     Run(AgentRunArgs),
@@ -370,6 +388,7 @@ pub struct OnboardArgs {
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
     /// List agent sessions.
+    #[command(alias = "list")]
     Ls(AgentLsArgs),
     /// Create an agent session and optionally send an initial prompt.
     Run(AgentRunArgs),
@@ -406,7 +425,16 @@ pub enum AgentCommand {
 /// Arguments for `agent ls` / `ls`.
 #[derive(Debug, Clone, Args)]
 pub struct AgentLsArgs {
+    /// Include archived and background agents.
+    #[arg(short = 'a', long = "all")]
+    pub all: bool,
+    /// List agents across all directories.
+    #[arg(short = 'g', long = "global")]
+    pub global: bool,
     /// Include background agents.
+    #[arg(long = "background")]
+    pub background: bool,
+    /// Include background agents (legacy alias for `--background`).
     #[arg(long)]
     pub include_background: bool,
     /// Include internal agents.
@@ -415,6 +443,12 @@ pub struct AgentLsArgs {
     /// Filter by workspace ID.
     #[arg(long)]
     pub workspace: Option<String>,
+    /// Filter by label (`key=value`, repeatable).
+    #[arg(long = "label")]
+    pub label: Vec<String>,
+    /// Filter by thinking option ID.
+    #[arg(long = "thinking")]
+    pub thinking: Option<String>,
 }
 
 /// Arguments for `agent run` / `run`.
@@ -626,6 +660,7 @@ pub enum WorkspaceCommand {
     /// Create a new workspace (directory or managed git worktree).
     Create(WorkspaceCreateArgs),
     /// List workspaces.
+    #[command(alias = "list")]
     Ls(WorkspaceLsArgs),
     /// Rename a workspace title.
     Rename(WorkspaceRenameArgs),
@@ -638,6 +673,7 @@ pub enum WorkspaceCommand {
 #[derive(Debug, Subcommand)]
 pub enum WorktreeCommand {
     /// List workspaces/worktrees.
+    #[command(alias = "list")]
     Ls(WorkspaceLsArgs),
     /// Create a workspace/worktree.
     Create(WorkspaceCreateArgs),
@@ -716,6 +752,7 @@ pub enum ProjectCommand {
     /// Register/create a project from a directory path.
     Create(ProjectCreateArgs),
     /// List registered projects.
+    #[command(alias = "list")]
     Ls,
     /// Rename a project (or `--clear` to revert to default name).
     Rename(ProjectRenameArgs),
@@ -758,6 +795,7 @@ pub struct ProjectDeleteArgs {
 #[derive(Debug, Subcommand)]
 pub enum TerminalCommand {
     /// List active daemon terminals.
+    #[command(alias = "list")]
     Ls(TerminalLsArgs),
     /// Create a new daemon-managed terminal.
     Create(TerminalCreateArgs),
@@ -845,6 +883,7 @@ pub struct TerminalSendKeysArgs {
 #[derive(Debug, Subcommand)]
 pub enum ScriptCommand {
     /// List workspace scripts and live statuses.
+    #[command(alias = "list")]
     Ls(ScriptLsArgs),
     /// Start a workspace script or service.
     Start(ScriptNameArgs),

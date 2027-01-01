@@ -5,13 +5,14 @@
 
 use std::sync::Arc;
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::database::{DaemonDatabase, DatabaseError};
+use crate::schedules::next_cron_run_after;
 
 const HEARTBEAT_KEY_PREFIX: &str = "heartbeat:";
 
@@ -31,6 +32,10 @@ pub struct HeartbeatRecord {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_triggered_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_trigger_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     #[serde(default)]
     pub trigger_count: u64,
 }
@@ -98,6 +103,15 @@ impl HeartbeatStore {
 
     /// Creates a new heartbeat scoped to `input.agent_id`.
     pub fn create(&self, input: CreateHeartbeatInput) -> Result<HeartbeatRecord, HeartbeatError> {
+        self.create_at(input, Utc::now())
+    }
+
+    /// Creates a new heartbeat scoped to `input.agent_id` using an explicit reference time `now`.
+    pub fn create_at(
+        &self,
+        input: CreateHeartbeatInput,
+        now_dt: DateTime<Utc>,
+    ) -> Result<HeartbeatRecord, HeartbeatError> {
         if input.agent_id.trim().is_empty() {
             return Err(HeartbeatError::Invalid("agentId is required".to_owned()));
         }
@@ -105,10 +119,12 @@ impl HeartbeatStore {
         if let Err(reason) = validate_cron_expression(cron) {
             return Err(HeartbeatError::Invalid(reason.to_owned()));
         }
+        let computed_next = next_cron_run_after(cron, None, now_dt)
+            .map_err(|e| HeartbeatError::Invalid(e.to_string()))?;
         if input.prompt.trim().is_empty() {
             return Err(HeartbeatError::Invalid("prompt is required".to_owned()));
         }
-        let now = now_iso();
+        let now = format_iso(now_dt);
         let record = HeartbeatRecord {
             id: format!("hb_{}", Uuid::new_v4().simple()),
             agent_id: input.agent_id,
@@ -123,6 +139,12 @@ impl HeartbeatStore {
             created_at: now.clone(),
             updated_at: now,
             last_triggered_at: None,
+            next_trigger_at: if input.enabled {
+                Some(format_iso(computed_next))
+            } else {
+                None
+            },
+            last_error: None,
             trigger_count: 0,
         };
         let key = Self::meta_key(&record.agent_id, &record.id);
@@ -137,6 +159,23 @@ impl HeartbeatStore {
             Ok(())
         })?;
         Ok(record)
+    }
+
+    /// Lists all heartbeats across all agent sessions.
+    pub fn list_all(&self) -> Result<Vec<HeartbeatRecord>, HeartbeatError> {
+        let pattern = format!("{HEARTBEAT_KEY_PREFIX}%");
+        Ok(self.db.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT value FROM agent_storage_meta WHERE key LIKE ?1 ORDER BY key ASC",
+            )?;
+            let mut items: Vec<HeartbeatRecord> = stmt
+                .query_map(params![pattern], |r| r.get::<_, String>(0))?
+                .filter_map(|r| r.ok())
+                .filter_map(|s| serde_json::from_str(&s).ok())
+                .collect();
+            items.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            Ok(items)
+        })?)
     }
 
     /// Lists all heartbeats attached to `agent_id`.
@@ -178,16 +217,38 @@ impl HeartbeatStore {
         id: &str,
         patch: UpdateHeartbeatInput,
     ) -> Result<HeartbeatRecord, HeartbeatError> {
+        self.update_at(agent_id, id, patch, Utc::now())
+    }
+
+    /// Updates an existing heartbeat using an explicit reference time `now_dt`.
+    pub fn update_at(
+        &self,
+        agent_id: &str,
+        id: &str,
+        patch: UpdateHeartbeatInput,
+        now_dt: DateTime<Utc>,
+    ) -> Result<HeartbeatRecord, HeartbeatError> {
         let mut record = self
             .get(agent_id, id)?
             .ok_or_else(|| HeartbeatError::NotFound(id.to_owned()))?;
+        let mut recompute_next = false;
         if let Some(label) = patch.label {
-            record.label = label.trim().to_owned();
+            let trimmed = label.trim();
+            record.label = if trimmed.is_empty() {
+                "Heartbeat".to_owned()
+            } else {
+                trimmed.to_owned()
+            };
         }
         if let Some(cron) = patch.cron {
             let trimmed = cron.trim();
             if let Err(reason) = validate_cron_expression(trimmed) {
                 return Err(HeartbeatError::Invalid(reason.to_owned()));
+            }
+            let _ = next_cron_run_after(trimmed, None, now_dt)
+                .map_err(|e| HeartbeatError::Invalid(e.to_string()))?;
+            if record.cron != trimmed {
+                recompute_next = true;
             }
             record.cron = trimmed.to_owned();
         }
@@ -198,9 +259,20 @@ impl HeartbeatStore {
             record.prompt = prompt;
         }
         if let Some(enabled) = patch.enabled {
+            if record.enabled != enabled {
+                recompute_next = true;
+            }
             record.enabled = enabled;
         }
-        record.updated_at = now_iso();
+        if !record.enabled {
+            record.next_trigger_at = None;
+        } else if recompute_next || record.next_trigger_at.is_none() {
+            let next = next_cron_run_after(&record.cron, None, now_dt)
+                .map_err(|e| HeartbeatError::Invalid(e.to_string()))?;
+            record.next_trigger_at = Some(format_iso(next));
+            record.last_error = None;
+        }
+        record.updated_at = format_iso(now_dt);
         let key = Self::meta_key(agent_id, id);
         let value = serde_json::to_string(&record)
             .map_err(|e| HeartbeatError::Serialization(e.to_string()))?;
@@ -227,19 +299,195 @@ impl HeartbeatStore {
         Ok(removed)
     }
 
-    /// Records a trigger execution on `id` and returns the updated record.
+    /// Disables all heartbeats belonging to `agent_id` (used when archiving or closing an agent).
+    pub fn disable_for_agent(&self, agent_id: &str) -> Result<usize, HeartbeatError> {
+        let items = self.list(agent_id)?;
+        let now = now_iso();
+        let mut updates = Vec::new();
+        for mut record in items {
+            if record.enabled || record.next_trigger_at.is_some() {
+                record.enabled = false;
+                record.next_trigger_at = None;
+                record.updated_at = now.clone();
+                let key = Self::meta_key(agent_id, &record.id);
+                let val = serde_json::to_string(&record)
+                    .map_err(|e| HeartbeatError::Serialization(e.to_string()))?;
+                updates.push((key, val));
+            }
+        }
+        let count = updates.len();
+        if count > 0 {
+            self.db.write(move |tx| {
+                for (key, val) in updates {
+                    tx.execute(
+                        "UPDATE agent_storage_meta SET value = ?1 WHERE key = ?2",
+                        params![val, key],
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(count)
+    }
+
+    /// Deletes all heartbeats belonging to `agent_id` (used when permanently deleting an agent).
+    pub fn delete_for_agent(&self, agent_id: &str) -> Result<usize, HeartbeatError> {
+        let pattern = Self::agent_prefix(agent_id);
+        let count = self.db.write(move |tx| {
+            let n = tx.execute(
+                "DELETE FROM agent_storage_meta WHERE key LIKE ?1",
+                params![pattern],
+            )?;
+            Ok(n)
+        })?;
+        Ok(count)
+    }
+
+    /// Initializes `next_trigger_at` on legacy enabled heartbeats missing it.
+    pub fn ensure_next_trigger_at(
+        &self,
+        agent_id: &str,
+        id: &str,
+        now_dt: DateTime<Utc>,
+    ) -> Result<HeartbeatRecord, HeartbeatError> {
+        let key = Self::meta_key(agent_id, id);
+        let mut record = self
+            .get(agent_id, id)?
+            .ok_or_else(|| HeartbeatError::NotFound(id.to_owned()))?;
+        if record.enabled && record.next_trigger_at.is_none() {
+            let next = next_cron_run_after(&record.cron, None, now_dt)
+                .map_err(|e| HeartbeatError::Invalid(e.to_string()))?;
+            record.next_trigger_at = Some(format_iso(next));
+            record.updated_at = format_iso(now_dt);
+            let value = serde_json::to_string(&record)
+                .map_err(|e| HeartbeatError::Serialization(e.to_string()))?;
+            self.db.write(move |tx| {
+                tx.execute(
+                    "UPDATE agent_storage_meta SET value = ?1 WHERE key = ?2",
+                    params![value, key],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(record)
+    }
+
+    /// Atomically claims one due heartbeat at `now_dt`, advancing `next_trigger_at` and
+    /// incrementing `trigger_count` before dispatching so restarts or overlapping ticks
+    /// never double-fire the same cron slot.
+    pub fn claim_due(
+        &self,
+        agent_id: &str,
+        id: &str,
+        now_dt: DateTime<Utc>,
+    ) -> Result<Option<HeartbeatRecord>, HeartbeatError> {
+        let key = Self::meta_key(agent_id, id);
+        let key_for_tx = key.clone();
+        self.db.write(move |tx| {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM agent_storage_meta WHERE key = ?1",
+                    params![&key_for_tx],
+                    |r| r.get(0),
+                )
+                .ok();
+            let Some(raw_str) = raw else {
+                return Ok(None);
+            };
+            let Ok(mut record) = serde_json::from_str::<HeartbeatRecord>(&raw_str) else {
+                return Ok(None);
+            };
+            if !record.enabled {
+                return Ok(None);
+            }
+            let Some(ref next_raw) = record.next_trigger_at else {
+                return Ok(None);
+            };
+            let Ok(next_dt) = DateTime::parse_from_rfc3339(next_raw).map(|d| d.with_timezone(&Utc))
+            else {
+                return Ok(None);
+            };
+            if next_dt > now_dt {
+                return Ok(None);
+            }
+            let next_after = match next_cron_run_after(&record.cron, None, now_dt) {
+                Ok(dt) => dt,
+                Err(_) => return Ok(None),
+            };
+            let now_s = format_iso(now_dt);
+            record.last_triggered_at = Some(now_s.clone());
+            record.next_trigger_at = Some(format_iso(next_after));
+            record.updated_at = now_s;
+            record.last_error = None;
+            record.trigger_count = record.trigger_count.saturating_add(1);
+            let value = serde_json::to_string(&record).map_err(|e| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                    e.to_string(),
+                )))
+            })?;
+            tx.execute(
+                "UPDATE agent_storage_meta SET value = ?1 WHERE key = ?2",
+                params![value, key_for_tx],
+            )?;
+            Ok(Some(record))
+        })
+        .map_err(HeartbeatError::from)
+    }
+
+    /// Records a delivery error on `id` without changing its cadence.
+    pub fn record_error(
+        &self,
+        agent_id: &str,
+        id: &str,
+        error: String,
+    ) -> Result<(), HeartbeatError> {
+        let Some(mut record) = self.get(agent_id, id)? else {
+            return Ok(());
+        };
+        record.last_error = Some(error);
+        record.updated_at = now_iso();
+        let key = Self::meta_key(agent_id, id);
+        let value = serde_json::to_string(&record)
+            .map_err(|e| HeartbeatError::Serialization(e.to_string()))?;
+        self.db.write(move |tx| {
+            tx.execute(
+                "UPDATE agent_storage_meta SET value = ?1 WHERE key = ?2",
+                params![value, key],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Records a manual trigger execution on `id` and returns the updated record.
     pub fn mark_triggered(
         &self,
         agent_id: &str,
         id: &str,
     ) -> Result<HeartbeatRecord, HeartbeatError> {
+        self.mark_triggered_at(agent_id, id, Utc::now())
+    }
+
+    /// Records a manual trigger execution on `id` at `now_dt` and returns the updated record.
+    pub fn mark_triggered_at(
+        &self,
+        agent_id: &str,
+        id: &str,
+        now_dt: DateTime<Utc>,
+    ) -> Result<HeartbeatRecord, HeartbeatError> {
         let mut record = self
             .get(agent_id, id)?
             .ok_or_else(|| HeartbeatError::NotFound(id.to_owned()))?;
-        let now = now_iso();
+        let now = format_iso(now_dt);
         record.last_triggered_at = Some(now.clone());
         record.updated_at = now;
+        record.last_error = None;
         record.trigger_count = record.trigger_count.saturating_add(1);
+        if record.enabled && record.next_trigger_at.is_none()
+            && let Ok(next) = next_cron_run_after(&record.cron, None, now_dt)
+        {
+            record.next_trigger_at = Some(format_iso(next));
+        }
         let key = Self::meta_key(agent_id, id);
         let value = serde_json::to_string(&record)
             .map_err(|e| HeartbeatError::Serialization(e.to_string()))?;
@@ -334,8 +582,12 @@ fn is_ascii_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn format_iso(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
 fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    format_iso(Utc::now())
 }
 
 #[cfg(test)]

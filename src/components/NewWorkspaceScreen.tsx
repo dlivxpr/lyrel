@@ -1,4 +1,15 @@
-import { cleanup, colorScheme, effect, platform, Scroll, signal, Text, View, type JSX } from "nsh";
+import {
+  cleanup,
+  colorScheme,
+  computed,
+  effect,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  View,
+  type JSX,
+} from "nsh";
 import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
@@ -371,6 +382,56 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     if (!m) return [];
     return resolveAvailableThinkingOptions(catalogs(), m.provider, m.modelId);
   };
+
+  const selectedProjectRecord = computed(() => {
+    const host = activeHost();
+    const pid = selectedProjectId();
+    if (!host || !pid) return null;
+    return (
+      projectsMirror().find(
+        (item) => item.hostId === host.hostId && item.projectId === pid,
+      ) ?? null
+    );
+  });
+
+  const hasSelectedProject = computed(() => selectedProjectRecord() !== null);
+
+  const projectSelectItems = computed(() => {
+    const host = activeHost();
+    const hostProjects = host
+      ? projectsMirror().filter((p) => p.hostId === host.hostId)
+      : [];
+    return [
+      { value: "__no_project__", title: t("shell.sidebar.noProject") },
+      ...hostProjects.map((p) => ({
+        value: p.projectId,
+        title: p.customName ?? p.displayName,
+      })),
+      { value: "__add_project__", title: `+ ${t("composerDeep.addProjectButton")}` },
+    ];
+  });
+
+  const isolationItems = computed(() => {
+    const externalWorktrees = worktreeOptions().filter(
+      (entry) => !entry.isMain && !entry.managed,
+    );
+    return [
+      { value: "project_directory", title: t("composerDeep.isolationProjectDir") },
+      { value: "new_worktree", title: t("composerDeep.worktreeSubModeNew") },
+      ...(externalWorktrees.length > 0
+        ? [
+            {
+              value: "existing_worktree",
+              title: t("composerDeep.worktreeSubModeExisting"),
+            },
+          ]
+        : []),
+    ];
+  });
+
+  const hasBranchOptions = computed(
+    () => isolation() !== "project_directory" && branchOptions().length > 0,
+  );
 
   const handleSelectModel = (key: string | null) => {
     if (!key) return;
@@ -858,67 +919,62 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
             {/* Selector row: Project + Host + Isolation on left, Launch mode on right (matches Paseo) */}
             <View class="mb-4 flex-row flex-wrap items-center justify-between gap-2">
               <View class="flex-row flex-wrap items-center gap-2">
-                {() => {
-                  const host = activeHost();
-                  const hostProjects = host
-                    ? projectsMirror().filter((p) => p.hostId === host.hostId)
-                    : [];
-                  const items = [
-                    { value: "__no_project__", title: t("shell.sidebar.noProject") },
-                    ...hostProjects.map((p) => ({
-                      value: p.projectId,
-                      title: p.customName ?? p.displayName,
-                    })),
-                    { value: "__add_project__", title: `+ ${t("composerDeep.addProjectButton")}` },
-                  ];
-                  const selectedProject = selectedProjectId()
-                    ? hostProjects.find((p) => p.projectId === selectedProjectId()) ?? null
-                    : null;
-                  const projColorId = selectedProject && host
-                    ? deriveIdentityColorId(`${host.hostId}:${selectedProject.projectId}`)
-                    : null;
-                  return (
-                    <Select
-                      testID="new-workspace-project-select"
-                      variant="ghost"
-                      size="sm"
-                      presentation="auto"
-                      leadingIcon={
-                        selectedProject && projColorId ? (
-                          <View
-                            class="size-4 items-center justify-center rounded"
-                            style={{ backgroundColor: identityTint(projColorId, colorScheme()) }}
-                          >
-                            <Text
-                              class="text-[10px] font-semibold"
-                              style={{ color: identityForeground(projColorId, colorScheme()) }}
+                <Select
+                  testID="new-workspace-project-select"
+                  variant="ghost"
+                  size="sm"
+                  presentation="auto"
+                  leadingIcon={
+                    <View class="size-4 items-center justify-center">
+                      {() => {
+                        const host = activeHost();
+                        const selectedProject = selectedProjectRecord();
+                        const projColorId =
+                          selectedProject && host
+                            ? deriveIdentityColorId(`${host.hostId}:${selectedProject.projectId}`)
+                            : null;
+                        if (selectedProject && projColorId) {
+                          return (
+                            <View
+                              class="size-4 items-center justify-center rounded"
+                              style={{ backgroundColor: identityTint(projColorId, colorScheme()) }}
                             >
-                              {projectInitials(selectedProject.customName ?? selectedProject.displayName).slice(0, 1)}
-                            </Text>
-                          </View>
-                        ) : (
+                              <Text
+                                class="text-[10px] font-semibold"
+                                style={{
+                                  color: identityForeground(projColorId, colorScheme()),
+                                }}
+                              >
+                                {projectInitials(
+                                  selectedProject.customName ?? selectedProject.displayName,
+                                ).slice(0, 1)}
+                              </Text>
+                            </View>
+                          );
+                        }
+                        return (
                           <Icon
                             name="folder-dashed"
                             size="sm"
                             tone="muted-foreground"
                           />
-                        )
-                      }
-                      value={selectedProjectId() ?? "__no_project__"}
-                      accessibilityLabel={t("newWorkspace.projectLabel")}
-                      items={items}
-                      onChange={({ value }) => {
-                        if (value === "__add_project__") {
-                          props.onAddProject();
-                          return;
-                        }
-                        selectedProjectId.set(
-                          !value || value === "__no_project__" ? null : value,
                         );
                       }}
-                    />
-                  );
-                }}
+                    </View>
+                  }
+                  value={selectedProjectId() ?? "__no_project__"}
+                  accessibilityLabel={t("newWorkspace.projectLabel")}
+                  items={projectSelectItems()}
+                  onChange={({ value }) => {
+                    if (value === "__add_project__") {
+                      props.onAddProject();
+                      return;
+                    }
+                    selectedProjectId.set(
+                      !value || value === "__no_project__" ? null : value,
+                    );
+                  }}
+                />
 
                 {() => {
                   const all = hostsMirror();
@@ -970,19 +1026,8 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                   );
                 }}
 
-                {() => {
-                  const host = activeHost();
-                  const project = selectedProjectId()
-                    ? projectsMirror().find((item) => item.hostId === host?.hostId && item.projectId === selectedProjectId())
-                    : null;
-                  if (!project) return null;
-                  const externalWorktrees = worktreeOptions().filter((entry) => !entry.isMain && !entry.managed);
-                  const isolationItems = [
-                    { value: "project_directory", title: t("composerDeep.isolationProjectDir") },
-                    { value: "new_worktree", title: t("composerDeep.worktreeSubModeNew") },
-                    ...(externalWorktrees.length > 0 ? [{ value: "existing_worktree", title: t("composerDeep.worktreeSubModeExisting") }] : []),
-                  ];
-                  return (
+                {() =>
+                  hasSelectedProject() ? (
                     <Select
                       testID="new-workspace-isolation-select"
                       variant="ghost"
@@ -997,15 +1042,15 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                       }
                       value={isolation()}
                       accessibilityLabel={t("composerDeep.newWorkspaceIsolationLabel")}
-                      items={isolationItems}
+                      items={isolationItems()}
                       onChange={({ value }) => {
                         if (value === "project_directory" || value === "new_worktree" || value === "existing_worktree") {
                           isolation.set(value);
                         }
                       }}
                     />
-                  );
-                }}
+                  ) : null
+                }
               </View>
 
               <Select
@@ -1042,24 +1087,20 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
               return (
                 <View testID="new-workspace-inline-options" class="mb-3 gap-1.5">
                   <View class="flex-row flex-wrap items-center gap-1.5">
-                    {() => {
-                      const opts = branchOptions();
-                      if (isolation() === "project_directory" || opts.length === 0) {
-                        return null;
-                      }
-                      return (
+                    {() =>
+                      hasBranchOptions() ? (
                         <Select
                           testID="new-workspace-base-ref-select"
                           variant="ghost"
                           size="sm"
                           presentation="auto"
-                          value={baseRef() || opts[0]}
+                          value={baseRef() || branchOptions()[0]}
                           accessibilityLabel={t("composerDeep.worktreeBaseBranchLabel")}
-                          items={opts.map((branch) => ({ value: branch, title: branch }))}
+                          items={branchOptions().map((branch) => ({ value: branch, title: branch }))}
                           onChange={({ value }) => { if (value) baseRef.set(value); }}
                         />
-                      );
-                    }}
+                      ) : null
+                    }
                     {launchMode() === "terminal" ? (
                       <Select
                         testID="new-workspace-terminal-profile-select"

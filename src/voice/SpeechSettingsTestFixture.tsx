@@ -121,7 +121,7 @@ export function SpeechFixtureSurface(props: SpeechFixtureSurfaceProps): JSX.Elem
     async updateSpeechConfig(patch: SpeechConfigPatchInputDto): Promise<SpeechConfigDto> {
       updateCalls.update((prev) => [...prev, JSON.stringify(patch)]);
       if (mode() === "slow_save") {
-        await new Promise((resolve) => setTimeout(resolve, 120));
+        await new Promise((resolve) => setTimeout(resolve, 500));
       }
       if (mode() === "update_error") {
         throw new Error("upstream rejected key sk-testsecretkey1234567890");

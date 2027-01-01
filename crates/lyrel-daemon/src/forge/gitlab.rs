@@ -295,14 +295,24 @@ impl ForgeService for GitLabForgeService {
             args.push("--source-branch".to_owned());
             args.push(b.to_owned());
         }
-        let (pull_request, error) = match runner.run("glab", &args, Some(cwd), &env, None) {
-            Ok(out) if out.success() => match serde_json::from_slice::<Value>(&out.stdout) {
-                Ok(val) => (Self::parse_mr_value(&val), None),
-                Err(e) => (None, Some(format!("invalid glab mr list JSON: {e}"))),
-            },
-            Ok(out) => (None, Some(out.stderr_lossy().trim().to_owned())),
-            Err(err) => (None, Some(err.to_string())),
-        };
+        let (pull_request, error, authenticated) =
+            match runner.run("glab", &args, Some(cwd), &env, None) {
+                Ok(out) if out.success() => match serde_json::from_slice::<Value>(&out.stdout) {
+                    Ok(val) => (Self::parse_mr_value(&val), None, true),
+                    Err(e) => (None, Some(format!("invalid glab mr list JSON: {e}")), true),
+                },
+                Ok(out) => {
+                    let trimmed = out.stderr_lossy().trim().to_owned();
+                    let unauth = super::is_unauthenticated_cli_error(&trimmed);
+                    (None, Some(trimmed), !unauth)
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let unauth = matches!(err, ForgeError::CliUnavailable { .. })
+                        || super::is_unauthenticated_cli_error(&msg);
+                    (None, Some(msg), !unauth)
+                }
+            };
 
         Ok(ForgeStatusPayload {
             forge: None,
@@ -313,7 +323,7 @@ impl ForgeService for GitLabForgeService {
             host: Some(remote.host.clone()),
             repository: Some(remote.repository.clone()),
             forge_web: Some(forge_web),
-            authenticated: true,
+            authenticated,
             probe_blocked: false,
             pull_request,
             forge_specific: Some(json!({

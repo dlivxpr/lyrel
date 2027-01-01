@@ -16,8 +16,8 @@ use lyrel_protocol::session::tunnels::{
     TunnelExposure, TunnelExposureState, TunnelExposureTarget, WorkspaceScriptTunnel,
 };
 use lyrel_protocol::session::workspaces::{
-    ScriptHealthState, ScriptKind, ScriptLifecycleState, ScriptStatusEntry,
-    ScriptStatusUpdatePayload,
+    ScriptHealthState, ScriptKind, ScriptLifecycleState, ScriptOutputUpdatePayload,
+    ScriptStatusEntry, ScriptStatusUpdatePayload,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -30,7 +30,9 @@ use uuid::Uuid;
 
 use crate::managed_processes::ManagedProcessLedger;
 use crate::plugins::hooks::PluginHookDispatcher;
-use crate::project_config::{read_project_config, resolve_active_config_file, split_command_argv};
+use crate::project_config::{
+    read_project_config, resolve_active_config_file, resolve_command_program, split_command_argv,
+};
 use crate::tunnels::{TunnelError, TunnelManager};
 use crate::workspaces::{WorkspaceRecord, WorkspaceRegistry};
 use lyrel_plugin_sdk::hooks::PluginHookName;
@@ -129,6 +131,9 @@ pub enum ScriptError {
         /// Human-readable diagnostic message.
         message: String,
     },
+    /// Scripts are blocked because the repository/worktree is marked `worktree.untrusted = true`.
+    #[error("workspace scripts are blocked for untrusted worktree: {0}")]
+    UntrustedWorktree(String),
 }
 
 impl ScriptError {
@@ -146,6 +151,7 @@ impl ScriptError {
             Self::SpawnFailed(_) => "script_spawn_failed",
             Self::Tunnel(err) => err.code(),
             Self::Hook { code, .. } => code.as_str(),
+            Self::UntrustedWorktree(_) => "untrusted_worktree",
         }
     }
 }
@@ -300,6 +306,7 @@ pub struct WorkspaceScriptManager {
     port_lock: AsyncMutex<()>,
     state: Mutex<ManagerState>,
     events_tx: broadcast::Sender<ScriptStatusUpdatePayload>,
+    output_events_tx: broadcast::Sender<ScriptOutputUpdatePayload>,
     shutdown: CancellationToken,
     monitors_started: AtomicBool,
     plugin_hooks: std::sync::RwLock<Option<Arc<PluginHookDispatcher>>>,
@@ -314,6 +321,7 @@ impl WorkspaceScriptManager {
         health_config: HealthMonitorConfig,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(SCRIPT_EVENT_CHANNEL_CAPACITY);
+        let (output_events_tx, _) = broadcast::channel(SCRIPT_EVENT_CHANNEL_CAPACITY);
         Self {
             workspaces,
             ledger,
@@ -324,6 +332,7 @@ impl WorkspaceScriptManager {
             port_lock: AsyncMutex::new(()),
             state: Mutex::new(ManagerState::default()),
             events_tx,
+            output_events_tx,
             shutdown: CancellationToken::new(),
             monitors_started: AtomicBool::new(false),
             plugin_hooks: std::sync::RwLock::new(None),
@@ -350,6 +359,11 @@ impl WorkspaceScriptManager {
     /// Subscribes to deduplicated `script_status_update` broadcasts.
     pub fn subscribe_events(&self) -> broadcast::Receiver<ScriptStatusUpdatePayload> {
         self.events_tx.subscribe()
+    }
+
+    /// Subscribes to live streaming `script_output_update` broadcasts.
+    pub fn subscribe_output_events(&self) -> broadcast::Receiver<ScriptOutputUpdatePayload> {
+        self.output_events_tx.subscribe()
     }
 
     /// Starts background `ScriptHealthMonitor` and tunnel-event sync tasks once.
@@ -473,6 +487,11 @@ impl WorkspaceScriptManager {
             .map_err(|_| ScriptError::WorkspaceNotFound(workspace_id.to_owned()))?
             .ok_or_else(|| ScriptError::WorkspaceNotFound(workspace_id.to_owned()))?;
         let loaded = load_workspace_scripts(&workspace);
+        if crate::git_cli::is_worktree_untrusted(&loaded.cwd)
+            || crate::git_cli::is_worktree_untrusted(&loaded.repo_root)
+        {
+            return Err(ScriptError::UntrustedWorktree(workspace_id.to_owned()));
+        }
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard
@@ -539,7 +558,7 @@ impl WorkspaceScriptManager {
                 })?;
             if let Some(wrap) = outcome.wrap {
                 let mut wrapped_args = wrap.args;
-                wrapped_args.push(program.clone());
+                wrapped_args.push(resolve_command_program(program, &loaded.cwd));
                 wrapped_args.extend(args.iter().cloned());
                 (wrap.program, wrapped_args, outcome.open_patch.env)
             } else {
@@ -553,19 +572,44 @@ impl WorkspaceScriptManager {
             )
         };
 
-        let mut std_cmd = self.ledger.build_command(&final_program, &final_args);
+        let resolved_program = resolve_command_program(&final_program, &loaded.cwd);
+        let branch_name = crate::git_cli::current_branch(&loaded.cwd)
+            .or_else(|| workspace.branch.clone());
+        let peer_envs = self.collect_peer_service_envs(
+            workspace_id,
+            &loaded.defs,
+            script_name,
+            allocated_port,
+        );
+
+        let mut std_cmd = self.ledger.build_command(&resolved_program, &final_args);
         std_cmd
             .current_dir(&loaded.cwd)
             .env("LYREL_WORKSPACE_ID", workspace_id)
             .env("LYREL_WORKTREE_PATH", &loaded.cwd)
             .env("LYREL_SCRIPT_NAME", script_name)
+            .env("PASEO_WORKSPACE_ID", workspace_id)
+            .env("PASEO_WORKTREE_PATH", &loaded.cwd)
+            .env("PASEO_SCRIPT_NAME", script_name)
+            .envs(peer_envs)
             .envs(hook_env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(ref branch) = branch_name {
+            std_cmd
+                .env("LYREL_BRANCH_NAME", branch)
+                .env("PASEO_BRANCH_NAME", branch);
+        }
         if let Some(port) = allocated_port {
-            std_cmd.env("PORT", port.to_string());
-            std_cmd.env("LYREL_SERVICE_PORT", port.to_string());
+            let local_url = format!("http://localhost:{port}");
+            std_cmd
+                .env("HOST", "127.0.0.1")
+                .env("PORT", port.to_string())
+                .env("LYREL_SERVICE_PORT", port.to_string())
+                .env("LYREL_SERVICE_URL", &local_url)
+                .env("PASEO_PORT", port.to_string())
+                .env("PASEO_URL", &local_url);
         }
         #[cfg(windows)]
         {
@@ -591,7 +635,13 @@ impl WorkspaceScriptManager {
         };
         let ledger_id = pid.and_then(|p| {
             self.ledger
-                .register_helper("workspace-script", kind_label, p, program, args)
+                .register_helper(
+                    "workspace-script",
+                    kind_label,
+                    p,
+                    &resolved_program,
+                    &final_args,
+                )
                 .ok()
                 .map(|r| r.id)
         });
@@ -656,29 +706,61 @@ impl WorkspaceScriptManager {
 
         let stdout_task = child.stdout.take().map(|mut reader| {
             let ring = Arc::clone(&output_ring);
+            let output_tx = self.output_events_tx.clone();
+            let out_ws_id = workspace_id.to_owned();
+            let out_script_name = script_name.to_owned();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = reader.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }
-                    ring.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(&buf[..n]);
+                    let slice = &buf[..n];
+                    let snap = {
+                        let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.push(slice);
+                        guard.snapshot()
+                    };
+                    let chunk = String::from_utf8_lossy(slice).into_owned();
+                    if !chunk.is_empty() {
+                        let _ = output_tx.send(ScriptOutputUpdatePayload {
+                            workspace_id: out_ws_id.clone(),
+                            script_name: out_script_name.clone(),
+                            chunk,
+                            text: snap.text,
+                            truncated: snap.truncated,
+                        });
+                    }
                 }
             })
         });
         let stderr_task = child.stderr.take().map(|mut reader| {
             let ring = Arc::clone(&output_ring);
+            let output_tx = self.output_events_tx.clone();
+            let out_ws_id = workspace_id.to_owned();
+            let out_script_name = script_name.to_owned();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = reader.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }
-                    ring.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(&buf[..n]);
+                    let slice = &buf[..n];
+                    let snap = {
+                        let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.push(slice);
+                        guard.snapshot()
+                    };
+                    let chunk = String::from_utf8_lossy(slice).into_owned();
+                    if !chunk.is_empty() {
+                        let _ = output_tx.send(ScriptOutputUpdatePayload {
+                            workspace_id: out_ws_id.clone(),
+                            script_name: out_script_name.clone(),
+                            chunk,
+                            text: snap.text,
+                            truncated: snap.truncated,
+                        });
+                    }
                 }
             })
         });
@@ -693,6 +775,9 @@ impl WorkspaceScriptManager {
                 _ = stop_token.cancelled() => {
                     stopped_by_request = true;
                     terminate_child_gracefully(&mut child).await;
+                    if let Some(ref lid) = ledger_id {
+                        mgr.ledger.terminate_helper_job(lid);
+                    }
                     None
                 }
             };
@@ -824,6 +909,57 @@ impl WorkspaceScriptManager {
             .get(&key)
             .map(|r| r.entry.clone())
             .ok_or_else(|| ScriptError::NotRunning(script_name.to_owned()))
+    }
+
+    /// Stops every active script or service tracked for `workspace_id`, even if its
+    /// declaration has already been removed from `lyrel.json` / `paseo.json`.
+    pub async fn stop_all_for_workspace(self: &Arc<Self>, workspace_id: &str) {
+        let active_names: Vec<String> = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .entries
+                .iter()
+                .filter_map(|((ws_id, name), rt)| {
+                    if ws_id == workspace_id && rt.stop_token.is_some() {
+                        Some(name.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        for name in active_names {
+            if let Err(ScriptError::WorkspaceNotFound(_)) = self.stop_script(workspace_id, &name).await
+            {
+                let key = (workspace_id.to_owned(), name);
+                let fallback = {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.entries.get_mut(&key).and_then(|rt| {
+                        let tok = rt.stop_token.clone()?;
+                        rt.entry.status = ScriptLifecycleState::Stopping;
+                        rt.entry.updated_at = Some(now_iso());
+                        Some((
+                            tok,
+                            rt.done_notify.clone(),
+                            rt.finished.clone(),
+                            rt.exposure_id.clone(),
+                        ))
+                    })
+                };
+                if let Some((tok, done_notify, finished, exposure_id)) = fallback {
+                    if let Some(exp_id) = exposure_id {
+                        let _ = self.tunnels.close_exposure(&exp_id).await;
+                    }
+                    tok.cancel();
+                    if let (Some(notify), Some(done)) = (done_notify, finished) {
+                        while !done.load(Ordering::Acquire) {
+                            notify.notified().await;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Opens a public tunnel targeting `127.0.0.1:<port>` for a running **Service**.
@@ -1070,9 +1206,21 @@ impl WorkspaceScriptManager {
         }
 
         // 3. worktree.servicePorts.range (inclusive 1..=65535 with TCP bind check).
+        // Prefer ports not explicitly claimed by sibling services in the same workspace.
         if let Some((start, end)) = loaded.range {
+            let claimed_by_siblings: Vec<u16> = loaded
+                .defs
+                .values()
+                .filter(|other| other.name != def.name && other.kind == ScriptKind::Service)
+                .filter_map(|other| other.explicit_port)
+                .collect();
             for port in start..=end {
-                if self.try_reserve_port(key, port) {
+                if !claimed_by_siblings.contains(&port) && self.try_reserve_port(key, port) {
+                    return Ok(Some(port));
+                }
+            }
+            for port in start..=end {
+                if claimed_by_siblings.contains(&port) && self.try_reserve_port(key, port) {
                     return Ok(Some(port));
                 }
             }
@@ -1082,7 +1230,59 @@ impl WorkspaceScriptManager {
             )));
         }
 
-        Ok(None)
+        // 4. Default dynamic free port allocation (matches Paseo `findFreePort()`).
+        for _ in 0..8 {
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", 0))
+                && let Ok(addr) = listener.local_addr()
+            {
+                let port = addr.port();
+                drop(listener);
+                if self.try_reserve_port(key, port) {
+                    return Ok(Some(port));
+                }
+            }
+        }
+
+        Err(ScriptError::PortAllocationFailed(format!(
+            "failed to allocate ephemeral port for service '{}'",
+            def.name
+        )))
+    }
+
+    fn collect_peer_service_envs(
+        &self,
+        workspace_id: &str,
+        defs: &BTreeMap<String, ParsedScriptDef>,
+        current_script_name: &str,
+        current_port: Option<u16>,
+    ) -> BTreeMap<String, String> {
+        let mut envs = BTreeMap::new();
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, def) in defs {
+            if def.kind != ScriptKind::Service {
+                continue;
+            }
+            let port = if name == current_script_name {
+                current_port
+            } else {
+                guard
+                    .entries
+                    .get(&(workspace_id.to_owned(), name.clone()))
+                    .and_then(|rt| rt.entry.port)
+                    .or(def.explicit_port)
+            };
+            if let Some(p) = port.filter(|&p| p > 0) {
+                let norm = normalize_service_env_name(name);
+                if !norm.is_empty() {
+                    let url = format!("http://localhost:{p}");
+                    envs.insert(format!("PASEO_SERVICE_{norm}_PORT"), p.to_string());
+                    envs.insert(format!("PASEO_SERVICE_{norm}_URL"), url.clone());
+                    envs.insert(format!("LYREL_SERVICE_{norm}_PORT"), p.to_string());
+                    envs.insert(format!("LYREL_SERVICE_{norm}_URL"), url);
+                }
+            }
+        }
+        envs
     }
 
     fn try_reserve_port(&self, key: &ScriptKey, port: u16) -> bool {
@@ -1451,17 +1651,28 @@ async fn run_port_script(
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| "portScript command is empty".to_owned())?;
+    let resolved_program = resolve_command_program(program, cwd);
+    let branch_name = crate::git_cli::current_branch(cwd);
 
-    let mut std_cmd = ledger.build_command(program, args);
+    let mut std_cmd = ledger.build_command(&resolved_program, args);
     std_cmd
         .current_dir(cwd)
         .env("LYREL_WORKSPACE_ID", workspace_id)
         .env("LYREL_WORKTREE_PATH", cwd)
         .env("LYREL_REPO_ROOT", repo_root)
         .env("LYREL_SCRIPT_NAME", script_name)
+        .env("PASEO_WORKSPACE_ID", workspace_id)
+        .env("PASEO_WORKTREE_PATH", cwd)
+        .env("PASEO_ROOT_PATH", repo_root)
+        .env("PASEO_SCRIPTNAME", script_name)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(ref branch) = branch_name {
+        std_cmd
+            .env("LYREL_BRANCH_NAME", branch)
+            .env("PASEO_BRANCH_NAME", branch);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1549,6 +1760,148 @@ fn to_script_tunnel(exposure: &TunnelExposure) -> WorkspaceScriptTunnel {
     }
 }
 
+fn normalize_service_env_name(script_name: &str) -> String {
+    let mut out = String::with_capacity(script_name.len());
+    let mut prev_underscore = true;
+    for ch in script_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+            prev_underscore = false;
+        } else if !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::DaemonDatabase;
+    use crate::git_cli::{GitRunOptions, run_git_checked};
+    use tempfile::TempDir;
+
+    #[test]
+    fn bounded_output_ring_evicts_oldest_and_preserves_utf8_boundaries() {
+        let mut ring = BoundedOutputRing::new(64);
+        let multi = "你好世界-".repeat(12);
+        ring.push(multi.as_bytes());
+        let snap = ring.snapshot();
+        assert!(snap.truncated);
+        assert!(snap.text.len() <= 64);
+        assert!(snap.text.ends_with("你好世界-"));
+    }
+
+    #[test]
+    fn parse_port_range_validates_bounds_and_order() {
+        assert_eq!(parse_port_range("3000-3010"), Ok((3000, 3010)));
+        assert_eq!(parse_port_range("1-65535"), Ok((1, 65535)));
+        assert!(parse_port_range("0-100").is_err());
+        assert!(parse_port_range("3010-3000").is_err());
+        assert!(parse_port_range("100-70000").is_err());
+        assert!(parse_port_range("abc").is_err());
+    }
+
+    #[test]
+    fn normalize_service_env_name_matches_paseo_convention() {
+        assert_eq!(normalize_service_env_name("api-server"), "API_SERVER");
+        assert_eq!(normalize_service_env_name("--web.app--"), "WEB_APP");
+        assert_eq!(normalize_service_env_name("worker1"), "WORKER1");
+    }
+
+    #[tokio::test]
+    async fn untrusted_worktree_blocks_start_script_and_service_without_ports_gets_ephemeral() {
+        let tmp = TempDir::new().expect("temp dir");
+        let db = Arc::new(DaemonDatabase::open(&tmp.path().join("daemon.sqlite")).unwrap());
+        let workspaces = Arc::new(WorkspaceRegistry::new(db));
+        let ledger = Arc::new(ManagedProcessLedger::system(tmp.path()));
+        let tunnels = Arc::new(TunnelManager::new(Arc::clone(&ledger)));
+        let mgr = Arc::new(WorkspaceScriptManager::new(
+            Arc::clone(&workspaces),
+            ledger,
+            tunnels,
+            HealthMonitorConfig::default(),
+        ));
+
+        // 1. Untrusted git worktree must block start_script cleanly.
+        let untrusted_dir = tmp.path().join("untrusted-repo");
+        std::fs::create_dir_all(&untrusted_dir).unwrap();
+        run_git_checked(
+            ["init", "-b", "main"],
+            GitRunOptions {
+                cwd: Some(&untrusted_dir),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        run_git_checked(
+            ["config", "worktree.untrusted", "true"],
+            GitRunOptions {
+                cwd: Some(&untrusted_dir),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(
+            untrusted_dir.join("lyrel.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "scripts": { "check": { "command": "git --version" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ws_untrusted = workspaces
+            .create_directory_workspace(None, &untrusted_dir, None, false, false)
+            .unwrap();
+        let err = mgr
+            .start_script(&ws_untrusted.workspace_id, "check")
+            .await
+            .expect_err("untrusted worktree must block script");
+        assert_eq!(err.code(), "untrusted_worktree");
+
+        // 2. Service without servicePorts / explicit port gets an ephemeral free port automatically.
+        let trusted_dir = tmp.path().join("trusted-repo");
+        std::fs::create_dir_all(&trusted_dir).unwrap();
+        #[cfg(windows)]
+        let svc_cmd = {
+            let cmd_file = trusted_dir.join("dev.cmd");
+            std::fs::write(
+                &cmd_file,
+                "@echo off\r\necho PASEO_PORT=%PASEO_PORT%\r\necho PASEO_URL=%PASEO_URL%\r\nping -n 3 127.0.0.1 >nul\r\n",
+            )
+            .unwrap();
+            "./dev"
+        };
+        #[cfg(not(windows))]
+        let svc_cmd = "sleep 2";
+
+        std::fs::write(
+            trusted_dir.join("lyrel.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "scripts": {
+                    "web": { "type": "service", "command": svc_cmd }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ws_trusted = workspaces
+            .create_directory_workspace(None, &trusted_dir, None, false, false)
+            .unwrap();
+        let started = mgr
+            .start_script(&ws_trusted.workspace_id, "web")
+            .await
+            .expect("service without servicePorts should allocate ephemeral port");
+        assert!(started.port.is_some_and(|p| p > 0), "{started:?}");
+        let _ = mgr.stop_script(&ws_trusted.workspace_id, "web").await;
+        mgr.shutdown().await;
+    }
 }

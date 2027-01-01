@@ -19,7 +19,7 @@ use crate::exit_code::{CliError, EXIT_OK};
 use crate::extended_rpc::{
     check_wire_error, obj_map, require_owned_heartbeat, resolve_heartbeat_agent_id, with_daemon_rpc,
 };
-use crate::output::OutputContext;
+use crate::output::{OutputContext, OutputFormat};
 
 // ---------------------------------------------------------------------------
 // 1. schedule
@@ -31,6 +31,7 @@ pub enum ScheduleCommand {
     /// Create a persistent schedule targeting an existing or new agent.
     Create(ScheduleCreateArgs),
     /// List all persisted schedules.
+    #[command(alias = "list")]
     Ls,
     /// Inspect one schedule by ID.
     Inspect {
@@ -582,6 +583,7 @@ pub fn cmd_heartbeat(
 #[derive(Debug, Subcommand)]
 pub enum ProviderCommand {
     /// List available providers and their capabilities.
+    #[command(alias = "list")]
     Ls,
     /// List models advertised by a provider.
     Models {
@@ -696,6 +698,7 @@ pub fn cmd_provider(
 #[derive(Debug, Subcommand)]
 pub enum UsageCommand {
     /// List usage reports from all configured usage sources.
+    #[command(alias = "list")]
     Ls {
         /// Optional agent ID filter.
         #[arg(long)]
@@ -821,6 +824,7 @@ pub fn cmd_usage(
 #[derive(Debug, Subcommand)]
 pub enum HostCommand {
     /// List registered connected hosts.
+    #[command(alias = "list")]
     Ls,
     /// Register a new connected host.
     Add {
@@ -1359,6 +1363,7 @@ pub enum AccessCommand {
         ttl: Option<u64>,
     },
     /// List accounts and pending invitations.
+    #[command(alias = "list")]
     Ls,
     /// Revoke an invitation, credential, or account.
     Revoke {
@@ -1572,6 +1577,7 @@ pub fn cmd_access(
 #[derive(Debug, Subcommand)]
 pub enum AuthCommand {
     /// List registered plugin authentication sources.
+    #[command(alias = "list")]
     Ls,
     /// Start an interactive login flow for a plugin authentication source.
     Login {
@@ -1789,6 +1795,7 @@ pub fn cmd_auth(
 #[derive(Debug, Subcommand)]
 pub enum PermitCommand {
     /// List pending permission requests across agents.
+    #[command(alias = "list")]
     Ls {
         /// Optional agent ID filter.
         #[arg(long)]
@@ -1977,6 +1984,7 @@ pub enum PluginCommand {
         force: bool,
     },
     /// List installed plugins (or inspect one plugin by ID).
+    #[command(alias = "list")]
     Ls {
         /// Optional plugin ID filter.
         id: Option<String>,
@@ -2549,9 +2557,70 @@ fn emit_payload<F>(out: &OutputContext, payload: &Value, human_fmt: F)
 where
     F: FnOnce(&Value) -> String,
 {
-    if out.json {
-        out.print_json(payload);
-    } else {
-        out.print_text(&human_fmt(payload));
+    if out.quiet {
+        let ids = extract_quiet_ids(payload);
+        out.print_quiet(&ids);
+        return;
     }
+    match out.format {
+        OutputFormat::Json => out.print_json(payload),
+        OutputFormat::Yaml => out.print_yaml(payload),
+        OutputFormat::Table => out.print_text(&human_fmt(payload)),
+    }
+}
+
+fn extract_quiet_ids(payload: &Value) -> Vec<String> {
+    for list_key in [
+        "schedules",
+        "providers",
+        "models",
+        "reports",
+        "hosts",
+        "accounts",
+        "invitations",
+        "sources",
+        "requests",
+        "plugins",
+        "logs",
+        "entries",
+    ] {
+        if let Some(arr) = payload.get(list_key).and_then(Value::as_array) {
+            return arr
+                .iter()
+                .filter_map(|item| {
+                    item.get("id")
+                        .or_else(|| item.get("provider"))
+                        .or_else(|| item.get("registrationId"))
+                        .or_else(|| item.get("serverId"))
+                        .or_else(|| item.get("accountId"))
+                        .or_else(|| item.get("invitationId"))
+                        .or_else(|| item.get("requestId"))
+                        .or_else(|| item.get("pluginId"))
+                        .or_else(|| item.get("runId"))
+                        .and_then(Value::as_str)
+                        .or_else(|| item.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .collect();
+        }
+    }
+    for single_key in ["schedule", "report", "host", "plugin"] {
+        if let Some(id) = payload
+            .get(single_key)
+            .and_then(|v| {
+                v.get("id")
+                    .or_else(|| v.get("registrationId"))
+                    .or_else(|| v.get("serverId"))
+            })
+            .and_then(Value::as_str)
+        {
+            return vec![id.to_owned()];
+        }
+    }
+    for scalar_key in ["id", "scheduleId", "pluginId", "requestId", "registrationId"] {
+        if let Some(id) = payload.get(scalar_key).and_then(Value::as_str) {
+            return vec![id.to_owned()];
+        }
+    }
+    Vec::new()
 }

@@ -2,12 +2,15 @@ import { cleanup, mount, Scroll, signal, Storage, Text, View, type JSX } from "n
 import { setLocale } from "nsh/i18n";
 import type {
   ScriptActionResultDto,
+  ScriptOutputDto,
+  ScriptOutputUpdateDto,
   ScriptStatusEntryDto,
   ScriptStatusUpdateDto,
   ScriptTunnelResultDto,
 } from "lyrel-native";
 import { WorkspaceServiceSlot } from "../../components/Sidebar";
 import { Button, Surface } from "../../ui";
+import { WorkspaceScriptsButton } from "./WorkspaceScriptsButton";
 import { WorkspaceScriptsPanel } from "./WorkspaceScriptsPanel";
 import {
   appendScriptOutput,
@@ -71,12 +74,21 @@ function buildInitialEntries(): ScriptStatusEntryDto[] {
 function makeFixtureClient(mode: string): {
   client: ScriptsHostClient;
   emit: (scripts: ScriptStatusEntryDto[]) => void;
+  emitOutput: (scriptName: string, chunk: string, text: string, truncated?: boolean) => void;
+  setSnapshotText: (scriptName: string, text: string, truncated?: boolean) => void;
   getEntries: () => ScriptStatusEntryDto[];
 } {
   let current = mode === "empty" ? [] : buildInitialEntries();
   let tunnelAttempt = 0;
   let loadAttempt = 0;
   let listener: ((event: ScriptStatusUpdateDto) => void) | null = null;
+  let outputListener: ((event: ScriptOutputUpdateDto) => void) | null = null;
+  const outputSnapshots: Record<string, { text: string; truncated: boolean }> = {
+    api: {
+      text: "Booting API server\nListening on http://127.0.0.1:8080\n",
+      truncated: false,
+    },
+  };
 
   const emit = (scripts: ScriptStatusEntryDto[]) => {
     current = scripts;
@@ -85,6 +97,22 @@ function makeFixtureClient(mode: string): {
       workspaceId: "ws-1",
       scripts,
     });
+  };
+
+  const emitOutput = (scriptName: string, chunk: string, text: string, truncated = false) => {
+    outputSnapshots[scriptName] = { text, truncated };
+    outputListener?.({
+      hostId: "host-a",
+      workspaceId: "ws-1",
+      scriptName,
+      chunk,
+      text,
+      truncated,
+    });
+  };
+
+  const setSnapshotText = (scriptName: string, text: string, truncated = false) => {
+    outputSnapshots[scriptName] = { text, truncated };
   };
 
   const client: ScriptsHostClient = {
@@ -101,6 +129,16 @@ function makeFixtureClient(mode: string): {
       return current;
     },
     startWorkspaceScript: async (workspaceId, scriptName): Promise<ScriptActionResultDto> => {
+      if (mode === "button_fail" && scriptName === "build") {
+        return {
+          workspaceId,
+          scriptName,
+          ok: false,
+          script: { ...current.find((e) => e.name === scriptName)!, status: "failed", exitCode: 2, error: "build script failed with exit 2" },
+          terminalId: null,
+          error: "build script failed with exit 2",
+        };
+      }
       const next = current.map((entry) =>
         entry.name === scriptName
           ? {
@@ -211,9 +249,25 @@ function makeFixtureClient(mode: string): {
         if (listener === cb) listener = null;
       };
     },
+    getWorkspaceScriptOutput: async (workspaceId, scriptName): Promise<ScriptOutputDto> => {
+      const snap = outputSnapshots[scriptName] ?? { text: "", truncated: false };
+      return {
+        workspaceId,
+        scriptName,
+        text: snap.text,
+        truncated: snap.truncated,
+        maxBytes: 128 * 1024,
+      };
+    },
+    onScriptOutputUpdate: (_wsId, cb) => {
+      outputListener = cb;
+      return () => {
+        if (outputListener === cb) outputListener = null;
+      };
+    },
   };
 
-  return { client, emit, getEntries: () => current };
+  return { client, emit, emitOutput, setSnapshotText, getEntries: () => current };
 }
 
 function ScriptsTestFixture(): JSX.Element {
@@ -223,6 +277,9 @@ function ScriptsTestFixture(): JSX.Element {
   const mode = signal("default");
   const ready = signal(false);
   const copiedUrls = signal<string[]>([]);
+  const openedBrowserUrls = signal<string[]>([]);
+  const viewedTerminals = signal<string[]>([]);
+  const panelOpenedCount = signal(0);
   let fixture = makeFixtureClient("default");
 
   void Storage.getItem(SCRIPTS_FIXTURE_MODE_KEY).then((val) => {
@@ -302,6 +359,31 @@ function ScriptsTestFixture(): JSX.Element {
           );
         }
 
+        if (mode() === "button" || mode() === "button_fail") {
+          return (
+            <View class="gap-4 p-4">
+              <View class="flex-row items-center justify-between">
+                <WorkspaceScriptsButton
+                  testID="workspace-scripts-button"
+                  hostId="host-a"
+                  workspaceId="ws-1"
+                  client={fixture.client}
+                  onOpenPanel={() => panelOpenedCount.update((c) => c + 1)}
+                  onOpenUrlInBrowserTab={(url) =>
+                    openedBrowserUrls.update((prev) => [...prev, url])
+                  }
+                  onViewTerminal={(name) =>
+                    viewedTerminals.update((prev) => [...prev, name])
+                  }
+                />
+              </View>
+              <Text testID="button-audit" class="text-xs text-muted-foreground">
+                {`URLS=${openedBrowserUrls().join(",")};TERMS=${viewedTerminals().join(",")};PANEL=${panelOpenedCount()}`}
+              </Text>
+            </View>
+          );
+        }
+
         return (
           <View class="gap-3">
             <View class="flex-row flex-wrap items-center gap-2 px-4 pt-3">
@@ -329,7 +411,12 @@ function ScriptsTestFixture(): JSX.Element {
                 size="sm"
                 variant="outline"
                 onPress={() => {
-                  appendScriptOutput("ws-1", "api", "Listening on http://127.0.0.1:8080", {
+                  fixture.emitOutput(
+                    "api",
+                    "Ready for requests\n",
+                    "Booting API server\nListening on http://127.0.0.1:8080\nReady for requests\n",
+                  );
+                  appendScriptOutput("ws-1", "api", "Ready for requests", {
                     hostId: "host-a",
                     terminalId: "term_api",
                   });

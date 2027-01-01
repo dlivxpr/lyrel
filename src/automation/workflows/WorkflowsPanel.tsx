@@ -17,6 +17,7 @@ import type {
 } from "lyrel-native";
 import {
   Alert,
+  AlertDialog,
   Badge,
   Button,
   Empty,
@@ -154,6 +155,22 @@ function DefinitionCard(props: {
   );
   const subjectDraft = linkedSignal(() => storeSubjectDraft());
 
+  const handleDelete = async () => {
+    const label = def().name ?? def().id;
+    const choice = await AlertDialog.show({
+      title: `${t("schedules.actions.delete")}: ${label}`,
+      description: def().sourcePath
+        ? `${def().sourcePath}`
+        : t("workflows.sources.daemon"),
+      actions: [
+        { id: "cancel", label: t("schedules.form.cancel"), role: "cancel" },
+        { id: "delete", label: t("schedules.actions.delete"), role: "destructive" },
+      ],
+    });
+    if (choice.action !== "delete") return;
+    await props.store.deleteDefinition(def().id);
+  };
+
   return (
     <Surface
       testID={`workflow-def-${def().id}`}
@@ -201,6 +218,28 @@ function DefinitionCard(props: {
             <Text class="font-mono text-xs text-muted-foreground">
               {def().sourcePath}
             </Text>
+          ) : null}
+        </View>
+        <View class="flex-row items-center gap-1.5">
+          {props.store.canEditDefinitions() ? (
+            <Button
+              testID={`workflow-def-edit-${def().id}`}
+              variant="ghost"
+              size="sm"
+              onPress={() => void props.store.editWorkflow(def())}
+            >
+              {t("schedules.actions.edit")}
+            </Button>
+          ) : null}
+          {props.store.canDeleteDefinitions() ? (
+            <Button
+              testID={`workflow-def-delete-${def().id}`}
+              variant="ghost"
+              size="sm"
+              onPress={() => void handleDelete()}
+            >
+              {t("schedules.actions.delete")}
+            </Button>
           ) : null}
         </View>
       </View>
@@ -493,18 +532,33 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
             {t("workflows.panel.subtitle")}
           </Text>
         </View>
-        <Button
-          testID="workflows-refresh-btn"
-          variant="outline"
-          size="sm"
-          disabled={props.store.loading()}
-          loading={props.store.loading()}
-          onPress={() => void props.store.refresh()}
-        >
-          {props.store.loading()
-            ? t("workflows.panel.refreshing")
-            : t("workflows.panel.refresh")}
-        </Button>
+        <View class="flex-row items-center gap-2">
+          {() =>
+            props.store.canSaveDefinition() ||
+            Boolean(props.projectRoot && props.client?.saveWorkflowDefinition) ? (
+              <Button
+                testID="workflows-new-btn"
+                variant="primary"
+                size="sm"
+                onPress={() => props.store.startNewWorkflow(DEFAULT_WORKFLOW_YAML_SAMPLE)}
+              >
+                {t("workflows.validator.saveButton")}
+              </Button>
+            ) : null
+          }
+          <Button
+            testID="workflows-refresh-btn"
+            variant="outline"
+            size="sm"
+            disabled={props.store.loading()}
+            loading={props.store.loading()}
+            onPress={() => void props.store.refresh()}
+          >
+            {props.store.loading()
+              ? t("workflows.panel.refreshing")
+              : t("workflows.panel.refresh")}
+          </Button>
+        </View>
       </View>
 
       <Tabs
@@ -576,12 +630,19 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
             const hasPropsSave = Boolean(
               props.projectRoot && props.client?.saveWorkflowDefinition,
             );
+            const hasDaemonSave = Boolean(
+              props.store.canSaveDaemonDefinition?.() ||
+                props.client?.saveDaemonWorkflowDefinition,
+            );
             const hasStoreSave = Boolean(props.store.canSaveDefinition?.());
             return (
               <WorkflowYamlValidator
                 yaml={props.store.yamlDraft()}
                 sourcePath={props.store.yamlSourcePath()}
                 validation={props.store.yamlValidation()}
+                canSaveProject={hasPropsSave || props.store.canSaveProjectDefinition?.()}
+                canSaveDaemon={hasDaemonSave}
+                editingWorkflowId={props.store.editingWorkflowId?.() ?? null}
                 onChange={(next) => {
                   props.store.setYamlDraft(next);
                 }}
@@ -592,8 +653,17 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
                   props.store.clearYamlDraft();
                 }}
                 onSave={
-                  hasPropsSave || hasStoreSave
-                    ? async (filename, yaml) => {
+                  hasPropsSave || hasStoreSave || hasDaemonSave
+                    ? async (filename, yaml, target) => {
+                        if (target === "daemon") {
+                          if (props.client?.saveDaemonWorkflowDefinition) {
+                            await props.client.saveDaemonWorkflowDefinition(yaml, true);
+                            await props.store.refresh();
+                            return;
+                          }
+                          await props.store.saveDefinition(filename, yaml, true, "daemon");
+                          return;
+                        }
                         if (hasPropsSave) {
                           await props.client!.saveWorkflowDefinition!(
                             props.projectRoot!,
@@ -604,7 +674,7 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
                           await props.store.refresh();
                           return;
                         }
-                        await props.store.saveDefinition(filename, yaml, true);
+                        await props.store.saveDefinition(filename, yaml, true, target);
                       }
                     : undefined
                 }

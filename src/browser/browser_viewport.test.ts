@@ -20,6 +20,7 @@ import {
   setBrowserTabProfile,
   setBrowserTabViewport,
   setBrowserTabZoom,
+  updateBrowserTab,
 } from "./store";
 
 test("browser viewport projection exposes the complete 14-preset device set", () => {
@@ -47,7 +48,7 @@ test("browser native feature projection enables desktop native surfaces on Windo
     nativeSurface: true,
     viewportPresets: true,
     screenshot: true,
-    elementAnnotation: false,
+    elementAnnotation: true,
     devtools: false,
   });
   expect(resolveBrowserFeatureCapabilities("macos")).toEqual({
@@ -72,6 +73,8 @@ test("browser tab viewport, custom dimensions, zoom, profile color, and open tab
     viewportId: "pixel-7",
   });
   expect(getBrowserTab("browser:test")?.viewportId).toBe("pixel-7");
+  expect(getBrowserTab("browser:test")?.canGoBack).toBe(false);
+  expect(getBrowserTab("browser:test")?.canGoForward).toBe(false);
   expect(getBrowserOpenTabCount("host:workspace", "default")).toBe(1);
 
   setBrowserTabViewport("browser:test", "future-device");
@@ -101,7 +104,13 @@ test("browser tab viewport, custom dimensions, zoom, profile color, and open tab
   setBrowserProfileColor("host:workspace", "work", "emerald");
   expect(getBrowserProfileColor("host:workspace", "work")).toBe("emerald");
 
+  updateBrowserTab("browser:test", { canGoBack: true, canGoForward: true });
+  expect(getBrowserTab("browser:test")?.canGoBack).toBe(true);
+  expect(getBrowserTab("browser:test")?.canGoForward).toBe(true);
+
   setBrowserTabProfile("browser:test", "work");
+  expect(getBrowserTab("browser:test")?.canGoBack).toBe(false);
+  expect(getBrowserTab("browser:test")?.canGoForward).toBe(false);
   expect(getBrowserOpenTabCount("host:workspace", "default")).toBe(0);
   expect(getBrowserOpenTabCount("host:workspace", "work")).toBe(1);
 });

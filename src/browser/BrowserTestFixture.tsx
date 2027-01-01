@@ -117,6 +117,8 @@ function BrowserTestFixture(): JSX.Element {
   const audit = signal<string[]>([]);
   const newTabs = signal<string[]>([]);
   const openedUrls = signal<string[]>([]);
+  const annotations = signal<string[]>([]);
+  const screenshots = signal<string[]>([]);
   const activeTabId = signal("browser:host-remote:ws-1:tab-1");
   const ready = signal(false);
 
@@ -171,6 +173,16 @@ function BrowserTestFixture(): JSX.Element {
                     newTabs.set([...newTabs(), entry]);
                     appendAudit(`NEW_TAB:${entry}`);
                   }}
+                  onAnnotateElement={({ url, comment }) => {
+                    const entry = `${url}|${comment}`;
+                    annotations.set([...annotations(), entry]);
+                    appendAudit(`ANNOTATE:${entry}`);
+                  }}
+                  onScreenshotCaptured={({ url, dataBase64, mimeType }) => {
+                    const entry = `${url}|${mimeType}|${dataBase64.length}`;
+                    screenshots.set([...screenshots(), entry]);
+                    appendAudit(`SCREENSHOT:${entry}`);
+                  }}
                 />
               </View>
 
@@ -189,6 +201,32 @@ function BrowserTestFixture(): JSX.Element {
                   }}
                 >
                   Trigger sibling update
+                </Button>
+                <Button
+                  testID="browser-fixture-nav-error"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => {
+                    updateBrowserTab(activeTabId(), {
+                      loading: false,
+                      error: "ERR_CONNECTION_REFUSED: http://127.0.0.1:8080",
+                    });
+                  }}
+                >
+                  Trigger nav error
+                </Button>
+                <Button
+                  testID="browser-fixture-history-ready"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => {
+                    updateBrowserTab(activeTabId(), {
+                      canGoBack: true,
+                      canGoForward: false,
+                    });
+                  }}
+                >
+                  Enable back history
                 </Button>
                 <Button
                   testID="browser-fixture-external-nav"
@@ -247,6 +285,12 @@ function BrowserTestFixture(): JSX.Element {
                 </Text>
                 <Text testID="browser-opened-urls" class="text-xs text-muted-foreground">
                   {openedUrls().join("|") || "NONE"}
+                </Text>
+                <Text testID="browser-annotations" class="text-xs text-muted-foreground">
+                  {annotations().join("|") || "NONE"}
+                </Text>
+                <Text testID="browser-screenshots" class="text-xs text-muted-foreground">
+                  {screenshots().join("|") || "NONE"}
                 </Text>
               </Surface>
             </View>

@@ -843,7 +843,7 @@ async fn external_tool_catalog_hard_exclusions_and_connected_host_permissions() 
     assert!(!names.contains("voice_stop"));
     assert!(!names.contains("orchestration_internal_state"));
 
-    // Read-only token sees read tools only, NOT write or automation tools.
+    // Read-only token sees read tools only, NOT write, automation, or legacy tools.
     let read_only = ExternalMcpCaller {
         credential_id: Some("cred-ro".to_owned()),
         auth_kind: None,
@@ -857,8 +857,13 @@ async fn external_tool_catalog_hard_exclusions_and_connected_host_permissions() 
         .into_iter()
         .map(|t| t.name)
         .collect();
-    assert!(ro_names.contains("change_requests_list"));
-    assert!(ro_names.contains("schedules_list"));
+    assert!(ro_names.contains("list_hosts"));
+    assert!(ro_names.contains("list_workspaces"));
+    assert!(ro_names.contains("list_agents"));
+    assert!(ro_names.contains("list_providers"));
+    assert!(!ro_names.contains("change_requests_list"));
+    assert!(!ro_names.contains("schedules_list"));
+    assert!(!ro_names.contains("list_schedules"));
     assert!(!ro_names.contains("orchestration_spawn_agent"));
     assert!(!ro_names.contains("schedules_create"));
 
@@ -871,7 +876,7 @@ async fn external_tool_catalog_hard_exclusions_and_connected_host_permissions() 
             "id": 9,
             "method": "tools/call",
             "params": {
-                "name": "change_requests_list",
+                "name": "list_workspaces",
                 "arguments": { "serverId": "srv_remote_b" }
             }
         }),
@@ -1152,8 +1157,13 @@ async fn auth_four_quadrants_tunnel_guard_and_close_before_relax_ordering() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert!(tool_names.contains(&"schedules_list"));
+    assert!(tool_names.contains(&"list_hosts"));
+    assert!(tool_names.contains(&"list_providers"));
+    assert!(!tool_names.contains(&"list_workspaces"));
+    assert!(!tool_names.contains(&"schedules_list"));
+    assert!(!tool_names.contains(&"list_schedules"));
     assert!(!tool_names.contains(&"schedules_create"));
+    assert!(!tool_names.contains(&"create_workspace"));
 
     // Tunnel guard in reverse: cannot add tunnel while both auth switches are off.
     send_session_msg(
@@ -1421,7 +1431,7 @@ async fn credential_store_format_hash_cap_throttle_nul_and_corrupt_rows() {
 #[tokio::test]
 async fn ws_rpcs_observe_status_and_access_create_revoke_and_ticket05_stubs() {
     let tmp = TempDir::new().unwrap();
-    let (server, state) = start_daemon_with_tunnels(&tmp, None, vec![], None).await;
+    let (server, state) = start_real_daemon_with_id(&tmp, "srv_mcp_arch").await;
     let addr = server.local_addr();
     let (mut ws, _) = connect_ws(addr).await;
 
@@ -1671,5 +1681,909 @@ async fn validate_public_url_trailing_slash_normalization_and_tunnel_subpath_par
     let body_json: Value = serde_json::from_str(&missing_resp.body).unwrap();
     assert_eq!(body_json.get("error"), Some(&json!("not_found")));
 
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn paseo_canonical_tools_list_and_live_execution_parity_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let ws_dir = TempDir::new().unwrap();
+    let (server, state) = start_real_daemon_with_id(&tmp, "srv_mcp_arch").await;
+    let addr = server.local_addr();
+    let (mut ws, _) = connect_ws(addr).await;
+
+    // Enable external MCP with bearer tokens.
+    send_session_msg(
+        &mut ws,
+        json!({
+            "type": "mcp_server.configure.request",
+            "requestId": "cfg-live",
+            "enabled": true,
+            "auth": { "bearerTokens": true, "oauth": false }
+        }),
+    )
+    .await;
+    let cfg_resp = recv_for_request_id(&mut ws, "cfg-live").await;
+    assert_eq!(
+        cfg_resp.pointer("/message/type"),
+        Some(&json!("mcp_server.configure.response"))
+    );
+
+    let full_perms = vec![
+        DaemonPermission::AccessManage,
+        DaemonPermission::DaemonRead,
+        DaemonPermission::WorkspaceRead,
+        DaemonPermission::WorkspaceWrite,
+        DaemonPermission::WorkspaceManage,
+        DaemonPermission::AutomationManage,
+    ];
+    let (_full_cred, full_token) = state
+        .mcp_server
+        .create_token("full-mcp-client", full_perms.clone(), None, &full_perms)
+        .unwrap();
+    let (_ro_cred, ro_token) = state
+        .mcp_server
+        .create_token(
+            "ro-mcp-client",
+            vec![DaemonPermission::DaemonRead, DaemonPermission::WorkspaceRead],
+            None,
+            &full_perms,
+        )
+        .unwrap();
+
+    let call_mcp = |token: String, id: i64, method: &'static str, params: Value| async move {
+        let payload = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .unwrap();
+        let resp = raw_http_request(
+            addr,
+            "POST",
+            "/mcp",
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &format!("Bearer {token}")),
+            ],
+            &payload,
+        )
+        .await;
+        assert_eq!(resp.status, 200, "MCP HTTP failed: {}", resp.body);
+        serde_json::from_str::<Value>(&resp.body).unwrap()
+    };
+
+    // 1. Verify full tools/list exposes the EXACT 40 Paseo scope="both" tools and zero legacy/internal ones.
+    let list_full = call_mcp(full_token.clone(), 1, "tools/list", json!({})).await;
+    let full_names: HashSet<String> = list_full["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(ToOwned::to_owned))
+        .collect();
+    let expected_40: HashSet<String> = [
+        "list_hosts",
+        "create_workspace",
+        "list_workspaces",
+        "inspect_workspace",
+        "archive_workspace",
+        "rename_workspace",
+        "update_workspace",
+        "create_agent",
+        "send_agent_prompt",
+        "get_agent_status",
+        "get_agent_activity",
+        "list_agents",
+        "cancel_agent",
+        "archive_agent",
+        "kill_agent",
+        "update_agent",
+        "set_agent_mode",
+        "list_pending_permissions",
+        "respond_to_permission",
+        "list_providers",
+        "list_models",
+        "list_profiles",
+        "inspect_provider",
+        "list_workspace_scripts",
+        "start_workspace_script",
+        "stop_workspace_script",
+        "list_terminals",
+        "create_terminal",
+        "kill_terminal",
+        "capture_terminal",
+        "send_terminal_keys",
+        "create_schedule",
+        "list_schedules",
+        "inspect_schedule",
+        "pause_schedule",
+        "resume_schedule",
+        "delete_schedule",
+        "update_schedule",
+        "schedule_logs",
+        "run_schedule_once",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+    assert_eq!(
+        full_names, expected_40,
+        "external /mcp must expose Paseo's exact 40 scope=\"both\" tools"
+    );
+    for excluded in EXTERNAL_HARD_EXCLUDED_TOOLS {
+        assert!(
+            !full_names.contains(*excluded),
+            "hard-excluded tool leaked on /mcp: {excluded}"
+        );
+    }
+
+    // 2. Read-only token sees read tools only, and zero schedule/mutation/legacy tools on tools/list or tools/call.
+    let list_ro = call_mcp(ro_token.clone(), 2, "tools/list", json!({})).await;
+    let ro_names: HashSet<String> = list_ro["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(ToOwned::to_owned))
+        .collect();
+    assert!(ro_names.contains("list_workspaces"));
+    assert!(ro_names.contains("list_agents"));
+    assert!(ro_names.contains("list_providers"));
+    assert!(ro_names.contains("list_hosts"));
+    for forbidden in [
+        "create_workspace",
+        "create_agent",
+        "create_schedule",
+        "list_schedules",
+        "inspect_schedule",
+        "schedule_logs",
+        "schedules_list",
+        "schedules_inspect",
+        "schedules_logs",
+        "schedules_create",
+        "change_requests_list",
+        "change_requests_get",
+        "orchestration_spawn_agent",
+    ] {
+        assert!(
+            !ro_names.contains(forbidden),
+            "read-only tools/list leaked '{forbidden}'"
+        );
+        let denied_call = call_mcp(
+            ro_token.clone(),
+            30,
+            "tools/call",
+            json!({ "name": forbidden, "arguments": {} }),
+        )
+        .await;
+        assert!(
+            denied_call.get("error").is_some(),
+            "read-only tools/call for '{forbidden}' must be rejected: {denied_call}"
+        );
+    }
+
+    let ro_denied = call_mcp(
+        ro_token.clone(),
+        3,
+        "tools/call",
+        json!({
+            "name": "create_workspace",
+            "arguments": { "isolation": "local", "path": ws_dir.path().to_string_lossy() }
+        }),
+    )
+    .await;
+    assert!(ro_denied.get("error").is_some(), "expected JSON-RPC error: {ro_denied}");
+
+    // 3. Real live execution: list_hosts & list_providers & list_models & inspect_provider.
+    let hosts_res = call_mcp(
+        full_token.clone(),
+        4,
+        "tools/call",
+        json!({ "name": "list_hosts", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(hosts_res["result"]["isError"], false, "{hosts_res}");
+    assert!(
+        hosts_res["result"]["structuredContent"]["self"]["serverId"].is_string(),
+        "{hosts_res}"
+    );
+
+    let providers_res = call_mcp(
+        full_token.clone(),
+        5,
+        "tools/call",
+        json!({ "name": "list_providers", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(providers_res["result"]["isError"], false, "{providers_res}");
+    let provs = providers_res["result"]["structuredContent"]["providers"]
+        .as_array()
+        .unwrap();
+    assert!(provs.iter().any(|p| p["id"] == "mock"), "{providers_res}");
+
+    let models_res = call_mcp(
+        full_token.clone(),
+        6,
+        "tools/call",
+        json!({ "name": "list_models", "arguments": { "provider": "mock" } }),
+    )
+    .await;
+    assert_eq!(models_res["result"]["isError"], false, "{models_res}");
+    assert_eq!(models_res["result"]["structuredContent"]["provider"], "mock");
+
+    // 4. Real workspace lifecycle: create_workspace -> list_workspaces -> inspect_workspace -> rename -> update.
+    let ws_create = call_mcp(
+        full_token.clone(),
+        7,
+        "tools/call",
+        json!({
+            "name": "create_workspace",
+            "arguments": {
+                "isolation": "local",
+                "path": ws_dir.path().to_string_lossy(),
+                "title": "MCP Live WS"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ws_create["result"]["isError"], false, "{ws_create}");
+    let ws_id = ws_create["result"]["structuredContent"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let ws_list = call_mcp(
+        ro_token.clone(),
+        8,
+        "tools/call",
+        json!({ "name": "list_workspaces", "arguments": { "query": "MCP Live" } }),
+    )
+    .await;
+    assert_eq!(ws_list["result"]["isError"], false, "{ws_list}");
+    assert_eq!(ws_list["result"]["structuredContent"]["totalCount"], 1);
+    assert_eq!(
+        ws_list["result"]["structuredContent"]["workspaces"][0]["workspaceId"],
+        ws_id
+    );
+
+    let ws_rename = call_mcp(
+        full_token.clone(),
+        9,
+        "tools/call",
+        json!({
+            "name": "rename_workspace",
+            "arguments": { "workspaceId": ws_id, "title": "Renamed Live WS" }
+        }),
+    )
+    .await;
+    assert_eq!(ws_rename["result"]["isError"], false, "{ws_rename}");
+    assert_eq!(
+        ws_rename["result"]["structuredContent"]["title"],
+        "Renamed Live WS"
+    );
+
+    // 5. Real agent lifecycle: create_agent -> list_agents -> get_agent_status -> send_agent_prompt -> cancel -> archive.
+    let ag_create = call_mcp(
+        full_token.clone(),
+        10,
+        "tools/call",
+        json!({
+            "name": "create_agent",
+            "arguments": {
+                "title": "Live MCP Agent",
+                "provider": "mock/e2e-fast-stream",
+                "workspaceId": ws_id,
+                "initialPrompt": "hello from external mcp"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ag_create["result"]["isError"], false, "{ag_create}");
+    let agent_id = ag_create["result"]["structuredContent"]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let ag_list = call_mcp(
+        ro_token.clone(),
+        11,
+        "tools/call",
+        json!({ "name": "list_agents", "arguments": { "workspaceId": ws_id } }),
+    )
+    .await;
+    assert_eq!(ag_list["result"]["isError"], false, "{ag_list}");
+    assert!(
+        ag_list["result"]["structuredContent"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == agent_id)
+    );
+
+    let ag_status = call_mcp(
+        ro_token.clone(),
+        12,
+        "tools/call",
+        json!({ "name": "get_agent_status", "arguments": { "agentId": &agent_id[..8] } }),
+    )
+    .await;
+    assert_eq!(ag_status["result"]["isError"], false, "{ag_status}");
+    assert_eq!(
+        ag_status["result"]["structuredContent"]["snapshot"]["id"],
+        agent_id
+    );
+
+    let ag_prompt = call_mcp(
+        full_token.clone(),
+        13,
+        "tools/call",
+        json!({
+            "name": "send_agent_prompt",
+            "arguments": { "agentId": agent_id, "prompt": "follow-up" }
+        }),
+    )
+    .await;
+    assert_eq!(ag_prompt["result"]["isError"], false, "{ag_prompt}");
+
+    let ag_archive = call_mcp(
+        full_token.clone(),
+        14,
+        "tools/call",
+        json!({ "name": "archive_agent", "arguments": { "agentId": agent_id } }),
+    )
+    .await;
+    assert_eq!(ag_archive["result"]["isError"], false, "{ag_archive}");
+
+    // 6. Real schedule lifecycle: create_schedule (with expiresIn) -> list_schedules -> update_schedule -> pause -> delete.
+    let sch_create = call_mcp(
+        full_token.clone(),
+        15,
+        "tools/call",
+        json!({
+            "name": "create_schedule",
+            "arguments": {
+                "name": "Live Cron",
+                "cron": "0 4 * * *",
+                "prompt": "daily check",
+                "provider": "mock",
+                "cwd": ws_dir.path().to_string_lossy(),
+                "expiresIn": "2h"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(sch_create["result"]["isError"], false, "{sch_create}");
+    assert!(
+        sch_create["result"]["structuredContent"]["expiresAt"].is_string(),
+        "expiresIn should populate expiresAt: {sch_create}"
+    );
+    let sch_id = sch_create["result"]["structuredContent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let sch_update = call_mcp(
+        full_token.clone(),
+        160,
+        "tools/call",
+        json!({
+            "name": "update_schedule",
+            "arguments": {
+                "id": sch_id,
+                "provider": "mock/e2e-fast-stream",
+                "mode": "plan",
+                "clearExpires": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(sch_update["result"]["isError"], false, "{sch_update}");
+    assert_eq!(
+        sch_update["result"]["structuredContent"]["target"]["model"],
+        "e2e-fast-stream"
+    );
+    assert_eq!(
+        sch_update["result"]["structuredContent"]["target"]["modeId"],
+        "plan"
+    );
+    assert!(
+        sch_update["result"]["structuredContent"]["expiresAt"].is_null(),
+        "clearExpires should clear expiresAt: {sch_update}"
+    );
+
+    let sch_list = call_mcp(
+        full_token.clone(),
+        16,
+        "tools/call",
+        json!({ "name": "list_schedules", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(sch_list["result"]["isError"], false, "{sch_list}");
+    assert!(
+        sch_list["result"]["structuredContent"]["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == sch_id)
+    );
+
+    let sch_pause = call_mcp(
+        full_token.clone(),
+        17,
+        "tools/call",
+        json!({ "name": "pause_schedule", "arguments": { "id": sch_id } }),
+    )
+    .await;
+    assert_eq!(sch_pause["result"]["isError"], false, "{sch_pause}");
+
+    let sch_del = call_mcp(
+        full_token.clone(),
+        18,
+        "tools/call",
+        json!({ "name": "delete_schedule", "arguments": { "id": sch_id } }),
+    )
+    .await;
+    assert_eq!(sch_del["result"]["isError"], false, "{sch_del}");
+
+    // 7. Archive workspace cleanly.
+    let ws_arch = call_mcp(
+        full_token,
+        19,
+        "tools/call",
+        json!({ "name": "archive_workspace", "arguments": { "workspaceId": ws_id } }),
+    )
+    .await;
+    assert_eq!(ws_arch["result"]["isError"], false, "{ws_arch}");
+
+    server.shutdown().await;
+}
+
+async fn start_real_daemon_with_id(
+    tmp: &TempDir,
+    server_id: &str,
+) -> (DaemonHttpServer, Arc<SharedDaemonState>) {
+    let db_path = tmp.path().join("lyrel.db");
+    let db = Arc::new(DaemonDatabase::open(&db_path).unwrap());
+    let key = DaemonKeyPair::load_or_generate(tmp.path()).unwrap();
+    let limiter = Arc::new(PasswordAttemptLimiter::new(
+        PasswordAttemptLimiterConfig::default(),
+    ));
+    let access = Arc::new(AccessService::new(
+        Arc::clone(&db),
+        tmp.path().to_path_buf(),
+        server_id.to_owned(),
+        key,
+        limiter,
+        Arc::new(NoopSignInPluginHook),
+    ));
+    let active_sessions = Arc::new(ActiveSessionRegistry::new());
+    let delivery = Arc::new(SessionDelivery::new());
+    let state = Arc::new(
+        SharedDaemonState::initialize(
+            Arc::clone(&db),
+            access,
+            active_sessions,
+            delivery,
+            tmp.path().to_path_buf(),
+        )
+        .unwrap(),
+    );
+    let cfg = HttpServerConfig {
+        server_id: server_id.to_owned(),
+        worker_pid: std::process::id(),
+        allowed_hosts: HashSet::new(),
+        allowed_origins: HashSet::new(),
+        bearer_token: None,
+        internal_token: None,
+        ws_timing: ServerTimingConfig::default(),
+        static_dir: None,
+    };
+    let server = DaemonHttpServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&state), cfg)
+        .await
+        .unwrap();
+    (server, state)
+}
+
+#[tokio::test]
+async fn remote_server_id_routes_over_connected_hosts_and_enforces_caller_permissions() {
+    let tmp_a = TempDir::new().unwrap();
+    let tmp_b = TempDir::new().unwrap();
+    let (server_a, state_a) = start_real_daemon_with_id(&tmp_a, "srv_mcp_remote_a").await;
+    let (server_b, state_b) = start_real_daemon_with_id(&tmp_b, "srv_mcp_remote_b").await;
+    let addr_a = server_a.local_addr();
+    let addr_b = server_b.local_addr();
+
+    // Enable external MCP bearer auth on BOTH daemons (no custom/fake tool executors).
+    let (mut ws_a, _) = connect_ws(addr_a).await;
+    let (mut ws_b, _) = connect_ws(addr_b).await;
+    for (ws, rid) in [(&mut ws_a, "cfg-a"), (&mut ws_b, "cfg-b")] {
+        send_session_msg(
+            ws,
+            json!({
+                "type": "mcp_server.configure.request",
+                "requestId": rid,
+                "enabled": true,
+                "auth": { "bearerTokens": true, "oauth": false }
+            }),
+        )
+        .await;
+        let _ = recv_for_request_id(ws, rid).await;
+    }
+
+    // Create a real local workspace ONLY on daemon B so we prove remote routing reaches B.
+    let remote_ws_dir = TempDir::new().unwrap();
+    let full_perms = vec![
+        DaemonPermission::AccessManage,
+        DaemonPermission::DaemonRead,
+        DaemonPermission::WorkspaceRead,
+        DaemonPermission::WorkspaceWrite,
+        DaemonPermission::WorkspaceManage,
+        DaemonPermission::AutomationManage,
+    ];
+    let (_cred_b, full_b) = state_b
+        .mcp_server
+        .create_token("B Full", full_perms.clone(), None, &full_perms)
+        .unwrap();
+    let create_b_ws = raw_http_request(
+        addr_b,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &format!("Bearer {full_b}")),
+        ],
+        &serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "create_workspace",
+                "arguments": {
+                    "isolation": "local",
+                    "path": remote_ws_dir.path().to_string_lossy(),
+                    "title": "Only On Daemon B"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(create_b_ws.status, 200);
+    let create_b_json: Value = serde_json::from_str(&create_b_ws.body).unwrap();
+    assert_eq!(create_b_json["result"]["isError"], false, "{create_b_json}");
+    let remote_ws_id = create_b_json["result"]["structuredContent"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Connect daemon A -> daemon B via hosts.add.request and wait until status == "online".
+    send_session_msg(
+        &mut ws_a,
+        json!({
+            "type": "hosts.add.request",
+            "requestId": "add-remote-b",
+            "input": {
+                "connection": format!("ws://{addr_b}/ws"),
+                "label": "Remote B"
+            }
+        }),
+    )
+    .await;
+    let added = recv_for_request_id(&mut ws_a, "add-remote-b").await;
+    let reg_id = added["message"]["payload"]["host"]["registrationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut poll_seq = 0u64;
+    loop {
+        poll_seq += 1;
+        let rid = format!("hosts-poll-{poll_seq}");
+        send_session_msg(&mut ws_a, json!({ "type": "hosts.list.request", "requestId": rid })).await;
+        let resp = recv_for_request_id(&mut ws_a, &rid).await;
+        let online = resp["message"]["payload"]["directory"]["hosts"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|h| h["registrationId"] == reg_id))
+            .is_some_and(|h| h["status"] == "online");
+        if online {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for daemon_a -> daemon_b connected host link to come online: {resp}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Mint a read-only token and a full-permission token on daemon A.
+    let (_cred_ro_a, ro_a) = state_a
+        .mcp_server
+        .create_token(
+            "A ReadOnly",
+            vec![DaemonPermission::DaemonRead, DaemonPermission::WorkspaceRead],
+            None,
+            &full_perms,
+        )
+        .unwrap();
+    let (_cred_full_a, full_a) = state_a
+        .mcp_server
+        .create_token("A Full", full_perms.clone(), None, &full_perms)
+        .unwrap();
+
+    let call_a = |token: String, id: i64, method: &'static str, params: Value| async move {
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .unwrap();
+        let resp = raw_http_request(
+            addr_a,
+            "POST",
+            "/mcp",
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &format!("Bearer {token}")),
+            ],
+            &body,
+        )
+        .await;
+        assert_eq!(resp.status, 200, "MCP HTTP failed: {}", resp.body);
+        serde_json::from_str::<Value>(&resp.body).unwrap()
+    };
+
+    // Calling list_workspaces on daemon A WITHOUT serverId returns 0 workspaces.
+    let local_list = call_a(
+        ro_a.clone(),
+        10,
+        "tools/call",
+        json!({ "name": "list_workspaces", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(local_list["result"]["isError"], false, "{local_list}");
+    assert_eq!(local_list["result"]["structuredContent"]["totalCount"], 0);
+
+    // Calling list_workspaces on daemon A WITH serverId=srv_mcp_remote_b returns B's workspace!
+    let remote_list = call_a(
+        ro_a.clone(),
+        11,
+        "tools/call",
+        json!({
+            "name": "list_workspaces",
+            "arguments": { "serverId": "srv_mcp_remote_b" }
+        }),
+    )
+    .await;
+    assert_eq!(remote_list["result"]["isError"], false, "{remote_list}");
+    assert_eq!(remote_list["result"]["structuredContent"]["totalCount"], 1);
+    assert_eq!(
+        remote_list["result"]["structuredContent"]["workspaces"][0]["workspaceId"],
+        remote_ws_id
+    );
+    assert_eq!(
+        remote_list["result"]["structuredContent"]["workspaces"][0]["title"],
+        "Only On Daemon B"
+    );
+
+    // Read-only token on A CANNOT invoke privileged tools targeting daemon B (create_workspace / create_schedule).
+    for (id, tool_name, args) in [
+        (
+            12,
+            "create_workspace",
+            json!({
+                "serverId": "srv_mcp_remote_b",
+                "isolation": "local",
+                "path": remote_ws_dir.path().to_string_lossy(),
+                "title": "Should Be Denied"
+            }),
+        ),
+        (
+            13,
+            "create_schedule",
+            json!({
+                "serverId": "srv_mcp_remote_b",
+                "prompt": "denied",
+                "cron": "0 9 * * *",
+                "provider": "mock"
+            }),
+        ),
+    ] {
+        let denied = call_a(
+            ro_a.clone(),
+            id,
+            "tools/call",
+            json!({ "name": tool_name, "arguments": args }),
+        )
+        .await;
+        assert!(
+            denied.get("error").is_some(),
+            "read-only token on A must NOT execute '{tool_name}' on remote B: {denied}"
+        );
+    }
+
+    // Even a full-permission token can mutate on remote B cleanly via serverId!
+    let remote_rename = call_a(
+        full_a,
+        14,
+        "tools/call",
+        json!({
+            "name": "rename_workspace",
+            "arguments": {
+                "serverId": "srv_mcp_remote_b",
+                "workspaceId": remote_ws_id,
+                "title": "Renamed Remotely From A"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(remote_rename["result"]["isError"], false, "{remote_rename}");
+    let verified_b = state_b.workspaces.get(&remote_ws_id).unwrap().unwrap();
+    assert_eq!(verified_b.title.as_deref(), Some("Renamed Remotely From A"));
+
+    state_a.daemon_shutdown.cancel();
+    state_b.daemon_shutdown.cancel();
+    server_a.shutdown().await;
+    server_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_mcp_archive_workspace_stops_running_script_and_removes_worktree_directory() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = TempDir::new().unwrap();
+
+    // Initialize a clean git repository containing a long-running service script in lyrel.json.
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+
+    #[cfg(windows)]
+    let script_cmd = "powershell -NoProfile -Command \"Start-Sleep -Seconds 30\"";
+    #[cfg(not(windows))]
+    let script_cmd = "sleep 30";
+
+    std::fs::write(
+        repo_dir.path().join("lyrel.json"),
+        serde_json::to_string_pretty(&json!({
+            "scripts": {
+                "dev": {
+                    "type": "service",
+                    "command": script_cmd
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    run_git(&["add", "lyrel.json"]);
+    run_git(&["commit", "-m", "initial commit with service script"]);
+
+    let (server, state) = start_real_daemon_with_id(&tmp, "srv_mcp_arch").await;
+    let addr = server.local_addr();
+    let (mut ws, _) = connect_ws(addr).await;
+
+    send_session_msg(
+        &mut ws,
+        json!({
+            "type": "mcp_server.configure.request",
+            "requestId": "cfg-arch",
+            "enabled": true,
+            "auth": { "bearerTokens": true, "oauth": false }
+        }),
+    )
+    .await;
+    let _ = recv_for_request_id(&mut ws, "cfg-arch").await;
+
+    let full_perms = vec![
+        DaemonPermission::AccessManage,
+        DaemonPermission::DaemonRead,
+        DaemonPermission::WorkspaceRead,
+        DaemonPermission::WorkspaceWrite,
+        DaemonPermission::WorkspaceManage,
+    ];
+    let (_cred_arch, full_token) = state
+        .mcp_server
+        .create_token("Archive Full", full_perms.clone(), None, &full_perms)
+        .unwrap();
+
+    let call_mcp = |id: i64, name: &'static str, arguments: Value| {
+        let tok = full_token.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .unwrap();
+            let resp = raw_http_request(
+                addr,
+                "POST",
+                "/mcp",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", &format!("Bearer {tok}")),
+                ],
+                &body,
+            )
+            .await;
+            assert_eq!(resp.status, 200, "MCP HTTP failed: {}", resp.body);
+            serde_json::from_str::<Value>(&resp.body).unwrap()
+        }
+    };
+
+    // 1. Create a worktree workspace via external /mcp.
+    let ws_create = call_mcp(
+        1,
+        "create_workspace",
+        json!({
+            "isolation": "worktree",
+            "path": repo_dir.path().to_string_lossy(),
+            "mode": "branch-off",
+            "title": "Worktree Script Archive"
+        }),
+    )
+    .await;
+    assert_eq!(ws_create["result"]["isError"], false, "{ws_create}");
+    let ws_id = ws_create["result"]["structuredContent"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ws_cwd = std::path::PathBuf::from(
+        ws_create["result"]["structuredContent"]["cwd"]
+            .as_str()
+            .unwrap(),
+    );
+    assert!(ws_cwd.exists(), "worktree directory must exist before archive");
+
+    // 2. Start the running service script inside that worktree workspace via external /mcp.
+    let script_start = call_mcp(
+        2,
+        "start_workspace_script",
+        json!({ "workspaceId": ws_id, "scriptName": "dev" }),
+    )
+    .await;
+    assert_eq!(script_start["result"]["isError"], false, "{script_start}");
+    assert!(
+        !state.managed_processes.list().is_empty(),
+        "expected managed process entry for running workspace script"
+    );
+
+    // 3. Archive the workspace via external /mcp WITHOUT manually stopping the script first.
+    let ws_arch = call_mcp(
+        3,
+        "archive_workspace",
+        json!({ "workspaceId": ws_id }),
+    )
+    .await;
+    assert_eq!(ws_arch["result"]["isError"], false, "{ws_arch}");
+    assert_eq!(
+        ws_arch["result"]["structuredContent"]["removedDirectory"], true,
+        "pre-archive cleanup must stop the running script so worktree directory removal succeeds: {ws_arch}"
+    );
+    assert!(
+        !ws_cwd.exists(),
+        "worktree directory must be removed after MCP archive_workspace"
+    );
+    assert!(
+        state.managed_processes.list().is_empty(),
+        "zero orphaned managed processes should remain after MCP archive_workspace"
+    );
+
+    state.daemon_shutdown.cancel();
     server.shutdown().await;
 }

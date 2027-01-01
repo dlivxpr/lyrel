@@ -51,7 +51,12 @@ use lyrel_protocol::session::voice_speech::{
     SpeechLocalModelDeleteResponsePayload, SpeechLocalModelDownloadResponsePayload,
     SpeechLocalModelsListResponsePayload, VoiceSpeechInbound, VoiceSpeechOutbound,
 };
-use lyrel_protocol::session::workspaces::{WorkspacesInbound, WorkspacesOutbound};
+use lyrel_protocol::compat::validate_lyrel_extension_tag;
+use lyrel_protocol::envelope::DaemonPermission;
+use lyrel_protocol::session::workspaces::{
+    ScriptOutputOutbound, WorkspaceScriptOutputRequest, WorkspaceScriptOutputResponsePayload,
+    WorkspacesInbound, WorkspacesOutbound,
+};
 use lyrel_protocol::session::{SessionInboundMessage, decode_session_inbound_raw};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -61,7 +66,9 @@ use crate::access::{
     AccessTransport, ActiveSessionToken, AdmissionDecision, HelloRejectionSpec, SessionAdmission,
     close_reason_for_hello_rejection, format_hello_rejected_frame,
 };
-use crate::authorization::{AuthorizationService, InboundOperation, SessionAuthorization};
+use crate::authorization::{
+    AuthorizationService, InboundOperation, ResourceTarget, SessionAuthorization,
+};
 use crate::checkout_ops::try_handle_lyrel_checkout_extension;
 use crate::connected_hosts::{
     HostLinkEndpoint, RoutedSessionContext, compute_routed_source_id, intersect_permissions,
@@ -1599,6 +1606,12 @@ async fn handle_session_message(
         return;
     }
     if try_handle_lyrel_workflow_extension(&parsed_json, authz, state, sender) {
+        return;
+    }
+    if try_handle_lyrel_script_output_extension(&parsed_json, authz, state, sender) {
+        return;
+    }
+    if try_handle_lyrel_mcp_tool_call_extension(&parsed_json, authz, caller, state, sender) {
         return;
     }
     let request_id = parsed_json
@@ -4657,12 +4670,207 @@ fn spawn_plugin_notification_forwarder(
     })
 }
 
+fn try_handle_lyrel_script_output_extension(
+    raw_json: &Value,
+    authz: &SessionAuthorization,
+    state: &Arc<SharedDaemonState>,
+    sender: &OutboundSender,
+) -> bool {
+    let Some(tag) = raw_json.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    if tag != "lyrel.script.output.request" && tag != "workspace.script.output.request" {
+        return false;
+    }
+    let request_id = raw_json
+        .get("requestId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if tag.starts_with("lyrel.")
+        && let Err(err) = validate_lyrel_extension_tag(tag)
+    {
+        send_rpc_error(sender, &request_id, Some(tag), "invalid_message", err);
+        return true;
+    }
+    let req: WorkspaceScriptOutputRequest = match serde_json::from_value(raw_json.clone()) {
+        Ok(req) => req,
+        Err(err) => {
+            send_rpc_error(
+                sender,
+                &request_id,
+                Some(tag),
+                "invalid_message",
+                &err.to_string(),
+            );
+            return true;
+        }
+    };
+    let project_id = state
+        .workspaces
+        .get(&req.workspace_id)
+        .ok()
+        .flatten()
+        .and_then(|w| w.project_id);
+    if !authz.allows_permission_for(
+        DaemonPermission::WorkspaceRead,
+        &ResourceTarget::Workspace {
+            workspace_id: &req.workspace_id,
+            project_id: project_id.as_deref(),
+        },
+    ) {
+        send_rpc_error(
+            sender,
+            &req.request_id,
+            Some(tag),
+            "permission_denied",
+            "Missing workspace:read permission",
+        );
+        return true;
+    }
+
+    let snap = state
+        .workspace_scripts
+        .output_snapshot(&req.workspace_id, &req.script_name);
+    if tag == "workspace.script.output.request" {
+        send_session_json(
+            sender,
+            &json!({
+                "type": "workspace.script.output.response",
+                "payload": WorkspaceScriptOutputResponsePayload {
+                    request_id: req.request_id,
+                    workspace_id: req.workspace_id,
+                    script_name: req.script_name,
+                    ok: true,
+                    text: snap.text,
+                    truncated: snap.truncated,
+                    max_bytes: snap.max_bytes,
+                    error: None,
+                },
+            }),
+        );
+    } else {
+        send_session_json(
+            sender,
+            &ScriptOutputOutbound::WorkspaceScriptOutputResponse {
+                payload: WorkspaceScriptOutputResponsePayload {
+                    request_id: req.request_id,
+                    workspace_id: req.workspace_id,
+                    script_name: req.script_name,
+                    ok: true,
+                    text: snap.text,
+                    truncated: snap.truncated,
+                    max_bytes: snap.max_bytes,
+                    error: None,
+                },
+            },
+        );
+    }
+    true
+}
+
+fn try_handle_lyrel_mcp_tool_call_extension(
+    raw_json: &Value,
+    authz: &SessionAuthorization,
+    caller: &AccessCallerContext,
+    state: &Arc<SharedDaemonState>,
+    sender: &OutboundSender,
+) -> bool {
+    let Some(tag) = raw_json.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    if tag != "lyrel.mcp.tool_call.request" {
+        return false;
+    }
+    let payload = raw_json.get("payload").unwrap_or(raw_json);
+    let request_id = payload
+        .get("requestId")
+        .or_else(|| raw_json.get("requestId"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if let Err(err) = validate_lyrel_extension_tag(tag) {
+        send_rpc_error(sender, &request_id, Some(tag), "invalid_message", err);
+        return true;
+    }
+    let Some(tool_name) = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        send_session_json(
+            sender,
+            &json!({
+                "type": "lyrel.mcp.tool_call.response",
+                "payload": {
+                    "requestId": request_id,
+                    "ok": false,
+                    "error": {
+                        "code": "invalid_message",
+                        "message": "Tool 'name' is required",
+                    }
+                }
+            }),
+        );
+        return true;
+    };
+    let arguments = payload
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let ext_caller = crate::tool_catalog::ExternalMcpCaller {
+        credential_id: caller.credential_id.clone(),
+        auth_kind: None,
+        permissions: authz.list_permissions(),
+    };
+    let state = Arc::clone(state);
+    let sender = sender.clone();
+    tokio::spawn(async move {
+        match state
+            .tool_catalog
+            .invoke_external_async(&ext_caller, None, &tool_name, arguments)
+            .await
+        {
+            Ok(result) => send_session_json(
+                &sender,
+                &json!({
+                    "type": "lyrel.mcp.tool_call.response",
+                    "payload": {
+                        "requestId": request_id,
+                        "ok": true,
+                        "result": result,
+                    }
+                }),
+            ),
+            Err(err) => send_session_json(
+                &sender,
+                &json!({
+                    "type": "lyrel.mcp.tool_call.response",
+                    "payload": {
+                        "requestId": request_id,
+                        "ok": false,
+                        "error": {
+                            "code": err.code(),
+                            "message": err.message(),
+                        }
+                    }
+                }),
+            ),
+        }
+    });
+    true
+}
+
 fn spawn_script_status_forwarder(
     state: Arc<SharedDaemonState>,
     sender: OutboundSender,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let mut rx = state.workspace_scripts.subscribe_events();
+    let mut output_rx = state.workspace_scripts.subscribe_output_events();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -4676,6 +4884,16 @@ fn spawn_script_status_forwarder(
                                 &WorkspacesOutbound::ScriptStatusUpdate { payload: val },
                             );
                         }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                out_evt = output_rx.recv() => match out_evt {
+                    Ok(payload) => {
+                        send_session_json(
+                            &sender,
+                            &ScriptOutputOutbound::ScriptOutputUpdate { payload },
+                        );
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -5748,7 +5966,10 @@ fn is_archiving_blocked(workspace_id: Option<&str>, cwd: Option<&str>) -> bool {
     false
 }
 
-async fn cleanup_workspace_handles_before_archive(state: &SharedDaemonState, workspace_id: &str) {
+pub(crate) async fn cleanup_workspace_handles_before_archive(
+    state: &SharedDaemonState,
+    workspace_id: &str,
+) {
     let target_ws = state.workspaces.get(workspace_id).ok().flatten();
     let ws_cwd_buf = target_ws.as_ref().map(|ws| std::path::PathBuf::from(&ws.cwd));
 
@@ -5758,15 +5979,11 @@ async fn cleanup_workspace_handles_before_archive(state: &SharedDaemonState, wor
         .git_runtime_store
         .unregister_workspace_by_id(workspace_id);
 
-    // 2. Stop any running scripts/services bound to this workspace.
-    if let Ok(scripts) = state.workspace_scripts.list_scripts(workspace_id) {
-        for script in scripts {
-            let _ = state
-                .workspace_scripts
-                .stop_script(workspace_id, &script.name)
-                .await;
-        }
-    }
+    // 2. Stop any running scripts/services bound to this workspace (including those removed from config).
+    state
+        .workspace_scripts
+        .stop_all_for_workspace(workspace_id)
+        .await;
 
     // 3. Kill all terminals owned by this workspace or running in/under `ws_cwd` and wait for
     //    the worker to confirm child/ConPTY release.

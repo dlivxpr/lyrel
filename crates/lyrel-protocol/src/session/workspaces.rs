@@ -1197,3 +1197,228 @@ pub(super) fn decode_outbound(
     };
     Ok(Some(msg))
 }
+
+// -----------------------------------------------------------------------------
+// Lyrel Script Output Extension (`lyrel.script.output.*`)
+// -----------------------------------------------------------------------------
+
+/// Lyrel extension inbound wire tags for script output snapshots.
+///
+/// Intentionally excluded from [`INBOUND_TAGS`] / [`super::ALL_INBOUND_TAGS`] so exact
+/// Paseo `v0.22.4` parity (`32` / `37` in `Workspaces`, `288` / `322` total) remains unchanged.
+pub const SCRIPT_OUTPUT_INBOUND_TAGS: &[&str] = &["lyrel.script.output.request"];
+
+/// Lyrel extension outbound wire tags for script output snapshots and streaming updates.
+///
+/// Intentionally excluded from [`OUTBOUND_TAGS`] / [`super::ALL_OUTBOUND_TAGS`] so exact
+/// Paseo `v0.22.4` parity (`32` / `37` in `Workspaces`, `288` / `322` total) remains unchanged.
+pub const SCRIPT_OUTPUT_OUTBOUND_TAGS: &[&str] = &[
+    "lyrel.script.output.response",
+    "lyrel.script.output.update",
+];
+
+/// Request payload for `lyrel.script.output.request` (and legacy alias `workspace.script.output.request`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceScriptOutputRequest {
+    /// Target workspace identifier.
+    pub workspace_id: String,
+    /// Script or service name defined in project config.
+    pub script_name: String,
+    /// Correlating request identifier.
+    pub request_id: String,
+}
+
+/// Payload for `lyrel.script.output.response` (and `workspace.script.output.response`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceScriptOutputResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Target workspace identifier.
+    pub workspace_id: String,
+    /// Target script or service name.
+    pub script_name: String,
+    /// Whether the output snapshot lookup succeeded.
+    pub ok: bool,
+    /// Latest retained UTF-8 output text.
+    pub text: String,
+    /// Whether older output bytes were evicted due to the ring buffer cap.
+    pub truncated: bool,
+    /// Configured ring buffer ceiling in bytes.
+    pub max_bytes: usize,
+    /// Optional error message when `ok` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Payload for `lyrel.script.output.update` (and `script_output_update`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptOutputUpdatePayload {
+    /// Target workspace identifier.
+    pub workspace_id: String,
+    /// Target script or service name.
+    pub script_name: String,
+    /// Incremental UTF-8 chunk appended in this update.
+    pub chunk: String,
+    /// Latest full retained UTF-8 text in the ring buffer.
+    pub text: String,
+    /// Whether older output bytes were evicted due to the ring buffer cap.
+    pub truncated: bool,
+}
+
+/// Inbound Lyrel script output extension messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ScriptOutputInbound {
+    /// `lyrel.script.output.request`
+    #[serde(rename = "lyrel.script.output.request")]
+    WorkspaceScriptOutputRequest(WorkspaceScriptOutputRequest),
+}
+
+impl ScriptOutputInbound {
+    /// Returns the canonical `lyrel.script.output.*` wire tag.
+    pub const fn wire_type(&self) -> &'static str {
+        match self {
+            Self::WorkspaceScriptOutputRequest(_) => "lyrel.script.output.request",
+        }
+    }
+}
+
+/// Outbound Lyrel script output extension messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ScriptOutputOutbound {
+    /// `lyrel.script.output.response`
+    #[serde(rename = "lyrel.script.output.response")]
+    WorkspaceScriptOutputResponse {
+        /// Response payload.
+        payload: WorkspaceScriptOutputResponsePayload,
+    },
+    /// `lyrel.script.output.update`
+    #[serde(rename = "lyrel.script.output.update")]
+    ScriptOutputUpdate {
+        /// Streaming output update payload.
+        payload: ScriptOutputUpdatePayload,
+    },
+}
+
+impl ScriptOutputOutbound {
+    /// Returns the canonical `lyrel.script.output.*` wire tag.
+    pub const fn wire_type(&self) -> &'static str {
+        match self {
+            Self::WorkspaceScriptOutputResponse { .. } => "lyrel.script.output.response",
+            Self::ScriptOutputUpdate { .. } => "lyrel.script.output.update",
+        }
+    }
+}
+
+/// Decodes a `lyrel.script.output.request` (or `workspace.script.output.request` alias) inbound message.
+pub fn decode_script_output_inbound(
+    tag: &str,
+    raw_json: &str,
+) -> Result<Option<ScriptOutputInbound>, WireDecodeError> {
+    match tag {
+        "lyrel.script.output.request" | "workspace.script.output.request" => {
+            Ok(Some(ScriptOutputInbound::WorkspaceScriptOutputRequest(
+                parse(raw_json)?,
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Decodes a `lyrel.script.output.*` (or `workspace.script.output.response` / `script_output_update` alias) outbound message.
+pub fn decode_script_output_outbound(
+    tag: &str,
+    raw_json: &str,
+) -> Result<Option<ScriptOutputOutbound>, WireDecodeError> {
+    match tag {
+        "lyrel.script.output.response" | "workspace.script.output.response" => {
+            Ok(Some(ScriptOutputOutbound::WorkspaceScriptOutputResponse {
+                payload: parse::<PayloadWrapper<_>>(raw_json)?.payload,
+            }))
+        }
+        "lyrel.script.output.update" | "script_output_update" => {
+            Ok(Some(ScriptOutputOutbound::ScriptOutputUpdate {
+                payload: parse::<PayloadWrapper<_>>(raw_json)?.payload,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod script_output_tests {
+    use super::*;
+    use crate::compat::validate_lyrel_extension_tag;
+    use crate::session::{ALL_INBOUND_TAGS, ALL_OUTBOUND_TAGS};
+
+    #[test]
+    fn script_output_extension_tags_are_valid_and_preserve_paseo_parity() {
+        for tag in SCRIPT_OUTPUT_INBOUND_TAGS {
+            assert!(validate_lyrel_extension_tag(tag).is_ok(), "bad tag: {tag}");
+            assert!(!ALL_INBOUND_TAGS.contains(tag));
+        }
+        for tag in SCRIPT_OUTPUT_OUTBOUND_TAGS {
+            assert!(validate_lyrel_extension_tag(tag).is_ok(), "bad tag: {tag}");
+            assert!(!ALL_OUTBOUND_TAGS.contains(tag));
+        }
+    }
+
+    #[test]
+    fn roundtrips_script_output_inbound_and_outbound() {
+        let req = ScriptOutputInbound::WorkspaceScriptOutputRequest(WorkspaceScriptOutputRequest {
+            workspace_id: "ws_1".to_owned(),
+            script_name: "dev".to_owned(),
+            request_id: "req_1".to_owned(),
+        });
+        let raw_req = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            decode_script_output_inbound("lyrel.script.output.request", &raw_req).unwrap(),
+            Some(req.clone())
+        );
+        assert_eq!(
+            decode_script_output_inbound(
+                "workspace.script.output.request",
+                r#"{"type":"workspace.script.output.request","workspaceId":"ws_1","scriptName":"dev","requestId":"req_1"}"#
+            )
+            .unwrap(),
+            Some(req)
+        );
+
+        let resp = ScriptOutputOutbound::WorkspaceScriptOutputResponse {
+            payload: WorkspaceScriptOutputResponsePayload {
+                request_id: "req_1".to_owned(),
+                workspace_id: "ws_1".to_owned(),
+                script_name: "dev".to_owned(),
+                ok: true,
+                text: "ready\n".to_owned(),
+                truncated: false,
+                max_bytes: 131072,
+                error: None,
+            },
+        };
+        let raw_resp = serde_json::to_string(&resp).unwrap();
+        assert_eq!(
+            decode_script_output_outbound("lyrel.script.output.response", &raw_resp).unwrap(),
+            Some(resp)
+        );
+
+        let upd = ScriptOutputOutbound::ScriptOutputUpdate {
+            payload: ScriptOutputUpdatePayload {
+                workspace_id: "ws_1".to_owned(),
+                script_name: "dev".to_owned(),
+                chunk: "line\n".to_owned(),
+                text: "ready\nline\n".to_owned(),
+                truncated: false,
+            },
+        };
+        let raw_upd = serde_json::to_string(&upd).unwrap();
+        assert_eq!(
+            decode_script_output_outbound("lyrel.script.output.update", &raw_upd).unwrap(),
+            Some(upd)
+        );
+    }
+}

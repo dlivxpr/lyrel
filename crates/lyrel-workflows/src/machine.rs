@@ -437,6 +437,11 @@ where
         Ok(())
     }
 
+    /// Unregister a previously registered workflow definition from in-memory dispatch.
+    pub fn unregister_workflow(&mut self, workflow_id: &str) -> bool {
+        self.workflows.remove(workflow_id).is_some()
+    }
+
     /// Start a workflow run, enforcing [`SubjectConflictPolicy`] if an active run shares `subject.key`.
     pub fn start(
         &mut self,
@@ -1580,4 +1585,152 @@ fn extract_published_outcome(payload: &Map<String, Value>) -> String {
         return o.to_string();
     }
     "done".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::yaml::compile_workflow_yaml;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct MemStore {
+        seq: u64,
+        runs: HashMap<String, WorkflowRunSnapshot>,
+        gates: HashMap<String, GateRecord>,
+        outputs: HashMap<(String, String), PublishedOutputRecord>,
+    }
+
+    impl WorkflowStore for MemStore {
+        fn next_id(&mut self, prefix: &str) -> String {
+            self.seq += 1;
+            format!("{prefix}_{}", self.seq)
+        }
+        fn accept_run(&mut self, req: AcceptRunRequest) -> Result<AcceptRunDecision, MachineError> {
+            let run = WorkflowRunSnapshot {
+                id: self.next_id("run"),
+                workflow_id: req.workflow_id,
+                status: RunStatus::Running,
+                paused_from_status: None,
+                current_state: req.initial_state,
+                subject_key: req.subject_key,
+                subject_data: req.subject_data,
+                inputs: req.inputs,
+                event_payload: req.event_payload,
+                event_prompt: req.event_prompt,
+                attempts: Vec::new(),
+                last_gate: None,
+                terminal_reason: None,
+                terminal_outputs: None,
+                created_at_ms: req.now_ms,
+                updated_at_ms: req.now_ms,
+            };
+            self.runs.insert(run.id.clone(), run.clone());
+            Ok(AcceptRunDecision::Started { run })
+        }
+        fn load_run(&self, run_id: &str) -> Option<WorkflowRunSnapshot> {
+            self.runs.get(run_id).cloned()
+        }
+        fn save_run(&mut self, run: WorkflowRunSnapshot) -> Result<(), MachineError> {
+            self.runs.insert(run.id.clone(), run);
+            Ok(())
+        }
+        fn list_runs(&self, workflow_id: Option<&str>) -> Vec<WorkflowRunSnapshot> {
+            self.runs
+                .values()
+                .filter(|r| workflow_id.is_none_or(|id| r.workflow_id == id))
+                .cloned()
+                .collect()
+        }
+        fn dequeue_next_run(&mut self, _: &str, _: &str) -> Option<WorkflowRunSnapshot> {
+            None
+        }
+        fn open_gate(&mut self, gate: GateRecord) -> Result<(), MachineError> {
+            self.gates.insert(gate.id.clone(), gate);
+            Ok(())
+        }
+        fn get_gate(&self, gate_id: &str) -> Option<GateRecord> {
+            self.gates.get(gate_id).cloned()
+        }
+        fn update_gate(&mut self, gate: GateRecord) -> Result<(), MachineError> {
+            self.gates.insert(gate.id.clone(), gate);
+            Ok(())
+        }
+        fn list_open_gates(&self, workflow_id: Option<&str>) -> Vec<GateRecord> {
+            self.gates
+                .values()
+                .filter(|g| {
+                    g.status == GateStatus::Open
+                        && workflow_id.is_none_or(|id| g.workflow_id == id)
+                })
+                .cloned()
+                .collect()
+        }
+        fn cancel_run_gates(&mut self, run_id: &str) {
+            for gate in self.gates.values_mut() {
+                if gate.run_id == run_id && gate.status == GateStatus::Open {
+                    gate.status = GateStatus::Cancelled;
+                }
+            }
+        }
+        fn publish_output(&mut self, record: PublishedOutputRecord) {
+            self.outputs
+                .insert((record.workflow_id.clone(), record.output_key.clone()), record);
+        }
+        fn find_output(&self, wf: &str, key: &str) -> Option<PublishedOutputRecord> {
+            self.outputs.get(&(wf.to_owned(), key.to_owned())).cloned()
+        }
+        fn find_waiting_runs_for_output(&self, _: &str, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn find_expired_waits(&self, _: u64) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    struct FixedClock;
+    impl WorkflowClock for FixedClock {
+        fn now_ms(&self) -> u64 {
+            1_000
+        }
+    }
+
+    struct NoopExec;
+    impl WorkflowExecutor for NoopExec {
+        fn start_agent(&mut self, req: AgentExecutionRequest) -> AgentExecutionResult {
+            AgentExecutionResult::Running {
+                execution_id: req.execution_id,
+            }
+        }
+        fn cancel_execution(&mut self, _: &str, _: &str) {}
+        fn execute_integration(&mut self, _: IntegrationExecutionRequest) -> IntegrationExecutionResult {
+            IntegrationExecutionResult::Completed {
+                outcome: "ok".to_owned(),
+                output: None,
+            }
+        }
+    }
+
+    #[test]
+    fn unregister_workflow_removes_definition_from_dispatch() {
+        let compiled = compile_workflow_yaml(
+            "id: temp-wf\non:\n  manual: {}\ninitial: step\nstates:\n  step:\n    kind: agent\n    prompt: hi\n    on:\n      ok: done\n",
+        )
+        .unwrap();
+        let mut machine = WorkflowMachine::new(MemStore::default(), FixedClock, NoopExec);
+        machine.register_workflow(compiled.ir).unwrap();
+        assert!(machine.unregister_workflow("temp-wf"));
+        assert!(!machine.unregister_workflow("temp-wf"));
+        let err = machine
+            .start(StartWorkflowInput {
+                workflow_id: "temp-wf".to_owned(),
+                subject_key: None,
+                subject_data: Map::new(),
+                inputs: BTreeMap::new(),
+                event_payload: Value::Null,
+                event_prompt: String::new(),
+            })
+            .unwrap_err();
+        assert_eq!(err, MachineError::WorkflowNotFound("temp-wf".to_owned()));
+    }
 }

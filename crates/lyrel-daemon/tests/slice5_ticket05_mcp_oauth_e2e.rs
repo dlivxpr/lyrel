@@ -1702,3 +1702,135 @@ async fn privilege_escalation_redirect_uri_and_pkce_strict_validation() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn oauth_token_executes_real_live_tools_with_projected_permissions() {
+    let tmp = TempDir::new().unwrap();
+    let (server, state) = start_daemon(&tmp, vec![]).await;
+    let addr = server.local_addr();
+    let (mut ws, _) = connect_ws(addr).await;
+    enable_oauth_only(&mut ws).await;
+
+    let client_id = register_client(addr, "OAuthLiveClient", &["http://127.0.0.1:43000/cb"]).await;
+    let (code, verifier, _) = complete_oauth_via_approval(
+        addr,
+        &state,
+        &client_id,
+        "http://127.0.0.1:43000/cb",
+        "oauth_live_tools_seed",
+        vec![DaemonPermission::DaemonRead, DaemonPermission::WorkspaceRead],
+    )
+    .await;
+    let tok_body = form_encode(&[
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("redirect_uri", "http://127.0.0.1:43000/cb"),
+        ("client_id", &client_id),
+        ("code_verifier", &verifier),
+    ]);
+    let tok_resp = raw_http_request(
+        addr,
+        "POST",
+        "/oauth/token",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        tok_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(tok_resp.status, 200);
+    let access_token = serde_json::from_str::<Value>(&tok_resp.body).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Read-only OAuth tools/list excludes schedule, mutation, and legacy tools.
+    let list_tools_resp = raw_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &format!("Bearer {access_token}")),
+        ],
+        &serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(list_tools_resp.status, 200);
+    let listed_names: Vec<String> = serde_json::from_str::<Value>(&list_tools_resp.body).unwrap()
+        ["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(ToOwned::to_owned))
+        .collect();
+    assert!(listed_names.contains(&"list_workspaces".to_owned()));
+    assert!(listed_names.contains(&"list_providers".to_owned()));
+    for forbidden in [
+        "schedules_list",
+        "list_schedules",
+        "create_schedule",
+        "create_workspace",
+        "change_requests_list",
+        "orchestration_spawn_agent",
+    ] {
+        assert!(
+            !listed_names.contains(&forbidden.to_owned()),
+            "OAuth read-only tools/list leaked '{forbidden}'"
+        );
+    }
+
+    // Real read tool works via OAuth pmcp_ token.
+    let list_ws = raw_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &format!("Bearer {access_token}")),
+        ],
+        &serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "list_workspaces", "arguments": {} }
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(list_ws.status, 200);
+    let list_ws_json: Value = serde_json::from_str(&list_ws.body).unwrap();
+    assert_eq!(list_ws_json["result"]["isError"], false);
+    assert!(list_ws_json["result"]["structuredContent"]["workspaces"].is_array());
+
+    // Write tool outside granted scope is rejected.
+    let denied_write = raw_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &format!("Bearer {access_token}")),
+        ],
+        &serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "create_workspace",
+                "arguments": { "isolation": "managed", "title": "ShouldFail" }
+            }
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(denied_write.status, 200);
+    let denied_json: Value = serde_json::from_str(&denied_write.body).unwrap();
+    assert!(denied_json.get("error").is_some());
+
+    server.shutdown().await;
+}

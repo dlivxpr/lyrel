@@ -814,11 +814,12 @@ pub fn create_workspace(
             };
 
             // Run configured `worktree.setup` commands on creation boundary unless repo is untrusted.
-            let setup_results = if is_worktree_untrusted(&resolved_repo) {
-                Vec::new()
-            } else {
-                run_worktree_setup_commands(&resolved_repo, &resolved_wt, &workspace_id)
-            };
+            let setup_results =
+                if is_worktree_untrusted(&resolved_repo) || is_worktree_untrusted(&resolved_wt) {
+                    Vec::new()
+                } else {
+                    run_worktree_setup_commands(&resolved_repo, &resolved_wt, &workspace_id)
+                };
 
             let cwd_str = resolved_wt.to_string_lossy().into_owned();
             let display_name = effective_branch
@@ -1281,6 +1282,7 @@ pub fn archive_workspace_safe(
             let teardown_results = if let Some(ref repo) = resolved_repo
                 && path.is_dir()
                 && !is_worktree_untrusted(repo)
+                && !is_worktree_untrusted(&path)
             {
                 run_worktree_teardown_commands(repo, &path, workspace_id)
             } else {
@@ -1329,6 +1331,49 @@ pub fn archive_workspace_safe(
                         });
                     }
                 }
+            }
+
+            // If any teardown command failed or timed out, keep the worktree directory intact
+            // (matching Paseo `WorktreeTeardownError` safety) while still recording archive + kept ref.
+            if let Some(failed) = teardown_results.iter().find(|r| !r.ok) {
+                let reason = if failed.timed_out {
+                    format!("teardown_timed_out:{}", failed.command)
+                } else {
+                    format!(
+                        "teardown_failed:{}:{}",
+                        failed.command,
+                        failed
+                            .exit_code
+                            .map_or_else(|| failed.stderr.clone(), |c| format!("exit {c}"))
+                    )
+                };
+                let meta = WorkspaceRecoveryMeta {
+                    repo_root: resolved_repo
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    worktree_path: rec.cwd.clone(),
+                    branch,
+                    base_ref: rec.base_ref.clone(),
+                    kept_commit_sha: head_sha,
+                    kept_ref: kept_ref.clone(),
+                    owned_by,
+                    left_behind_reason: Some(reason.clone()),
+                };
+                let archived = registry.update_record(workspace_id, move |r| {
+                    r.archived_at = Some(now.clone());
+                    r.updated_at = now;
+                    r.directory_left_behind = Some(true);
+                    r.recovery = Some(meta);
+                })?;
+                return Ok(ArchiveWorkspaceOutcome {
+                    workspace: archived,
+                    directory_removed: false,
+                    directory_left_behind: true,
+                    left_behind_reason: Some(reason),
+                    kept_ref,
+                    teardown_results,
+                });
             }
 
             // Remove the managed worktree via `git worktree remove --force <path>`.
@@ -2408,5 +2453,103 @@ mod tests {
             h.join().expect("join handle holder");
         }
         assert!(!wt_path.exists());
+    }
+
+    #[test]
+    fn failed_teardown_preserves_directory_left_behind_and_kept_ref() {
+        let tmp = TempDir::new().expect("temp dir");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).expect("home dir");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repo");
+        run_git_checked(
+            ["init", "-b", "main"],
+            GitRunOptions {
+                cwd: Some(&repo),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        run_git_checked(
+            ["config", "user.name", "Test"],
+            GitRunOptions {
+                cwd: Some(&repo),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        run_git_checked(
+            ["config", "user.email", "t@local"],
+            GitRunOptions {
+                cwd: Some(&repo),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cfg = serde_json::json!({
+            "worktree": {
+                "setup": ["git --version"],
+                "teardown": ["git --nonexistent-subcommand-for-failure"]
+            }
+        });
+        fs::write(repo.join("lyrel.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        fs::write(repo.join("README.md"), "# test\n").unwrap();
+        run_git_checked(
+            ["add", "."],
+            GitRunOptions {
+                cwd: Some(&repo),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        run_git_checked(
+            ["commit", "-m", "init"],
+            GitRunOptions {
+                cwd: Some(&repo),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let registry = open_test_registry(&home);
+        let created = create_workspace(
+            &home,
+            &registry,
+            CreateWorkspaceOptions {
+                explicit_id: None,
+                project_id: None,
+                isolation: WorkspaceIsolation::NewWorktree {
+                    repo_root: repo,
+                    base_ref: "main".to_owned(),
+                    branch_action: BranchAction::BranchOff,
+                    branch_name: Some("feat/teardown-fail".to_owned()),
+                },
+                title: None,
+                background: false,
+                internal: false,
+            },
+        )
+        .expect("create managed worktree");
+        assert_eq!(created.setup_results.len(), 1);
+        assert!(created.setup_results[0].ok);
+
+        let wt_path = PathBuf::from(&created.workspace.cwd);
+        let archived =
+            archive_workspace_safe(&home, &registry, &created.workspace.workspace_id, true)
+                .expect("archive with failed teardown");
+        assert!(!archived.directory_removed);
+        assert!(archived.directory_left_behind);
+        assert!(
+            archived
+                .left_behind_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("teardown_failed:")),
+            "{:?}",
+            archived.left_behind_reason
+        );
+        assert!(archived.kept_ref.is_some());
+        assert_eq!(archived.teardown_results.len(), 1);
+        assert!(!archived.teardown_results[0].ok);
+        assert!(wt_path.exists());
     }
 }

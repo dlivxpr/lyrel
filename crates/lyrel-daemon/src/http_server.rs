@@ -86,15 +86,13 @@ use crate::providers::{ClaudeCodeProvider, CodexConfig, CodexProvider, build_cus
 use crate::receipts::{CreationReceiptStore, MessageReceiptStore};
 use crate::relay_transport::{RelayController, RelayError};
 use crate::revocation::RevocationBus;
-use crate::schedules::{
-    AgentManagerScheduleExecutor, PluginsReadyGate, ScheduleService, execute_schedule_tool,
-};
+use crate::schedules::{AgentManagerScheduleExecutor, PluginsReadyGate, ScheduleService};
 use crate::speech::SpeechService;
 use crate::terminal_activity::ActivityError;
 use crate::terminal_service::{TerminalService, TerminalServiceConfig, TerminalServiceError};
 use crate::tool_catalog::{
-    LyrelToolCatalog, McpHttpReply, ToolCallError, disable_browser_tools_filter,
-    handle_mcp_json_rpc_async,
+    LiveToolCatalogDeps, LyrelToolCatalog, McpHttpReply, build_live_tool_catalog,
+    disable_browser_tools_filter, handle_mcp_json_rpc_async,
 };
 use crate::tunnels::TunnelManager;
 use crate::usage::service::UsageService;
@@ -515,7 +513,7 @@ impl SharedDaemonState {
     ) -> Result<Self, StartupStateError> {
         let managed_processes = Arc::new(ManagedProcessLedger::system(&lyrel_home));
         let browser_tools = Arc::new(BrowserHostRegistry::new());
-        let tool_catalog = Arc::new(build_catalog_with_browser_tools(Arc::clone(&browser_tools)));
+        let tool_catalog = Arc::new(LyrelToolCatalog::default_catalog());
         let mut providers = default_mock_providers(false);
         providers.push(Arc::new(ClaudeCodeProvider::default()));
         providers.push(Arc::new(CodexProvider::new(
@@ -568,7 +566,7 @@ impl SharedDaemonState {
     ) -> Result<Self, StartupStateError> {
         let managed_processes = Arc::new(ManagedProcessLedger::system(&lyrel_home));
         let browser_tools = Arc::new(BrowserHostRegistry::new());
-        let tool_catalog = Arc::new(build_catalog_with_browser_tools(Arc::clone(&browser_tools)));
+        let tool_catalog = Arc::new(LyrelToolCatalog::default_catalog());
         Self::initialize_with_providers_and_ledger(
             database,
             access,
@@ -776,13 +774,6 @@ impl SharedDaemonState {
             Arc::clone(&file_observer),
             Arc::clone(&file_guard),
         ));
-        let mcp_server = Arc::new(McpServerService::new(
-            Arc::clone(&database),
-            Arc::clone(&daemon_config),
-            Arc::clone(&tunnels),
-            Arc::clone(&tool_catalog),
-        ));
-        mcp_server.install_default_oauth_hook(Arc::clone(&database));
         let proxy_cfg = crate::proxy::resolve_proxy_from_current_env().config;
         let speech = Arc::new(SpeechService::new(
             lyrel_home.clone(),
@@ -847,10 +838,26 @@ impl SharedDaemonState {
         // Bridge plugin-registered read-only UsageSources into UsageService (gated by Check usage).
         usage.set_dynamic_source_provider(Arc::clone(plugins.usage_sources())
             as Arc<dyn crate::plugins::usage_sources::DynamicUsageSourceProvider>);
-        let schedules_for_tools = Arc::clone(&schedules);
-        tool_catalog.set_schedule_executor(Arc::new(move |tool_name, args| {
-            execute_schedule_tool(&schedules_for_tools, tool_name, args)
-        }));
+        let live_catalog = build_live_tool_catalog(LiveToolCatalogDeps {
+            browser_tools: Arc::clone(&browser_tools),
+            schedules: Arc::clone(&schedules),
+            agents: Arc::clone(&agents),
+            workspaces: Arc::clone(&workspaces),
+            workspace_scripts: Arc::clone(&workspace_scripts),
+            terminals: Arc::clone(&terminals),
+            provider_snapshots: Arc::clone(agents.snapshots()),
+            connected_hosts: Arc::clone(&connected_hosts),
+            forge_registry: Arc::clone(&forge_registry),
+            access: Arc::clone(&access),
+        });
+        tool_catalog.apply_live(&live_catalog);
+        let mcp_server = Arc::new(McpServerService::new(
+            Arc::clone(&database),
+            Arc::clone(&daemon_config),
+            Arc::clone(&tunnels),
+            Arc::clone(&tool_catalog),
+        ));
+        mcp_server.install_default_oauth_hook(Arc::clone(&database));
         let workflows = Arc::new(WorkflowRuntime::new(
             Arc::clone(&database),
             WorkflowRuntimeConfig::default(),
@@ -1023,6 +1030,16 @@ impl DaemonHttpServer {
             );
         }
         let local_addr = listener.local_addr()?;
+        let weak_state = Arc::downgrade(&state);
+        state.tool_catalog.set_pre_archive_cleanup(Arc::new(move |ws_id| {
+            let weak_state = std::sync::Weak::clone(&weak_state);
+            Box::pin(async move {
+                if let Some(st) = weak_state.upgrade() {
+                    crate::ws_transport::cleanup_workspace_handles_before_archive(&st, &ws_id)
+                        .await;
+                }
+            })
+        }));
         state.agents.set_mcp_endpoint_url(format!(
             "http://127.0.0.1:{}/_internal/mcp/agents",
             local_addr.port()
@@ -1042,6 +1059,9 @@ impl DaemonHttpServer {
         state
             .schedules
             .start_scheduler_loop(state.daemon_shutdown.clone());
+        state
+            .agents
+            .start_heartbeat_scheduler(state.daemon_shutdown.clone());
         state
             .workflows
             .start_scheduler(state.daemon_shutdown.clone());
@@ -1332,23 +1352,6 @@ async fn internal_agent_mcp_handler(State(ctx): State<AppContext>, req: Request)
         McpHttpReply::Accepted => StatusCode::ACCEPTED.into_response(),
         McpHttpReply::Json(val) => (StatusCode::OK, Json(val)).into_response(),
     }
-}
-
-fn build_catalog_with_browser_tools(browser_tools: Arc<BrowserHostRegistry>) -> LyrelToolCatalog {
-    LyrelToolCatalog::default_catalog().with_async_executor(Arc::new(
-        move |binding, tool_name, arguments| {
-            let registry = Arc::clone(&browser_tools);
-            Box::pin(async move {
-                registry
-                    .execute_tool(&binding.agent_id, &tool_name, arguments)
-                    .await
-                    .map_err(|err| ToolCallError::ExecutionFailedWithCode {
-                        code: err.code(),
-                        message: err.to_string(),
-                    })
-            })
-        },
-    ))
 }
 
 const MAX_TERMINAL_ACTIVITY_BODY_BYTES: usize = 64 * 1024;

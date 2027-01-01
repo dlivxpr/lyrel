@@ -33,11 +33,15 @@ import {
   createScriptsHostClient,
   isScriptActiveStatus,
   isTunnelPermissionError,
+  loadWorkspaceScriptOutput,
   loadWorkspaceScripts,
   openServiceTunnel,
   partitionWorkspaceScripts,
+  resolveLocalServiceLink,
   restartScript,
   scriptActionError,
+  scriptOutputError,
+  scriptOutputLoading,
   scriptOutputPreview,
   scriptPendingAction,
   scriptsForWorkspace,
@@ -63,6 +67,10 @@ export interface WorkspaceScriptsPanelProps {
   client?: ScriptsHostClient;
   /** Optional clipboard writer override for URL copy (defaults to `Clipboard.writeText`). */
   onCopyUrl?: (url: string) => Promise<boolean> | boolean;
+  /** Optional handler to open a localhost service URL in an in-app browser tab. */
+  onOpenUrlInBrowserTab?: (url: string) => void;
+  /** Optional handler to focus a live script terminal directly. */
+  onViewTerminal?: (scriptName: string) => void;
   /** Optional stable test identifier. */
   testID?: string;
   /** Optional layout-only classes. */
@@ -167,6 +175,7 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
   const selectedProviders = signal<Record<string, TunnelProviderOption>>({});
   const toasts = createToastQueue({ limit: 3, defaultTimeout: 3500 });
 
+  let componentDisposed = false;
   let activeClient: ScriptsHostClient | null = null;
   let ownedDispose: (() => void) | null = null;
   let stopSubscription: (() => void) | null = null;
@@ -184,8 +193,9 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
   };
 
   const ensureClient = (): ScriptsHostClient | null => {
-    if (props.client) return props.client;
-    if (activeClient) return activeClient;
+    if (componentDisposed) return null;
+    if (props.client) return props.client.isDisposed?.() ? null : props.client;
+    if (activeClient && !activeClient.isDisposed?.()) return activeClient;
     if (!props.hostId) return null;
     try {
       const created = createScriptsHostClient(props.hostId);
@@ -203,7 +213,7 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
     const injected = props.client;
 
     releaseClient();
-    if (!workspaceId) return;
+    if (componentDisposed || !workspaceId) return;
 
     let client: ScriptsHostClient | null = injected ?? null;
     if (!client && hostId) {
@@ -216,14 +226,14 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
         return;
       }
     }
-    if (!client) return;
+    if (!client || client.isDisposed?.()) return;
 
     let active = true;
     const targetClient = client;
     stopSubscription = subscribeWorkspaceScripts(targetClient, workspaceId);
     // Defer initial signal writes outside the effect execution turn.
     queueMicrotask(() => {
-      if (!active) return;
+      if (!active || componentDisposed || targetClient.isDisposed?.()) return;
       void loadWorkspaceScripts(targetClient, workspaceId, hostId);
     });
 
@@ -234,13 +244,49 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
   });
 
   cleanup(() => {
+    componentDisposed = true;
     releaseClient();
+  });
+
+  // Poll Daemon ring-buffer output while any expanded output drawer belongs to an active script.
+  effect(() => {
+    if (componentDisposed) return;
+    const expanded = expandedOutputs();
+    const entries = scriptsForWorkspace(props.workspaceId, props.hostId);
+    const activeExpandedNames = entries
+      .filter((entry) => expanded[entry.name] && isScriptActiveStatus(entry.status))
+      .map((entry) => entry.name);
+    if (activeExpandedNames.length === 0) return;
+
+    const client = ensureClient();
+    if (!client?.getWorkspaceScriptOutput || client.isDisposed?.()) return;
+
+    let pollActive = true;
+    const targetClient = client;
+    const workspaceId = props.workspaceId;
+    const hostId = props.hostId;
+    const timer = setInterval(() => {
+      if (!pollActive || componentDisposed || targetClient.isDisposed?.()) return;
+      for (const name of activeExpandedNames) {
+        void loadWorkspaceScriptOutput(targetClient, workspaceId, name, hostId);
+      }
+    }, 1000);
+    cleanup(() => {
+      pollActive = false;
+      clearInterval(timer);
+    });
   });
 
   const refresh = () => {
     const client = ensureClient();
     if (!client || !props.workspaceId) return;
     void loadWorkspaceScripts(client, props.workspaceId, props.hostId);
+    const expanded = expandedOutputs();
+    for (const [name, open] of Object.entries(expanded)) {
+      if (open && client.getWorkspaceScriptOutput) {
+        void loadWorkspaceScriptOutput(client, props.workspaceId, name, props.hostId);
+      }
+    }
   };
 
   const providerFor = (name: string): TunnelProviderOption =>
@@ -251,7 +297,14 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
   };
 
   const toggleOutput = (name: string) => {
-    expandedOutputs.update((prev) => ({ ...prev, [name]: !prev[name] }));
+    const nextOpen = !expandedOutputs()[name];
+    expandedOutputs.update((prev) => ({ ...prev, [name]: nextOpen }));
+    if (nextOpen) {
+      const client = ensureClient();
+      if (client?.getWorkspaceScriptOutput) {
+        void loadWorkspaceScriptOutput(client, props.workspaceId, name, props.hostId);
+      }
+    }
   };
 
   const copyText = async (
@@ -299,6 +352,11 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
         {() => {
           if (!isOpen()) return null;
           const preview = scriptOutputPreview(props.workspaceId, entry.name, props.hostId);
+          const loadingOutput = scriptOutputLoading(props.workspaceId, entry.name, props.hostId);
+          const outErr = scriptOutputError(props.workspaceId, entry.name, props.hostId);
+          const client = ensureClient();
+          const hasSnapshotRpc = Boolean(client?.getWorkspaceScriptOutput);
+
           return (
             <Surface
               testID={`script-output-panel-${entry.name}`}
@@ -317,33 +375,74 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
                       {t("scripts.output.terminalNote", { id: preview.terminalId })}
                     </Badge>
                   ) : null}
+                  {loadingOutput ? (
+                    <Spinner size="sm" accessibilityLabel={t("scripts.loading")} />
+                  ) : null}
                 </View>
-                {preview.lines.length > 0 ? (
-                  <Button
-                    testID={`script-output-copy-${entry.name}`}
-                    variant="ghost"
-                    size="sm"
-                    accessibilityLabel={t("scripts.output.copyLogs")}
-                    onPress={() =>
-                      void copyText(
-                        preview.lines.join("\n"),
-                        t("scripts.output.copiedLogs"),
-                        `${entry.name} (${preview.lines.length})`,
-                      )
-                    }
-                  >
-                    <View class="flex-row items-center gap-1">
-                      <Icon name="copy" size="xs" tone="muted-foreground" />
-                      <Text class="text-xs text-muted-foreground">
-                        {t("scripts.output.copyLogs")}
-                      </Text>
-                    </View>
-                  </Button>
-                ) : null}
+                <View class="flex-row items-center gap-1">
+                  {hasSnapshotRpc ? (
+                    <Button
+                      testID={`script-output-refresh-${entry.name}`}
+                      variant="ghost"
+                      size="sm"
+                      disabled={loadingOutput}
+                      accessibilityLabel={t("scripts.refresh")}
+                      onPress={() => {
+                        if (client) {
+                          void loadWorkspaceScriptOutput(
+                            client,
+                            props.workspaceId,
+                            entry.name,
+                            props.hostId,
+                          );
+                        }
+                      }}
+                    >
+                      <View class="flex-row items-center gap-1">
+                        <Icon name="rotate-cw" size="xs" tone="muted-foreground" />
+                        <Text class="text-xs text-muted-foreground">
+                          {t("scripts.refresh")}
+                        </Text>
+                      </View>
+                    </Button>
+                  ) : null}
+                  {preview.lines.length > 0 ? (
+                    <Button
+                      testID={`script-output-copy-${entry.name}`}
+                      variant="ghost"
+                      size="sm"
+                      accessibilityLabel={t("scripts.output.copyLogs")}
+                      onPress={() =>
+                        void copyText(
+                          preview.lines.join("\n"),
+                          t("scripts.output.copiedLogs"),
+                          `${entry.name} (${preview.lines.length})`,
+                        )
+                      }
+                    >
+                      <View class="flex-row items-center gap-1">
+                        <Icon name="copy" size="xs" tone="muted-foreground" />
+                        <Text class="text-xs text-muted-foreground">
+                          {t("scripts.output.copyLogs")}
+                        </Text>
+                      </View>
+                    </Button>
+                  ) : null}
+                </View>
               </View>
               <Text class="text-xs text-muted-foreground">
-                {t("scripts.output.streamingNote")}
+                {hasSnapshotRpc
+                  ? t("scripts.output.liveNote")
+                  : t("scripts.output.streamingNote")}
               </Text>
+              {outErr ? (
+                <Alert
+                  testID={`script-output-error-${entry.name}`}
+                  variant="danger"
+                  density="xs"
+                  description={`${outErr.userTitle}: ${outErr.userDetail}`}
+                />
+              ) : null}
               {preview.truncated ? (
                 <Text class="text-xs text-warning">
                   {t("scripts.output.truncatedNote")}
@@ -624,6 +723,8 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
       void restartScript(client, props.workspaceId, entry.name, props.hostId);
     };
 
+    const localLink = isService ? resolveLocalServiceLink(entry) : null;
+
     return (
       <Surface
         testID={isService ? `service-card-${entry.name}` : `script-card-${entry.name}`}
@@ -787,6 +888,38 @@ export function WorkspaceScriptsPanel(props: WorkspaceScriptsPanelProps): JSX.El
               </Text>
             </View>
           </Button>
+          {localLink && props.onOpenUrlInBrowserTab ? (
+            <Button
+              testID={`script-open-local-${entry.name}`}
+              variant="ghost"
+              size="sm"
+              accessibilityLabel={t("workspace.scripts.accessibility.openService", {
+                scriptName: entry.name,
+              })}
+              onPress={() => props.onOpenUrlInBrowserTab?.(localLink.url)}
+            >
+              <View class="flex-row items-center gap-1">
+                <Icon name="eye" size="xs" tone="muted-foreground" />
+                <Text class="font-mono text-xs text-foreground">{localLink.label}</Text>
+              </View>
+            </Button>
+          ) : null}
+          {active && props.onViewTerminal ? (
+            <Button
+              testID={`script-view-terminal-${entry.name}`}
+              variant="ghost"
+              size="sm"
+              accessibilityLabel={t("workspace.scripts.accessibility.viewTerminal", {
+                scriptName: entry.name,
+              })}
+              onPress={() => props.onViewTerminal?.(entry.name)}
+            >
+              <View class="flex-row items-center gap-1">
+                <Icon name="square-terminal" size="xs" tone="muted-foreground" />
+                <Text class="text-xs text-foreground">{t("workspace.scripts.actions.view")}</Text>
+              </View>
+            </Button>
+          ) : null}
         </View>
 
         {renderOutputDrawer(entry)}

@@ -3,11 +3,14 @@ import { t } from "nsh/i18n";
 import { HostRuntime, type HostSummaryDto } from "lyrel-native";
 import { hostsMirror, refreshDirectoryMirror } from "../../components/directory_state";
 import { AddConnectionModal } from "../../hosts";
+import { classifyClientHostError } from "../../hosts/helpers";
 import {
   Alert,
   AlertDialog,
   Button,
+  Field,
   Icon,
+  Input,
   SettingsAddRow,
   SettingsCard,
   SettingsDetailHeader,
@@ -27,11 +30,51 @@ function hostTransportLabel(host: HostSummaryDto): string {
   switch (host.transport) {
     case "relay":
       return t("settings.host.connectionKinds.relay");
+    case "sshTunnel":
+      return t("hosts.transport.sshTunnel");
+    case "localIpc":
+      return t("devices.transport.local");
+    case "connectedHost":
+      return t("devices.transport.viaHost");
     case "directWs":
     default:
       return host.url.includes("127.0.0.1") || host.url.includes("localhost")
         ? t("settings.host.connectionKinds.localhost")
         : t("settings.host.connectionKinds.direct");
+  }
+}
+
+function hostStateSummary(host: HostSummaryDto): string {
+  switch (host.state) {
+    case "connected":
+      return formatDaemonVersion(host.serverVersion) ?? t("shell.sidebar.connected");
+    case "connecting":
+      return t("devices.status.connecting");
+    case "reconnecting":
+      return t("devices.status.reconnecting");
+    case "error":
+      return t("devices.status.error");
+    case "disconnected":
+    default:
+      return t("settings.about.offline");
+  }
+}
+
+function hostStatePillTone(
+  state: HostSummaryDto["state"],
+): "success" | "info" | "warning" | "destructive" | "muted" {
+  switch (state) {
+    case "connected":
+      return "success";
+    case "connecting":
+      return "info";
+    case "reconnecting":
+      return "warning";
+    case "error":
+      return "destructive";
+    case "disconnected":
+    default:
+      return "muted";
   }
 }
 
@@ -56,6 +99,7 @@ export function formatDaemonVersion(version?: string | null): string | undefined
 export interface ClientHostsSectionProps {
   readonly onSelectHost: (hostId: string) => void;
   readonly activeHostId?: string | null;
+  readonly onSwitchHost?: (hostId: string) => void;
 }
 
 /**
@@ -64,6 +108,11 @@ export interface ClientHostsSectionProps {
  */
 export function ClientHostsSection(props: ClientHostsSectionProps): JSX.Element {
   void hydrateHostAppearance();
+  if (hostsMirror().length === 0) {
+    queueMicrotask(() => {
+      void refreshDirectoryMirror({ subscribe: false });
+    });
+  }
 
   const addOpen = signal(false);
 
@@ -81,24 +130,31 @@ export function ClientHostsSection(props: ClientHostsSectionProps): JSX.Element 
                 {list.map((host) => {
                   const appearance = getHostAppearance(host.hostId);
                   const iconName = hostAppearanceIconToLucide(appearance.icon);
+                  const isActive = props.activeHostId === host.hostId;
                   const statusDotClass =
                     host.state === "connected"
                       ? "bg-status-dot-success"
-                      : host.state === "error"
-                        ? "bg-status-dot-danger"
-                        : "bg-foreground-extra-muted";
+                      : host.state === "reconnecting" || host.state === "connecting"
+                        ? "bg-status-dot-warning"
+                        : host.state === "error"
+                          ? "bg-status-dot-danger"
+                          : "bg-foreground-extra-muted";
                   const hintParts = [hostTransportLabel(host), host.url];
                   if (host.state === "connected" && host.latencyMs != null) {
                     hintParts.push(formatLatency(host.latencyMs));
                   }
-                  const summary =
-                    host.state === "connected"
-                      ? (formatDaemonVersion(host.serverVersion) ?? t("shell.sidebar.connected"))
-                      : t("settings.about.offline");
+                  const summary = hostStateSummary(host);
                   return (
                     <SettingsDetailRow
                       testID={`client-host-row-${host.hostId}`}
                       label={host.label}
+                      labelAccessory={
+                        isActive ? (
+                          <StatusPill size="sm" tone="info">
+                            {t("settings.clientHosts.activeRoute")}
+                          </StatusPill>
+                        ) : undefined
+                      }
                       hint={hintParts.join(" · ")}
                       summary={summary}
                       leading={
@@ -135,6 +191,8 @@ export interface ClientHostDetailPageProps {
   readonly hostId: string;
   readonly onBack: () => void;
   readonly onHostRemoved: () => void;
+  readonly isActive?: boolean;
+  readonly onSwitchHost?: (hostId: string) => void;
 }
 
 /**
@@ -145,22 +203,56 @@ export function ClientHostDetailPage(props: ClientHostDetailPageProps): JSX.Elem
   void hydrateHostAppearance();
 
   const busy = signal(false);
+  const probing = signal(false);
   const errorMsg = signal<string | null>(null);
+  const retryPassword = signal("");
 
   const host = () => hostsMirror().find((h) => h.hostId === props.hostId) ?? null;
 
-  const handleConnect = async () => {
+  const handleConnect = async (overridePassword?: string) => {
     const cur = host();
     if (!cur || busy()) return;
     busy.set(true);
     errorMsg.set(null);
     try {
-      await HostRuntime.connect(cur.hostId);
+      const pw = overridePassword?.trim();
+      await HostRuntime.connect(cur.hostId, pw ? pw : undefined);
+      retryPassword.set("");
       await refreshDirectoryMirror();
     } catch (err) {
       errorMsg.set(String(err));
     } finally {
       busy.set(false);
+    }
+  };
+
+  const handleReconnect = async () => {
+    const cur = host();
+    if (!cur || busy()) return;
+    busy.set(true);
+    errorMsg.set(null);
+    try {
+      await HostRuntime.reconnect(cur.hostId);
+      await refreshDirectoryMirror();
+    } catch (err) {
+      errorMsg.set(String(err));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const handleProbeLatency = async () => {
+    const cur = host();
+    if (!cur || probing() || cur.state !== "connected") return;
+    probing.set(true);
+    errorMsg.set(null);
+    try {
+      await HostRuntime.probeLatency(cur.hostId);
+      await refreshDirectoryMirror({ subscribe: false });
+    } catch (err) {
+      errorMsg.set(String(err));
+    } finally {
+      probing.set(false);
     }
   };
 
@@ -230,6 +322,8 @@ export function ClientHostDetailPage(props: ClientHostDetailPageProps): JSX.Elem
         const appearance = getHostAppearance(cur.hostId);
         const iconName = hostAppearanceIconToLucide(appearance.icon);
         const isConnected = cur.state === "connected";
+        const effectiveError = errorMsg() ?? (cur.state !== "connected" ? (cur.lastError ?? null) : null);
+        const classifiedError = effectiveError ? classifyClientHostError(effectiveError) : null;
 
         return (
           <>
@@ -253,15 +347,58 @@ export function ClientHostDetailPage(props: ClientHostDetailPageProps): JSX.Elem
               <Text role="header" class="min-w-0 flex-1 truncate text-lg font-semibold text-foreground">
                 {cur.label}
               </Text>
+              {props.onSwitchHost && isConnected && !props.isActive ? (
+                <Button
+                  testID="client-host-detail-switch-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => props.onSwitchHost?.(cur.hostId)}
+                >
+                  {t("settingsNav.switchHost")}
+                </Button>
+              ) : null}
             </View>
 
-            {errorMsg() ? (
-              <Alert
-                testID="host-connection-error"
-                variant="error"
-                title={t("common.errors.unableToSave")}
-                description={errorMsg() ?? undefined}
-              />
+            {classifiedError ? (
+              <View class="gap-2">
+                <Alert
+                  testID="host-connection-error"
+                  variant="error"
+                  title={t(classifiedError.titleKey, { hostName: cur.label })}
+                  description={
+                    classifiedError.descriptionKey
+                      ? `${t(classifiedError.descriptionKey, { hostName: cur.label })} (${classifiedError.detail})`
+                      : classifiedError.detail
+                  }
+                />
+                {classifiedError.needsPassword ? (
+                  <View
+                    testID="client-host-password-retry-box"
+                    class="flex-row items-end gap-2 rounded-lg border border-border bg-card p-3"
+                  >
+                    <View class="flex-1">
+                      <Field label={t("hostRefusal.passwordSheet.label")}>
+                        <Input
+                          testID="client-host-password-retry-input"
+                          value={retryPassword()}
+                          onChange={({ value }) => retryPassword.set(value)}
+                          placeholder={t("hostRefusal.passwordSheet.placeholder")}
+                          masked
+                        />
+                      </Field>
+                    </View>
+                    <Button
+                      testID="client-host-password-retry-btn"
+                      variant="primary"
+                      size="sm"
+                      disabled={busy() || !retryPassword().trim()}
+                      onPress={() => void handleConnect(retryPassword())}
+                    >
+                      {t("hostRefusal.passwordSheet.connect")}
+                    </Button>
+                  </View>
+                ) : null}
+              </View>
             ) : null}
 
             <SettingsSection
@@ -282,31 +419,54 @@ export function ClientHostDetailPage(props: ClientHostDetailPageProps): JSX.Elem
                         {t("settings.clientHosts.activeRoute")}
                       </StatusPill>
                     ) : (
-                      <StatusPill size="sm" dot tone="muted">
-                        {cur.state}
+                      <StatusPill size="sm" dot tone={hostStatePillTone(cur.state)}>
+                        {hostStateSummary(cur)}
                       </StatusPill>
                     )
                   }
                   control={
                     isConnected ? (
+                      <View class="flex-row items-center gap-2">
+                        <Button
+                          testID="client-host-probe-btn"
+                          variant="ghost"
+                          size="sm"
+                          disabled={probing()}
+                          onPress={() => void handleProbeLatency()}
+                        >
+                          {t("common.actions.reload")}
+                        </Button>
+                        <Button
+                          testID="client-host-disconnect-btn"
+                          variant="outline"
+                          size="sm"
+                          disabled={busy()}
+                          onPress={() => void handleDisconnect()}
+                        >
+                          {t("shell.settings.disconnectAction")}
+                        </Button>
+                      </View>
+                    ) : cur.state === "error" || cur.state === "reconnecting" ? (
                       <Button
-                        testID="client-host-disconnect-btn"
-                        variant="outline"
+                        testID="client-host-connect-btn"
+                        variant="secondary"
                         size="sm"
                         disabled={busy()}
-                        onPress={() => void handleDisconnect()}
+                        onPress={() => void handleReconnect()}
                       >
-                        {t("shell.settings.disconnectAction")}
+                        {t("common.actions.retry")}
                       </Button>
                     ) : (
                       <Button
                         testID="client-host-connect-btn"
                         variant="secondary"
                         size="sm"
-                        disabled={busy()}
+                        disabled={busy() || cur.state === "connecting"}
                         onPress={() => void handleConnect()}
                       >
-                        {t("shell.settings.connectAction")}
+                        {cur.state === "connecting"
+                          ? t("devices.status.connecting")
+                          : t("shell.settings.connectAction")}
                       </Button>
                     )
                   }

@@ -449,3 +449,79 @@ test("formatRelativeScheduleTimestamp localizes EN and ZH-CN relative durations"
   expect(formatRelativeScheduleTimestamp(hoursAgoIso, "past")).toBe("3h ago");
   expect(formatRelativeScheduleTimestamp(daysAgoIso, "past")).toBe("2d ago");
 });
+
+test("Desktop (windows): new_agent form captures provider/model/mode, hides archiveOnFinish for existing_agent, and hides Run once on completed rows", async () => {
+  const app = await open("./SchedulesTestFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: { [SCHEDULES_FIXTURE_MODE_KEY]: "populated" },
+  });
+
+  // Active row displays expiresAt in metadata
+  await app.waitFor("id:schedule-row-a1b2c3d4");
+  expect(textOf(app, "id:schedule-row-a1b2c3d4")).toContain("Expires: 2027-06-01T00:00:00Z");
+
+  // Completed row does NOT show Run once in kebab menu
+  await app.press("role:button[Ended]");
+  await app.waitFor("id:schedule-row-99aabbcc");
+  await app.press("id:schedule-actions-99aabbcc");
+  await app.waitFor("id:schedule-delete-99aabbcc");
+  expect(app.shows("id:schedule-run-once-99aabbcc")).toBe(false);
+  await app.keyboard.press("escape");
+
+  // Open create form, verify archiveOnFinish hides on existing_agent and returns on new_agent
+  await app.press("id:schedules-new-btn");
+  await app.waitFor("id:schedule-form-dialog");
+  expect(app.shows("id:schedule-form-archive-switch")).toBe(true);
+  await app.press("id:schedule-target-existing-agent");
+  await app.waitUntil(() => !app.shows("id:schedule-form-archive-switch"));
+  await app.press("id:schedule-target-new-agent");
+  await app.waitFor("id:schedule-form-archive-switch");
+
+  // Fill provider/model/mode alongside required fields and submit
+  await app.type("id:schedule-form-name-input", "Configured Job");
+  await app.type("id:schedule-form-prompt-input", "Run targeted checks");
+  await app.clear("id:schedule-form-cwd-input");
+  await app.type("id:schedule-form-cwd-input", "/srv/work/cfg");
+  await app.type("id:schedule-form-provider-input", "claude");
+  await app.type("id:schedule-form-model-input", "claude-sonnet-4");
+  await app.type("id:schedule-form-mode-input", "auto");
+  await app.press("id:schedule-form-submit-btn");
+
+  await app.waitUntil(() => !app.shows("id:schedule-form-dialog"));
+  const createPayload = JSON.parse(textOf(app, "id:audit-last-create"));
+  expect(createPayload.targetProvider).toBe("claude");
+  expect(createPayload.targetModel).toBe("claude-sonnet-4");
+  expect(createPayload.targetModeId).toBe("auto");
+});
+
+test("Desktop (windows): switching timezone preset UTC to Custom initializes empty custom input", async () => {
+  const app = await open("./SchedulesTestFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: { [SCHEDULES_FIXTURE_MODE_KEY]: "populated" },
+  });
+
+  await app.waitFor("id:schedules-new-btn");
+  await app.press("id:schedules-new-btn");
+  await app.waitFor("id:schedule-form-dialog");
+
+  await app.press("id:schedule-form-timezone-select");
+  await app.waitFor("text:Custom…");
+  await app.press("text:Custom…");
+  await app.waitFor("id:schedule-form-timezone-custom-input");
+
+  expect(app.value("id:schedule-form-timezone-custom-input")).toBe("");
+
+  await app.type("id:schedule-form-prompt-input", "Timezone check");
+  await app.clear("id:schedule-form-cwd-input");
+  await app.type("id:schedule-form-cwd-input", "/srv/work/tz");
+  await app.type("id:schedule-form-timezone-custom-input", "Europe/Berlin");
+  await app.press("id:schedule-form-submit-btn");
+
+  await app.waitUntil(() => !app.shows("id:schedule-form-dialog"));
+  const createPayload = JSON.parse(textOf(app, "id:audit-last-create"));
+  expect(createPayload.timezone).toBe("Europe/Berlin");
+});

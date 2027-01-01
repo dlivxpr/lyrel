@@ -445,6 +445,10 @@ test("Dev-loop parity E2E (Slices C+D+E): Paseo clean Terminal canvas, DockArea 
     // Slice E: Mark WS A unread in Sidebar, switch to WS B first, then click WS A -> clearWorkspaceAttention clears unread badge!
     await app1.press(`id:${rowB}-trigger`);
     await app1.waitFor("id:workspace-header-bar");
+    await app1.waitUntil(
+      () => app1!.texts("id:workspace-header-bar").some((t) => t.includes("Idle Switch WS")),
+      { timeout: 8_000 },
+    );
 
     await app1.rightClick(`id:${rowA}-trigger`);
     await app1.waitFor(`id:${rowA}-mark-unread`);

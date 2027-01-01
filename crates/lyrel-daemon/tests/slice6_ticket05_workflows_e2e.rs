@@ -1481,3 +1481,411 @@ states:
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn workflow_definition_create_get_edit_delete_daemon_and_project_triggers() {
+    let home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    let (server, _state) = start_server(&home, None).await;
+    let mut ws = connect_open_ws(server.local_addr(), "wf-crud").await;
+
+    let daemon_yaml_v1 = r#"
+id: daemon-crud-wf
+on:
+  manual: {}
+initial: ask
+states:
+  ask:
+    kind: gate
+    title: "Deploy v1?"
+    choices:
+      - id: yes
+        label: "Yes"
+    on:
+      yes: done
+"#;
+    // 1. Create daemon-persisted workflow (projectRoot: "")
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.definition.save.request",
+            "requestId": "crud-save-1",
+            "projectRoot": "",
+            "filename": "daemon.yaml",
+            "yaml": daemon_yaml_v1,
+            "overwrite": true
+        }),
+    )
+    .await;
+    let save1 = recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "crud-save-1").await;
+    assert_eq!(save1["type"], "lyrel.workflow.definition.save.response");
+    assert_eq!(save1["payload"]["definition"]["id"], "daemon-crud-wf");
+    assert_eq!(save1["payload"]["definition"]["source"], "daemon");
+
+    // 2. Get editable YAML back
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.definition.get.request",
+            "requestId": "crud-get-1",
+            "workflowId": "daemon-crud-wf"
+        }),
+    )
+    .await;
+    let get1 = recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "crud-get-1").await;
+    assert_eq!(get1["type"], "lyrel.workflow.definition.get.response");
+    assert!(get1["payload"]["yaml"].as_str().unwrap().contains("Deploy v1?"));
+
+    // 3. Edit daemon workflow (overwrite: true)
+    let daemon_yaml_v2 = daemon_yaml_v1.replace("Deploy v1?", "Deploy v2?");
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.definition.save.request",
+            "requestId": "crud-save-2",
+            "projectRoot": "",
+            "filename": "daemon.yaml",
+            "yaml": daemon_yaml_v2,
+            "overwrite": true
+        }),
+    )
+    .await;
+    let save2 = recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "crud-save-2").await;
+    assert_eq!(save2["type"], "lyrel.workflow.definition.save.response");
+
+    // 4. Create project trigger in .lyrel/triggers/
+    let proj_yaml = r#"
+id: proj-crud-wf
+on:
+  manual: {}
+initial: ask
+states:
+  ask:
+    kind: gate
+    title: "Project gate"
+    choices:
+      - id: ok
+        label: "OK"
+    on:
+      ok: done
+"#;
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.definition.save.request",
+            "requestId": "crud-proj-save",
+            "projectRoot": project.path().to_string_lossy(),
+            "filename": "proj-crud.yml",
+            "yaml": proj_yaml,
+            "overwrite": true
+        }),
+    )
+    .await;
+    let psave = recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "crud-proj-save").await;
+    assert_eq!(psave["type"], "lyrel.workflow.definition.save.response");
+    assert!(project.path().join(".lyrel/triggers/proj-crud.yml").is_file());
+
+    // 5. Delete both definitions and verify removal from disk + list
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.definition.delete.request",
+            "requestId": "crud-del-daemon",
+            "workflowId": "daemon-crud-wf"
+        }),
+    )
+    .await;
+    let del1 = recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "crud-del-daemon").await;
+    assert_eq!(del1["payload"]["deleted"], true);
+
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.definition.delete.request",
+            "requestId": "crud-del-proj",
+            "workflowId": "proj-crud-wf",
+            "projectRoot": project.path().to_string_lossy()
+        }),
+    )
+    .await;
+    let del2 = recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "crud-del-proj").await;
+    assert_eq!(del2["payload"]["deleted"], true);
+    assert!(!project.path().join(".lyrel/triggers/proj-crud.yml").exists());
+
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.definitions.list.request",
+            "requestId": "crud-list-after",
+            "projectRoot": project.path().to_string_lossy()
+        }),
+    )
+    .await;
+    let after = recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "crud-list-after").await;
+    assert!(after["payload"]["definitions"].as_array().unwrap().is_empty());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_runtime_recovers_interrupted_running_runs_on_restart_and_dequeues_next() {
+    let home = TempDir::new().unwrap();
+    let yaml = r#"
+id: restart-recovery-wf
+on:
+  manual: {}
+subject:
+  key: "{{ event.subj }}"
+  on_conflict: queue
+initial: work
+states:
+  work:
+    kind: agent
+    prompt: "Run task"
+    on:
+      ok: done
+"#;
+
+    let (run1_id, run2_id) = {
+        let db = Arc::new(DaemonDatabase::open(&home.path().join("lyrel.db")).unwrap());
+        // Agent handler keeps run1 in Running state (`AttemptStatus::Running`) as if daemon crashed mid-step.
+        let rt = WorkflowRuntime::new(Arc::clone(&db), WorkflowRuntimeConfig::default())
+            .unwrap()
+            .with_agent_handler(Arc::new(|req| AgentExecutionResult::Running {
+                execution_id: req.execution_id,
+            }));
+        rt.register_daemon_workflow(compile_workflow_yaml(yaml).unwrap().ir)
+            .unwrap();
+        let (r1, d1) = rt
+            .trigger(
+                "restart-recovery-wf",
+                None,
+                Map::new(),
+                BTreeMap::new(),
+                json!({ "subj": "same" }),
+                String::new(),
+            )
+            .unwrap();
+        assert_eq!(d1, "started");
+        let (r2, d2) = rt
+            .trigger(
+                "restart-recovery-wf",
+                None,
+                Map::new(),
+                BTreeMap::new(),
+                json!({ "subj": "same" }),
+                String::new(),
+            )
+            .unwrap();
+        assert_eq!(d2, "queued");
+        (r1.id, r2.id)
+    };
+
+    // Reopen fresh WorkflowRuntime against the same database!
+    let db2 = Arc::new(DaemonDatabase::open(&home.path().join("lyrel.db")).unwrap());
+    let rt2 = WorkflowRuntime::new(db2, WorkflowRuntimeConfig::default()).unwrap();
+
+    let recovered1 = rt2.inspect_run(&run1_id).unwrap();
+    assert_eq!(
+        recovered1.status,
+        lyrel_protocol::session::workflows::WorkflowRunStatus::Failed
+    );
+    assert_eq!(
+        recovered1.terminal_reason.as_deref(),
+        Some("interrupted_by_restart")
+    );
+    assert_eq!(recovered1.attempts[0].status, "failed");
+    assert_eq!(
+        recovered1.attempts[0].error.as_deref(),
+        Some("Interrupted by daemon restart")
+    );
+
+    // Queued run2 behind run1 must have been dequeued and started automatically!
+    let dequeued2 = rt2.inspect_run(&run2_id).unwrap();
+    assert_ne!(
+        dequeued2.status,
+        lyrel_protocol::session::workflows::WorkflowRunStatus::Queued
+    );
+}
+
+#[tokio::test]
+async fn managed_worktree_project_root_allowed_while_daemon_internal_dirs_still_forbidden() {
+    let home = TempDir::new().unwrap();
+    let (server, _state) = start_server(&home, None).await;
+    let mut ws = connect_open_ws(server.local_addr(), "wf-wt").await;
+
+    // Seed a managed worktree checkout at $LYREL_HOME/worktrees/<proj>/<wt> with a trigger file
+    let worktree_dir = home.path().join("worktrees").join("proj_1").join("wt_1");
+    let wt_triggers = worktree_dir.join(".lyrel").join("triggers");
+    fs::create_dir_all(&wt_triggers).unwrap();
+    fs::write(
+        wt_triggers.join("wt-flow.yml"),
+        "id: wt-flow\non:\n  manual: {}\ninitial: ask\nstates:\n  ask:\n    kind: gate\n    title: \"WT gate\"\n    choices:\n      - id: ok\n        label: \"OK\"\n    on:\n      ok: done\n",
+    )
+    .unwrap();
+
+    let worktree_str = worktree_dir.to_string_lossy().into_owned();
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.definitions.list.request",
+            "requestId": "req-wt-list",
+            "projectRoot": worktree_str
+        }),
+    )
+    .await;
+    let list_res =
+        recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "req-wt-list").await;
+    assert_eq!(list_res["type"], "lyrel.workflow.definitions.list.response");
+    assert!(
+        list_res["payload"]["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "wt-flow"),
+        "managed worktree should list triggers and daemon workflows: {list_res}"
+    );
+
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.definition.get.request",
+            "requestId": "req-wt-get",
+            "workflowId": "wt-flow",
+            "projectRoot": worktree_dir.to_string_lossy()
+        }),
+    )
+    .await;
+    let get_res =
+        recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "req-wt-get").await;
+    assert_eq!(get_res["type"], "lyrel.workflow.definition.get.response");
+    assert_eq!(get_res["payload"]["definition"]["id"], "wt-flow");
+
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.runs.trigger.request",
+            "requestId": "req-wt-trigger",
+            "workflowId": "wt-flow",
+            "projectRoot": worktree_dir.to_string_lossy(),
+            "inputs": {},
+            "subject": {}
+        }),
+    )
+    .await;
+    let trig_res =
+        recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "req-wt-trigger").await;
+    assert_eq!(trig_res["type"], "lyrel.workflow.runs.trigger.response");
+    assert_eq!(trig_res["payload"]["decision"], "started");
+
+    // Daemon-internal roots & incomplete worktree prefixes must remain forbidden
+    for (idx, forbidden_root) in [
+        home.path().to_path_buf(),
+        home.path().join("schedules"),
+        home.path().join("workspaces"),
+        home.path().join("worktrees"),
+        home.path().join("worktrees").join("proj_1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::create_dir_all(&forbidden_root).ok();
+        let req_id = format!("req-forbidden-list-{idx}");
+        send_session(
+            &mut ws,
+            json!({
+                "type": "lyrel.workflow.definitions.list.request",
+                "requestId": req_id,
+                "projectRoot": forbidden_root.to_string_lossy()
+            }),
+        )
+        .await;
+        let err = recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == req_id).await;
+        assert_eq!(
+            err["type"],
+            "rpc_error",
+            "expected path_forbidden for {}: {err}",
+            forbidden_root.display()
+        );
+        assert_eq!(
+            err["payload"]["code"],
+            "path_forbidden",
+            "expected path_forbidden for {}: {err}",
+            forbidden_root.display()
+        );
+    }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn bom_prefixed_trigger_yaml_lists_gets_and_triggers_cleanly() {
+    let home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    let (server, _state) = start_server(&home, None).await;
+    let mut ws = connect_open_ws(server.local_addr(), "wf-bom").await;
+
+    let triggers_dir = project.path().join(".lyrel").join("triggers");
+    fs::create_dir_all(&triggers_dir).unwrap();
+    fs::write(
+        triggers_dir.join("bom-flow.yml"),
+        "\u{FEFF}id: bom-trigger-flow\non:\n  manual: {}\ninitial: ask\nstates:\n  ask:\n    kind: gate\n    title: \"BOM gate\"\n    choices:\n      - id: ok\n        label: \"OK\"\n    on:\n      ok: done\n",
+    )
+    .unwrap();
+
+    let project_str = project.path().to_string_lossy().into_owned();
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.definitions.list.request",
+            "requestId": "req-bom-list",
+            "projectRoot": project_str
+        }),
+    )
+    .await;
+    let list_res =
+        recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "req-bom-list").await;
+    assert_eq!(list_res["type"], "lyrel.workflow.definitions.list.response");
+    let defs = list_res["payload"]["definitions"].as_array().unwrap();
+    let found = defs
+        .iter()
+        .find(|d| d["id"] == "bom-trigger-flow")
+        .expect("BOM-prefixed workflow should be listed");
+    assert_eq!(found["valid"], true);
+
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.definition.get.request",
+            "requestId": "req-bom-get",
+            "workflowId": "bom-trigger-flow",
+            "projectRoot": project.path().to_string_lossy()
+        }),
+    )
+    .await;
+    let get_res =
+        recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "req-bom-get").await;
+    assert_eq!(get_res["type"], "lyrel.workflow.definition.get.response");
+    let returned_yaml = get_res["payload"]["yaml"].as_str().unwrap();
+    assert!(!returned_yaml.starts_with('\u{FEFF}'));
+    assert!(returned_yaml.contains("id: bom-trigger-flow"));
+
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.workflow.runs.trigger.request",
+            "requestId": "req-bom-trigger",
+            "workflowId": "bom-trigger-flow",
+            "projectRoot": project.path().to_string_lossy(),
+            "inputs": {},
+            "subject": {}
+        }),
+    )
+    .await;
+    let trig_res =
+        recv_session_matching(&mut ws, |m| m["payload"]["requestId"] == "req-bom-trigger").await;
+    assert_eq!(trig_res["type"], "lyrel.workflow.runs.trigger.response");
+    assert_eq!(trig_res["payload"]["decision"], "started");
+
+    server.shutdown().await;
+}

@@ -10,6 +10,8 @@ import { batch, signal } from "nsh";
 import {
   HostRuntime,
   type ScriptActionResultDto,
+  type ScriptOutputDto,
+  type ScriptOutputUpdateDto,
   type ScriptStatusEntryDto,
   type ScriptStatusUpdateDto,
   type ScriptTunnelResultDto,
@@ -51,6 +53,18 @@ export interface ScriptsHostClient {
     workspaceId: string,
     listener: (event: ScriptStatusUpdateDto) => void,
   ): () => void;
+  /** Optional Daemon ring-buffer output RPC (`workspace.script.output.request`). */
+  getWorkspaceScriptOutput?: (
+    workspaceId: string,
+    scriptName: string,
+  ) => Promise<ScriptOutputDto>;
+  /** Optional streaming output update subscription (`script_output_update`). */
+  onScriptOutputUpdate?: (
+    workspaceId: string,
+    listener: (event: ScriptOutputUpdateDto) => void,
+  ) => () => void;
+  /** Optional disposal guard checked before async dispatch or state updates. */
+  isDisposed?: () => boolean;
 }
 
 /** Wraps `HostRuntime.getApi(hostId)` into a disposable [`ScriptsHostClient`]. */
@@ -59,21 +73,65 @@ export function createScriptsHostClient(hostId: string): {
   dispose: () => void;
 } {
   const api = HostRuntime.getApi(hostId);
+  let disposed = false;
+
+  const rejectDisposed = () => Promise.reject(new Error("ScriptsHostClient disposed"));
+
   return {
     client: {
-      listWorkspaceScripts: (workspaceId) => api.listWorkspaceScripts(workspaceId),
+      isDisposed: () => disposed,
+      listWorkspaceScripts: (workspaceId) =>
+        disposed ? rejectDisposed() : api.listWorkspaceScripts(workspaceId),
       startWorkspaceScript: (workspaceId, scriptName) =>
-        api.startWorkspaceScript(workspaceId, scriptName),
+        disposed ? rejectDisposed() : api.startWorkspaceScript(workspaceId, scriptName),
       stopWorkspaceScript: (workspaceId, scriptName) =>
-        api.stopWorkspaceScript(workspaceId, scriptName),
+        disposed ? rejectDisposed() : api.stopWorkspaceScript(workspaceId, scriptName),
       openWorkspaceScriptTunnel: (workspaceId, scriptName, providerId) =>
-        api.openWorkspaceScriptTunnel(workspaceId, scriptName, providerId),
+        disposed ? rejectDisposed() : api.openWorkspaceScriptTunnel(workspaceId, scriptName, providerId),
       closeWorkspaceScriptTunnel: (workspaceId, scriptName) =>
-        api.closeWorkspaceScriptTunnel(workspaceId, scriptName),
-      onScriptStatusUpdate: (workspaceId, listener) =>
-        api.onScriptStatusUpdate(workspaceId, listener),
+        disposed ? rejectDisposed() : api.closeWorkspaceScriptTunnel(workspaceId, scriptName),
+      onScriptStatusUpdate: (workspaceId, listener) => {
+        if (disposed) return () => {};
+        const stop = api.onScriptStatusUpdate(workspaceId, (event) => {
+          if (!disposed) listener(event);
+        });
+        return () => {
+          if (!disposed) {
+            try {
+              stop();
+            } catch {
+              // Ignore unsubscribe errors if HostApi was already torn down.
+            }
+          }
+        };
+      },
+      getWorkspaceScriptOutput: (workspaceId, scriptName) =>
+        disposed ? rejectDisposed() : api.getWorkspaceScriptOutput(workspaceId, scriptName),
+      onScriptOutputUpdate: (workspaceId, listener) => {
+        if (disposed) return () => {};
+        const stop = api.onScriptOutputUpdate(workspaceId, (event) => {
+          if (!disposed) listener(event);
+        });
+        return () => {
+          if (!disposed) {
+            try {
+              stop();
+            } catch {
+              // Ignore unsubscribe errors if HostApi was already torn down.
+            }
+          }
+        };
+      },
     },
-    dispose: () => api.dispose(),
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      try {
+        api.dispose();
+      } catch {
+        // Ignore double-dispose errors during rapid workspace teardown.
+      }
+    },
   };
 }
 
@@ -89,9 +147,12 @@ const pendingTunnelActionSignal = signal<Record<string, TunnelPendingAction | nu
 const scriptActionErrorSignal = signal<Record<string, StructuredClientError | null>>({});
 const tunnelActionErrorSignal = signal<Record<string, StructuredClientError | null>>({});
 const outputByItemSignal = signal<Record<string, ScriptOutputPreview>>({});
+const outputLoadingByItemSignal = signal<Record<string, boolean>>({});
+const outputErrorByItemSignal = signal<Record<string, StructuredClientError | null>>({});
 
 const EMPTY_OUTPUT: ScriptOutputPreview = { lines: [], truncated: false, terminalId: null };
 const loadSeqByKey = new Map<string, number>();
+const outputSeqByKey = new Map<string, number>();
 
 function wsKey(workspaceId: string, hostId?: string | null): string {
   const trimmedHost = hostId?.trim();
@@ -195,6 +256,45 @@ export function partitionWorkspaceScripts(entries: readonly ScriptStatusEntryDto
 export function isScriptActiveStatus(status: string): boolean {
   const s = status.toLowerCase();
   return s === "running" || s === "starting" || s === "stopping";
+}
+
+/**
+ * Resolves the local preview URL & host label for a running **Service**
+ * (matching Paseo `resolveWorkspaceScriptLink`). Stopped services return `null`.
+ */
+export function resolveLocalServiceLink(
+  entry: ScriptStatusEntryDto,
+  hostUrl?: string | null,
+): { label: string; url: string } | null {
+  if (!isServiceEntry(entry)) return null;
+  if (entry.status.toLowerCase() !== "running") return null;
+  if (!entry.port || entry.port <= 0) return null;
+
+  let hostname = "localhost";
+  if (hostUrl && hostUrl.trim()) {
+    try {
+      const normalized = hostUrl.trim().replace(/^wss?:/i, "http:");
+      const parsed = new URL(normalized);
+      const rawHost = parsed.hostname.toLowerCase();
+      if (
+        rawHost &&
+        rawHost !== "127.0.0.1" &&
+        rawHost !== "localhost" &&
+        rawHost !== "::1" &&
+        rawHost !== "[::1]"
+      ) {
+        hostname = rawHost.includes(":") ? `[${rawHost}]` : rawHost;
+      }
+    } catch {
+      // Keep localhost fallback for non-URL IPC endpoints.
+    }
+  }
+
+  const url = `http://${hostname}:${entry.port}`;
+  return {
+    label: `${hostname}:${entry.port}`,
+    url,
+  };
 }
 
 /** Returns `true` when an error indicates missing `tunnel.manage` / `workspace.write` permission. */
@@ -318,6 +418,22 @@ export function scriptOutputPreview(
   return lookupByItem(outputByItemSignal(), workspaceId, scriptName, hostId) ?? EMPTY_OUTPUT;
 }
 
+export function scriptOutputLoading(
+  workspaceId: string,
+  scriptName: string,
+  hostId?: string | null,
+): boolean {
+  return Boolean(lookupByItem(outputLoadingByItemSignal(), workspaceId, scriptName, hostId));
+}
+
+export function scriptOutputError(
+  workspaceId: string,
+  scriptName: string,
+  hostId?: string | null,
+): StructuredClientError | null {
+  return lookupByItem(outputErrorByItemSignal(), workspaceId, scriptName, hostId) ?? null;
+}
+
 // -----------------------------------------------------------------------------
 // Bounded output buffer & state updaters
 // -----------------------------------------------------------------------------
@@ -383,6 +499,71 @@ export function appendScriptOutput(
       terminalId: options?.terminalId !== undefined ? options.terminalId : current.terminalId,
     },
   }));
+}
+
+function boundOutputLines(text: string, remoteTruncated: boolean): {
+  lines: string[];
+  truncated: boolean;
+} {
+  if (!text) {
+    return { lines: [], truncated: remoteTruncated };
+  }
+  const split = text.split(/\r?\n/);
+  if (split.length > 0 && split[split.length - 1] === "") {
+    split.pop();
+  }
+  let truncated = remoteTruncated;
+  while (split.length > MAX_SCRIPT_OUTPUT_LINES) {
+    split.shift();
+    truncated = true;
+  }
+  while (split.length > 1 && approxBytes(split) > MAX_SCRIPT_OUTPUT_BYTES) {
+    split.shift();
+    truncated = true;
+  }
+  return { lines: split, truncated };
+}
+
+/** Replaces the bounded output preview with a Daemon ring-buffer snapshot. */
+export function setScriptOutputSnapshot(
+  workspaceId: string,
+  scriptName: string,
+  snapshot: { text: string; truncated: boolean },
+  options?: { hostId?: string | null; terminalId?: string | null; preserveLocalWhenEmpty?: boolean },
+): void {
+  const existingMap = outputByItemSignal();
+  const key = resolveExistingItemKey(existingMap, workspaceId, scriptName, options?.hostId);
+  const current = existingMap[key] ?? EMPTY_OUTPUT;
+
+  if (!snapshot.text && options?.preserveLocalWhenEmpty && current.lines.length > 0) {
+    return;
+  }
+
+  const bounded = boundOutputLines(snapshot.text, snapshot.truncated);
+  outputByItemSignal.update((prev) => ({
+    ...prev,
+    [key]: {
+      lines: bounded.lines,
+      truncated: bounded.truncated,
+      terminalId: options?.terminalId !== undefined ? options.terminalId : current.terminalId,
+    },
+  }));
+}
+
+/** Applies a streaming `script_output_update` event from `HostApi.onScriptOutputUpdate`. */
+export function applyScriptOutputUpdate(event: ScriptOutputUpdateDto): void {
+  if (event.text) {
+    setScriptOutputSnapshot(
+      event.workspaceId,
+      event.scriptName,
+      { text: event.text, truncated: event.truncated },
+      { hostId: event.hostId, preserveLocalWhenEmpty: false },
+    );
+  } else if (event.chunk) {
+    appendScriptOutput(event.workspaceId, event.scriptName, event.chunk, {
+      hostId: event.hostId,
+    });
+  }
 }
 
 function setScriptTerminalId(
@@ -462,10 +643,11 @@ function summarizeStatusChange(
 }
 
 /** Applies a streaming `script_status_update` event from `HostApi.onScriptStatusUpdate`. */
-export function applyScriptStatusUpdate(event: ScriptStatusUpdateDto): void {
+export function applyScriptStatusUpdate(event: ScriptStatusUpdateDto): string[] {
   const key = wsKey(event.workspaceId, event.hostId);
   const previous = scriptsByKeySignal()[key] ?? [];
   const prevByName = new Map(previous.map((item) => [item.name, item]));
+  const changedNames: string[] = [];
 
   batch(() => {
     scriptsByKeySignal.update((prev) => ({
@@ -476,21 +658,84 @@ export function applyScriptStatusUpdate(event: ScriptStatusUpdateDto): void {
   });
 
   for (const nextEntry of event.scripts) {
-    const line = summarizeStatusChange(prevByName.get(nextEntry.name), nextEntry);
+    const prevEntry = prevByName.get(nextEntry.name);
+    if (!prevEntry || prevEntry.status !== nextEntry.status) {
+      changedNames.push(nextEntry.name);
+    }
+    const line = summarizeStatusChange(prevEntry, nextEntry);
     if (line) {
       appendScriptOutput(event.workspaceId, nextEntry.name, line, { hostId: event.hostId });
     }
   }
+  return changedNames;
 }
 
-/** Subscribes to live `script_status_update` events for a workspace (or `"*"` for all). */
+/** Fetches the latest Daemon ring-buffer output snapshot for a script or service. */
+export async function loadWorkspaceScriptOutput(
+  client: ScriptsHostClient,
+  workspaceId: string,
+  scriptName: string,
+  hostId?: string | null,
+): Promise<boolean> {
+  if (!client.getWorkspaceScriptOutput || client.isDisposed?.()) return false;
+  const key = itemKey(workspaceId, scriptName, hostId);
+  const seq = (outputSeqByKey.get(key) ?? 0) + 1;
+  outputSeqByKey.set(key, seq);
+
+  batch(() => {
+    outputLoadingByItemSignal.update((prev) => ({ ...prev, [key]: true }));
+    outputErrorByItemSignal.update((prev) => ({ ...prev, [key]: null }));
+  });
+
+  try {
+    const snap = await client.getWorkspaceScriptOutput(workspaceId, scriptName);
+    if (outputSeqByKey.get(key) !== seq || client.isDisposed?.()) return false;
+    setScriptOutputSnapshot(
+      workspaceId,
+      scriptName,
+      { text: snap.text, truncated: snap.truncated },
+      { hostId, preserveLocalWhenEmpty: true },
+    );
+    return true;
+  } catch (err) {
+    if (outputSeqByKey.get(key) !== seq || client.isDisposed?.()) return false;
+    outputErrorByItemSignal.update((prev) => ({ ...prev, [key]: parseClientError(err) }));
+    return false;
+  } finally {
+    if (outputSeqByKey.get(key) === seq) {
+      outputLoadingByItemSignal.update((prev) => ({ ...prev, [key]: false }));
+    }
+  }
+}
+
+/** Subscribes to live `script_status_update` & `script_output_update` events. */
 export function subscribeWorkspaceScripts(
   client: ScriptsHostClient,
   workspaceId: string,
 ): () => void {
-  return client.onScriptStatusUpdate(workspaceId, (event) => {
-    applyScriptStatusUpdate(event);
+  if (client.isDisposed?.()) return () => {};
+  let unsubscribed = false;
+  const unsubStatus = client.onScriptStatusUpdate(workspaceId, (event) => {
+    if (unsubscribed || client.isDisposed?.()) return;
+    const changed = applyScriptStatusUpdate(event);
+    if (client.getWorkspaceScriptOutput && changed.length > 0 && !unsubscribed && !client.isDisposed?.()) {
+      for (const scriptName of changed) {
+        void loadWorkspaceScriptOutput(client, event.workspaceId, scriptName, event.hostId);
+      }
+    }
   });
+  const unsubOutput = client.onScriptOutputUpdate
+    ? client.onScriptOutputUpdate(workspaceId, (event) => {
+        if (!unsubscribed && !client.isDisposed?.()) {
+          applyScriptOutputUpdate(event);
+        }
+      })
+    : null;
+  return () => {
+    unsubscribed = true;
+    unsubStatus();
+    unsubOutput?.();
+  };
 }
 
 // -----------------------------------------------------------------------------
@@ -503,6 +748,7 @@ export async function loadWorkspaceScripts(
   workspaceId: string,
   hostId?: string | null,
 ): Promise<boolean> {
+  if (client.isDisposed?.()) return false;
   const key = wsKey(workspaceId, hostId);
   const seq = (loadSeqByKey.get(key) ?? 0) + 1;
   loadSeqByKey.set(key, seq);
@@ -514,11 +760,11 @@ export async function loadWorkspaceScripts(
 
   try {
     const entries = await client.listWorkspaceScripts(workspaceId);
-    if (loadSeqByKey.get(key) !== seq) return false;
+    if (loadSeqByKey.get(key) !== seq || client.isDisposed?.()) return false;
     scriptsByKeySignal.update((prev) => ({ ...prev, [key]: [...entries] }));
     return true;
   } catch (err) {
-    if (loadSeqByKey.get(key) !== seq) return false;
+    if (loadSeqByKey.get(key) !== seq || client.isDisposed?.()) return false;
     const parsed = parseClientError(err);
     loadErrorByKeySignal.update((prev) => ({ ...prev, [key]: parsed }));
     return false;
@@ -585,6 +831,9 @@ async function runStartInternal(
     res.terminalId ? `started (terminal: ${res.terminalId})` : "started",
     { hostId, terminalId: res.terminalId ?? undefined },
   );
+  if (client.getWorkspaceScriptOutput) {
+    void loadWorkspaceScriptOutput(client, workspaceId, scriptName, hostId);
+  }
   return true;
 }
 
@@ -607,6 +856,9 @@ async function runStopInternal(
     return false;
   }
   appendScriptOutput(workspaceId, scriptName, "stopped", { hostId });
+  if (client.getWorkspaceScriptOutput) {
+    void loadWorkspaceScriptOutput(client, workspaceId, scriptName, hostId);
+  }
   return true;
 }
 
@@ -798,6 +1050,7 @@ export async function closeServiceTunnel(
 /** Resets all in-memory scripts store signals (for isolated tests). */
 export function resetScriptsStore(): void {
   loadSeqByKey.clear();
+  outputSeqByKey.clear();
   batch(() => {
     scriptsByKeySignal.set({});
     loadingByKeySignal.set({});
@@ -807,5 +1060,7 @@ export function resetScriptsStore(): void {
     scriptActionErrorSignal.set({});
     tunnelActionErrorSignal.set({});
     outputByItemSignal.set({});
+    outputLoadingByItemSignal.set({});
+    outputErrorByItemSignal.set({});
   });
 }

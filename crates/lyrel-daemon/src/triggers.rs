@@ -313,6 +313,37 @@ pub fn export_trigger(
     })
 }
 
+/// Safely removes a single trigger file from `<project>/.lyrel/triggers/` (or `.paseo/triggers/`).
+/// Returns `true` if a file was removed, or `false` if it did not exist.
+pub fn delete_trigger(project_root: &Path, file_name: &str) -> Result<bool, TriggerError> {
+    let safe_name = validate_trigger_file_name(file_name)?;
+    let mut removed = false;
+    for rel_parent in [".lyrel", ".paseo"] {
+        let dir_path = project_root.join(rel_parent).join("triggers");
+        if !dir_path.exists() {
+            continue;
+        }
+        reject_symlink_dir(project_root, &dir_path)?;
+        let target = dir_path.join(&safe_name);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(TriggerError::InvalidPath(format!(
+                        "refusing to delete symlink or reparse point '{safe_name}'"
+                    )));
+                }
+                if meta.is_file() {
+                    fs::remove_file(&target)?;
+                    removed = true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(TriggerError::Io(err)),
+        }
+    }
+    Ok(removed)
+}
+
 /// Strictly validates a trigger file name against path traversal and unsafe characters.
 pub fn validate_trigger_file_name(raw: &str) -> Result<String, TriggerError> {
     if raw.is_empty() {
@@ -394,8 +425,10 @@ fn read_safe_trigger_file(path: &Path) -> Result<String, TriggerError> {
     if bytes.len() > MAX_TRIGGER_YAML_BYTES {
         return Err(TriggerError::TooLarge);
     }
-    String::from_utf8(bytes)
-        .map_err(|err| TriggerError::InvalidPath(format!("trigger file is not valid UTF-8: {err}")))
+    let text = String::from_utf8(bytes).map_err(|err| {
+        TriggerError::InvalidPath(format!("trigger file is not valid UTF-8: {err}"))
+    })?;
+    Ok(text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_owned())
 }
 
 fn reject_symlink_dir(project_root: &Path, dir_path: &Path) -> Result<(), TriggerError> {
@@ -456,10 +489,29 @@ fn is_path_within_dir(target: &Path, dir: &Path) -> bool {
     relative_inside_root(&resolved_dir, &resolved_target).is_some()
 }
 
+fn is_managed_worktree_path(rel_to_home: &str) -> bool {
+    let mut segs = rel_to_home.split('/').filter(|s| !s.is_empty());
+    let Some(first) = segs.next() else {
+        return false;
+    };
+    let Some(project_seg) = segs.next() else {
+        return false;
+    };
+    let Some(worktree_seg) = segs.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("worktrees")
+        && project_seg != "."
+        && project_seg != ".."
+        && worktree_seg != "."
+        && worktree_seg != ".."
+}
+
 /// Returns `true` when `path` must be refused as a `projectRoot` for trigger validation:
 /// rejects anything refused by [`DaemonStateGuard::is_path_refused`] (traversal, NUL,
 /// `client-keypair.json*`, symlink escapes, daemon secrets), anything resolving inside
-/// `$LYREL_HOME`, and anything resolving inside `~/.paseo`.
+/// `$LYREL_HOME` other than a managed worktree checkout (`$LYREL_HOME/worktrees/<projectId>/<wtId>`),
+/// and anything resolving inside `~/.paseo`.
 pub fn is_forbidden_trigger_project_root(
     path: &Path,
     file_guard: &DaemonStateGuard,
@@ -470,7 +522,13 @@ pub fn is_forbidden_trigger_project_root(
         return true;
     }
     if is_path_within_dir(path, lyrel_home) {
-        return true;
+        let resolved_target = resolve_best_effort(path);
+        let resolved_home = resolve_best_effort(lyrel_home);
+        let allowed_worktree = relative_inside_root(&resolved_home, &resolved_target)
+            .is_some_and(|rel| is_managed_worktree_path(&rel));
+        if !allowed_worktree {
+            return true;
+        }
     }
     if let Some(paseo) = paseo_home
         && is_path_within_dir(path, paseo)

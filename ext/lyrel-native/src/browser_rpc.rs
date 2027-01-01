@@ -527,3 +527,311 @@ fn format_error_response(request_id: &str, code: &str, message: &str) -> Value {
         }
     })
 }
+
+/// Redacts any embedded URL userinfo (`user:pass@`) before surfacing a URL in error messages.
+pub fn sanitize_url_for_display(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some(scheme_end) = trimmed.find("://") else {
+        return trimmed.to_owned();
+    };
+    let prefix = &trimmed[..scheme_end + 3];
+    let rest = &trimmed[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let suffix = &rest[authority_end..];
+    if let Some(at_pos) = authority.rfind('@') {
+        format!("{prefix}***@{}{suffix}", &authority[at_pos + 1..])
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Maps WebView2 `COREWEBVIEW2_WEB_ERROR_STATUS` codes to sanitized error messages.
+///
+/// Returns `None` for `OPERATION_CANCELED` (`14`) because user stop/redirect cancellations
+/// should not surface a failure banner.
+pub fn describe_web_error_status(status_code: i32, url: &str) -> Option<String> {
+    let label = match status_code {
+        14 => return None,
+        1 => "ERR_CERT_COMMON_NAME_INVALID",
+        2 => "ERR_CERT_DATE_INVALID",
+        3 => "ERR_BAD_SSL_CLIENT_AUTH_CERT",
+        4 => "ERR_CERT_REVOKED",
+        5 => "ERR_CERT_INVALID",
+        6 => "ERR_ADDRESS_UNREACHABLE",
+        7 => "ERR_CONNECTION_TIMED_OUT",
+        8 => "ERR_INVALID_HTTP_RESPONSE",
+        9 => "ERR_CONNECTION_ABORTED",
+        10 => "ERR_CONNECTION_RESET",
+        11 => "ERR_INTERNET_DISCONNECTED",
+        12 => "ERR_CONNECTION_REFUSED",
+        13 => "ERR_NAME_NOT_RESOLVED",
+        15 => "ERR_TOO_MANY_REDIRECTS",
+        17 => "ERR_HTTP_AUTHENTICATION_REQUIRED",
+        18 => "ERR_PROXY_AUTHENTICATION_REQUIRED",
+        _ => "ERR_FAILED",
+    };
+    let safe_url = sanitize_url_for_display(url);
+    if safe_url.is_empty() || safe_url.eq_ignore_ascii_case("about:blank") {
+        Some(label.to_owned())
+    } else {
+        Some(format!("{label}: {safe_url}"))
+    }
+}
+
+/// Decodes WebView2 `ICoreWebView2::ExecuteScript` output into structured JSON.
+///
+/// WebView2 returns a JSON-encoded literal; scripts that call `JSON.stringify(...)` return a
+/// JSON string whose contents are themselves a JSON object or array, which this helper unwraps.
+pub fn decode_execute_script_result(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Value::Null);
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|err| format!("Failed to decode ExecuteScript JSON: {err}"))?;
+    if let Value::String(inner) = &parsed {
+        let inner_trimmed = inner.trim();
+        if ((inner_trimmed.starts_with('{') && inner_trimmed.ends_with('}'))
+            || (inner_trimmed.starts_with('[') && inner_trimmed.ends_with(']')))
+            && let Ok(unwrapped) = serde_json::from_str::<Value>(inner_trimmed)
+        {
+            return Ok(unwrapped);
+        }
+    }
+    Ok(parsed)
+}
+
+/// Decodes a CDP `Page.captureScreenshot` response (`{"data":"<base64>"}`) into a
+/// structured `screenshot` result containing `dataBase64` and `mimeType: "image/png"`.
+pub fn decode_cdp_screenshot_result(raw: &str, browser_id: &str) -> Result<Value, String> {
+    let parsed = decode_execute_script_result(raw)?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("Page.captureScreenshot did not return a JSON object".to_owned());
+    };
+    let data_b64 = obj
+        .get("dataBase64")
+        .or_else(|| obj.get("data"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Page.captureScreenshot returned empty image data".to_owned())?;
+    let mime_type = obj
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image/png");
+
+    let mut out = serde_json::Map::new();
+    out.insert("command".to_owned(), Value::String("screenshot".to_owned()));
+    if !browser_id.trim().is_empty() {
+        out.insert(
+            "browserId".to_owned(),
+            Value::String(browser_id.trim().to_owned()),
+        );
+    }
+    out.insert("mimeType".to_owned(), Value::String(mime_type.to_owned()));
+    out.insert("dataBase64".to_owned(), Value::String(data_b64.to_owned()));
+    if let Some(w) = obj.get("width").and_then(Value::as_u64) {
+        out.insert("width".to_owned(), Value::from(w));
+    }
+    if let Some(h) = obj.get("height").and_then(Value::as_u64) {
+        out.insert("height".to_owned(), Value::from(h));
+    }
+    Ok(Value::Object(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockBackend;
+
+    impl BrowserBackend for MockBackend {
+        fn execute(
+            &self,
+            _ctx: BrowserDispatchContext,
+            command: BrowserAutomationCommand,
+        ) -> BrowserBackendFuture {
+            Box::pin(async move {
+                Ok(BrowserCommandOutput {
+                    result: json!({ "command": command.name(), "ok": true }),
+                    dialogs: Vec::new(),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn allowed_navigation_schemes_match_security_policy() {
+        assert!(is_allowed_navigation_scheme("https://example.com/a"));
+        assert!(is_allowed_navigation_scheme("http://127.0.0.1:8080"));
+        assert!(is_allowed_navigation_scheme("about:blank"));
+        assert!(!is_allowed_navigation_scheme("javascript:alert(1)"));
+        assert!(!is_allowed_navigation_scheme("file:///etc/passwd"));
+        assert!(!is_allowed_navigation_scheme("data:text/html,hi"));
+        assert!(!is_allowed_navigation_scheme("lyrel://settings"));
+    }
+
+    #[test]
+    fn new_window_classification_distinguishes_block_tab_and_popup() {
+        assert_eq!(
+            classify_new_window(&NewWindowContext {
+                url: "javascript:void(0)",
+                name: None,
+                has_user_gesture: true,
+                shift_key: false,
+                is_post: false,
+                has_popup_features: true,
+                window_features: Some("width=500,height=600"),
+            }),
+            NewWindowDecision::Block {
+                reason: "disallowed_url_scheme",
+                url: "javascript:void(0)".to_owned(),
+            }
+        );
+
+        assert_eq!(
+            classify_new_window(&NewWindowContext {
+                url: "https://example.com/docs",
+                name: Some("_blank"),
+                has_user_gesture: true,
+                shift_key: true,
+                is_post: false,
+                has_popup_features: false,
+                window_features: None,
+            }),
+            NewWindowDecision::OpenTab {
+                url: "https://example.com/docs".to_owned(),
+            }
+        );
+
+        assert_eq!(
+            classify_new_window(&NewWindowContext {
+                url: "https://accounts.example.com/oauth",
+                name: Some("oauth_login"),
+                has_user_gesture: true,
+                shift_key: false,
+                is_post: false,
+                has_popup_features: true,
+                window_features: Some("width=500,height=640,popup=yes"),
+            }),
+            NewWindowDecision::OpenPopup {
+                url: "https://accounts.example.com/oauth".to_owned(),
+                width: Some(500),
+                height: Some(640),
+                target_name: Some("oauth_login".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn key_event_classification_isolates_agent_and_shell_shortcuts() {
+        assert_eq!(
+            classify_key_event(&GuestKeyEvent {
+                key: "t",
+                ctrl: true,
+                meta: false,
+                alt: false,
+                shift: false,
+                source: KeyEventSource::Agent,
+            }),
+            GuestKeyAction::GuestOnlyAgent
+        );
+        assert_eq!(
+            classify_key_event(&GuestKeyEvent {
+                key: "l",
+                ctrl: true,
+                meta: false,
+                alt: false,
+                shift: false,
+                source: KeyEventSource::User,
+            }),
+            GuestKeyAction::ShellShortcut(ShellShortcut::FocusAddressBar)
+        );
+        assert_eq!(
+            classify_key_event(&GuestKeyEvent {
+                key: "r",
+                ctrl: false,
+                meta: true,
+                alt: false,
+                shift: true,
+                source: KeyEventSource::User,
+            }),
+            GuestKeyAction::ShellShortcut(ShellShortcut::Reload)
+        );
+    }
+
+    #[test]
+    fn decode_execute_script_unwraps_double_encoded_json_and_primitives() {
+        let double_encoded = r#""{\"url\":\"https://example.com\",\"title\":\"Home\"}""#;
+        let decoded = decode_execute_script_result(double_encoded).unwrap();
+        assert_eq!(decoded["url"], "https://example.com");
+        assert_eq!(decoded["title"], "Home");
+
+        let direct_obj = r#"{"ok":true,"count":3}"#;
+        assert_eq!(decode_execute_script_result(direct_obj).unwrap()["count"], 3);
+        assert_eq!(decode_execute_script_result("").unwrap(), Value::Null);
+        assert_eq!(
+            decode_execute_script_result(r#""plain text""#).unwrap(),
+            Value::String("plain text".to_owned())
+        );
+    }
+
+    #[test]
+    fn decode_cdp_screenshot_emits_structured_data_base64_and_mime_type() {
+        let cdp_raw = r#"{"data":"iVBORw0KGgoAAAANSUhEUg=="}"#;
+        let decoded = decode_cdp_screenshot_result(cdp_raw, "tab-42").unwrap();
+        assert_eq!(decoded["command"], "screenshot");
+        assert_eq!(decoded["browserId"], "tab-42");
+        assert_eq!(decoded["mimeType"], "image/png");
+        assert_eq!(decoded["dataBase64"], "iVBORw0KGgoAAAANSUhEUg==");
+
+        assert!(decode_cdp_screenshot_result(r#"{"data":""}"#, "tab-42").is_err());
+        assert!(decode_cdp_screenshot_result("not-json", "tab-42").is_err());
+    }
+
+    #[test]
+    fn describe_web_error_status_maps_errors_and_redacts_userinfo() {
+        assert_eq!(describe_web_error_status(14, "http://127.0.0.1:8080"), None);
+        assert_eq!(
+            describe_web_error_status(12, "http://user:secret@127.0.0.1:8080/app"),
+            Some("ERR_CONNECTION_REFUSED: http://***@127.0.0.1:8080/app".to_owned())
+        );
+        assert_eq!(
+            describe_web_error_status(13, "https://missing.invalid"),
+            Some("ERR_NAME_NOT_RESOLVED: https://missing.invalid".to_owned())
+        );
+    }
+
+    #[test]
+    fn dispatcher_validates_and_dispatches_browser_commands() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dispatcher = BrowserAutomationDispatcher::new(Arc::new(MockBackend));
+
+        let ok_raw = json!({
+            "type": "browser.automation.execute.request",
+            "requestId": "req-1",
+            "workspaceId": "ws-1",
+            "command": { "command": "click", "args": { "browserId": "tab-1", "ref": "@e3" } }
+        })
+        .to_string();
+        let ok_resp = rt.block_on(dispatcher.dispatch_raw_json(&ok_raw));
+        assert_eq!(ok_resp["payload"]["ok"], true);
+        assert_eq!(ok_resp["payload"]["result"]["command"], "click");
+
+        let bad_ref_raw = json!({
+            "type": "browser.automation.execute.request",
+            "requestId": "req-2",
+            "command": { "command": "click", "args": { "browserId": "tab-1", "ref": "bad" } }
+        })
+        .to_string();
+        let bad_resp = rt.block_on(dispatcher.dispatch_raw_json(&bad_ref_raw));
+        assert_eq!(bad_resp["payload"]["ok"], false);
+        assert_eq!(bad_resp["payload"]["error"]["code"], "invalid_element_ref");
+    }
+}

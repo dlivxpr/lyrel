@@ -13,7 +13,7 @@
  */
 import { cleanup, effect, linkedSignal, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
-import type { ForgeDefinitionDto, HostApi } from "lyrel-native";
+import { HostRuntime, type ForgeDefinitionDto, type HostApi } from "lyrel-native";
 import {
   getChangeRequestState,
   setChangeRequestStatus,
@@ -528,7 +528,7 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
     }
   };
 
-  // Auto-load status whenever `(serverId, cwd)` changes.
+  // Auto-load status whenever `(serverId, cwd)` changes, and subscribe to live checkout updates.
   effect(() => {
     void dirScopeKey();
     statusSeq += 1;
@@ -539,6 +539,22 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
         void refreshStatus();
       }
     });
+  });
+
+  let stopCheckoutSub: (() => void) | null = null;
+  void HostRuntime.onCheckoutStatusUpdate((evt) => {
+    if (disposed || evt.cwd !== props.cwd) return;
+    void refreshStatus();
+  }).then((stop) => {
+    if (disposed) {
+      stop();
+    } else {
+      stopCheckoutSub = stop;
+    }
+  });
+  cleanup(() => {
+    stopCheckoutSub?.();
+    stopCheckoutSub = null;
   });
 
   const renderCheckRow = (check: ForgeCiCheckView, index: number): JSX.Element => {
@@ -731,42 +747,83 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
 
       {/* Banners */}
       {() => {
-        const rawErr = statusError() ?? parsedStatus()?.error ?? null;
-        if (!rawErr) return null;
-        const isNoRemote =
-          rawErr === "__forge_no_remote__" || parseForgeRpcError(rawErr).isNoRemote;
-        if (isNoRemote) {
+        const st = parsedStatus();
+        const rawErr = statusError() ?? st?.error ?? null;
+        if (rawErr) {
+          const isNoRemote =
+            rawErr === "__forge_no_remote__" || parseForgeRpcError(rawErr).isNoRemote;
+          if (isNoRemote) {
+            return (
+              <View
+                testID="forge-no-remote-banner"
+                class="flex-row items-center gap-2 rounded-sm border border-border bg-surface-1 px-3 py-2"
+              >
+                <Icon name="git-branch" size="sm" tone="muted-foreground" />
+                <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
+                  {t("forgePanel.panel.noRemote")}
+                </Text>
+              </View>
+            );
+          }
+          const hint =
+            st && (!st.authenticated || st.probeBlocked)
+              ? getForgeSignInHint(st.forge ?? activeBrand(), st.host)
+              : null;
+          const readableErr = parseForgeRpcError(rawErr).message;
           return (
-            <View
-              testID="forge-no-remote-banner"
-              class="flex-row items-center gap-2 rounded-sm border border-border bg-surface-1 px-3 py-2"
-            >
-              <Icon name="git-branch" size="sm" tone="muted-foreground" />
-              <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
-                {t("forgePanel.panel.noRemote")}
+            <View testID="forge-error-banner" class="gap-1 rounded-sm border border-border bg-destructive/10 px-3 py-2">
+              <Text class="text-xs text-destructive">
+                {st?.probeBlocked
+                  ? t("forgePanel.panel.probeBlocked", { host: st.host ?? "" })
+                  : st && !st.authenticated
+                    ? `${t("forgePanel.panel.unauthenticated", { host: st.host ?? "" })} (${readableErr})`
+                    : t("forgePanel.panel.loadError", { error: readableErr })}
               </Text>
+              {hint ? (
+                <Text testID="forge-signin-hint" class="font-mono text-xs text-muted-foreground">
+                  {t("forgePanel.panel.signInHint", { command: hint })}
+                </Text>
+              ) : null}
             </View>
           );
         }
-        const st = parsedStatus();
-        const hint = st && (!st.authenticated || st.probeBlocked)
-          ? getForgeSignInHint(st.forge ?? activeBrand(), st.host)
-          : null;
-        const readableErr = parseForgeRpcError(rawErr).message;
-        return (
-          <View testID="forge-error-banner" class="gap-1 rounded-sm border border-border bg-destructive/10 px-3 py-2">
-            <Text class="text-xs text-destructive">
-              {st?.probeBlocked
-                ? t("forgePanel.panel.probeBlocked", { host: st.host ?? "" })
-                : t("forgePanel.panel.loadError", { error: readableErr })}
-            </Text>
-            {hint ? (
-              <Text class="font-mono text-xs text-muted-foreground">
-                {t("forgePanel.panel.signInHint", { command: hint })}
+
+        if (st && st.probeBlocked) {
+          const hint = getForgeSignInHint(st.forge ?? activeBrand(), st.host);
+          return (
+            <View testID="forge-error-banner" class="gap-1 rounded-sm border border-border bg-destructive/10 px-3 py-2">
+              <Text class="text-xs text-destructive">
+                {t("forgePanel.panel.probeBlocked", { host: st.host ?? "" })}
               </Text>
-            ) : null}
-          </View>
-        );
+              {hint ? (
+                <Text testID="forge-signin-hint" class="font-mono text-xs text-muted-foreground">
+                  {t("forgePanel.panel.signInHint", { command: hint })}
+                </Text>
+              ) : null}
+            </View>
+          );
+        }
+
+        if (st && !st.authenticated) {
+          const hint = getForgeSignInHint(st.forge ?? activeBrand(), st.host);
+          return (
+            <View
+              testID="forge-unauthenticated-banner"
+              class="gap-1 rounded-sm border border-border bg-warning/10 px-3 py-2"
+            >
+              <Text class="text-xs text-foreground">
+                {t("forgePanel.panel.unauthenticated", { host: st.host ?? "" })}
+              </Text>
+              {hint ? (
+                <Text testID="forge-signin-hint" class="font-mono text-xs text-muted-foreground">
+                  {t("forgePanel.panel.signInHint", { command: hint })}
+                </Text>
+              ) : null}
+            </View>
+          );
+        }
+
+        return null;
       }}
 
       {() => {
@@ -1106,9 +1163,19 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
                     const err = timelineError();
                     if (err) {
                       return (
-                        <Text class="text-xs text-destructive">
-                          {t("forgePanel.timeline.loadError", { error: err })}
-                        </Text>
+                        <View testID="forge-timeline-error" class="flex-row items-center justify-between gap-2">
+                          <Text class="min-w-0 flex-1 text-xs text-destructive">
+                            {t("forgePanel.timeline.loadError", { error: err })}
+                          </Text>
+                          <Button
+                            testID="forge-timeline-retry-btn"
+                            variant="outline"
+                            size="sm"
+                            onPress={() => void loadTimeline(cr.number)}
+                          >
+                            {t("common.actions.retry")}
+                          </Button>
+                        </View>
                       );
                     }
                     const items = parsedTimeline();

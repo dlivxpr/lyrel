@@ -25,6 +25,11 @@ import {
   type CommandDefinition,
 } from "../actions";
 import { openImportSessionSheet } from "./AppShell";
+import {
+  buildSafeImageDataUrl,
+  decodeBase64ToBytes,
+  type ComposerAttachment,
+} from "../composer/attachments";
 import type { RichComposerHandle } from "../composer/RichComposer";
 import {
   WorkspaceScriptsButton,
@@ -132,6 +137,7 @@ import {
   clearWorkspaceAttention,
   findWorkspaceByIds,
   hostsMirror,
+  projectsMirror,
   subscribeCheckoutChanges,
   type DirectoryWorkspaceView,
 } from "./directory_state";
@@ -1472,6 +1478,12 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   });
 
   const currentTabs = (): WorkspaceTabItem[] => tabsByWorkspace()[wsKey()] ?? [];
+  const showEmptyFocusExitBar = computed(
+    () => Boolean(props.focusMode) && currentTabs().length === 0,
+  );
+  const showLoadingEmptyOverlay = computed(
+    () => loadingAgents() && currentTabs().length === 0,
+  );
   const currentClosedTabs = (): WorkspaceTabItem[] =>
     closedTabsByWorkspace()[wsKey()] ?? [];
 
@@ -2150,6 +2162,144 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       ? srcAtts
       : [...srcAtts, handoff.attachment];
     draftStore.setAttachments(dstKey, merged);
+    void draftStore.persistToStorage();
+    pushOrFocusTab({
+      id: newId,
+      kind: "draft",
+      title: t("workspaceHeader.newAgentDraftTitle"),
+    });
+    queueMicrotask(() => {
+      if (disposed) return;
+      const handle = composers().get(`${key}:${newId}`);
+      void handle?.reloadDraft();
+      handle?.focus();
+    });
+  };
+
+  const resolveComposerTargetTab = () => {
+    const cur = activeTab();
+    const tabs = currentTabs();
+    return (
+      (cur && (cur.kind === "agent" || cur.kind === "draft") ? cur : undefined) ??
+      tabs.find((item) => item.kind === "agent") ??
+      tabs.find((item) => item.kind === "draft")
+    );
+  };
+
+  const handleBrowserAnnotateElement = (payload: { url: string; comment: string }) => {
+    const safeUrl = payload.url.trim().replace(/"/g, "&quot;");
+    const body = payload.comment.trim();
+    const snippet = body
+      ? `<browser-element url="${safeUrl}">\n${body}\n</browser-element>\n`
+      : `<browser-element url="${safeUrl}" />\n`;
+    const key = wsKey();
+    const cur = activeTab();
+    const targetTab = resolveComposerTargetTab();
+    if (targetTab) {
+      const handle = composers().get(`${key}:${targetTab.id}`);
+      if (handle) {
+        if (cur?.id !== targetTab.id) {
+          pushOrFocusTab(targetTab);
+        }
+        handle.pasteText(snippet);
+        handle.focus();
+        return;
+      }
+      const targetDraftId =
+        targetTab.kind === "agent" ? (targetTab.agentId ?? targetTab.id) : targetTab.id;
+      const dstKey = makeDraftKey(props.workspace.workspaceId, targetDraftId);
+      const prevText = draftStore.getDraft(dstKey).text;
+      const nextText = prevText
+        ? `${prevText}${prevText.endsWith("\n") ? "" : "\n"}${snippet}`
+        : snippet;
+      draftStore.updateDraft(dstKey, { text: nextText });
+      void draftStore.persistToStorage();
+      pushOrFocusTab(targetTab);
+      queueMicrotask(() => {
+        if (disposed) return;
+        const mounted = composers().get(`${key}:${targetTab.id}`);
+        void mounted?.reloadDraft();
+        mounted?.focus();
+      });
+      return;
+    }
+    const newId = nextDraftTabId();
+    const draftKey = makeDraftKey(props.workspace.workspaceId, newId);
+    const prevText = draftStore.getDraft(draftKey).text;
+    const nextText = prevText
+      ? `${prevText}${prevText.endsWith("\n") ? "" : "\n"}${snippet}`
+      : snippet;
+    draftStore.updateDraft(draftKey, { text: nextText });
+    void draftStore.persistToStorage();
+    pushOrFocusTab({
+      id: newId,
+      kind: "draft",
+      title: t("workspaceHeader.newAgentDraftTitle"),
+    });
+    queueMicrotask(() => {
+      if (disposed) return;
+      const handle = composers().get(`${key}:${newId}`);
+      void handle?.reloadDraft();
+      handle?.focus();
+    });
+  };
+
+  const handleBrowserScreenshotCaptured = (payload: {
+    url: string;
+    dataBase64: string;
+    mimeType: string;
+  }) => {
+    const safeMime = payload.mimeType.trim().toLowerCase() || "image/png";
+    const sizeBytes = (() => {
+      try {
+        return decodeBase64ToBytes(payload.dataBase64).byteLength;
+      } catch {
+        return Math.floor((payload.dataBase64.length * 3) / 4);
+      }
+    })();
+    const dataUrl = buildSafeImageDataUrl(safeMime, payload.dataBase64);
+    const ext = safeMime.split("/")[1] ?? "png";
+    const now = Date.now();
+    const attachment: ComposerAttachment = {
+      id: `browser_shot_${now}_${Math.floor(Math.random() * 10_000)}`,
+      kind: "image",
+      label: `screenshot-${now}.${ext}`,
+      mimeType: safeMime,
+      sizeBytes,
+      status: "ready",
+      ...(dataUrl ? { dataUrl } : {}),
+      metadata: {
+        source: "browser_screenshot",
+        url: payload.url,
+      },
+    };
+    const key = wsKey();
+    const targetTab = resolveComposerTargetTab();
+    if (targetTab) {
+      const targetDraftId =
+        targetTab.kind === "agent" ? (targetTab.agentId ?? targetTab.id) : targetTab.id;
+      const dstKey = makeDraftKey(props.workspace.workspaceId, targetDraftId);
+      const existingAtts = draftStore.getDraft(dstKey).attachments;
+      draftStore.setAttachments(dstKey, [...existingAtts, attachment]);
+      void draftStore.persistToStorage();
+      pushOrFocusTab(targetTab);
+      const handle = composers().get(`${key}:${targetTab.id}`);
+      if (handle) {
+        void handle.reloadDraft();
+        handle.focus();
+      } else {
+        queueMicrotask(() => {
+          if (disposed) return;
+          const mounted = composers().get(`${key}:${targetTab.id}`);
+          void mounted?.reloadDraft();
+          mounted?.focus();
+        });
+      }
+      return;
+    }
+    const newId = nextDraftTabId();
+    const dstKey = makeDraftKey(props.workspace.workspaceId, newId);
+    draftStore.setAttachments(dstKey, [attachment]);
     void draftStore.persistToStorage();
     pushOrFocusTab({
       id: newId,
@@ -3175,6 +3325,8 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             initialUrl={tab.browserUrl ?? "about:blank"}
             isRemoteHost={isHostRemote()}
             onOpenNewTab={({ url, profileId }) => openBrowserTab(url, profileId)}
+            onAnnotateElement={handleBrowserAnnotateElement}
+            onScreenshotCaptured={handleBrowserScreenshotCaptured}
           />
         );
       case "editor":
@@ -3669,6 +3821,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                 onOpenPanel={() =>
                   openUtilityTab("scripts", t("scripts.toggleButton"))
                 }
+                onOpenUrlInBrowserTab={(url) => openBrowserTab(url)}
               />
               <View
                 testID="workspace-open-split-group"
@@ -3751,7 +3904,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           {/* Main Workspace DockArea (split, reorder, zoom, keep-alive, drag-out pop-out — SPC-04) */}
           <View class="min-h-0 flex-1 bg-background">
             {() =>
-              props.focusMode && currentTabs().length === 0 ? (
+              showEmptyFocusExitBar() ? (
                 <View
                   class="h-9 shrink-0 flex-row items-center border-b border-border bg-surface-0 px-2"
                   style={
@@ -3773,7 +3926,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             }
             <View class="relative min-h-0 flex-1">
               {() =>
-                loadingAgents() && currentTabs().length === 0 ? (
+                showLoadingEmptyOverlay() ? (
                   <View class="absolute inset-0 z-10 flex-1 items-center justify-center gap-2 bg-background">
                     <Spinner size="md" />
                     <Text class="text-xs text-muted-foreground">
@@ -4647,13 +4800,33 @@ function DraftAgentPane(props: {
   );
 }
 
+export function resolveWorkspaceWorkflowProjectRoot(
+  hostId: string,
+  workspaceId: string,
+): string | null {
+  const ws = findWorkspaceByIds(hostId, workspaceId);
+  if (!ws) return null;
+  if (ws.projectId) {
+    const project = projectsMirror().find(
+      (p) => p.hostId === ws.hostId && p.projectId === ws.projectId,
+    );
+    if (project?.rootPath) {
+      return project.rootPath;
+    }
+  }
+  return ws.cwd ?? null;
+}
+
 function WorkspaceWorkflowsHost(props: {
   hostId: string;
   workspaceId: string;
 }): JSX.Element {
   const store = createWorkflowStore();
   effect(() => {
-    const ws = findWorkspaceByIds(props.hostId, props.workspaceId);
+    const projectRoot = resolveWorkspaceWorkflowProjectRoot(
+      props.hostId,
+      props.workspaceId,
+    );
     const host = hostsMirror().find((h) => h.hostId === props.hostId);
     const supportsWorkflows = host?.serverFeatures?.workflows ?? false;
     let api: HostApi | null = null;
@@ -4665,7 +4838,7 @@ function WorkspaceWorkflowsHost(props: {
           supportsWorkflows,
         },
         {
-          projectRoot: ws?.cwd ?? null,
+          projectRoot,
         },
       );
     } catch {

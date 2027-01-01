@@ -338,31 +338,36 @@ test("Mobile (android): Camera permission denial displays graceful fallback bann
   await app.waitFor("text:Camera scanning unavailable");
 });
 
-test("Desktop (windows): Collapsible account credential row supports 3x consecutive toggle without state corruption", async () => {
+test("Desktop (windows): DaemonPasswordDialog reactively reflects configured state across set, change, and remove", async () => {
   const app = await open("./DevicesTestFixture.tsx", {
     platform: "windows",
     width: 1280,
     height: 800,
   });
 
-  await app.waitFor("id:devices-sign-in-banner");
-  expect(textOf(app, "id:devices-sign-in-banner")).toContain("No sign-in required");
-  await app.waitFor("id:devices-account-permissions-acc_owner");
-  expect(textOf(app, "id:devices-account-permissions-acc_owner")).toContain("daemon.read");
-  expect(textOf(app, "id:devices-account-permissions-acc_owner")).toContain("workspace.read");
+  await app.waitFor("id:devices-password-row");
+  expect(textOf(app, "id:devices-password-row")).toContain("Off");
 
-  await app.waitFor("id:devices-account-row-acc_owner-toggle");
-  await app.waitFor("id:devices-revoke-credential-cred_laptop");
+  // 1. Open dialog before password is set: no current-password input or remove button.
+  await app.press("id:devices-password-row");
+  await app.waitFor("id:devices-password-dialog");
+  await app.waitFor("id:devices-new-password-input");
+  expect(app.shows("id:devices-current-password-input")).toBe(false);
+  expect(app.shows("id:devices-remove-password-btn")).toBe(false);
 
-  // 1st press: collapse -> credentials hidden.
-  await app.press("id:devices-account-row-acc_owner-toggle");
-  await app.waitUntil(() => !app.shows("id:devices-revoke-credential-cred_laptop"));
+  await app.type("id:devices-new-password-input", "super-secret-pass");
+  await app.press("id:devices-save-password-btn");
+  await app.waitUntil(() => !app.shows("id:devices-password-dialog"));
+  await app.waitFor("id:devices-notice-banner");
+  await app.waitUntil(() => textOf(app, "id:devices-password-row").includes("On"));
 
-  // 2nd press: expand -> credentials restored.
-  await app.press("id:devices-account-row-acc_owner-toggle");
-  await app.waitFor("id:devices-revoke-credential-cred_laptop");
+  // 2. Re-open dialog after password is configured: reactive closure MUST reveal current-password & remove button!
+  await app.press("id:devices-password-row");
+  await app.waitFor("id:devices-password-dialog");
+  await app.waitFor("id:devices-current-password-input");
+  await app.waitFor("id:devices-remove-password-btn");
 
-  // 3rd press: collapse -> cleanly collapses again.
-  await app.press("id:devices-account-row-acc_owner-toggle");
-  await app.waitUntil(() => !app.shows("id:devices-revoke-credential-cred_laptop"));
+  await app.press("id:devices-remove-password-btn");
+  await app.waitUntil(() => !app.shows("id:devices-password-dialog"));
+  await app.waitUntil(() => textOf(app, "id:devices-password-row").includes("Off"));
 });

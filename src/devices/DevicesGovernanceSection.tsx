@@ -179,7 +179,7 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
     stopClientEvents = null;
   });
 
-  // Subscribe to live `daemonClientsChanged` events when connected to a real host.
+  // Subscribe to live `daemonClientsChanged` and `accessAccountsChanged` events when connected to a real host.
   effect(() => {
     const host = activeHost();
     if (!host || props.client) {
@@ -189,16 +189,18 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
     }
     const targetId = host.hostId;
     void HostRuntime.onEvent((evt) => {
-      if (disposed || evt.kind !== "daemonClientsChanged" || evt.hostId !== targetId || !evt.detail) {
-        return;
-      }
-      try {
-        const parsed = JSON.parse(evt.detail) as { sessions?: DaemonSessionSummaryDto[] };
-        if (Array.isArray(parsed.sessions)) {
-          liveClients.set(parsed.sessions);
+      if (disposed || evt.hostId !== targetId) return;
+      if (evt.kind === "daemonClientsChanged" && evt.detail) {
+        try {
+          const parsed = JSON.parse(evt.detail) as { sessions?: DaemonSessionSummaryDto[] };
+          if (Array.isArray(parsed.sessions)) {
+            liveClients.set(parsed.sessions);
+          }
+        } catch {
+          // Ignore malformed event payloads.
         }
-      } catch {
-        // Ignore malformed event payloads.
+      } else if (evt.kind === "accessAccountsChanged") {
+        void refreshAll();
       }
     }).then((stop) => {
       if (disposed) {
@@ -470,11 +472,18 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
     });
     if (!disposed) {
       passwordConfigured.set(res.passwordConfigured);
-      noticeMsg.set(
-        res.passwordConfigured
-          ? t("devices.access.passwordUpdated")
-          : t("devices.access.passwordRemoved"),
-      );
+      if (!res.passwordConfigured) {
+        noticeMsg.set(t("devices.access.passwordRemoved"));
+      } else if (res.disconnectedSessionCount > 0) {
+        noticeMsg.set(
+          t("devices.password.toast.setDisconnectedOther", {
+            count: res.disconnectedSessionCount,
+          }),
+        );
+      } else {
+        noticeMsg.set(t("devices.access.passwordUpdated"));
+      }
+      await refreshAll();
     }
   };
 

@@ -84,7 +84,8 @@ export function isRemoteHostUrl(rawUrl: string): boolean {
 /**
  * Validates and normalizes user-entered browser URLs.
  * Allows only `http:`, `https:`, and `about:blank`; rejects `javascript:`, `data:`,
- * `file:`, `vbscript:`, `lyrel:`, `paseo:`, and empty/whitespace input.
+ * `file:`, `vbscript:`, `lyrel:`, `paseo:`, control/whitespace chars, and empty input.
+ * Bare loopback targets (`localhost:3000/page`, `127.0.0.1:8080`, `[::1]:3000`) normalize to `http://...`.
  */
 export function normalizeBrowserUrl(
   raw: string,
@@ -93,44 +94,175 @@ export function normalizeBrowserUrl(
   if (!trimmed) {
     return { ok: false, reason: "empty_url" };
   }
+  if (/[\u0000-\u0020\u007f]/.test(trimmed)) {
+    return { ok: false, reason: "invalid_url" };
+  }
   if (trimmed.toLowerCase() === "about:blank") {
     return { ok: true, url: "about:blank" };
   }
 
-  // If the input starts with a scheme (`scheme:`), strictly validate it.
-  // Distinguish host:port (e.g. `localhost:3000` or `127.0.0.1:8080`) from schemes.
-  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
-  let candidate = trimmed;
-  if (schemeMatch) {
-    const scheme = schemeMatch[1].toLowerCase();
-    const afterColon = trimmed.slice(schemeMatch[0].length);
-    const isLikelyHostPort =
-      !/^\/\//.test(afterColon) && /^\d+(?:\/|$)/.test(afterColon);
-    if (!isLikelyHostPort) {
-      if (scheme !== "http" && scheme !== "https") {
+  let candidate: string;
+  if (/^(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[\da-fA-F:.]+\])(?::\d+)?(?:[/?#]|$)/i.test(trimmed)) {
+    candidate = `http://${trimmed}`;
+  } else {
+    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/.exec(trimmed);
+    if (schemeMatch) {
+      const scheme = schemeMatch[1].toLowerCase();
+      const afterColon = schemeMatch[2] ?? "";
+      const isLikelyHostPort =
+        !afterColon.startsWith("//") && /^\d+(?:[/?#]|$)/.test(afterColon);
+      if (isLikelyHostPort) {
+        candidate = `https://${trimmed}`;
+      } else if (scheme === "http" || scheme === "https") {
+        if (!afterColon.startsWith("//")) {
+          return { ok: false, reason: "invalid_url" };
+        }
+        candidate = trimmed;
+      } else {
         return { ok: false, reason: "disallowed_url_scheme" };
       }
+    } else if (trimmed.startsWith("//")) {
+      candidate = `https:${trimmed}`;
     } else {
-      const lower = trimmed.toLowerCase();
-      const useHttp =
-        lower.startsWith("localhost:") ||
-        lower.startsWith("127.0.0.1:") ||
-        lower.startsWith("[::1]:");
-      candidate = `${useHttp ? "http" : "https"}://${trimmed}`;
+      candidate = `https://${trimmed}`;
     }
-  } else {
-    const lower = trimmed.toLowerCase();
-    const useHttp =
-      lower === "localhost" ||
-      lower.startsWith("localhost/") ||
-      lower === "127.0.0.1" ||
-      lower.startsWith("127.0.0.1/");
-    candidate = `${useHttp ? "http" : "https"}://${trimmed}`;
   }
 
-  const parsed = /^https?:\/\/([^/\s?#]+)(?:[/?#].*)?$/i.exec(candidate);
+  const parsed = /^https?:\/\/([^/?#]+)(?:[/?#].*)?$/i.exec(candidate);
   if (!parsed || !parsed[1]) {
     return { ok: false, reason: "invalid_url" };
   }
+  const authority = parsed[1];
+  const atIdx = authority.lastIndexOf("@");
+  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+  if (!hostPort) {
+    return { ok: false, reason: "invalid_url" };
+  }
+  if (hostPort.startsWith("[")) {
+    const closeIdx = hostPort.indexOf("]");
+    if (closeIdx <= 1) {
+      return { ok: false, reason: "invalid_url" };
+    }
+  } else {
+    const hostOnly = hostPort.split(":")[0] ?? "";
+    if (!hostOnly) {
+      return { ok: false, reason: "invalid_url" };
+    }
+  }
   return { ok: true, url: candidate };
+}
+
+export interface ParsedBrowserAutomationRequest {
+  requestId: string;
+  command: string;
+  args: Record<string, unknown>;
+}
+
+/**
+ * Decodes an inbound `BrowserAutomationEventDto` (`rawRequestJson`) into `{ requestId, command, args }`.
+ */
+export function parseBrowserAutomationRequest(evt: {
+  requestId?: string;
+  commandName?: string;
+  rawRequestJson?: string;
+}): ParsedBrowserAutomationRequest | null {
+  if (!evt.requestId) return null;
+  if (evt.rawRequestJson) {
+    try {
+      const parsed = JSON.parse(evt.rawRequestJson) as {
+        requestId?: string;
+        command?: { command?: string; args?: Record<string, unknown> };
+      };
+      const cmd = parsed.command?.command ?? evt.commandName;
+      if (!cmd) return null;
+      return {
+        requestId: parsed.requestId ?? evt.requestId,
+        command: cmd,
+        args:
+          parsed.command?.args && typeof parsed.command.args === "object"
+            ? parsed.command.args
+            : {},
+      };
+    } catch {
+      // Fall through to metadata fields below.
+    }
+  }
+  if (!evt.commandName) return null;
+  return {
+    requestId: evt.requestId,
+    command: evt.commandName,
+    args: {},
+  };
+}
+
+/**
+ * Wraps a WebView/UI command outcome into the `browser.automation.execute.response` envelope
+ * expected by `HostApi.sendBrowserAutomationResponse`.
+ */
+export function formatBrowserAutomationResponse(input: {
+  requestId: string;
+  ok: boolean;
+  result?: unknown;
+  error?: { code?: string; message?: string } | string;
+}): string {
+  if (input.ok) {
+    return JSON.stringify({
+      type: "browser.automation.execute.response",
+      payload: {
+        requestId: input.requestId,
+        ok: true,
+        result: input.result ?? { ok: true },
+      },
+    });
+  }
+  const errObj =
+    typeof input.error === "string"
+      ? { code: "browser_automation_failed", message: input.error }
+      : {
+          code: input.error?.code ?? "browser_automation_failed",
+          message: input.error?.message ?? "Browser automation command failed",
+        };
+  return JSON.stringify({
+    type: "browser.automation.execute.response",
+    payload: {
+      requestId: input.requestId,
+      ok: false,
+      error: errObj,
+    },
+  });
+}
+
+/**
+ * Extracts `{ dataBase64, mimeType }` from a WebView2 `screenshot` command result
+ * (supporting both structured `{ dataBase64, mimeType }` and raw CDP `{ data }` / JSON strings).
+ */
+export function extractScreenshotPayload(
+  result: unknown,
+): { dataBase64: string; mimeType: string } | null {
+  let parsed: unknown = result;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const dataBase64 =
+    typeof obj.dataBase64 === "string" && obj.dataBase64.trim()
+      ? obj.dataBase64.trim()
+      : typeof obj.data === "string" && obj.data.trim()
+        ? obj.data.trim()
+        : "";
+  if (!dataBase64) {
+    return null;
+  }
+  const mimeType =
+    typeof obj.mimeType === "string" && obj.mimeType.trim()
+      ? obj.mimeType.trim()
+      : "image/png";
+  return { dataBase64, mimeType };
 }

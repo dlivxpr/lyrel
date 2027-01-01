@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nsh_core::prelude::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::audio_engine::PCM_FORMAT_MIME;
@@ -116,7 +117,8 @@ use crate::slice6_dto::{
     BrowserAutomationEventDto, BrowserHostRegistrationDto, BrowserProfileDto,
     BrowserProxyStatusDto, ScheduleActionResultDto, ScheduleCreateInputDto,
     ScheduleInspectResultDto, ScheduleListResultDto, ScheduleLogsResultDto, ScheduleUpdateInputDto,
-    ScriptActionResultDto, ScriptStatusEntryDto, ScriptStatusUpdateDto, ScriptTunnelResultDto,
+    ScriptActionResultDto, ScriptOutputDto, ScriptOutputUpdateDto, ScriptStatusEntryDto,
+    ScriptStatusUpdateDto, ScriptTunnelResultDto,
     WorkflowDefinitionDto, WorkflowGateResolveInputDto, WorkflowGateResolveResultDto,
     WorkflowRunSummaryDto, WorkflowTriggerInputDto, WorkflowTriggerResultDto,
     WorkflowYamlValidationDto, build_browser_host_register_request, build_schedule_create_request,
@@ -124,7 +126,8 @@ use crate::slice6_dto::{
     build_workflow_trigger_request, parse_browser_host_register_response,
     parse_schedule_action_response, parse_schedule_delete_response,
     parse_schedule_inspect_response, parse_schedule_list_response, parse_schedule_logs_response,
-    parse_script_action_response, parse_script_list_response, parse_script_tunnel_response,
+    parse_script_action_response, parse_script_list_response, parse_script_output_response,
+    parse_script_tunnel_response,
     parse_workflow_definitions_list_response, parse_workflow_gate_resolve_response,
     parse_workflow_run_cancel_response, parse_workflow_run_inspect_response,
     parse_workflow_runs_list_response, parse_workflow_trigger_response,
@@ -132,7 +135,8 @@ use crate::slice6_dto::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::slice6_dto::{
-    parse_browser_automation_execute_event, parse_script_status_update, parse_workflow_run_update,
+    parse_browser_automation_execute_event, parse_script_output_update, parse_script_status_update,
+    parse_workflow_run_update,
 };
 use crate::slice7_dto::{
     DictationChunkResultDto, DictationStartInputDto, DictationStateDto,
@@ -390,6 +394,7 @@ type TerminalListenerEntry = (String, String, Callback<TerminalStreamEventDto>);
 type DiffListenerEntry = (String, String, Callback<DiffStreamEventDto>);
 type BrowserAutomationListenerEntry = (String, Callback<BrowserAutomationEventDto>);
 type ScriptStatusListenerEntry = (String, String, Callback<ScriptStatusUpdateDto>);
+type ScriptOutputListenerEntry = (String, String, Callback<ScriptOutputUpdateDto>);
 type WorkflowRunListenerEntry = (String, Callback<WorkflowRunSummaryDto>);
 type VoiceSpeechListenerEntry = (String, Callback<VoiceSpeechEventDto>);
 type PluginRpcEventListenerEntry = (String, Callback<PluginRpcEventDto>);
@@ -416,6 +421,8 @@ thread_local! {
     static ENGINE_BROWSER_AUTOMATION_LISTENERS: RefCell<HashMap<u64, BrowserAutomationListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_SCRIPT_STATUS_LISTENERS: RefCell<HashMap<u64, ScriptStatusListenerEntry>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_SCRIPT_OUTPUT_LISTENERS: RefCell<HashMap<u64, ScriptOutputListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_WORKFLOW_RUN_LISTENERS: RefCell<HashMap<u64, WorkflowRunListenerEntry>> =
         RefCell::new(HashMap::new());
@@ -485,6 +492,8 @@ enum PendingEngineDispatch {
     BrowserAutomationRequest(BrowserAutomationEventDto),
     #[cfg(not(target_arch = "wasm32"))]
     ScriptStatusUpdate(ScriptStatusUpdateDto),
+    #[cfg(not(target_arch = "wasm32"))]
+    ScriptOutputUpdate(ScriptOutputUpdateDto),
     #[cfg(not(target_arch = "wasm32"))]
     WorkflowRunUpdate {
         host_id: String,
@@ -569,6 +578,7 @@ fn maybe_prune_thread_mailbox() {
         && ENGINE_DIFF_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_BROWSER_AUTOMATION_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_SCRIPT_STATUS_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_SCRIPT_OUTPUT_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_WORKFLOW_RUN_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_VOICE_SPEECH_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_PLUGIN_RPC_EVENT_LISTENERS.with(|m| m.borrow().is_empty())
@@ -674,6 +684,17 @@ fn drain_pending_engine_dispatches() {
             #[cfg(not(target_arch = "wasm32"))]
             PendingEngineDispatch::ScriptStatusUpdate(ev) => {
                 ENGINE_SCRIPT_STATUS_LISTENERS.with(|map| {
+                    for (sub_host, sub_ws, cb) in map.borrow().values() {
+                        if sub_host == &ev.host_id && (sub_ws == "*" || sub_ws == &ev.workspace_id)
+                        {
+                            cb.post(ev.clone());
+                        }
+                    }
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingEngineDispatch::ScriptOutputUpdate(ev) => {
+                ENGINE_SCRIPT_OUTPUT_LISTENERS.with(|map| {
                     for (sub_host, sub_ws, cb) in map.borrow().values() {
                         if sub_host == &ev.host_id && (sub_ws == "*" || sub_ws == &ev.workspace_id)
                         {
@@ -867,8 +888,76 @@ struct RuntimeCore {
     _pump_guard: AtomicBool,
     #[cfg(not(target_arch = "wasm32"))]
     cache_slot: Mutex<Option<(Option<PathBuf>, Arc<ReplicaCache>)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    loaded_hosts_dir: Mutex<Option<PathBuf>>,
     #[cfg(target_arch = "wasm32")]
     cache: Arc<ReplicaCache>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedClientHostRecord {
+    host_id: String,
+    label: String,
+    url: String,
+    transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_id: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedClientHostsFile {
+    version: u32,
+    hosts: Vec<PersistedClientHostRecord>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn transport_to_persisted_str(transport: HostTransportKind) -> &'static str {
+    match transport {
+        HostTransportKind::LocalIpc => "localIpc",
+        HostTransportKind::DirectWs => "directWs",
+        HostTransportKind::Relay => "relay",
+        HostTransportKind::SshTunnel => "sshTunnel",
+        HostTransportKind::ConnectedHost => "connectedHost",
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn persisted_str_to_transport(raw: &str) -> HostTransportKind {
+    match raw {
+        "localIpc" => HostTransportKind::LocalIpc,
+        "relay" => HostTransportKind::Relay,
+        "sshTunnel" => HostTransportKind::SshTunnel,
+        "connectedHost" => HostTransportKind::ConnectedHost,
+        _ => HostTransportKind::DirectWs,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_non_retryable_auth_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    [
+        "auth_rejected",
+        "hello rejected",
+        "password_required",
+        "incorrect_password",
+        "invite_required",
+        "invite_expired",
+        "invite_used",
+        "invalid_invite",
+        "device_revoked",
+        "access_revoked",
+        "daemon_pin_mismatch",
+        "pin_mismatch",
+        "4002",
+        "4003",
+        "1008",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 impl RuntimeCore {
@@ -891,8 +980,114 @@ impl RuntimeCore {
             _pump_guard: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             cache_slot: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            loaded_hosts_dir: Mutex::new(None),
             #[cfg(target_arch = "wasm32")]
             cache: Arc::new(ReplicaCache::open_default()),
+        }
+    }
+
+    fn ensure_persisted_hosts_loaded(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(dir) = nsh_core::data_dir() else {
+                return;
+            };
+            {
+                let mut loaded = self.loaded_hosts_dir.lock().unwrap_or_else(|e| e.into_inner());
+                if loaded.as_ref() == Some(&dir) {
+                    return;
+                }
+                *loaded = Some(dir.clone());
+            }
+            let path = dir.join("client_hosts.json");
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                return;
+            };
+            let Ok(parsed) = serde_json::from_str::<PersistedClientHostsFile>(&raw) else {
+                return;
+            };
+            let store = shared_secure_store();
+            let mut changed = false;
+            {
+                let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                for rec in parsed.hosts {
+                    if rec.host_id.trim().is_empty() || guard.contains_key(&rec.host_id) {
+                        continue;
+                    }
+                    let transport = persisted_str_to_transport(&rec.transport);
+                    let host_id = rec.host_id.trim().to_owned();
+                    let summary = HostSummaryDto {
+                        host_id: host_id.clone(),
+                        label: rec.label,
+                        url: rec.url,
+                        transport,
+                        state: HostConnectionState::Disconnected,
+                        server_id: rec.server_id,
+                        server_version: None,
+                        latency_ms: None,
+                        subscription_ownership: None,
+                        last_error: None,
+                        active_subscriptions: 0,
+                        has_saved_password: store.has_host_password(&host_id).unwrap_or(false),
+                        keeps_host_password: store.keeps_host_password(),
+                        server_features: None,
+                        voice_capabilities: None,
+                    };
+                    guard.insert(
+                        host_id,
+                        HostEntry {
+                            summary,
+                            conn: None,
+                            ssh_tunnel: None,
+                            conn_gen: 0,
+                            wants_connection: false,
+                            usage_reports_subscribed: false,
+                            usage_events_sub_id: None,
+                            browser_host_sub_id: None,
+                            subscriptions: BTreeMap::new(),
+                        },
+                    );
+                    changed = true;
+                }
+            }
+            if changed {
+                self.publish_snapshot();
+            }
+        }
+    }
+
+    fn save_persisted_hosts(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(dir) = nsh_core::data_dir() else {
+                return;
+            };
+            let records: Vec<PersistedClientHostRecord> = {
+                let guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .values()
+                    .map(|entry| PersistedClientHostRecord {
+                        host_id: entry.summary.host_id.clone(),
+                        label: entry.summary.label.clone(),
+                        url: entry.summary.url.clone(),
+                        transport: transport_to_persisted_str(entry.summary.transport).to_owned(),
+                        server_id: entry.summary.server_id.clone(),
+                    })
+                    .collect()
+            };
+            let payload = PersistedClientHostsFile {
+                version: 1,
+                hosts: records,
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&payload) {
+                let _ = std::fs::create_dir_all(&dir);
+                let target = dir.join("client_hosts.json");
+                let tmp = dir.join(format!("client_hosts.json.tmp.{}", std::process::id()));
+                if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+                    let _ = std::fs::rename(&tmp, &target);
+                }
+            }
         }
     }
 
@@ -1060,6 +1255,11 @@ impl RuntimeCore {
     #[cfg(not(target_arch = "wasm32"))]
     fn emit_script_status_update(&self, ev: ScriptStatusUpdateDto) {
         enqueue_dispatch_all(PendingEngineDispatch::ScriptStatusUpdate(ev));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emit_script_output_update(&self, ev: ScriptOutputUpdateDto) {
+        enqueue_dispatch_all(PendingEngineDispatch::ScriptOutputUpdate(ev));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1243,6 +1443,7 @@ impl HostRuntime {
     /// Returns a tracked reactive `Accessor<HostListSnapshot>` surviving TSX hot reloads.
     pub fn hosts(cx: &mut ModuleCx) -> Signal<HostListSnapshot> {
         let _ = cx;
+        core().ensure_persisted_hosts_loaded();
         try_start_engine_pump_if_needed();
         let sig = global::<HostListSnapshot>();
         sig.set(core().snapshot());
@@ -1343,6 +1544,7 @@ impl HostRuntime {
 
     /// Returns a plain snapshot list of configured hosts.
     pub fn list_hosts() -> Vec<HostSummaryDto> {
+        core().ensure_persisted_hosts_loaded();
         core().snapshot().hosts
     }
 
@@ -1423,6 +1625,7 @@ impl HostRuntime {
                 },
             );
         }
+        core().save_persisted_hosts();
         core().publish_snapshot();
         core().emit_event("hostAdded", &host_id, None);
         drain_pending_engine_dispatches();
@@ -1459,6 +1662,7 @@ impl HostRuntime {
             }
             entry.summary.clone()
         };
+        core().save_persisted_hosts();
         core().publish_snapshot();
         core().emit_event("hostUpdated", &host_id, None);
         drain_pending_engine_dispatches();
@@ -1546,6 +1750,7 @@ impl HostRuntime {
         rt.close_browser_proxy_for_host(&host_id);
         rt.voice.cleanup_on_disconnect(&host_id);
         let _ = cache.delete_host(&host_id);
+        rt.save_persisted_hosts();
         rt.publish_snapshot();
         rt.emit_event("hostRemoved", &host_id, None);
         drain_pending_engine_dispatches();
@@ -1562,6 +1767,7 @@ impl HostRuntime {
         password: Option<String>,
     ) -> Result<HostSummaryDto, String> {
         let rt = core();
+        rt.ensure_persisted_hosts_loaded();
         let (url, transport) = {
             let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard.get_mut(&host_id).ok_or_else(|| {
@@ -1675,6 +1881,7 @@ impl HostRuntime {
             let tunnel: Option<()> = None;
             #[cfg(not(target_arch = "wasm32"))]
             {
+                entry.conn_gen = entry.conn_gen.wrapping_add(1);
                 entry.wants_connection = false;
             }
             entry.summary.state = HostConnectionState::Disconnected;
@@ -1815,8 +2022,90 @@ impl HostRuntime {
         Ok(results)
     }
 
+    /// Manually reconnects a host (cancels pending backoff and connects immediately).
+    pub async fn reconnect(host_id: String) -> Result<HostSummaryDto, String> {
+        let rt = core();
+        rt.ensure_persisted_hosts_loaded();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let old_conn = {
+                let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = guard.get_mut(&host_id).ok_or_else(|| {
+                    coded_error(
+                        CODE_INVALID_ARGUMENT,
+                        format!("unknown host_id '{host_id}'"),
+                        false,
+                    )
+                })?;
+                entry.conn_gen = entry.conn_gen.wrapping_add(1);
+                entry.wants_connection = true;
+                entry.summary.state = HostConnectionState::Connecting;
+                entry.summary.latency_ms = None;
+                entry.summary.last_error = None;
+                entry.conn.take()
+            };
+            if let Some(c) = old_conn {
+                c.close();
+            }
+            rt.publish_snapshot();
+        }
+        Self::connect(host_id, None).await
+    }
+
+    /// Probes session-layer ping RTT in milliseconds and updates `latencyMs` on the host summary.
+    pub async fn probe_latency(host_id: String) -> Result<u32, String> {
+        let rt = core();
+        rt.ensure_persisted_hosts_loaded();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = rt;
+            Err(feature_unavailable_error(
+                "HostRuntime.probeLatency",
+                "RTT probe is unavailable in wasm32 native stub",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let conn = rt.get_conn(&host_id)?;
+            let started = std::time::Instant::now();
+            let sent_at = current_wall_ms();
+            let req = json!({ "type": "ping", "clientSentAt": sent_at });
+            client_runtime()
+                .spawn(async move {
+                    conn.send_rpc(req, true, Duration::from_secs(3)).await
+                })
+                .await
+                .map_err(|err| format!("probe task join error: {err}"))??;
+            let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            {
+                let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get_mut(&host_id)
+                    && entry.summary.state == HostConnectionState::Connected
+                {
+                    entry.summary.latency_ms = Some(rtt_ms);
+                }
+            }
+            rt.publish_snapshot();
+            Ok(rtt_ms)
+        }
+    }
+
+    /// Reloads persisted hosts from `client_hosts.json` in `nsh_core::data_dir()` if present.
+    pub fn reload_saved_hosts() -> Vec<HostSummaryDto> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *core()
+                .loaded_hosts_dir
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        core().ensure_persisted_hosts_loaded();
+        core().snapshot().hosts
+    }
+
     /// Returns a pure `HostApi` (`LyrelApi`) capability handle bound to `host_id`.
     pub fn get_api(host_id: String) -> Result<HostApi, String> {
+        core().ensure_persisted_hosts_loaded();
         let exists = core()
             .hosts
             .lock()
@@ -2009,6 +2298,7 @@ impl HostRuntime {
                             trimmed_label.clone()
                         }
                     };
+                    rt.save_persisted_hosts();
                     rt.publish_snapshot();
                     Ok(build_pair_and_connect_result(
                         &summary.host_id,
@@ -2203,14 +2493,20 @@ async fn connect_host_and_store_with_invite(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn finish_connected_host(
-    rt: &Arc<RuntimeCore>,
-    host_id: &str,
+type BoxConnectFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(HostSummaryDto, u32), String>> + Send + 'a>,
+>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_connected_host<'a>(
+    rt: &'a Arc<RuntimeCore>,
+    host_id: &'a str,
     conn: WsConnectionHandle,
     info: crate::transport::native_ws::AdmittedSessionInfo,
     ssh_tunnel: Option<SshTunnelHandle>,
     mut event_rx: tokio::sync::mpsc::UnboundedReceiver<ConnectionEvent>,
-) -> Result<(HostSummaryDto, u32), String> {
+) -> BoxConnectFuture<'a> {
+    Box::pin(async move {
     let (summary, my_conn_gen, old_tunnel) = {
         let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
         let entry = match guard.get_mut(host_id) {
@@ -2438,6 +2734,13 @@ async fn finish_connected_host(
                                     serde_json::to_string(&detail).ok(),
                                 );
                             }
+                            "access.accounts.changed" => {
+                                fwd_rt.emit_event(
+                                    "accessAccountsChanged",
+                                    &fwd_host_id,
+                                    serde_json::to_string(payload).ok(),
+                                );
+                            }
                             "status"
                                 if payload.get("status").and_then(Value::as_str)
                                     == Some("usage_report_changed") =>
@@ -2463,6 +2766,17 @@ async fn finish_connected_host(
                                     fwd_rt.emit_script_status_update(update.clone());
                                     fwd_rt.emit_event(
                                         "scriptStatusUpdate",
+                                        &fwd_host_id,
+                                        serde_json::to_string(&update).ok(),
+                                    );
+                                }
+                            }
+                            "lyrel.script.output.update" | "script_output_update" => {
+                                if let Ok(update) = parse_script_output_update(&fwd_host_id, payload)
+                                {
+                                    fwd_rt.emit_script_output_update(update.clone());
+                                    fwd_rt.emit_event(
+                                        "scriptOutputUpdate",
                                         &fwd_host_id,
                                         serde_json::to_string(&update).ok(),
                                     );
@@ -2536,7 +2850,7 @@ async fn finish_connected_host(
                     );
                 }
                 ConnectionEvent::Disconnected { reason } => {
-                    let (is_current, dead_tunnel) = {
+                    let (is_current, dead_tunnel, should_reconnect) = {
                         let mut guard = fwd_rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(entry) = guard.get_mut(&fwd_host_id)
                             && entry.conn_gen == my_conn_gen
@@ -2545,12 +2859,23 @@ async fn finish_connected_host(
                             entry.usage_events_sub_id = None;
                             entry.browser_host_sub_id = None;
                             let dead = entry.ssh_tunnel.take();
-                            entry.summary.state = HostConnectionState::Disconnected;
+                            let non_retryable = is_non_retryable_auth_error(&reason);
+                            let retry = entry.wants_connection && !non_retryable;
+                            if non_retryable {
+                                entry.wants_connection = false;
+                            }
+                            entry.summary.state = if retry {
+                                HostConnectionState::Reconnecting
+                            } else if non_retryable {
+                                HostConnectionState::Error
+                            } else {
+                                HostConnectionState::Disconnected
+                            };
                             entry.summary.latency_ms = None;
                             entry.summary.last_error = Some(reason.clone());
-                            (true, dead)
+                            (true, dead, retry)
                         } else {
-                            (false, None)
+                            (false, None, false)
                         }
                     };
                     if let Some(tunnel) = dead_tunnel {
@@ -2561,7 +2886,15 @@ async fn finish_connected_host(
                         fwd_rt.close_browser_proxy_for_host(&fwd_host_id);
                         fwd_rt.voice.cleanup_on_disconnect(&fwd_host_id);
                         fwd_rt.plugins.cleanup_on_disconnect(&fwd_host_id);
+                        fwd_rt.publish_snapshot();
                         fwd_rt.emit_event("disconnected", &fwd_host_id, Some(reason));
+                        if should_reconnect {
+                            spawn_backoff_reconnect(
+                                Arc::clone(&fwd_rt),
+                                fwd_host_id.clone(),
+                                my_conn_gen,
+                            );
+                        }
                     }
                     break;
                 }
@@ -2581,6 +2914,7 @@ async fn finish_connected_host(
         .await
         .unwrap_or(0);
 
+    rt.save_persisted_hosts();
     rt.publish_snapshot();
     rt.emit_event("connected", host_id, summary.server_id.clone());
     drain_pending_engine_dispatches();
@@ -2619,6 +2953,63 @@ async fn finish_connected_host(
     });
 
     Ok((summary, restored))
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_backoff_reconnect(bg_rt: Arc<RuntimeCore>, bg_host_id: String, my_conn_gen: u64) {
+    client_runtime().spawn(async move {
+        let delays_ms = [3_000u64, 6_000, 12_000, 24_000, 30_000];
+        for (attempt, delay) in delays_ms.iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(*delay)).await;
+            let target = {
+                let guard = bg_rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                guard.get(&bg_host_id).and_then(|entry| {
+                    if entry.conn.is_none()
+                        && entry.wants_connection
+                        && entry.conn_gen == my_conn_gen
+                    {
+                        Some((entry.summary.transport, entry.summary.url.clone()))
+                    } else {
+                        None
+                    }
+                })
+            };
+            let Some((transport, url)) = target else {
+                break;
+            };
+            match connect_host_and_store(&bg_rt, &bg_host_id, transport, &url, None).await {
+                Ok(_) => break,
+                Err(err) => {
+                    let non_retryable = is_non_retryable_auth_error(&err);
+                    let mut keep_going = false;
+                    {
+                        let mut guard = bg_rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = guard.get_mut(&bg_host_id)
+                            && entry.conn.is_none()
+                            && entry.conn_gen == my_conn_gen
+                        {
+                            if non_retryable
+                                || !entry.wants_connection
+                                || attempt + 1 >= delays_ms.len()
+                            {
+                                entry.wants_connection = false;
+                                entry.summary.state = HostConnectionState::Error;
+                            } else {
+                                entry.summary.state = HostConnectionState::Reconnecting;
+                                keep_going = true;
+                            }
+                            entry.summary.last_error = Some(err);
+                        }
+                    }
+                    bg_rt.publish_snapshot();
+                    if !keep_going {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Pure `LyrelApi` capability handle bound to one host (NO connection lifecycle methods!).
@@ -2806,7 +3197,7 @@ impl HostApi {
 
     /// Creates a new agent session on this host.
     pub async fn create_agent(this: Instance<Self>, config: Value) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "agent.create.request", "config": config }),
@@ -2822,7 +3213,7 @@ impl HostApi {
         include_background: Option<bool>,
         include_internal: Option<bool>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -2842,7 +3233,7 @@ impl HostApi {
         agent_id: String,
         options: Option<Value>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "fetch_agent_timeline_request",
             "agentId": agent_id,
@@ -2855,7 +3246,7 @@ impl HostApi {
 
     /// Lists registered projects (offline-first cache fallback when disconnected).
     pub async fn list_projects(this: Instance<Self>) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let cache = core().replica_cache();
         match send_host_rpc(
             &host_id,
@@ -2913,7 +3304,7 @@ impl HostApi {
 
     /// Registers a local directory as a Project.
     pub async fn add_project(this: Instance<Self>, cwd: String) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "project.add.request", "cwd": cwd }),
@@ -2929,7 +3320,7 @@ impl HostApi {
         project_id: String,
         custom_name: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -2945,7 +3336,7 @@ impl HostApi {
 
     /// Removes a Project from the daemon registry.
     pub async fn remove_project(this: Instance<Self>, project_id: String) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "project.remove.request", "projectId": project_id }),
@@ -2960,7 +3351,7 @@ impl HostApi {
         this: Instance<Self>,
         include_background: Option<bool>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let cache = core().replica_cache();
         match send_host_rpc(
             &host_id,
@@ -3034,7 +3425,7 @@ impl HostApi {
         title: Option<String>,
         idempotency_key: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "workspace.create.request",
             "source": {
@@ -3056,7 +3447,7 @@ impl HostApi {
         cwd: String,
         query: Option<String>,
     ) -> Result<BranchSuggestionsDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3077,7 +3468,7 @@ impl HostApi {
         cwd: String,
         branch: String,
     ) -> Result<ValidateBranchDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3097,7 +3488,7 @@ impl HostApi {
         this: Instance<Self>,
         cwd: String,
     ) -> Result<Vec<DiscoveredWorktreeDto>, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3116,7 +3507,7 @@ impl HostApi {
         this: Instance<Self>,
         input: CreateWorktreeWorkspaceInputDto,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut source = json!({
             "isolation": "new_worktree",
             "repoRoot": input.repo_root,
@@ -3145,7 +3536,7 @@ impl HostApi {
         this: Instance<Self>,
         input: AttachWorktreeWorkspaceInputDto,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut source = json!({
             "isolation": "existing_worktree",
             "path": input.worktree_path,
@@ -3172,7 +3563,7 @@ impl HostApi {
         this: Instance<Self>,
         workspace_ids: Vec<String>,
     ) -> Result<Vec<ArchiveInspectEntryDto>, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3192,7 +3583,7 @@ impl HostApi {
         workspace_id: String,
         force: Option<bool>,
     ) -> Result<ArchiveWorkspaceResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3213,7 +3604,7 @@ impl HostApi {
         limit: Option<u32>,
         include_background: Option<bool>,
     ) -> Result<Vec<ArchivedWorkspaceSummaryDto>, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3233,7 +3624,7 @@ impl HostApi {
         this: Instance<Self>,
         workspace_id: String,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "workspace.archive.undo.request", "workspaceId": workspace_id }),
@@ -3248,7 +3639,7 @@ impl HostApi {
         this: Instance<Self>,
         workspace_id: String,
     ) -> Result<RecoveryInspectResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3267,7 +3658,7 @@ impl HostApi {
         this: Instance<Self>,
         workspace_id: String,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -3285,7 +3676,7 @@ impl HostApi {
         this: Instance<Self>,
         workspace_id: String,
     ) -> Result<bool, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3309,7 +3700,7 @@ impl HostApi {
         this: Instance<Self>,
         workspace_id: String,
     ) -> Result<bool, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3334,7 +3725,7 @@ impl HostApi {
         this: Instance<Self>,
         repo_root: String,
     ) -> Result<ProjectConfigReadResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3356,7 +3747,7 @@ impl HostApi {
         config_json: String,
         expected_revision: Option<ProjectConfigRevisionDto>,
     ) -> Result<ProjectConfigWriteResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let parsed_config: Value = serde_json::from_str(&config_json).map_err(|err| {
             coded_error(
                 CODE_INVALID_ARGUMENT,
@@ -3389,7 +3780,7 @@ impl HostApi {
     pub async fn list_available_providers(
         this: Instance<Self>,
     ) -> Result<Vec<AvailableProviderDto>, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "list_available_providers_request" }),
@@ -3407,7 +3798,7 @@ impl HostApi {
         if_none_match: Option<String>,
         known_hashes: Option<Vec<String>>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "get_providers_snapshot_request" });
         if let Some(dir) = cwd {
             msg["cwd"] = Value::String(dir);
@@ -3427,7 +3818,7 @@ impl HostApi {
         cwd: Option<String>,
         providers: Option<Vec<String>>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "refresh_providers_snapshot_request" });
         if let Some(dir) = cwd {
             msg["cwd"] = Value::String(dir);
@@ -3442,7 +3833,7 @@ impl HostApi {
     pub async fn list_provider_instances(
         this: Instance<Self>,
     ) -> Result<Vec<ProviderInstanceDto>, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "lyrel.provider_instance.list.request" }),
@@ -3458,7 +3849,7 @@ impl HostApi {
         this: Instance<Self>,
         instance_id: String,
     ) -> Result<ProviderInstanceDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3477,7 +3868,7 @@ impl HostApi {
         this: Instance<Self>,
         input: CreateProviderInstanceInputDto,
     ) -> Result<ProviderInstanceDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let config_val: Value = match input.config_json.as_deref().map(str::trim) {
             Some(raw) if !raw.is_empty() => serde_json::from_str(raw).map_err(|err| {
                 coded_error(
@@ -3516,7 +3907,7 @@ impl HostApi {
         instance_id: String,
         patch: UpdateProviderInstanceInputDto,
     ) -> Result<ProviderInstanceDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "lyrel.provider_instance.update.request",
             "instanceId": instance_id,
@@ -3563,7 +3954,7 @@ impl HostApi {
         this: Instance<Self>,
         instance_id: String,
     ) -> Result<bool, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3587,7 +3978,7 @@ impl HostApi {
         provider: String,
         refresh: Option<bool>,
     ) -> Result<ProviderInstallationInfoDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3608,7 +3999,7 @@ impl HostApi {
         provider: String,
         refresh: Option<bool>,
     ) -> Result<ProviderUpdateCheckResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3628,7 +4019,7 @@ impl HostApi {
         this: Instance<Self>,
         provider: String,
     ) -> Result<ProviderUpdateOutcomeDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3647,7 +4038,7 @@ impl HostApi {
         this: Instance<Self>,
         input: SwitchAgentProviderInputDto,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "agent.provider.switch.request",
             "agentId": input.agent_id,
@@ -3697,7 +4088,7 @@ impl HostApi {
         model_id: Option<String>,
         expected_provider: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "set_agent_model_request",
             "agentId": agent_id,
@@ -3716,7 +4107,7 @@ impl HostApi {
         mode_id: String,
         expected_provider: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "set_agent_mode_request",
             "agentId": agent_id,
@@ -3735,7 +4126,7 @@ impl HostApi {
         thinking_option_id: Option<String>,
         expected_provider: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "set_agent_thinking_request",
             "agentId": agent_id,
@@ -3752,7 +4143,7 @@ impl HostApi {
         this: Instance<Self>,
         input: ApplyAgentConfigInputDto,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut config = serde_json::Map::new();
         if input.clear_model == Some(true) {
             config.insert("modelId".to_owned(), Value::Null);
@@ -3802,7 +4193,7 @@ impl HostApi {
         this: Instance<Self>,
         provider: String,
     ) -> Result<ProviderDiagnosticDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3820,7 +4211,7 @@ impl HostApi {
     pub async fn get_provider_preferences(
         this: Instance<Self>,
     ) -> Result<ProviderPreferencesDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "lyrel.provider.preferences_get.request" }),
@@ -3836,7 +4227,7 @@ impl HostApi {
         this: Instance<Self>,
         input: SetProviderPreferencesInputDto,
     ) -> Result<ProviderPreferencesDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let msg = if let Some(provider) = input.provider.filter(|s| !s.trim().is_empty()) {
             let mut entry = serde_json::Map::new();
             if let Some(enabled) = input.enabled {
@@ -3935,7 +4326,7 @@ impl HostApi {
         this: Instance<Self>,
         order: Vec<String>,
     ) -> Result<ProviderPreferencesDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -3955,7 +4346,7 @@ impl HostApi {
         workspace_id: String,
         title: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "workspace.title.set.request", "workspaceId": workspace_id, "title": title }),
@@ -3971,7 +4362,7 @@ impl HostApi {
         workspace_id: String,
         pinned: bool,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "workspace.pin.set.request", "workspaceId": workspace_id, "pinned": pinned }),
@@ -3983,7 +4374,7 @@ impl HostApi {
 
     /// Lists workspace labels for this host (updates independent per-Host `ReplicaCache` replica).
     pub async fn list_workspace_labels(this: Instance<Self>) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let cache = core().replica_cache();
         match send_host_rpc(
             &host_id,
@@ -4034,7 +4425,7 @@ impl HostApi {
         label: String,
         assigned: bool,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -4056,7 +4447,7 @@ impl HostApi {
         new_name: Option<String>,
         color: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -4076,7 +4467,7 @@ impl HostApi {
         this: Instance<Self>,
         name: String,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "workspace.label.delete.request", "name": name }),
@@ -4092,7 +4483,7 @@ impl HostApi {
         agent_id: String,
         payload: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "send_agent_message_request",
             "agentId": agent_id,
@@ -4126,7 +4517,7 @@ impl HostApi {
         agent_id: String,
         payload: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "send_agent_message_request",
             "agentId": agent_id,
@@ -4157,7 +4548,7 @@ impl HostApi {
 
     /// Interrupts the active agent turn.
     pub async fn interrupt_agent(this: Instance<Self>, agent_id: String) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "cancel_agent_request", "agentId": agent_id }),
@@ -4174,7 +4565,7 @@ impl HostApi {
         action: String,
         payload: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let (msg_type, idempotent, mut msg) = match action.as_str() {
             "list" => (
                 "lyrel.queue.list.request".to_owned(),
@@ -4228,7 +4619,7 @@ impl HostApi {
 
     /// Lists read-only provider `child_session` subagent scopes belonging to `agent_id`.
     pub async fn list_subagents(this: Instance<Self>, agent_id: String) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "agent.provider_subagents.list.request", "agentId": agent_id }),
@@ -4244,7 +4635,7 @@ impl HostApi {
         agent_id: String,
         subagent_id: String,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -4266,7 +4657,7 @@ impl HostApi {
         request_id: String,
         payload: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "agent_permission_response",
             "agentId": agent_id,
@@ -4319,7 +4710,7 @@ impl HostApi {
         request_id: String,
         payload: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "agent_permission_response",
             "agentId": agent_id,
@@ -4391,7 +4782,7 @@ impl HostApi {
         parent_path: String,
         name: String,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -4412,7 +4803,7 @@ impl HostApi {
         target_directory: String,
         clone_protocol: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "project.github.clone.request",
             "repo": repo,
@@ -4429,7 +4820,7 @@ impl HostApi {
         this: Instance<Self>,
         payload: Option<Value>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "fetch_recent_provider_sessions_request" });
         if let Some(p) = payload {
             merge_payload_preserving_reserved(&mut msg, p, &["type"]);
@@ -4442,7 +4833,7 @@ impl HostApi {
         this: Instance<Self>,
         payload: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "import_agent_request" });
         merge_payload_preserving_reserved(&mut msg, payload, &["type"]);
         send_host_rpc(&host_id, msg, false, 20_000).await
@@ -4454,7 +4845,7 @@ impl HostApi {
         agent_id: String,
         payload: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "agent.rewind.request",
             "agentId": agent_id,
@@ -4470,7 +4861,7 @@ impl HostApi {
         agent_id: String,
         payload: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "agent.fork_context.request",
             "sourceAgentId": agent_id,
@@ -4486,7 +4877,7 @@ impl HostApi {
         action: String,
         payload: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let idempotent = action == "list";
         let mut msg = json!({
             "type": format!("lyrel.heartbeat.{action}.request"),
@@ -4503,7 +4894,7 @@ impl HostApi {
         query: String,
         options: Option<Value>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "directory_suggestions_request",
             "cwd": cwd,
@@ -4522,7 +4913,7 @@ impl HostApi {
         mime_type: String,
         bytes: Vec<u8>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (host_id, file_name, mime_type, bytes);
@@ -4566,7 +4957,7 @@ impl HostApi {
         query: String,
         active_index: Option<i64>,
     ) -> Result<PaneFindResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let reducers = core()
             .timeline_reducers
             .lock()
@@ -4592,7 +4983,7 @@ impl HostApi {
         cwd: Option<String>,
         workspace_id: Option<String>,
     ) -> Result<Vec<TerminalInfoDto>, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "list_terminals_request" });
         if let Some(c) = cwd {
             msg["cwd"] = Value::String(c);
@@ -4610,7 +5001,7 @@ impl HostApi {
         cwd: Option<String>,
         workspace_id: Option<String>,
     ) -> Result<(), String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "subscribe_terminals_request" });
         if let Some(c) = cwd {
             msg["cwd"] = Value::String(c);
@@ -4628,7 +5019,7 @@ impl HostApi {
         cwd: Option<String>,
         workspace_id: Option<String>,
     ) -> Result<(), String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (host_id, cwd, workspace_id);
@@ -4656,7 +5047,7 @@ impl HostApi {
         this: Instance<Self>,
         input: CreateTerminalInputDto,
     ) -> Result<TerminalInfoDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let rows = input.rows.unwrap_or(24).max(1);
         let cols = input.cols.unwrap_or(80).max(1);
         let mut msg = json!({
@@ -4692,7 +5083,7 @@ impl HostApi {
         terminal_id: String,
         title: String,
     ) -> Result<TerminalInfoDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -4714,7 +5105,7 @@ impl HostApi {
         terminal_id: String,
         max_history_lines: Option<u32>,
     ) -> Result<TerminalSubscribeResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "subscribe_terminal_request",
             "terminalId": terminal_id,
@@ -4731,7 +5122,7 @@ impl HostApi {
         this: Instance<Self>,
         terminal_id: String,
     ) -> Result<(), String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (host_id, terminal_id);
@@ -4784,7 +5175,7 @@ impl HostApi {
         terminal_id: String,
         data: String,
     ) -> Result<(), String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (host_id, terminal_id, data);
@@ -4808,7 +5199,7 @@ impl HostApi {
         cols: u32,
         intent: TerminalResizeIntentKind,
     ) -> Result<(), String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (host_id, terminal_id, rows, cols, intent);
@@ -4829,7 +5220,7 @@ impl HostApi {
         this: Instance<Self>,
         terminal_id: String,
     ) -> Result<TerminalInfoDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -4855,7 +5246,7 @@ impl HostApi {
         end: Option<i64>,
         strip_ansi: Option<bool>,
     ) -> Result<String, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "capture_terminal_request",
             "terminalId": terminal_id,
@@ -4875,7 +5266,7 @@ impl HostApi {
     pub async fn list_terminal_profiles(
         this: Instance<Self>,
     ) -> Result<Vec<TerminalProfileDto>, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "lyrel.terminal_profile.list.request" }),
@@ -4891,7 +5282,7 @@ impl HostApi {
         this: Instance<Self>,
         payload: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "lyrel.terminal_profile.upsert.request" });
         merge_payload_preserving_reserved(&mut msg, payload, &["type"]);
         send_host_rpc(&host_id, msg, true, 10_000).await
@@ -4902,7 +5293,7 @@ impl HostApi {
         this: Instance<Self>,
         profile_id: String,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -4919,7 +5310,7 @@ impl HostApi {
     pub async fn get_terminal_profile_config(
         this: Instance<Self>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "lyrel.terminal_profile.config.get.request" }),
@@ -4934,7 +5325,7 @@ impl HostApi {
         this: Instance<Self>,
         payload: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "lyrel.terminal_profile.config.set.request" });
         merge_payload_preserving_reserved(&mut msg, payload, &["type"]);
         send_host_rpc(&host_id, msg, true, 10_000).await
@@ -4944,7 +5335,7 @@ impl HostApi {
     pub async fn get_daemon_config(
         this: Instance<Self>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "get_daemon_config_request" }),
@@ -4959,7 +5350,7 @@ impl HostApi {
         this: Instance<Self>,
         config: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -4977,7 +5368,7 @@ impl HostApi {
         this: Instance<Self>,
         terminal_id: String,
     ) -> Result<TerminalActivityDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -4996,7 +5387,7 @@ impl HostApi {
         this: Instance<Self>,
         terminal_id: String,
     ) -> Result<TerminalActivityDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -5023,7 +5414,7 @@ impl HostApi {
         cwd: String,
         path: Option<String>,
     ) -> Result<FsListResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "file_explorer_request",
             "cwd": cwd,
@@ -5045,7 +5436,7 @@ impl HostApi {
         max_bytes: Option<u64>,
         if_revision: Option<String>,
     ) -> Result<FsFileReadResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "file_explorer_request",
             "cwd": cwd,
@@ -5070,7 +5461,7 @@ impl HostApi {
         this: Instance<Self>,
         input: FsFileWriteInputDto,
     ) -> Result<FsFileWriteResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "fs.file.write.request",
             "cwd": input.cwd,
@@ -5096,7 +5487,7 @@ impl HostApi {
         path: String,
         consumer_id: Option<String>,
     ) -> Result<FsFileSubscribeResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let server_id = core().server_id_for_host(&host_id);
         let norm_path = path.trim().replace('\\', "/");
         let consumer = consumer_id
@@ -5166,7 +5557,7 @@ impl HostApi {
         consumer_id: Option<String>,
         subscription_id: Option<String>,
     ) -> Result<bool, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let server_id = core().server_id_for_host(&host_id);
         let norm_path = path.trim().replace('\\', "/");
         let consumer = consumer_id
@@ -5235,7 +5626,7 @@ impl HostApi {
         name: String,
         kind: String,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -5258,7 +5649,7 @@ impl HostApi {
         path: String,
         name: String,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -5279,7 +5670,7 @@ impl HostApi {
         cwd: String,
         path: String,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -5299,7 +5690,7 @@ impl HostApi {
         cwd: String,
         path: String,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -5320,7 +5711,7 @@ impl HostApi {
         path: String,
         subscription_id: Option<String>,
     ) -> Result<DirectorySubscribeResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "lyrel.fs.directory.subscribe.request",
             "cwd": cwd,
@@ -5338,7 +5729,7 @@ impl HostApi {
         this: Instance<Self>,
         subscription_id: String,
     ) -> Result<(), String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let _ = send_host_rpc(
             &host_id,
             json!({
@@ -5377,7 +5768,7 @@ impl HostApi {
         cwd: String,
         path: String,
     ) -> Result<FileDownloadTokenDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -5399,7 +5790,7 @@ impl HostApi {
         mime_type: String,
         bytes: Vec<u8>,
     ) -> Result<FileUploadResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (host_id, file_name, mime_type, bytes);
@@ -5453,7 +5844,7 @@ impl HostApi {
         this: Instance<Self>,
         input: DiffSubscribeInputDto,
     ) -> Result<DiffSubscribeResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let server_id = core().server_id_for_host(&host_id);
         let scope = format!(
             "diff:{}|{}|{}|{}|{}",
@@ -5584,7 +5975,7 @@ impl HostApi {
         subscription_id: String,
         consumer_id: Option<String>,
     ) -> Result<bool, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let release = core()
             .diff_mux
             .lock()
@@ -5623,7 +6014,7 @@ impl HostApi {
         cwd: String,
         compare: Value,
     ) -> Result<DiffSnapshotDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -5640,7 +6031,7 @@ impl HostApi {
 
     /// Fetches directory-backed Git status (`checkout_status_request`).
     pub async fn checkout_status(this: Instance<Self>, cwd: String) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "checkout_status_request", "cwd": cwd }),
@@ -5652,7 +6043,7 @@ impl HostApi {
 
     /// Forces a fresh Git status refresh (`checkout.refresh.request`).
     pub async fn checkout_refresh(this: Instance<Self>, cwd: String) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "checkout.refresh.request", "cwd": cwd }),
@@ -5670,7 +6061,7 @@ impl HostApi {
         message: Option<String>,
         add_all: Option<bool>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "checkout_commit_request",
             "cwd": cwd,
@@ -5693,7 +6084,7 @@ impl HostApi {
         squash: Option<bool>,
         message: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "checkout_merge_request",
             "cwd": cwd,
@@ -5717,7 +6108,7 @@ impl HostApi {
         cwd: String,
         base_branch: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "checkout_merge_from_base_request",
             "cwd": cwd,
@@ -5730,7 +6121,7 @@ impl HostApi {
 
     /// Pulls upstream changes (`checkout_pull_request`).
     pub async fn checkout_pull(this: Instance<Self>, cwd: String) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "checkout_pull_request", "cwd": cwd }),
@@ -5742,7 +6133,7 @@ impl HostApi {
 
     /// Pushes current branch upstream (`checkout_push_request`).
     pub async fn checkout_push(this: Instance<Self>, cwd: String) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "checkout_push_request", "cwd": cwd }),
@@ -5758,7 +6149,7 @@ impl HostApi {
         cwd: String,
         paths: Vec<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -5778,7 +6169,7 @@ impl HostApi {
         cwd: String,
         paths: Vec<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -5798,7 +6189,7 @@ impl HostApi {
         cwd: String,
         paths: Vec<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -5818,7 +6209,7 @@ impl HostApi {
         cwd: String,
         branch: String,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -5838,7 +6229,7 @@ impl HostApi {
         cwd: String,
         branch: String,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -5859,7 +6250,7 @@ impl HostApi {
         message: Option<String>,
         include_untracked: Option<bool>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "stash_save_request",
             "cwd": cwd,
@@ -5880,7 +6271,7 @@ impl HostApi {
         stash_ref: Option<String>,
         index: Option<u32>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "stash_pop_request",
             "cwd": cwd,
@@ -5896,7 +6287,7 @@ impl HostApi {
 
     /// Lists Git stash entries (`stash_list_request`).
     pub async fn stash_list(this: Instance<Self>, cwd: String) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "stash_list_request", "cwd": cwd }),
@@ -5908,7 +6299,7 @@ impl HostApi {
 
     /// Lists recent commits on the current branch (`checkout.commits.list.request`).
     pub async fn checkout_commits_list(this: Instance<Self>, cwd: String) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "checkout.commits.list.request", "cwd": cwd }),
@@ -5926,7 +6317,7 @@ impl HostApi {
         path: Option<String>,
         max_bytes: Option<u64>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "checkout.commits.file_diff.request",
             "cwd": cwd,
@@ -5943,7 +6334,7 @@ impl HostApi {
 
     /// Fetches directory-backed **Change request** status (`checkout_pr_status_request`).
     pub async fn checkout_pr_status(this: Instance<Self>, cwd: String) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "checkout_pr_status_request", "cwd": cwd }),
@@ -5960,7 +6351,7 @@ impl HostApi {
         number: u64,
         remote: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "pull_request_timeline_request",
             "cwd": cwd,
@@ -5984,7 +6375,7 @@ impl HostApi {
         draft: Option<bool>,
         remote: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "checkout_pr_create_request",
             "cwd": cwd,
@@ -6017,7 +6408,7 @@ impl HostApi {
         delete_branch: Option<bool>,
         remote: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "checkout_pr_merge_request",
             "cwd": cwd,
@@ -6044,7 +6435,7 @@ impl HostApi {
         method: Option<String>,
         remote: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "checkout.forge.set_auto_merge.request",
             "cwd": cwd,
@@ -6070,7 +6461,7 @@ impl HostApi {
         check_name: Option<String>,
         remote: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "checkout.forge.get_check_details.request",
             "cwd": cwd,
@@ -6102,7 +6493,7 @@ impl HostApi {
         limit: Option<u32>,
         remote: Option<String>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "forge.search.request",
             "cwd": cwd,
@@ -6126,7 +6517,7 @@ impl HostApi {
         this: Instance<Self>,
         input: CreateWorktreeFromForgeInputDto,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut fc = json!({
             "number": input.number,
         });
@@ -6171,7 +6562,7 @@ impl HostApi {
     /// Sends a session-layer RTT `ping` (isolated from the top-level keepalive `ping`),
     /// updating `HostSummaryDto.latencyMs` when connected.
     pub async fn ping_rtt(this: Instance<Self>) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let started = std::time::Instant::now();
         let sent_at = current_wall_ms();
         let resp = send_host_rpc(
@@ -6192,7 +6583,7 @@ impl HostApi {
 
     /// Fetches the host's orchestration skills status snapshot (`agent.skills.get_status.request`).
     pub async fn get_agent_skills_status(this: Instance<Self>) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "agent.skills.get_status.request" }),
@@ -6211,7 +6602,7 @@ impl HostApi {
         selection: Value,
         confirmed_removals: Option<Vec<String>>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "agent.skills.save_selection.request",
             "selection": selection,
@@ -6224,7 +6615,7 @@ impl HostApi {
 
     /// Reconciles managed orchestration skills on the host (`agent.skills.reconcile.request`).
     pub async fn reconcile_agent_skills(this: Instance<Self>) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "agent.skills.reconcile.request" }),
@@ -6236,7 +6627,7 @@ impl HostApi {
 
     /// Uninstalls managed orchestration skills on the host (`agent.skills.uninstall.request`).
     pub async fn uninstall_agent_skills(this: Instance<Self>) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({ "type": "agent.skills.uninstall.request" }),
@@ -6252,7 +6643,7 @@ impl HostApi {
         this: Instance<Self>,
         selection: Value,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -6272,7 +6663,7 @@ impl HostApi {
     /// Reads the daemon's opt-in **Relay** configuration and live connection state
     /// (`lyrel.relay.status.get.request`; requires `access.manage`).
     pub async fn get_relay_status(this: Instance<Self>) -> Result<RelayStatusDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "lyrel.relay.status.get.request" }),
@@ -6291,7 +6682,7 @@ impl HostApi {
         this: Instance<Self>,
         input: RelayConfigInputDto,
     ) -> Result<RelayStatusDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "lyrel.relay.config.update.request",
             "enabled": input.enabled,
@@ -6321,7 +6712,7 @@ impl HostApi {
 
     /// Queries the host's access policy and the calling principal (`access.status.get.request`).
     pub async fn access_status_get(this: Instance<Self>) -> Result<AccessStatusDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "access.status.get.request" }),
@@ -6337,7 +6728,7 @@ impl HostApi {
         this: Instance<Self>,
         input: AccessPolicySetInputDto,
     ) -> Result<AccessPolicySetResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "access.policy.set.request" });
         if let Some(mode) = input.mode {
             msg["mode"] = Value::String(mode);
@@ -6354,7 +6745,7 @@ impl HostApi {
         this: Instance<Self>,
         observe: Option<bool>,
     ) -> Result<AccessAccountsListResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "access.accounts.list.request" });
         if let Some(obs) = observe {
             msg["observe"] = Value::Bool(obs);
@@ -6369,7 +6760,7 @@ impl HostApi {
         this: Instance<Self>,
         input: AccessAccountUpdateInputDto,
     ) -> Result<AccessAccountDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "access.account.update.request" });
         if let Some(aid) = input.account_id {
             msg["accountId"] = Value::String(aid);
@@ -6400,7 +6791,7 @@ impl HostApi {
         this: Instance<Self>,
         account_id: String,
     ) -> Result<AccessAccountRevokeResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -6420,7 +6811,7 @@ impl HostApi {
         this: Instance<Self>,
         credential_id: String,
     ) -> Result<AccessCredentialRevokeResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -6440,7 +6831,7 @@ impl HostApi {
         this: Instance<Self>,
         input: AccessInvitationCreateInputDto,
     ) -> Result<AccessInvitationCreateResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "access.invitation.create.request",
             "targetKind": input.target_kind,
@@ -6465,7 +6856,7 @@ impl HostApi {
     pub async fn access_invitation_list(
         this: Instance<Self>,
     ) -> Result<AccessInvitationListResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "access.invitation.list.request" }),
@@ -6481,7 +6872,7 @@ impl HostApi {
         this: Instance<Self>,
         invitation_id: String,
     ) -> Result<AccessInvitationRevokeResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -6501,7 +6892,7 @@ impl HostApi {
         this: Instance<Self>,
         input: AccessSessionEvictInputDto,
     ) -> Result<AccessSessionEvictResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "access.session.evict.request" });
         if let Some(sid) = input.session_id {
             msg["sessionId"] = Value::String(sid);
@@ -6519,7 +6910,7 @@ impl HostApi {
         this: Instance<Self>,
         input: AccessSessionScopeInputDto,
     ) -> Result<AccessSessionSetScopeResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "access.session.set_scope.request",
             "sessionId": input.session_id,
@@ -6552,7 +6943,7 @@ impl HostApi {
         this: Instance<Self>,
         observe: Option<bool>,
     ) -> Result<ConnectedHostDirectoryDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "hosts.list.request" });
         if let Some(obs) = observe {
             msg["observe"] = Value::Bool(obs);
@@ -6566,7 +6957,7 @@ impl HostApi {
         this: Instance<Self>,
         input: ConnectedHostAddInputDto,
     ) -> Result<ConnectedHostSummaryDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut body = json!({
             "connection": input.connection,
         });
@@ -6605,7 +6996,7 @@ impl HostApi {
         this: Instance<Self>,
         input: ConnectedHostUpdateInputDto,
     ) -> Result<ConnectedHostSummaryDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut patch = json!({});
         if input.clear_label == Some(true) {
             patch["label"] = Value::Null;
@@ -6650,7 +7041,7 @@ impl HostApi {
         this: Instance<Self>,
         registration_id: String,
     ) -> Result<ConnectedHostRemoveResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let _ = send_host_rpc(
             &host_id,
             json!({
@@ -6674,7 +7065,7 @@ impl HostApi {
     /// Queries the daemon's outbound **Hub** relationship status
     /// (`hub.management.daemon.get_status.request`).
     pub async fn hub_get_status(this: Instance<Self>) -> Result<HubStatusDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "hub.management.daemon.get_status.request" }),
@@ -6690,7 +7081,7 @@ impl HostApi {
         this: Instance<Self>,
         input: HubConnectInputDto,
     ) -> Result<HubStatusDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -6712,7 +7103,7 @@ impl HostApi {
         this: Instance<Self>,
         force: Option<bool>,
     ) -> Result<HubDisconnectResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "hub.management.daemon.disconnect.request" });
         if let Some(f) = force {
             msg["force"] = Value::Bool(f);
@@ -6727,7 +7118,7 @@ impl HostApi {
         this: Instance<Self>,
         input: HubPermissionsUpdateInputDto,
     ) -> Result<HubStatusDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -6752,7 +7143,7 @@ impl HostApi {
         this: Instance<Self>,
         project_root: String,
     ) -> Result<ProjectTriggersValidationDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -6771,7 +7162,7 @@ impl HostApi {
     pub async fn network_tunnel_create_ticket(
         this: Instance<Self>,
     ) -> Result<NetworkTunnelTicketDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "network.tunnel.create_ticket.request" }),
@@ -6794,7 +7185,7 @@ impl HostApi {
         this: Instance<Self>,
         observe: Option<bool>,
     ) -> Result<McpServerStatusDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "mcp_server.get_status.request" });
         if let Some(obs) = observe {
             msg["observe"] = Value::Bool(obs);
@@ -6811,7 +7202,7 @@ impl HostApi {
         this: Instance<Self>,
         input: McpServerConfigureInputDto,
     ) -> Result<McpServerStatusDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let msg = build_mcp_server_configure_request(&input)?;
         let resp = send_host_rpc(&host_id, msg, false, 20_000).await?;
         parse_mcp_server_status(&resp)
@@ -6826,7 +7217,7 @@ impl HostApi {
         this: Instance<Self>,
         observe: Option<bool>,
     ) -> Result<McpServerAccessSnapshotDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "mcp_server.access.list.request" });
         if let Some(obs) = observe {
             msg["observe"] = Value::Bool(obs);
@@ -6842,7 +7233,7 @@ impl HostApi {
         this: Instance<Self>,
         input: McpServerTokenCreateInputDto,
     ) -> Result<McpServerTokenCreateResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "mcp_server.tokens.create.request",
             "label": input.label,
@@ -6860,7 +7251,7 @@ impl HostApi {
         this: Instance<Self>,
         credential_id: String,
     ) -> Result<McpServerCredentialRevokeResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -6880,7 +7271,7 @@ impl HostApi {
         this: Instance<Self>,
         input: McpServerApprovalDecideInputDto,
     ) -> Result<McpServerApprovalDecideResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let msg = build_mcp_server_approval_decide_request(&input)?;
         let resp = send_host_rpc(&host_id, msg, false, 10_000).await?;
         parse_mcp_server_approval_decide_response(&resp)
@@ -6892,7 +7283,7 @@ impl HostApi {
         this: Instance<Self>,
         permissions: Vec<String>,
     ) -> Result<McpServerApprovalCodeCreateResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -6915,7 +7306,7 @@ impl HostApi {
     pub async fn tunnel_list_providers(
         this: Instance<Self>,
     ) -> Result<Vec<TunnelProviderInfoDto>, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "tunnel.providers.list.request" }),
@@ -6934,7 +7325,7 @@ impl HostApi {
         this: Instance<Self>,
         observe: Option<bool>,
     ) -> Result<Vec<TunnelExposureDto>, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "tunnel.exposures.list.request" });
         if let Some(obs) = observe {
             msg["observe"] = Value::Bool(obs);
@@ -6948,7 +7339,7 @@ impl HostApi {
         this: Instance<Self>,
         input: TunnelExposureOpenInputDto,
     ) -> Result<TunnelExposureDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "tunnel.exposure.open.request",
             "providerId": input.provider_id,
@@ -6973,7 +7364,7 @@ impl HostApi {
         this: Instance<Self>,
         exposure_id: String,
     ) -> Result<TunnelExposureCloseResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -7000,7 +7391,7 @@ impl HostApi {
         this: Instance<Self>,
         input: Option<UsageListReportsInputDto>,
     ) -> Result<UsageListReportsResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let opts = input.unwrap_or_default();
         let timeout_ms = opts.timeout_ms.unwrap_or(30_000);
         let req_id = opts
@@ -7099,7 +7490,7 @@ impl HostApi {
         this: Instance<Self>,
         enabled: bool,
     ) -> Result<bool, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let old_sub_id = {
             let mut guard = core().hosts.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard.get_mut(&host_id).ok_or_else(|| {
@@ -7174,16 +7565,14 @@ impl HostApi {
     /// Per `COMPAT(usageSetting)`, returns `{ enabled: true, supported: false }` when the
     /// connected host does not advertise `server_info.features.usageSetting`.
     pub async fn usage_get_enabled(this: Instance<Self>) -> Result<DaemonUsageSettingDto, String> {
-        let (host_id, supported) = this.with(|s| {
-            let sup = core()
-                .hosts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&s.host_id)
-                .and_then(|e| e.summary.server_features.as_ref())
-                .is_some_and(|f| f.usage_setting);
-            (s.host_id.clone(), sup)
-        });
+        let host_id = host_id_from(&this)?;
+        let supported = core()
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&host_id)
+            .and_then(|e| e.summary.server_features.as_ref())
+            .is_some_and(|f| f.usage_setting);
         if !supported {
             return Ok(DaemonUsageSettingDto {
                 enabled: true,
@@ -7211,16 +7600,14 @@ impl HostApi {
         this: Instance<Self>,
         enabled: bool,
     ) -> Result<DaemonUsageSettingDto, String> {
-        let (host_id, supported) = this.with(|s| {
-            let sup = core()
-                .hosts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&s.host_id)
-                .and_then(|e| e.summary.server_features.as_ref())
-                .is_some_and(|f| f.usage_setting);
-            (s.host_id.clone(), sup)
-        });
+        let host_id = host_id_from(&this)?;
+        let supported = core()
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&host_id)
+            .and_then(|e| e.summary.server_features.as_ref())
+            .is_some_and(|f| f.usage_setting);
         if !supported {
             return Err(coded_error(
                 "unsupported_capability",
@@ -7255,7 +7642,7 @@ impl HostApi {
         include_providers: Option<bool>,
         force_refresh: Option<bool>,
     ) -> Result<DaemonStatusDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "daemon.get_status.request" });
         if let Some(inc) = include_providers {
             msg["includeProviders"] = Value::Bool(inc);
@@ -7273,7 +7660,7 @@ impl HostApi {
         enabled: bool,
         confirmed: Option<bool>,
     ) -> Result<TailscaleSetResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "daemon.tailscale.set.request",
             "enabled": enabled,
@@ -7292,7 +7679,7 @@ impl HostApi {
         observe: Option<bool>,
         include_internal: Option<bool>,
     ) -> Result<DaemonClientsListResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "daemon.clients.list.request" });
         if let Some(obs) = observe {
             msg["observe"] = Value::Bool(obs);
@@ -7310,7 +7697,7 @@ impl HostApi {
         password: Option<String>,
         current_password: Option<String>,
     ) -> Result<DaemonPasswordSetResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "daemon.auth.password.set.request",
             "password": password,
@@ -7328,7 +7715,7 @@ impl HostApi {
         reason: Option<String>,
         kill_terminals: Option<bool>,
     ) -> Result<RestartServerResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let keep_terminals = kill_terminals != Some(true);
         let mut msg = json!({
             "type": "restart_server_request",
@@ -7360,7 +7747,7 @@ impl HostApi {
         workspace_id: Option<String>,
         supported_commands: Vec<String>,
     ) -> Result<BrowserHostRegistrationDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let msg = build_browser_host_register_request(
             &host_kind,
             label,
@@ -7386,7 +7773,7 @@ impl HostApi {
         this: Instance<Self>,
         subscription_id: String,
     ) -> Result<bool, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let _ = send_host_rpc(
             &host_id,
             json!({
@@ -7556,7 +7943,7 @@ impl HostApi {
         this: Instance<Self>,
         profile_id: String,
     ) -> Result<BrowserProxyStatusDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (host_id, profile_id);
@@ -7656,7 +8043,7 @@ impl HostApi {
     pub async fn browser_close_remote_proxy(
         this: Instance<Self>,
     ) -> Result<BrowserProxyStatusDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         #[cfg(not(target_arch = "wasm32"))]
         {
             let pool = core().browser_proxy_pool.clone();
@@ -7686,7 +8073,7 @@ impl HostApi {
         this: Instance<Self>,
         workspace_id: String,
     ) -> Result<Vec<ScriptStatusEntryDto>, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -7706,7 +8093,7 @@ impl HostApi {
         workspace_id: String,
         script_name: String,
     ) -> Result<ScriptActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -7727,7 +8114,7 @@ impl HostApi {
         workspace_id: String,
         script_name: String,
     ) -> Result<ScriptActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -7749,7 +8136,7 @@ impl HostApi {
         script_name: String,
         provider_id: String,
     ) -> Result<ScriptTunnelResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -7771,7 +8158,7 @@ impl HostApi {
         workspace_id: String,
         script_name: String,
     ) -> Result<ScriptTunnelResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -7807,13 +8194,55 @@ impl HostApi {
         }))
     }
 
+    /// Fetches the bounded ring-buffer output snapshot for a workspace script or service.
+    pub async fn get_workspace_script_output(
+        this: Instance<Self>,
+        workspace_id: String,
+        script_name: String,
+    ) -> Result<ScriptOutputDto, String> {
+        let host_id = host_id_from(&this)?;
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.script.output.request",
+                "workspaceId": workspace_id,
+                "scriptName": script_name,
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        parse_script_output_response(&resp)
+    }
+
+    /// Subscribes to `lyrel.script.output.update` / `script_output_update` events (`"*"` matches all workspaces).
+    pub fn on_script_output_update(
+        &self,
+        workspace_id: String,
+        #[args(event)] listener: Callback<ScriptOutputUpdateDto>,
+    ) -> Result<Stop, String> {
+        let _ = current_thread_mailbox_id();
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        let host_id = self.host_id.clone();
+        ENGINE_SCRIPT_OUTPUT_LISTENERS.with(|map| {
+            map.borrow_mut()
+                .insert(id, (host_id, workspace_id, listener));
+        });
+        Ok(Stop::new(move || {
+            ENGINE_SCRIPT_OUTPUT_LISTENERS.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+            maybe_prune_thread_mailbox();
+        }))
+    }
+
     // -------------------------------------------------------------------------
     // Slice 6: Schedules (`schedule/*`)
     // -------------------------------------------------------------------------
 
     /// Lists all persisted schedules (`schedule/list`).
     pub async fn list_schedules(this: Instance<Self>) -> Result<ScheduleListResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp =
             send_host_rpc(&host_id, json!({ "type": "schedule/list" }), true, 10_000).await?;
         parse_schedule_list_response(&resp)
@@ -7824,7 +8253,7 @@ impl HostApi {
         this: Instance<Self>,
         input: ScheduleCreateInputDto,
     ) -> Result<ScheduleActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let msg = build_schedule_create_request(&input)?;
         let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
         parse_schedule_action_response(&resp)
@@ -7835,7 +8264,7 @@ impl HostApi {
         this: Instance<Self>,
         schedule_id: String,
     ) -> Result<ScheduleInspectResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "schedule/inspect", "scheduleId": schedule_id }),
@@ -7851,7 +8280,7 @@ impl HostApi {
         this: Instance<Self>,
         input: ScheduleUpdateInputDto,
     ) -> Result<ScheduleActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let msg = build_schedule_update_request(&input)?;
         let resp = send_host_rpc(&host_id, msg, false, 10_000).await?;
         parse_schedule_action_response(&resp)
@@ -7862,7 +8291,7 @@ impl HostApi {
         this: Instance<Self>,
         schedule_id: String,
     ) -> Result<ScheduleActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "schedule/pause", "scheduleId": schedule_id }),
@@ -7878,7 +8307,7 @@ impl HostApi {
         this: Instance<Self>,
         schedule_id: String,
     ) -> Result<ScheduleActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "schedule/resume", "scheduleId": schedule_id }),
@@ -7894,7 +8323,7 @@ impl HostApi {
         this: Instance<Self>,
         schedule_id: String,
     ) -> Result<ScheduleActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "schedule/delete", "scheduleId": schedule_id }),
@@ -7910,7 +8339,7 @@ impl HostApi {
         this: Instance<Self>,
         schedule_id: String,
     ) -> Result<ScheduleActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "schedule/run-once", "scheduleId": schedule_id }),
@@ -7926,7 +8355,7 @@ impl HostApi {
         this: Instance<Self>,
         schedule_id: String,
     ) -> Result<ScheduleLogsResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "schedule/logs", "scheduleId": schedule_id }),
@@ -7958,7 +8387,7 @@ impl HostApi {
         provider: String,
         enabled: bool,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(
             &host_id,
             json!({
@@ -8130,7 +8559,7 @@ impl HostApi {
 
     /// Reads secret-redacted effective speech settings via `get_daemon_config_request`.
     pub async fn get_speech_config(this: Instance<Self>) -> Result<SpeechConfigDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "get_daemon_config_request" }),
@@ -8148,7 +8577,7 @@ impl HostApi {
         this: Instance<Self>,
         patch: SpeechConfigPatchInputDto,
     ) -> Result<SpeechConfigDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let msg = build_set_speech_config_request(&patch)?;
         let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
         Ok(parse_speech_config_from_daemon_config(&resp))
@@ -8158,7 +8587,7 @@ impl HostApi {
     pub async fn list_local_speech_models(
         this: Instance<Self>,
     ) -> Result<LocalSpeechModelsListResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "speech.local_models.list.request" }),
@@ -8174,7 +8603,7 @@ impl HostApi {
         this: Instance<Self>,
         model_id: String,
     ) -> Result<LocalSpeechModelActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let trimmed = model_id.trim();
         if trimmed.is_empty() {
             return Err(coded_error(
@@ -8201,7 +8630,7 @@ impl HostApi {
         this: Instance<Self>,
         model_id: String,
     ) -> Result<LocalSpeechModelActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let trimmed = model_id.trim();
         if trimmed.is_empty() {
             return Err(coded_error(
@@ -8228,7 +8657,7 @@ impl HostApi {
         this: Instance<Self>,
         input: DictationStartInputDto,
     ) -> Result<DictationStateDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let dictation_id = input
             .dictation_id
             .as_deref()
@@ -8269,7 +8698,7 @@ impl HostApi {
         pcm16le_base64: String,
         source_rate_hz: Option<u32>,
     ) -> Result<DictationChunkResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let (dictation_id, seq, chunk) =
             core()
                 .voice
@@ -8296,7 +8725,7 @@ impl HostApi {
     /// If zero chunks were sent, cancels cleanly and releases `KeepAwake` immediately so the
     /// daemon does not stall waiting for chunk `0`.
     pub async fn finish_dictation(this: Instance<Self>) -> Result<DictationStateDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let (dictation_id, next_seq) = core().voice.mark_dictation_finishing(&host_id)?;
         if next_seq == 0 {
             let _ = core().voice.cancel_dictation_local(&host_id);
@@ -8324,7 +8753,7 @@ impl HostApi {
     /// Cancels the active dictation stream (`dictation_stream_cancel`), clears buffers, and
     /// releases its `KeepAwake` lease.
     pub async fn cancel_dictation(this: Instance<Self>) -> Result<(), String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         if let Some(dictation_id) = core().voice.cancel_dictation_local(&host_id) {
             let _ = send_host_notification(
                 &host_id,
@@ -8352,7 +8781,7 @@ impl HostApi {
         agent_id: Option<String>,
         use_synthetic: Option<bool>,
     ) -> Result<VoiceModeResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "set_voice_mode",
             "enabled": enabled,
@@ -8397,7 +8826,7 @@ impl HostApi {
         source_rate_hz: Option<u32>,
         is_last: Option<bool>,
     ) -> Result<(), String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let Some(chunk) =
             core()
                 .voice
@@ -8422,7 +8851,7 @@ impl HostApi {
     /// Aborts the current Realtime Voice assistant turn (`abort_request`) and IMMEDIATELY
     /// flushes the local TTS playback queue.
     pub async fn abort_voice_turn(this: Instance<Self>) -> Result<(), String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         core()
             .voice
             .flush_voice_playback(&host_id, Some("interrupted"));
@@ -8431,7 +8860,7 @@ impl HostApi {
 
     /// Acknowledges playback completion of an `audio_output` item (`audio_played`).
     pub async fn ack_audio_played(this: Instance<Self>, id: String) -> Result<(), String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let trimmed = id.trim();
         if trimmed.is_empty() {
             return Err(coded_error(
@@ -8451,7 +8880,7 @@ impl HostApi {
         this: Instance<Self>,
         reason: Option<String>,
     ) -> Result<(), String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let (was_voice_active, active_dictation_id) =
             core().voice.suspend_local(&host_id, reason.as_deref());
         if let Some(dictation_id) = active_dictation_id {
@@ -8483,7 +8912,9 @@ impl HostApi {
     /// Runs the native RMS level meter pump, pushing normalized levels (`0.0..=1.0`) directly
     /// into an NSH `AnimatedValue` without per-frame TSX `signal.set()` calls.
     pub async fn run_voice_level_meter(this: Instance<Self>, target: AnimatedRef) {
-        let host_id = this.with(|s| s.host_id.clone());
+        let Ok(host_id) = host_id_from(&this) else {
+            return;
+        };
         let (meter, stop) = core().voice.bind_level_meter(&host_id);
         let mut last = -1.0_f32;
         while !stop.load(Ordering::Relaxed) {
@@ -8534,7 +8965,7 @@ impl HostApi {
         this: Instance<Self>,
         include_cached_bundles: Option<bool>,
     ) -> Result<PluginCatalogGetResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let cached = if include_cached_bundles.unwrap_or(true) {
             shared_plugin_bundle_cache().cached_client_bundles()?
         } else {
@@ -8547,7 +8978,7 @@ impl HostApi {
 
     /// Lists all installed plugins and updates Rust's single-writer plugin snapshot.
     pub async fn list_plugins(this: Instance<Self>) -> Result<PluginListResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "plugin.list.request" }),
@@ -8565,7 +8996,7 @@ impl HostApi {
     /// Updates the host-wide third-party **Plugin** trust gate (`set_daemon_config_request`
     /// with `{ pluginsEnabled: enabled }`).
     pub async fn set_plugins_enabled(this: Instance<Self>, enabled: bool) -> Result<bool, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -8589,7 +9020,7 @@ impl HostApi {
         this: Instance<Self>,
         plugin_id: String,
     ) -> Result<PluginLogsGetResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let pid = plugin_id.trim();
         if pid.is_empty() {
             return Err(coded_error(
@@ -8613,7 +9044,7 @@ impl HostApi {
         this: Instance<Self>,
         path: String,
     ) -> Result<PluginDirectoryInspectResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return Err(coded_error(
@@ -8637,7 +9068,7 @@ impl HostApi {
         this: Instance<Self>,
         input: PluginDirectoryInstallInputDto,
     ) -> Result<PluginActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let trimmed = input.path.trim();
         if trimmed.is_empty() {
             return Err(coded_error(
@@ -8666,7 +9097,7 @@ impl HostApi {
         this: Instance<Self>,
         input: PluginSourceInstallInputDto,
     ) -> Result<PluginActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let source = input.source.trim();
         if source.is_empty() {
             return Err(coded_error(
@@ -8711,7 +9142,7 @@ impl HostApi {
         this: Instance<Self>,
         plugin_id: Option<String>,
     ) -> Result<PluginSourceStatusResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "plugin.source.status.request" });
         if let Some(pid) = plugin_id
             .as_deref()
@@ -8728,7 +9159,7 @@ impl HostApi {
     pub async fn list_plugin_registries(
         this: Instance<Self>,
     ) -> Result<PluginRegistryListResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({ "type": "plugin.registry.list.request" }),
@@ -8744,7 +9175,7 @@ impl HostApi {
         this: Instance<Self>,
         id: String,
     ) -> Result<PluginRegistryGetResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let trimmed = id.trim();
         if trimmed.is_empty() {
             return Err(coded_error(
@@ -8768,7 +9199,7 @@ impl HostApi {
         this: Instance<Self>,
         plugin_id: Option<String>,
     ) -> Result<PluginSourceUpdateResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "plugin.source.update.request" });
         if let Some(pid) = plugin_id
             .as_deref()
@@ -8786,7 +9217,7 @@ impl HostApi {
         this: Instance<Self>,
         input: PluginSourceUpdatePreviewInputDto,
     ) -> Result<PluginSourceUpdatePreviewResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "plugin.source.update.preview.request" });
         if let Some(pid) = input
             .plugin_id
@@ -8820,7 +9251,7 @@ impl HostApi {
         this: Instance<Self>,
         input: PluginSourceUpdateApplyInputDto,
     ) -> Result<PluginSourceUpdateApplyResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let proposals = serde_json::to_value(&input.proposals).map_err(|err| {
             coded_error(
                 CODE_INVALID_ARGUMENT,
@@ -8846,7 +9277,7 @@ impl HostApi {
         this: Instance<Self>,
         plugin_id: String,
     ) -> Result<PluginActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let pid = plugin_id.trim();
         if pid.is_empty() {
             return Err(coded_error(
@@ -8874,7 +9305,7 @@ impl HostApi {
         this: Instance<Self>,
         plugin_id: String,
     ) -> Result<PluginActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let pid = plugin_id.trim();
         if pid.is_empty() {
             return Err(coded_error(
@@ -8902,7 +9333,7 @@ impl HostApi {
         this: Instance<Self>,
         plugin_id: String,
     ) -> Result<PluginActionResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let pid = plugin_id.trim();
         if pid.is_empty() {
             return Err(coded_error(
@@ -8931,7 +9362,7 @@ impl HostApi {
         plugin_id: String,
         required: bool,
     ) -> Result<PluginSetRequiredResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let pid = plugin_id.trim();
         if pid.is_empty() {
             return Err(coded_error(
@@ -8963,7 +9394,7 @@ impl HostApi {
         this: Instance<Self>,
         plugin_id: String,
     ) -> Result<PluginRemoveResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let pid = plugin_id.trim();
         if pid.is_empty() {
             return Err(coded_error(
@@ -9028,7 +9459,7 @@ impl HostApi {
             )
             .await;
         }
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({
             "type": "plugin.rpc.invoke.request",
             "pluginId": pid,
@@ -9076,7 +9507,7 @@ impl HostApi {
             use base64::Engine as _;
             use base64::engine::general_purpose::STANDARD;
 
-            let host_id = this.with(|s| s.host_id.clone());
+            let host_id = host_id_from(&this)?;
             let conn = core().get_conn(&host_id)?;
             let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
             let res = client_runtime()
@@ -9105,7 +9536,7 @@ impl HostApi {
         this: Instance<Self>,
         input: PluginRpcInvokeInputDto,
     ) -> Result<PluginRpcSubscribeResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let pid = input.plugin_id.trim().to_owned();
         let method = input.method.trim().to_owned();
         if pid.is_empty() || method.is_empty() {
@@ -9161,7 +9592,7 @@ impl HostApi {
         this: Instance<Self>,
         subscribe: Option<bool>,
     ) -> Result<AuthenticationListSourcesResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let mut msg = json!({ "type": "authentication.list_sources.request" });
         if let Some(sub) = subscribe {
             msg["subscribe"] = Value::Bool(sub);
@@ -9177,7 +9608,7 @@ impl HostApi {
         this: Instance<Self>,
         input: AuthenticationStartInputDto,
     ) -> Result<AuthenticationStartResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let source_id = input.source_id.trim();
         let method_id = input.method_id.trim();
         if source_id.is_empty() || method_id.is_empty() {
@@ -9208,7 +9639,7 @@ impl HostApi {
         this: Instance<Self>,
         attempt_id: String,
     ) -> Result<AuthenticationObserveAttemptResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let aid = attempt_id.trim();
         if aid.is_empty() {
             return Err(coded_error(
@@ -9236,7 +9667,7 @@ impl HostApi {
         this: Instance<Self>,
         input: AuthenticationInputDto,
     ) -> Result<AuthenticationInputResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let aid = input.attempt_id.trim();
         let pid = input.prompt_id.trim();
         if aid.is_empty() || pid.is_empty() {
@@ -9270,7 +9701,7 @@ impl HostApi {
         this: Instance<Self>,
         attempt_id: String,
     ) -> Result<AuthenticationCancelResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let aid = attempt_id.trim();
         if aid.is_empty() {
             return Err(coded_error(
@@ -9294,7 +9725,7 @@ impl HostApi {
         this: Instance<Self>,
         source_id: String,
     ) -> Result<AuthenticationDisconnectResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let sid = source_id.trim();
         if sid.is_empty() {
             return Err(coded_error(
@@ -9318,7 +9749,7 @@ impl HostApi {
         this: Instance<Self>,
         source_id: String,
     ) -> Result<AuthenticationRevokeResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         let sid = source_id.trim();
         if sid.is_empty() {
             return Err(coded_error(
@@ -9454,7 +9885,7 @@ impl HostApi {
         idempotent: bool,
         timeout_ms: Option<u64>,
     ) -> Result<Value, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = host_id_from(&this)?;
         send_host_rpc(&host_id, message, idempotent, timeout_ms.unwrap_or(10_000)).await
     }
 
@@ -9512,17 +9943,26 @@ fn register_owned_subscription(
     }))
 }
 
+fn host_id_from(this: &Instance<HostApi>) -> Result<String, String> {
+    if this.is_disposed() {
+        return Err(coded_error(
+            CODE_INVALID_ARGUMENT,
+            "HostApi is disposed",
+            false,
+        ));
+    }
+    Ok(this.with(|s| s.host_id.clone()))
+}
+
 fn require_workflow_feature(this: &Instance<HostApi>) -> Result<String, String> {
-    let (host_id, supported) = this.with(|s| {
-        let sup = core()
-            .hosts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&s.host_id)
-            .and_then(|e| e.summary.server_features.as_ref())
-            .is_some_and(|f| f.workflows);
-        (s.host_id.clone(), sup)
-    });
+    let host_id = host_id_from(this)?;
+    let supported = core()
+        .hosts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&host_id)
+        .and_then(|e| e.summary.server_features.as_ref())
+        .is_some_and(|f| f.workflows);
     if !supported {
         return Err(coded_error(
             "unsupported_capability",
@@ -9740,5 +10180,59 @@ mod tests {
         let dir_c = tempfile::tempdir().expect("tempdir c");
         let bp_c = rt.browser_profile_store_for_dir(Some(dir_c.path())).unwrap();
         assert_eq!(bp_c.list("route_1").unwrap().len(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn non_retryable_auth_error_classification_and_persisted_host_roundtrip() {
+        assert!(is_non_retryable_auth_error(
+            r#"AUTH_REJECTED: {"code":"AUTH_REJECTED","message":"hello rejected (incorrect_password)"}"#
+        ));
+        assert!(is_non_retryable_auth_error("close 4003 record auth failed"));
+        assert!(is_non_retryable_auth_error("device_revoked by owner"));
+        assert!(!is_non_retryable_auth_error("connection refused (os error 111)"));
+        assert!(!is_non_retryable_auth_error("socket closed during read"));
+
+        for t in [
+            HostTransportKind::LocalIpc,
+            HostTransportKind::DirectWs,
+            HostTransportKind::Relay,
+            HostTransportKind::SshTunnel,
+            HostTransportKind::ConnectedHost,
+        ] {
+            assert_eq!(persisted_str_to_transport(transport_to_persisted_str(t)), t);
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = PersistedClientHostsFile {
+            version: 1,
+            hosts: vec![PersistedClientHostRecord {
+                host_id: "h_ssh".to_owned(),
+                label: "Build Box".to_owned(),
+                url: "ssh://dev@buildbox:22?remotePort=6789".to_owned(),
+                transport: transport_to_persisted_str(HostTransportKind::SshTunnel).to_owned(),
+                server_id: Some("srv_build".to_owned()),
+            }],
+        };
+        let path = dir.path().join("client_hosts.json");
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let loaded: PersistedClientHostsFile =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded.hosts.len(), 1);
+        assert_eq!(
+            persisted_str_to_transport(&loaded.hosts[0].transport),
+            HostTransportKind::SshTunnel
+        );
+    }
+
+    #[test]
+    fn host_id_from_returns_err_instead_of_panicking_when_disposed() {
+        let inst = Instance::new(HostApi {
+            host_id: "h_test".to_owned(),
+        });
+        assert_eq!(host_id_from(&inst).as_deref(), Ok("h_test"));
+        inst.dispose();
+        let err = host_id_from(&inst).expect_err("disposed HostApi must return Err");
+        assert!(err.contains("HostApi is disposed"), "unexpected err: {err}");
     }
 }

@@ -1,10 +1,12 @@
-import { mount, Scroll, signal, Storage, View, type JSX } from "nsh";
+import { mount, Scroll, signal, Storage, Text, View, type JSX } from "nsh";
 import type {
   ConnectedHostDirectoryDto,
   ConnectedHostSummaryDto,
   ConnectedHostUpdateInputDto,
   HubStatusDto,
 } from "lyrel-native";
+import { ClientHostDetailPage, ClientHostsSection } from "../pages/settings/ClientHostsPage";
+import { refreshDirectoryMirror } from "../components/directory_state";
 import { Button } from "../ui";
 import {
   AddConnectionModal,
@@ -17,10 +19,11 @@ import {
 export const FIXTURE_STORAGE_KEY = "lyrel.fixture.slice4.t10";
 
 export interface HostsAndHubFixtureConfig {
-  scenario: "real" | "conflict" | "hub_mismatch" | "hub_revoked" | "add_modal";
+  scenario: "real" | "conflict" | "hub_mismatch" | "hub_revoked" | "add_modal" | "client_hosts";
   hostId?: string;
   defaultProjectRoot?: string;
   sshSupported?: boolean;
+  activeHostId?: string | null;
 }
 
 function ConflictScenarioView(): JSX.Element {
@@ -220,8 +223,42 @@ export function HostsAndHubFixture(): JSX.Element {
               </>
             );
           }
+          if (c.scenario === "client_hosts") {
+            queueMicrotask(() => {
+              void refreshDirectoryMirror({ subscribe: false });
+            });
+            const selectedHostId = signal<string | null>(null);
+            const activeId = signal<string | null>(c.activeHostId ?? c.hostId ?? null);
+            return (
+              <View class="gap-3">
+                <Text testID="fixture-active-host">{() => `ACTIVE=${activeId() ?? "none"}`}</Text>
+                {() => {
+                  const sel = selectedHostId();
+                  if (sel) {
+                    return (
+                      <ClientHostDetailPage
+                        hostId={sel}
+                        isActive={activeId() === sel}
+                        onSwitchHost={(id) => activeId.set(id)}
+                        onBack={() => selectedHostId.set(null)}
+                        onHostRemoved={() => selectedHostId.set(null)}
+                      />
+                    );
+                  }
+                  return (
+                    <ClientHostsSection
+                      activeHostId={activeId()}
+                      onSelectHost={(id) => selectedHostId.set(id)}
+                      onSwitchHost={(id) => activeId.set(id)}
+                    />
+                  );
+                }}
+              </View>
+            );
+          }
           if (c.scenario === "add_modal") {
             const modalOpen = signal(false);
+            const lastAdded = signal("none");
             return (
               <View class="gap-3">
                 <Button
@@ -232,10 +269,12 @@ export function HostsAndHubFixture(): JSX.Element {
                 >
                   Open Add Connection
                 </Button>
+                <Text testID="fixture-add-modal-result">{() => lastAdded()}</Text>
                 <AddConnectionModal
                   open={modalOpen()}
                   sshSupported={c.sshSupported}
                   onOpenChange={(open) => modalOpen.set(open)}
+                  onAdded={(res) => lastAdded.set(`${res.hostId}:${res.label}`)}
                 />
               </View>
             );

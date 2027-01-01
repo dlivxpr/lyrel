@@ -514,6 +514,24 @@ pub struct ScriptOutputDto {
     pub max_bytes: u64,
 }
 
+/// Streaming script/service output chunk update event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptOutputUpdateDto {
+    /// Client-side host identifier.
+    pub host_id: String,
+    /// Target workspace identifier.
+    pub workspace_id: String,
+    /// Target script or service name.
+    pub script_name: String,
+    /// Incremental UTF-8 output chunk appended in this update.
+    pub chunk: String,
+    /// Latest full retained UTF-8 output text.
+    pub text: String,
+    /// Whether older output bytes were evicted due to the ring buffer limit.
+    pub truncated: bool,
+}
+
 fn parse_script_tunnel_summary(v: &Value) -> Result<ScriptTunnelSummaryDto, String> {
     Ok(ScriptTunnelSummaryDto {
         exposure_id: req_str(v, "exposureId")?,
@@ -617,6 +635,41 @@ pub fn parse_script_tunnel_response(v: &Value) -> Result<ScriptTunnelResultDto, 
         ok: opt_bool(p, "ok").unwrap_or(false),
         tunnel,
         error: opt_str(p, "error"),
+    })
+}
+
+/// Parses `lyrel.script.output.response` or `workspace.script.output.response` into [`ScriptOutputDto`].
+pub fn parse_script_output_response(v: &Value) -> Result<ScriptOutputDto, String> {
+    let p = payload_of(v);
+    if opt_bool(p, "ok") == Some(false) {
+        return Err(coded_error(
+            CODE_RPC_ERROR,
+            opt_str(p, "error").unwrap_or_else(|| "script output lookup failed".to_owned()),
+            false,
+        ));
+    }
+    Ok(ScriptOutputDto {
+        workspace_id: req_str(p, "workspaceId")?,
+        script_name: req_str(p, "scriptName")?,
+        text: opt_str(p, "text").unwrap_or_default(),
+        truncated: opt_bool(p, "truncated").unwrap_or(false),
+        max_bytes: opt_u64(p, "maxBytes").unwrap_or(128 * 1024),
+    })
+}
+
+/// Parses a `lyrel.script.output.update` / `script_output_update` payload into [`ScriptOutputUpdateDto`].
+pub fn parse_script_output_update(
+    host_id: &str,
+    payload: &Value,
+) -> Result<ScriptOutputUpdateDto, String> {
+    let p = payload_of(payload);
+    Ok(ScriptOutputUpdateDto {
+        host_id: host_id.to_owned(),
+        workspace_id: req_str(p, "workspaceId")?,
+        script_name: req_str(p, "scriptName")?,
+        chunk: opt_str(p, "chunk").unwrap_or_default(),
+        text: opt_str(p, "text").unwrap_or_default(),
+        truncated: opt_bool(p, "truncated").unwrap_or(false),
     })
 }
 
