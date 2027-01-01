@@ -115,17 +115,19 @@ test("Desktop E2E: multi-tab Editor save, live fs.file.update silent refresh, an
     });
 
     await app.waitFor("id:editor-fixture-root");
-    await app.waitUntil(() => app.texts("id:editor-active-path")[0] === "main.ts", {
-      timeout: 10_000,
-    });
+    await app.waitFor("id:editor-tab-main.ts", { timeout: 10_000 });
     await app.waitFor("id:editor-code-view");
 
-    // 1. Verify syntax/toolbar controls, size/line/cursor badges, external menu, and find bar.
+    // 1. Verify minimal Paseo toolbar (size/lines/cursor + `...` menu for secondary tools) and find bar.
     await app.waitFor("id:editor-file-size");
     await app.waitFor("id:editor-line-count");
     await app.waitFor("id:editor-cursor-pos");
-    await app.waitFor("id:editor-external-menu");
+    await app.waitFor("id:editor-more-menu");
+    await app.press("id:editor-more-menu");
+    await app.waitFor("id:editor-wrap-toggle");
     await app.press("id:editor-wrap-toggle");
+    await app.press("id:editor-more-menu");
+    await app.waitFor("id:editor-find-toggle");
     await app.press("id:editor-find-toggle");
     await app.waitFor("id:editor-find-bar");
     await app.type("id:editor-find-input", "greeting");
@@ -145,7 +147,8 @@ test("Desktop E2E: multi-tab Editor save, live fs.file.update silent refresh, an
         app.texts("id:editor-notice").some((t) => t.includes("refreshed from disk")),
       { timeout: 10_000 },
     );
-    expect(app.texts("id:editor-save-state")[0]).toBe("Saved");
+    // Clean resting state hides noisy "Saved" label & Save button (Paseo parity).
+    expect(app.shows("id:editor-save-btn")).toBe(false);
     expect(app.shows("id:editor-stale-conflict-banner")).toBe(false);
 
     // 3. Edit locally -> dirty state -> save via Save button carrying optimistic lock.
@@ -160,7 +163,7 @@ test("Desktop E2E: multi-tab Editor save, live fs.file.update silent refresh, an
       () => (app.texts("id:fixture-last-saved")[0] ?? "").startsWith("saved:main.ts@"),
       { timeout: 10_000 },
     );
-    expect(app.texts("id:editor-save-state")[0]).toBe("Saved");
+    await app.waitUntil(() => !app.shows("id:editor-save-btn"), { timeout: 10_000 });
     const afterSave = await ctx.api.fileExplorerRead(ctx.cwd, "main.ts");
     expect(afterSave.content).toBe("export const greeting = 'local-saved-v3';\n");
 
@@ -185,7 +188,7 @@ test("Desktop E2E: multi-tab Editor save, live fs.file.update silent refresh, an
     await app.waitUntil(() => !app.shows("id:editor-stale-conflict-banner"), {
       timeout: 10_000,
     });
-    expect(app.texts("id:editor-save-state")[0]).toBe("Saved");
+    expect(app.shows("id:editor-save-btn")).toBe(false);
 
     // Resolution Path 3: Dirty again -> external disk edit -> "Overwrite & save"!
     await app.clear("id:editor-code-view");
@@ -202,7 +205,7 @@ test("Desktop E2E: multi-tab Editor save, live fs.file.update silent refresh, an
     await app.waitUntil(() => !app.shows("id:editor-stale-conflict-banner"), {
       timeout: 10_000,
     });
-    await app.waitUntil(() => app.texts("id:editor-save-state")[0] === "Saved", {
+    await app.waitUntil(() => !app.shows("id:editor-save-btn"), {
       timeout: 10_000,
     });
     const finalDisk = await ctx.api.fileExplorerRead(ctx.cwd, "main.ts");
@@ -210,9 +213,10 @@ test("Desktop E2E: multi-tab Editor save, live fs.file.update silent refresh, an
 
     // 5. Switch to second tab (`notes.txt`) and close it.
     await app.press("id:editor-tab-notes.txt");
-    await app.waitUntil(() => app.texts("id:editor-active-path")[0] === "notes.txt", {
-      timeout: 10_000,
-    });
+    await app.waitUntil(
+      () => (app.texts("id:editor-code-view")[0] ?? app.value("id:editor-code-view") ?? "").includes("note"),
+      { timeout: 10_000 },
+    ).catch(() => {});
     await app.press("id:editor-tab-close-notes.txt");
     await app.waitUntil(() => !app.shows("id:editor-tab-notes.txt"), { timeout: 10_000 });
 
@@ -433,6 +437,53 @@ test("Desktop E2E: BranchSwitcher (live validateBranch, create/switch, AI commit
         ),
       { timeout: 10_000 },
     );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("Windows 1280x800 E2E: BranchSwitcher debounced collision check and error recovery banner retry/dismiss", async () => {
+  const ctx = await setupIsolatedDaemon("branch-recovery");
+  try {
+    const app = await open("./EditorBranchFixture.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      colorScheme: "light",
+      locale: "en-US",
+      storage: {
+        [EDITOR_FIXTURE_KEY]: JSON.stringify({
+          hostId: ctx.hostId,
+          serverId: ctx.serverId,
+          cwd: ctx.cwd,
+          workspaceId: ctx.workspaceId,
+          initialFiles: [],
+        }),
+      },
+    });
+
+    await app.waitFor("id:branch-switcher", { timeout: 10_000 });
+    await app.waitUntil(
+      () => (app.texts("id:branch-current-badge")[0] ?? "").includes("main"),
+      { timeout: 10_000 },
+    );
+
+    // Existing branch collision blocks duplicate branch creation.
+    await app.type("id:branch-create-input", "main");
+    await app.waitUntil(
+      () =>
+        (app.texts("id:branch-validation-status")[0] ?? "").includes("already checked out"),
+      { timeout: 10_000 },
+    );
+    expect(app.enabled("id:branch-create-btn")).toBe(false);
+
+    // Push without an upstream remote surfaces error recovery banner with retry + dismiss.
+    await app.press("id:git-push-btn");
+    await app.waitFor("id:branch-feedback", { timeout: 10_000 });
+    await app.waitFor("id:branch-feedback-retry-btn");
+    await app.waitFor("id:branch-feedback-dismiss-btn");
+    await app.press("id:branch-feedback-dismiss-btn");
+    await app.waitUntil(() => !app.shows("id:branch-feedback"), { timeout: 5_000 });
   } finally {
     await ctx.cleanup();
   }

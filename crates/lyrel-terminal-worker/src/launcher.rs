@@ -5,6 +5,7 @@
 //! `{ "pid", "socketPath" }` JSON, and exits immediately.
 
 use std::fs::OpenOptions;
+#[cfg(not(windows))]
 use std::io::{BufRead, BufReader};
 #[cfg(any(windows, test))]
 use std::io::Write;
@@ -18,7 +19,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::atomic_fs::{ensure_private_dir, ensure_private_file};
-use crate::ipc::{IpcError, IpcListener};
+#[cfg(not(windows))]
+use crate::ipc::IpcListener;
+use crate::ipc::IpcError;
 use crate::records::validate_record_id;
 use crate::self_copy::{SelfCopyError, ensure_self_copy};
 use crate::{LAUNCH_TIMEOUT, READY_TIMEOUT, TERMINAL_WORKER_PROTOCOL_VERSION};
@@ -149,7 +152,7 @@ pub fn launch_detached_worker(cfg: &LaunchConfig) -> Result<LaunchResult, Launch
         (cfg.source_exe.clone(), None, false)
     };
 
-    let ready_listener = IpcListener::bind_ephemeral("tw-ready")?;
+    let ready_listener = ReadyListener::bind_ephemeral("tw-ready")?;
     let ready_endpoint = ready_listener.endpoint().to_owned();
 
     let log_path = worker_log_path(&cfg.home);
@@ -230,15 +233,38 @@ pub fn launch_detached_worker(cfg: &LaunchConfig) -> Result<LaunchResult, Launch
     })
 }
 
-fn thread_wait_ready(
-    listener: IpcListener,
-    read_timeout: Duration,
-    tx: std::sync::mpsc::Sender<Result<String, LaunchError>>,
-) {
-    let _ = std::thread::Builder::new()
-        .name("tw-launch-ready".to_owned())
-        .spawn(move || {
-            let res = (|| {
+enum ReadyListener {
+    #[cfg(not(windows))]
+    Ipc(IpcListener),
+    #[cfg(windows)]
+    WinPipe(win_ready::WinReadyPipe),
+}
+
+impl ReadyListener {
+    fn bind_ephemeral(tag: &str) -> Result<Self, IpcError> {
+        #[cfg(not(windows))]
+        {
+            Ok(Self::Ipc(IpcListener::bind_ephemeral(tag)?))
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self::WinPipe(win_ready::WinReadyPipe::bind_ephemeral(tag)?))
+        }
+    }
+
+    fn endpoint(&self) -> &str {
+        match self {
+            #[cfg(not(windows))]
+            Self::Ipc(l) => l.endpoint(),
+            #[cfg(windows)]
+            Self::WinPipe(l) => l.endpoint(),
+        }
+    }
+
+    fn accept_and_read_line(self, read_timeout: Duration) -> Result<String, LaunchError> {
+        match self {
+            #[cfg(not(windows))]
+            Self::Ipc(listener) => {
                 let stream = listener.accept()?;
                 // Best-effort timeout: on macOS XNU, if the worker writes `ready ...` and
                 // immediately closes its socket before `accept()` returns, `setsockopt(SO_RCVTIMEO)`
@@ -253,7 +279,273 @@ fn thread_wait_ready(
                     ));
                 }
                 Ok(line.trim_end().to_owned())
-            })();
+            }
+            #[cfg(windows)]
+            Self::WinPipe(pipe) => pipe.accept_and_read_line(read_timeout),
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_ready {
+    use std::ffi::OsStr;
+    use std::io;
+    use std::ptr;
+    use std::time::{Duration, Instant};
+
+    use uuid::Uuid;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
+        HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    use super::LaunchError;
+    use crate::win_security::{owner_only_security_descriptor, to_wide_nul};
+
+    struct EventGuard(HANDLE);
+
+    impl EventGuard {
+        fn new() -> io::Result<Self> {
+            let h = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+            if h.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(h))
+        }
+    }
+
+    impl Drop for EventGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub struct WinReadyPipe {
+        endpoint: String,
+        handle: HANDLE,
+    }
+
+    // SAFETY: `handle` is an owned Win32 Named Pipe handle transferred exclusively to the waiter thread.
+    unsafe impl Send for WinReadyPipe {}
+
+    impl Drop for WinReadyPipe {
+        fn drop(&mut self) {
+            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                unsafe {
+                    DisconnectNamedPipe(self.handle);
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    impl WinReadyPipe {
+        pub fn bind_ephemeral(tag: &str) -> io::Result<Self> {
+            let safe_tag: String = tag
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let id = Uuid::new_v4().simple();
+            let endpoint = format!(r"\\.\pipe\lyrel-{safe_tag}-{id}");
+            let wide = to_wide_nul(OsStr::new(&endpoint));
+            let (sd, _sddl) = owner_only_security_descriptor()?;
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.as_raw(),
+                bInheritHandle: 0,
+            };
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    8192,
+                    8192,
+                    0,
+                    &sa,
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { endpoint, handle })
+        }
+
+        pub fn endpoint(&self) -> &str {
+            &self.endpoint
+        }
+
+        pub fn accept_and_read_line(self, timeout: Duration) -> Result<String, LaunchError> {
+            let deadline = Instant::now() + timeout;
+            let connect_ev = EventGuard::new()?;
+            let mut connect_ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            connect_ov.hEvent = connect_ev.0;
+
+            let ok = unsafe { ConnectNamedPipe(self.handle, &mut connect_ov) };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                let code = err.raw_os_error().unwrap_or(0);
+                if code == ERROR_PIPE_CONNECTED as i32 || code == ERROR_NO_DATA as i32 {
+                    // Client connected (and possibly already wrote & closed) before ConnectNamedPipe.
+                } else if code == ERROR_IO_PENDING as i32 {
+                    let wait_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(u32::MAX as u128) as u32;
+                    let rc = unsafe { WaitForSingleObject(connect_ev.0, wait_ms) };
+                    if rc == WAIT_TIMEOUT {
+                        unsafe {
+                            CancelIoEx(self.handle, &connect_ov);
+                            let mut ignored = 0u32;
+                            GetOverlappedResult(self.handle, &connect_ov, &mut ignored, 1);
+                        }
+                        return Err(LaunchError::Timeout(timeout));
+                    }
+                    if rc != WAIT_OBJECT_0 {
+                        unsafe {
+                            CancelIoEx(self.handle, &connect_ov);
+                            let mut ignored = 0u32;
+                            GetOverlappedResult(self.handle, &connect_ov, &mut ignored, 1);
+                        }
+                        return Err(io::Error::last_os_error().into());
+                    }
+                    let mut ignored = 0u32;
+                    let res_ok =
+                        unsafe { GetOverlappedResult(self.handle, &connect_ov, &mut ignored, 0) };
+                    if res_ok == 0 {
+                        let res_err = io::Error::last_os_error();
+                        let res_code = res_err.raw_os_error().unwrap_or(0);
+                        if res_code != ERROR_PIPE_CONNECTED as i32
+                            && res_code != ERROR_NO_DATA as i32
+                        {
+                            return Err(res_err.into());
+                        }
+                    }
+                } else {
+                    return Err(err.into());
+                }
+            }
+
+            let mut buf = Vec::with_capacity(256);
+            let mut chunk = [0u8; 256];
+            loop {
+                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&buf[..pos])
+                        .trim_end_matches('\r')
+                        .trim_end()
+                        .to_owned();
+                    return Ok(line);
+                }
+
+                let read_ev = EventGuard::new()?;
+                let mut read_ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+                read_ov.hEvent = read_ev.0;
+                let mut bytes_read: u32 = 0;
+
+                let read_ok = unsafe {
+                    ReadFile(
+                        self.handle,
+                        chunk.as_mut_ptr(),
+                        chunk.len() as u32,
+                        &mut bytes_read,
+                        &mut read_ov,
+                    )
+                };
+                if read_ok == 0 {
+                    let err = io::Error::last_os_error();
+                    let code = err.raw_os_error().unwrap_or(0);
+                    if code == ERROR_BROKEN_PIPE as i32 || code == ERROR_NO_DATA as i32 {
+                        break;
+                    }
+                    if code != ERROR_IO_PENDING as i32 {
+                        return Err(err.into());
+                    }
+                    let remain_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(u32::MAX as u128) as u32;
+                    if remain_ms == 0 {
+                        unsafe {
+                            CancelIoEx(self.handle, &read_ov);
+                            let mut ignored = 0u32;
+                            GetOverlappedResult(self.handle, &read_ov, &mut ignored, 1);
+                        }
+                        return Err(LaunchError::Timeout(timeout));
+                    }
+                    let rc = unsafe { WaitForSingleObject(read_ev.0, remain_ms) };
+                    if rc == WAIT_TIMEOUT {
+                        unsafe {
+                            CancelIoEx(self.handle, &read_ov);
+                            let mut ignored = 0u32;
+                            GetOverlappedResult(self.handle, &read_ov, &mut ignored, 1);
+                        }
+                        return Err(LaunchError::Timeout(timeout));
+                    }
+                    if rc != WAIT_OBJECT_0 {
+                        unsafe {
+                            CancelIoEx(self.handle, &read_ov);
+                            let mut ignored = 0u32;
+                            GetOverlappedResult(self.handle, &read_ov, &mut ignored, 1);
+                        }
+                        return Err(io::Error::last_os_error().into());
+                    }
+                    let res_ok =
+                        unsafe { GetOverlappedResult(self.handle, &read_ov, &mut bytes_read, 0) };
+                    if res_ok == 0 {
+                        let res_err = io::Error::last_os_error();
+                        let res_code = res_err.raw_os_error().unwrap_or(0);
+                        if res_code == ERROR_BROKEN_PIPE as i32
+                            || res_code == ERROR_NO_DATA as i32
+                        {
+                            break;
+                        }
+                        return Err(res_err.into());
+                    }
+                }
+                if bytes_read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..bytes_read as usize]);
+            }
+
+            if buf.is_empty() {
+                return Err(LaunchError::InvalidReadyResponse(
+                    "unexpected EOF on ready pipe".to_owned(),
+                ));
+            }
+            Ok(String::from_utf8_lossy(&buf).trim_end().to_owned())
+        }
+    }
+}
+
+fn thread_wait_ready(
+    listener: ReadyListener,
+    read_timeout: Duration,
+    tx: std::sync::mpsc::Sender<Result<String, LaunchError>>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("tw-launch-ready".to_owned())
+        .spawn(move || {
+            let res = listener.accept_and_read_line(read_timeout);
             let _ = tx.send(res);
         });
 }
@@ -618,7 +910,7 @@ mod tests {
 
     #[test]
     fn thread_wait_ready_succeeds_when_peer_writes_and_closes_before_accept() {
-        let listener = IpcListener::bind_ephemeral("tw-ready-test").expect("bind ready listener");
+        let listener = ReadyListener::bind_ephemeral("tw-ready-test").expect("bind ready listener");
         let endpoint = listener.endpoint().to_owned();
 
         // Connect, write ready line, and immediately drop the client socket BEFORE

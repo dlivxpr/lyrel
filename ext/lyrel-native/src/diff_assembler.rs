@@ -237,11 +237,12 @@ impl DiffStreamAssembler {
             return;
         }
         for file in bodies.files {
+            let norm_path = normalize_rel_diff_path(&file.path);
             let dto = DiffFileBodyDto {
-                path: file.path.clone(),
+                path: norm_path.clone(),
                 hunks: file.hunks.into_iter().map(convert_hunk).collect(),
             };
-            active.files.insert(file.path, dto);
+            active.files.insert(norm_path, dto);
         }
     }
 
@@ -258,6 +259,11 @@ impl DiffStreamAssembler {
 
         let begin = active.begin;
         let mut files_map = active.files;
+        let normalized_omitted: Vec<String> = end
+            .omitted
+            .into_iter()
+            .map(|p| normalize_rel_diff_path(&p))
+            .collect();
 
         // Preserve unchanged bodies when the daemon sends an incremental revision referencing
         // our last committed snapshot.
@@ -265,16 +271,20 @@ impl DiffStreamAssembler {
             && let Some(prev) = &state.last_committed
             && prev.revision == begin.base_revision
         {
-            let prev_by_path: HashMap<&str, &DiffFileBodyDto> =
-                prev.files.iter().map(|f| (f.path.as_str(), f)).collect();
+            let prev_by_path: HashMap<String, &DiffFileBodyDto> = prev
+                .files
+                .iter()
+                .map(|f| (normalize_rel_diff_path(&f.path), f))
+                .collect();
             for entry in &begin.entries {
+                let norm_entry_path = normalize_rel_diff_path(&entry.path);
                 if entry.content == DiffContentKind::Text
                     && !entry.body
-                    && !end.omitted.iter().any(|p| p == &entry.path)
-                    && !files_map.contains_key(&entry.path)
-                    && let Some(cached) = prev_by_path.get(entry.path.as_str())
+                    && !normalized_omitted.iter().any(|p| p == &norm_entry_path)
+                    && !files_map.contains_key(&norm_entry_path)
+                    && let Some(cached) = prev_by_path.get(&norm_entry_path)
                 {
-                    files_map.insert(entry.path.clone(), (*cached).clone());
+                    files_map.insert(norm_entry_path, (*cached).clone());
                 }
             }
         }
@@ -296,7 +306,7 @@ impl DiffStreamAssembler {
             entries,
             files,
             diff_too_large: end.diff_too_large,
-            omitted: end.omitted,
+            omitted: normalized_omitted,
             error_code,
             error_message,
         };
@@ -315,8 +325,8 @@ impl DiffStreamAssembler {
 
 fn convert_entry(entry: DiffEntry) -> DiffEntryDto {
     DiffEntryDto {
-        path: entry.path,
-        old_path: entry.old_path,
+        path: normalize_rel_diff_path(&entry.path),
+        old_path: entry.old_path.map(|p| normalize_rel_diff_path(&p)),
         change: match entry.change {
             DiffChange::Added => "added",
             DiffChange::Modified => "modified",
@@ -409,9 +419,35 @@ pub const fn error_code_str(code: DiffErrorCode) -> &'static str {
     }
 }
 
+fn normalize_rel_diff_path(path: &str) -> String {
+    let s = path.trim().replace('\\', "/");
+    let mut cur = s
+        .strip_prefix("//?/")
+        .or_else(|| s.strip_prefix("//./"))
+        .unwrap_or(&s);
+    while let Some(rest) = cur.strip_prefix("./") {
+        cur = rest;
+    }
+    while let Some(rest) = cur.strip_prefix('/') {
+        cur = rest;
+    }
+    cur.to_owned()
+}
+
 /// Normalizes a working directory path consistently for `(serverId, cwd)` multiplexing.
 pub fn normalize_dir_key_cwd(cwd: &str) -> String {
-    let mut s = cwd.trim().replace('\\', "/");
+    let slashed = cwd.trim().replace('\\', "/");
+    let mut s = if let Some(rest) = slashed.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = slashed.strip_prefix("//?/unc/") {
+        format!("//{rest}")
+    } else if let Some(rest) = slashed.strip_prefix("//?/") {
+        rest.to_owned()
+    } else if let Some(rest) = slashed.strip_prefix("//./") {
+        rest.to_owned()
+    } else {
+        slashed
+    };
     while s.len() > 1 && s.ends_with('/') {
         // Keep `"C:/"` intact on Windows drive roots.
         if s.len() == 3 && s.as_bytes()[1] == b':' {
@@ -927,5 +963,172 @@ mod tests {
             }
         );
         assert_eq!(mux.refcount(&key_a), 0);
+    }
+
+    #[test]
+    fn windows_verbatim_cwd_and_multi_hunk_utf16_assembly() {
+        assert_eq!(
+            normalize_dir_key_cwd(r"\\?\C:\Users\Dev\Repo\"),
+            "c:/Users/Dev/Repo"
+        );
+        assert_eq!(
+            normalize_dir_key_cwd(r"\\?\UNC\server\share\repo\"),
+            "//server/share/repo"
+        );
+
+        let mut asm = DiffStreamAssembler::new("h_win".to_owned());
+        asm.register_slot(9, meta());
+
+        let header_line = "@@ -1,3 +1,4 @@ fn greet()".to_owned();
+        let ctx_line = "let prefix = \"中文\";".to_owned();
+        let add_line = "let rocket = \"🚀\";".to_owned();
+        let hunk2_line = "return true;".to_owned();
+
+        assert!(
+            asm.ingest_frame(DiffFrame::Begin(DiffBegin {
+                slot: 9,
+                revision: 5,
+                base_revision: 0,
+                base_sha: "111".to_owned(),
+                head_sha: "222".to_owned(),
+                merge_base_sha: "000".to_owned(),
+                entries: vec![DiffEntry {
+                    path: r"src\lib.rs".to_owned(),
+                    old_path: None,
+                    change: DiffChange::Modified,
+                    content: DiffContentKind::Text,
+                    additions: 2,
+                    deletions: 0,
+                    body: true,
+                }],
+            }))
+            .is_none()
+        );
+        assert!(
+            asm.ingest_frame(DiffFrame::Bodies(DiffBodies {
+                slot: 9,
+                revision: 5,
+                files: vec![DiffBody {
+                    path: r"src\lib.rs".to_owned(),
+                    hunks: vec![
+                        DiffStreamHunk {
+                            old_start: 1,
+                            old_count: 3,
+                            new_start: 1,
+                            new_count: 4,
+                            lines: vec![
+                                DiffStreamLine {
+                                    kind: DiffLineKind::Header,
+                                    content: header_line.clone(),
+                                    runs: Some(vec![DiffRun {
+                                        style: DiffHighlightStyle::Meta,
+                                        length: header_line.encode_utf16().count() as u64,
+                                    }]),
+                                },
+                                DiffStreamLine {
+                                    kind: DiffLineKind::Context,
+                                    content: ctx_line.clone(),
+                                    runs: Some(vec![
+                                        DiffRun {
+                                            style: DiffHighlightStyle::Keyword,
+                                            length: 3,
+                                        },
+                                        DiffRun {
+                                            style: DiffHighlightStyle::None,
+                                            length: 10,
+                                        },
+                                        DiffRun {
+                                            style: DiffHighlightStyle::String,
+                                            length: 4,
+                                        },
+                                        DiffRun {
+                                            style: DiffHighlightStyle::Punctuation,
+                                            length: 1,
+                                        },
+                                    ]),
+                                },
+                                DiffStreamLine {
+                                    kind: DiffLineKind::Add,
+                                    content: add_line.clone(),
+                                    runs: Some(vec![
+                                        DiffRun {
+                                            style: DiffHighlightStyle::Keyword,
+                                            length: 3,
+                                        },
+                                        DiffRun {
+                                            style: DiffHighlightStyle::None,
+                                            length: 10,
+                                        },
+                                        DiffRun {
+                                            style: DiffHighlightStyle::String,
+                                            length: 4,
+                                        },
+                                        DiffRun {
+                                            style: DiffHighlightStyle::Punctuation,
+                                            length: 1,
+                                        },
+                                    ]),
+                                },
+                            ],
+                        },
+                        DiffStreamHunk {
+                            old_start: 42,
+                            old_count: 1,
+                            new_start: 43,
+                            new_count: 2,
+                            lines: vec![DiffStreamLine {
+                                kind: DiffLineKind::Add,
+                                content: hunk2_line.clone(),
+                                runs: Some(vec![
+                                    DiffRun {
+                                        style: DiffHighlightStyle::Keyword,
+                                        length: 6,
+                                    },
+                                    DiffRun {
+                                        style: DiffHighlightStyle::None,
+                                        length: 1,
+                                    },
+                                    DiffRun {
+                                        style: DiffHighlightStyle::Literal,
+                                        length: 4,
+                                    },
+                                    DiffRun {
+                                        style: DiffHighlightStyle::Punctuation,
+                                        length: 1,
+                                    },
+                                ]),
+                            }],
+                        },
+                    ],
+                }],
+            }))
+            .is_none()
+        );
+        let ev = asm
+            .ingest_frame(DiffFrame::End(DiffEnd {
+                slot: 9,
+                revision: 5,
+                diff_too_large: false,
+                omitted: vec![],
+                error: None,
+            }))
+            .expect("rev 5");
+
+        assert_eq!(ev.snapshot.entries[0].path, "src/lib.rs");
+        assert_eq!(ev.snapshot.files[0].path, "src/lib.rs");
+        let hunks = &ev.snapshot.files[0].hunks;
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].lines[0].kind, "header");
+        assert_eq!(hunks[0].lines[1].kind, "context");
+        assert_eq!(hunks[0].lines[2].kind, "add");
+        assert_eq!(hunks[1].old_start, 42);
+        assert_eq!(hunks[1].new_start, 43);
+
+        for h in hunks {
+            for l in &h.lines {
+                let sum: u32 = l.runs.iter().map(|r| r.length).sum();
+                assert_eq!(sum as usize, l.content.encode_utf16().count());
+            }
+        }
     }
 }

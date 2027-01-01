@@ -1,4 +1,5 @@
 import { expect, test } from "nsh/test";
+import { normalizeGitRelPath, parseCheckoutStatus } from "../editor/git_utils";
 import {
   GIT_ACTION_IDS,
   buildGitActions,
@@ -65,4 +66,25 @@ test("Git policy never advertises absent execution handlers and picks an availab
   expect(selectGitPrimaryAction(available)?.id).toBe("pull");
   expect(selectGitPrimaryAction(buildGitActions(state({ pullRequest: "merged", managedWorktree: true }), allHandlers))?.id).toBe("archive-workspace");
   expect(selectGitPrimaryAction([])).toBe(undefined);
+});
+
+test("Windows repo-relative path normalization strips backslashes, ./ prefixes, and verbatim prefixes", () => {
+  expect(normalizeGitRelPath(String.raw`.\src\diff\ChangesSidePane.tsx`)).toBe("src/diff/ChangesSidePane.tsx");
+  expect(normalizeGitRelPath(String.raw`\\?\C:\repo\sub\file.ts`)).toBe("C:/repo/sub/file.ts");
+  expect(normalizeGitRelPath("///nested//path\\to\\file.rs/")).toBe("nested/path/to/file.rs");
+
+  const parsed = parseCheckoutStatus({
+    isGit: true,
+    repoRoot: String.raw`C:\repo`,
+    cwd: String.raw`C:\repo`,
+    branch: "main",
+    staged: [String.raw`.\src\a.ts`],
+    unstaged: [String.raw`src\b.ts`],
+    untracked: [String.raw`docs\note.md`],
+    conflictFiles: [String.raw`shared\conflict.txt`],
+  });
+  expect(parsed.staged).toEqual(["src/a.ts"]);
+  expect(parsed.unstaged).toEqual(["src/b.ts"]);
+  expect(parsed.untracked).toEqual(["docs/note.md"]);
+  expect(parsed.conflictFiles).toEqual(["shared/conflict.txt"]);
 });

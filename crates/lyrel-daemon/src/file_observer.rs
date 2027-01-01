@@ -254,9 +254,10 @@ impl IgnoreRules {
         }
     }
 
-    /// Returns `true` if `rel_path` (forward-slash normalized, relative to root) is ignored.
+    /// Returns `true` if `rel_path` (normalized to forward slashes, relative to root) is ignored.
     pub fn matches(&self, rel_path: &str, is_dir: bool) -> bool {
-        let trimmed = rel_path.trim_matches('/');
+        let normalized = rel_path.replace('\\', "/");
+        let trimmed = normalized.trim_matches('/');
         if trimmed.is_empty() {
             return false;
         }
@@ -812,6 +813,7 @@ enum RawWatcherMessage {
 }
 
 struct SubscriptionHandle {
+    root: PathBuf,
     active: Arc<AtomicBool>,
     raw_stopped: Arc<AtomicBool>,
     ignore: Arc<RwLock<Arc<IgnoreRules>>>,
@@ -982,6 +984,34 @@ impl FileObserverService {
         }
     }
 
+    /// Awaited catch-all barrier: stops every active [`SubscriptionHandle`] whose `root`
+    /// matches or lies inside `cwd` (checking canonical, verbatim-stripped, and raw lexical
+    /// forms case-insensitively on Windows) and awaits full watcher handle teardown.
+    pub async fn unsubscribe_cwd(&self, cwd: &Path) -> usize {
+        let targets = observer_path_forms(cwd);
+        let handles: Vec<Arc<SubscriptionHandle>> = {
+            let mut guard = self.subscriptions.lock().await;
+            let matching_ids: Vec<SubscriptionId> = guard
+                .iter()
+                .filter_map(|(id, handle)| {
+                    observer_path_matches_or_under(&handle.root, &targets).then_some(*id)
+                })
+                .collect();
+            let mut removed = Vec::with_capacity(matching_ids.len());
+            for id in matching_ids {
+                if let Some(handle) = guard.remove(&id) {
+                    removed.push(handle);
+                }
+            }
+            removed
+        };
+        let count = handles.len();
+        for handle in handles {
+            stop_subscription_handle(&handle).await;
+        }
+        count
+    }
+
     async fn try_start_subscription(
         &self,
         sub_id: SubscriptionId,
@@ -1028,16 +1058,22 @@ impl FileObserverService {
         let max_entries = collect_inventory.then_some(self.config.max_inventory_entries);
 
         // Initial scan populates watches/inventory and emits ZERO events.
-        let initial_scan = scan_directory_tree(
-            &canonical,
-            &canonical,
-            &options.ignore,
-            &self.budget,
-            FsPool::Scan,
-            collect_inventory,
-            max_entries,
-        )
-        .await?;
+        // On Windows/macOS (`RecursiveMode::Recursive`), `Changes` precision does not maintain
+        // an inventory or per-directory watch list, so skip the expensive tree pre-walk.
+        let initial_scan = if cfg!(not(target_os = "linux")) && !collect_inventory {
+            DirectoryScanResult::default()
+        } else {
+            scan_directory_tree(
+                &canonical,
+                &canonical,
+                &options.ignore,
+                &self.budget,
+                FsPool::Scan,
+                collect_inventory,
+                max_entries,
+            )
+            .await?
+        };
 
         let active = Arc::new(AtomicBool::new(true));
         let raw_stopped = Arc::new(AtomicBool::new(false));
@@ -1061,6 +1097,7 @@ impl FileObserverService {
         )
         .await?;
 
+        let root_for_handle = canonical.clone();
         let ctx = WorkerContext {
             sub_id,
             root: canonical,
@@ -1087,6 +1124,7 @@ impl FileObserverService {
         ));
 
         Ok(Arc::new(SubscriptionHandle {
+            root: root_for_handle,
             active,
             raw_stopped,
             ignore: ignore_arc,
@@ -1335,7 +1373,7 @@ async fn run_observer_worker(
                             .await
                             {
                                 let _ = ack.send(());
-                                drop_watcher(watcher_opt.take()).await;
+                                drop_watcher(watcher_opt.take(), &ctx.root).await;
                                 return;
                             }
                         }
@@ -1426,7 +1464,7 @@ async fn run_observer_worker(
 
     ctx.active.store(false, Ordering::Release);
     ctx.raw_stopped.store(true, Ordering::Release);
-    drop_watcher(watcher_opt.take()).await;
+    drop_watcher(watcher_opt.take(), &ctx.root).await;
 }
 
 /// Returns `true` if the worker should terminate immediately (e.g., fatal root deletion).
@@ -1721,7 +1759,7 @@ async fn emit_root_deleted_and_close(
     ctx.active.store(false, Ordering::Release);
     // Close and drop the underlying OS watcher handle BEFORE emitting ENOENT so callers observe
     // that the handle is already released when ENOENT arrives.
-    drop_watcher(watcher_opt.take()).await;
+    drop_watcher(watcher_opt.take(), &ctx.root).await;
     (ctx.on_event)(FileObserverEvent::Error {
         subscription_id: ctx.sub_id,
         root: ctx.root.clone(),
@@ -1731,13 +1769,74 @@ async fn emit_root_deleted_and_close(
     });
 }
 
-async fn drop_watcher(watcher: Option<RecommendedWatcher>) {
-    if let Some(w) = watcher {
+async fn drop_watcher(watcher: Option<RecommendedWatcher>, root: &Path) {
+    if let Some(mut w) = watcher {
+        let root_owned = root.to_path_buf();
         let _ = tokio::task::spawn_blocking(move || {
+            let _ = w.unwatch(&root_owned);
             drop(w);
         })
         .await;
     }
+}
+
+fn normalize_observer_cmp_key(path: &Path) -> String {
+    let resolved = resolve_best_effort(path);
+    let raw = resolved.to_string_lossy();
+    let stripped = if cfg!(windows) {
+        raw.strip_prefix(r"\\?\")
+            .filter(|s| !s.starts_with("UNC\\"))
+            .unwrap_or(&raw)
+    } else {
+        &raw
+    };
+    let mut slashed = stripped.replace('\\', "/");
+    while slashed.len() > 1 && slashed.ends_with('/') {
+        if cfg!(windows) && slashed.len() == 3 && slashed.as_bytes()[1] == b':' {
+            break;
+        }
+        slashed.pop();
+    }
+    if cfg!(windows) {
+        slashed.to_ascii_lowercase()
+    } else {
+        slashed
+    }
+}
+
+fn observer_path_forms(path: &Path) -> Vec<String> {
+    let mut forms = Vec::new();
+    let raw_key = normalize_observer_cmp_key(path);
+    if !raw_key.is_empty() {
+        forms.push(raw_key);
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        let canon_key = normalize_observer_cmp_key(&canon);
+        if !canon_key.is_empty() && !forms.contains(&canon_key) {
+            forms.push(canon_key);
+        }
+    }
+    forms
+}
+
+fn observer_path_matches_or_under(candidate: &Path, target_forms: &[String]) -> bool {
+    let cand_forms = observer_path_forms(candidate);
+    for cand in &cand_forms {
+        for target in target_forms {
+            if cand == target {
+                return true;
+            }
+            let prefix = if target.ends_with('/') {
+                target.clone()
+            } else {
+                format!("{target}/")
+            };
+            if cand.starts_with(&prefix) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn emit_event(ctx: &WorkerContext, event: FileObserverEvent) {
@@ -1826,4 +1925,128 @@ async fn reconcile_linux_watches_for_ignore(
         }
     }
     apply_linux_watch_delta(watcher, to_unwatch, to_watch).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn ignore_rules_normalize_windows_backslashes_and_prune_heavy_dirs() {
+        let rules = IgnoreRules {
+            ignored_dir_names: vec!["node_modules".to_owned(), "target".to_owned()],
+            ignored_patterns: vec![".git/objects/**".to_owned(), ".nsh/**".to_owned()],
+        };
+        assert!(rules.matches(r"node_modules\pkg\index.js", false));
+        assert!(rules.matches(r".git\objects\aa\bbcc", false));
+        assert!(rules.matches(r".nsh\types\lyrel-native.d.ts", false));
+        assert!(!rules.matches(r"src\explorer\ExplorerSidebar.tsx", false));
+    }
+
+    #[test]
+    fn safety_audit_scheduler_enforces_debounce_and_starvation_ceiling() {
+        let mut sched = SafetyAuditScheduler::new(
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+            Duration::from_millis(100),
+        );
+        let t0 = Instant::now();
+        sched.record_activity(t0);
+        assert!(!sched.poll_due(t0 + Duration::from_millis(10)));
+        sched.record_activity(t0 + Duration::from_millis(90));
+        // Starvation ceiling at t0 + 100ms triggers even under continuous activity.
+        assert!(sched.poll_due(t0 + Duration::from_millis(105)));
+    }
+
+    #[tokio::test]
+    async fn recursive_changes_observer_emits_nested_changes_and_stops_on_unsubscribe() {
+        let dir = TempDir::new().unwrap();
+        let nested = dir.path().join("src").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let service = FileObserverService::new(FileObserverConfig::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cb: EventCallback = Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        });
+
+        let mut opts = SubscribeOptions::new(dir.path().to_path_buf());
+        opts.precision = FileObservationPrecision::Changes;
+        opts.max_attempts = Some(1);
+        let sub_id = service.subscribe(opts, cb).await.unwrap();
+
+        let file = nested.join("watch_test.ts");
+        std::fs::write(&file, "export const v = 1;\n").unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_nested = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                && let FileObserverEvent::Change { path, .. } = ev
+                && path == "src/nested/watch_test.ts"
+            {
+                saw_nested = true;
+                break;
+            }
+        }
+        assert!(saw_nested, "expected src/nested/watch_test.ts change event");
+
+        assert!(service.unsubscribe(&sub_id).await);
+        while rx.try_recv().is_ok() {}
+        std::fs::write(&file, "export const v = 2;\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "no events should arrive after awaited unsubscribe barrier"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_cwd_stops_matching_and_nested_watches_for_windows_variants() {
+        let dir = TempDir::new().unwrap();
+        let wt_dir = dir.path().join("wt_target");
+        let nested_dir = wt_dir.join("src");
+        let sibling_dir = dir.path().join("wt_target_other");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+
+        let service = FileObserverService::new(FileObserverConfig::default());
+        let noop: EventCallback = Arc::new(|_| {});
+
+        let mut opts_root = SubscribeOptions::new(wt_dir.clone());
+        opts_root.precision = FileObservationPrecision::Changes;
+        opts_root.max_attempts = Some(1);
+        let _ = service.subscribe(opts_root, Arc::clone(&noop)).await.unwrap();
+
+        let mut opts_nested = SubscribeOptions::new(nested_dir.clone());
+        opts_nested.precision = FileObservationPrecision::Changes;
+        opts_nested.max_attempts = Some(1);
+        let _ = service
+            .subscribe(opts_nested, Arc::clone(&noop))
+            .await
+            .unwrap();
+
+        let mut opts_sibling = SubscribeOptions::new(sibling_dir.clone());
+        opts_sibling.precision = FileObservationPrecision::Changes;
+        opts_sibling.max_attempts = Some(1);
+        let sibling_id = service.subscribe(opts_sibling, noop).await.unwrap();
+
+        assert_eq!(service.active_subscription_count().await, 3);
+
+        // Pass canonical / mixed-slash variant and verify both `wt_target` and `wt_target/src`
+        // stop while `wt_target_other` remains untouched.
+        let query_path = std::fs::canonicalize(&wt_dir).unwrap_or(wt_dir.clone());
+        let stopped = service.unsubscribe_cwd(&query_path).await;
+        assert_eq!(stopped, 2);
+        assert_eq!(service.active_subscription_count().await, 1);
+
+        // Brief settle on Windows before removing the unwatched worktree directory.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::remove_dir_all(&wt_dir).expect("remove unwatched directory cleanly");
+        assert!(!wt_dir.exists());
+
+        assert!(service.unsubscribe(&sibling_id).await);
+    }
 }

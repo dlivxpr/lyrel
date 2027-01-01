@@ -6,9 +6,9 @@
 //! [`crate::workspace_git_runtime::WorkspaceGitRuntimeStore`], clearing `staleCwds` **only** when
 //! `meta.refreshed == true` and no concurrent invalidation bumped `stale_epoch`.
 
-use std::collections::BTreeSet;
-use std::path::{Component, Path};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use lyrel_protocol::envelope::DaemonPermission;
 use lyrel_protocol::session::checkout_forge::{
@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 use crate::authorization::{ResourceTarget, SessionAuthorization};
 use crate::file_guard::{CODE_PATH_FORBIDDEN, DAEMON_STATE_ACCESS_MESSAGE, DaemonStateGuard};
 use crate::git_cli::{
-    GitError, GitRunOptions, SAFE_INSPECT_CONFIG, current_branch, head_commit, local_branch_exists,
-    run_git, run_git_checked, validate_branch_name,
+    GitError, GitOutput, GitRunOptions, SAFE_INSPECT_CONFIG, current_branch, head_commit,
+    local_branch_exists, normalize_path_key, run_git, run_git_checked, validate_branch_name,
 };
 use crate::git_meta::{GitRefBackend, read_git_meta_readonly};
 use crate::http_server::SharedDaemonState;
@@ -217,47 +217,167 @@ pub struct CommitFileDiffEntry {
 pub fn validate_checkout_cwd(
     raw_cwd: &str,
     file_guard: &DaemonStateGuard,
-) -> Result<std::path::PathBuf, CheckoutOpError> {
+) -> Result<PathBuf, CheckoutOpError> {
     let trimmed = raw_cwd.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(CheckoutOpError::new("invalid_directory", "cwd is required"));
     }
-    let path = Path::new(trimmed);
-    if file_guard.is_path_refused(path, false) {
+    let stripped = crate::worktrees::strip_verbatim_prefix(Path::new(trimmed));
+    if file_guard.is_path_refused(&stripped, false) {
         return Err(CheckoutOpError::new(
             CODE_PATH_FORBIDDEN,
             DAEMON_STATE_ACCESS_MESSAGE,
         ));
     }
-    if !path.is_dir() {
+    if !stripped.is_dir() {
         return Err(CheckoutOpError::new(
             "invalid_directory",
             format!("directory does not exist: {trimmed}"),
         ));
     }
-    Ok(path.to_path_buf())
+    Ok(crate::worktrees::strip_verbatim_prefix(
+        &crate::file_guard::resolve_best_effort(&stripped),
+    ))
 }
 
-/// Validates that a repository-relative path contains no traversal, absolute root, NUL, or
-/// `$LYREL_HOME` secret references.
+static REPO_MUTATION_LOCKS: OnceLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn repo_mutation_locks() -> &'static StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>> {
+    REPO_MUTATION_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn repo_mutation_lock_key(cwd: &Path) -> String {
+    let resolved = crate::git_meta::read_git_meta_readonly(cwd)
+        .map(|meta| meta.topology.git_common_dir)
+        .unwrap_or_else(|_| cwd.to_path_buf());
+    normalize_path_key(&crate::worktrees::strip_verbatim_prefix(&resolved))
+}
+
+async fn lock_repo_mutation(
+    cwd_raw: &str,
+    guard: &DaemonStateGuard,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let cwd = validate_checkout_cwd(cwd_raw, guard).ok()?;
+    let key = repo_mutation_lock_key(&cwd);
+    let mutex = {
+        let mut map = repo_mutation_locks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let fresh = Arc::new(tokio::sync::Mutex::new(()));
+            map.insert(key, Arc::downgrade(&fresh));
+            fresh
+        }
+    };
+    Some(mutex.lock_owned().await)
+}
+
+const GIT_INDEX_LOCK_RETRY_BACKOFF_MS: [u64; 4] = [120, 120, 120, 120];
+
+fn is_transient_git_lock_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("index.lock")
+        || lower.contains("another git process")
+        || (lower.contains(".lock")
+            && (lower.contains("file exists") || lower.contains("unable to create")))
+}
+
+fn is_transient_git_lock_error(err: &GitError) -> bool {
+    match err {
+        GitError::CommandFailed { stderr, stdout, .. } => {
+            is_transient_git_lock_message(stderr)
+                || is_transient_git_lock_message(&String::from_utf8_lossy(stdout))
+        }
+        _ => false,
+    }
+}
+
+fn run_git_with_lock_retry<I, S>(args: I, opts: GitRunOptions<'_>) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S> + Clone,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut attempt = 0usize;
+    loop {
+        let out = run_git(args.clone(), opts.clone())?;
+        if out.success()
+            || attempt >= GIT_INDEX_LOCK_RETRY_BACKOFF_MS.len()
+            || (!is_transient_git_lock_message(&out.stderr_lossy())
+                && !is_transient_git_lock_message(&out.stdout_lossy()))
+        {
+            return Ok(out);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(
+            GIT_INDEX_LOCK_RETRY_BACKOFF_MS[attempt],
+        ));
+        attempt += 1;
+    }
+}
+
+fn run_git_checked_with_lock_retry<I, S>(
+    args: I,
+    opts: GitRunOptions<'_>,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S> + Clone,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match run_git_checked(args.clone(), opts.clone()) {
+            Ok(out) => return Ok(out),
+            Err(err)
+                if attempt < GIT_INDEX_LOCK_RETRY_BACKOFF_MS.len()
+                    && is_transient_git_lock_error(&err) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    GIT_INDEX_LOCK_RETRY_BACKOFF_MS[attempt],
+                ));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Normalizes a repository-relative path to POSIX `/` and validates it against traversal,
+/// absolute roots, Windows drive/UNC prefixes, NUL bytes, and `$LYREL_HOME` secret references.
 fn validate_repo_relative_path(
     repo_root: &Path,
     raw: &str,
     file_guard: &DaemonStateGuard,
 ) -> Result<String, CheckoutOpError> {
-    if raw.is_empty() || raw.contains('\0') {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(CheckoutOpError::new(
             "invalid_path",
             "path must be non-empty and contain no NUL bytes",
         ));
     }
-    if raw.starts_with('/') || raw.starts_with('\\') {
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
         return Err(CheckoutOpError::new(
             CODE_PATH_FORBIDDEN,
             "absolute paths are not permitted",
         ));
     }
-    let candidate = Path::new(raw);
+    let slashed = trimmed.replace('\\', "/");
+    let without_dot = slashed.strip_prefix("./").unwrap_or(&slashed);
+    if without_dot.is_empty()
+        || without_dot.starts_with('/')
+        || (without_dot.len() >= 2
+            && without_dot.as_bytes()[0].is_ascii_alphabetic()
+            && without_dot.as_bytes()[1] == b':')
+    {
+        return Err(CheckoutOpError::new(
+            CODE_PATH_FORBIDDEN,
+            "absolute or drive-prefixed paths are not permitted",
+        ));
+    }
+    let candidate = Path::new(without_dot);
     for comp in candidate.components() {
         match comp {
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -269,19 +389,20 @@ fn validate_repo_relative_path(
             Component::CurDir | Component::Normal(_) => {}
         }
     }
-    if file_guard.is_refused(repo_root, Some(raw), false) {
+    if file_guard.is_refused(repo_root, Some(without_dot), false) {
         return Err(CheckoutOpError::new(
             CODE_PATH_FORBIDDEN,
             DAEMON_STATE_ACCESS_MESSAGE,
         ));
     }
-    Ok(raw.replace('\\', "/"))
+    Ok(without_dot.to_owned())
 }
 
 /// Collects a full Git status snapshot via `git` CLI and lightweight read-only metadata.
 pub fn collect_checkout_status(cwd: &Path) -> Result<CheckoutStatusSnapshot, CheckoutOpError> {
-    let meta = read_git_meta_readonly(cwd).map_err(CheckoutOpError::from_git)?;
-    let repo_root = meta.topology.top_level.clone();
+    let clean_cwd = crate::worktrees::strip_verbatim_prefix(cwd);
+    let meta = read_git_meta_readonly(&clean_cwd).map_err(CheckoutOpError::from_git)?;
+    let repo_root = crate::worktrees::strip_verbatim_prefix(&meta.topology.top_level);
 
     let status_out = run_git_checked(
         ["status", "--porcelain=v1", "-z", "-uall"],
@@ -329,7 +450,7 @@ pub fn collect_checkout_status(cwd: &Path) -> Result<CheckoutStatusSnapshot, Che
     Ok(CheckoutStatusSnapshot {
         is_git: true,
         repo_root: repo_root.to_string_lossy().into_owned(),
-        cwd: cwd.to_string_lossy().into_owned(),
+        cwd: clean_cwd.to_string_lossy().into_owned(),
         branch: meta.head.branch,
         head_sha: meta.head.head_sha,
         detached: meta.head.detached,
@@ -364,12 +485,80 @@ pub fn refresh_checkout_status_in_store(
     ),
     CheckoutOpError,
 > {
-    let observed_epoch = store.stale_epoch(cwd);
-    let snapshot = collect_checkout_status(cwd)?;
+    let clean_cwd = crate::worktrees::strip_verbatim_prefix(cwd);
+    let observed_epoch = store.stale_epoch(&clean_cwd);
+    let snapshot = collect_checkout_status(&clean_cwd)?;
     let git_val = serde_json::to_value(&snapshot)
         .map_err(|e| CheckoutOpError::new("serialize_error", e.to_string()))?;
-    let stored = store.upsert_git_snapshot_for_epoch(cwd, git_val, true, observed_epoch);
+    let stored = store.upsert_git_snapshot_for_epoch(&clean_cwd, git_val, true, observed_epoch);
     Ok((snapshot, stored.meta))
+}
+
+/// Refreshes checkout status after a Git mutation and immediately broadcasts
+/// `checkout_status_update` for every active workspace sharing `cwd`.
+pub fn refresh_and_broadcast_checkout_status(
+    state: &SharedDaemonState,
+    cwd: &Path,
+) -> Result<
+    (
+        CheckoutStatusSnapshot,
+        crate::workspace_git_runtime::RuntimeMeta,
+    ),
+    CheckoutOpError,
+> {
+    let clean_cwd = crate::worktrees::strip_verbatim_prefix(cwd);
+    state.git_runtime_store.mark_stale(&clean_cwd);
+    let (status, meta) = refresh_checkout_status_in_store(&clean_cwd, &state.git_runtime_store)?;
+
+    let target_key = crate::git_cli::normalize_path_key(&clean_cwd);
+    let mut targets: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    for (ws_id, resolved_cwd, rev) in state.git_runtime_store.workspaces_for_cwd(&clean_cwd) {
+        targets.insert(ws_id, (resolved_cwd, rev.max(meta.revision)));
+    }
+    if let Ok(active_ws) = state.workspaces.list(true, false) {
+        for ws in active_ws {
+            if targets.contains_key(&ws.workspace_id) {
+                continue;
+            }
+            if crate::git_cli::normalize_path_key(Path::new(&ws.cwd)) == target_key {
+                state
+                    .git_runtime_store
+                    .register_workspace(&ws.workspace_id, &clean_cwd);
+                for (ws_id, resolved_cwd, rev) in
+                    state.git_runtime_store.workspaces_for_cwd(&clean_cwd)
+                {
+                    targets
+                        .entry(ws_id)
+                        .or_insert((resolved_cwd, rev.max(meta.revision)));
+                }
+            }
+        }
+    }
+
+    let summary = json!({
+        "branch": status.branch,
+        "isDirty": status.is_dirty,
+        "hasConflicts": status.has_conflicts,
+        "stagedCount": status.staged.len(),
+        "unstagedCount": status.unstaged.len(),
+        "untrackedCount": status.untracked.len(),
+        "source": "checkout_mutation",
+    });
+
+    if targets.is_empty() {
+        state.broadcast_checkout_status_update("", &status.cwd, meta.revision.max(1), summary);
+    } else {
+        for (ws_id, (resolved_cwd, rev)) in targets {
+            state.broadcast_checkout_status_update(
+                &ws_id,
+                &resolved_cwd,
+                rev.max(1),
+                summary.clone(),
+            );
+        }
+    }
+
+    Ok((status, meta))
 }
 
 /// Parses NUL-delimited `git status --porcelain=v1 -z -uall` output.
@@ -1078,7 +1267,7 @@ fn run_merge_sync(
     args.push("--end-of-options".to_owned());
     args.push(target.to_owned());
 
-    let out = run_git(
+    let out = run_git_with_lock_retry(
         &args,
         GitRunOptions {
             cwd: Some(cwd),
@@ -1240,6 +1429,61 @@ pub fn handle_checkout_refresh(
 }
 
 /// Handles `checkout_commit_request` (with optional `metadataGeneration.commitMessage` synthesis).
+struct CommitSyncOutcome {
+    sha: Option<String>,
+    branch: Option<String>,
+    message: String,
+    generated_message: bool,
+    metadata_instructions: Option<String>,
+}
+
+fn commit_changes_sync(
+    cwd: &Path,
+    add_all: bool,
+    raw_message: Option<&str>,
+) -> Result<CommitSyncOutcome, CheckoutOpError> {
+    if add_all {
+        run_git_checked_with_lock_retry(
+            ["add", "-A"],
+            GitRunOptions {
+                cwd: Some(cwd),
+                ..Default::default()
+            },
+        )
+        .map_err(CheckoutOpError::from_git)?;
+    }
+
+    let explicit_msg = raw_message
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let (commit_message, generated_message, metadata_instructions) = match explicit_msg {
+        Some(m) => (m, false, None),
+        None => {
+            let (generated, instructions) = generate_commit_message_for_repo(cwd)?;
+            (generated, true, instructions)
+        }
+    };
+
+    run_git_checked_with_lock_retry(
+        ["commit", "-m", &commit_message],
+        GitRunOptions {
+            cwd: Some(cwd),
+            ..Default::default()
+        },
+    )
+    .map_err(CheckoutOpError::from_git)?;
+
+    Ok(CommitSyncOutcome {
+        sha: head_commit(cwd).ok().flatten(),
+        branch: current_branch(cwd),
+        message: commit_message,
+        generated_message,
+        metadata_instructions,
+    })
+}
+
 pub fn handle_checkout_commit(
     req: CheckoutCommitRequest,
     state: &Arc<SharedDaemonState>,
@@ -1252,53 +1496,18 @@ pub fn handle_checkout_commit(
         let cwd_raw = req.cwd;
         let add_all = req.add_all.unwrap_or(false);
         let raw_message = req.message;
+        let _repo_guard = lock_repo_mutation(&cwd_raw, &state.file_guard).await;
         let res = tokio::task::spawn_blocking(move || {
             let cwd = validate_checkout_cwd(&cwd_raw, &state.file_guard)?;
-            if add_all {
-                run_git_checked(
-                    ["add", "-A"],
-                    GitRunOptions {
-                        cwd: Some(&cwd),
-                        ..Default::default()
-                    },
-                )
-                .map_err(CheckoutOpError::from_git)?;
-            }
-
-            let explicit_msg = raw_message
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-
-            let (commit_message, generated_message, metadata_instructions) = match explicit_msg {
-                Some(m) => (m, false, None),
-                None => {
-                    let (generated, instructions) = generate_commit_message_for_repo(&cwd)?;
-                    (generated, true, instructions)
-                }
-            };
-
-            run_git_checked(
-                ["commit", "-m", &commit_message],
-                GitRunOptions {
-                    cwd: Some(&cwd),
-                    ..Default::default()
-                },
-            )
-            .map_err(CheckoutOpError::from_git)?;
-
-            let sha = head_commit(&cwd).ok().flatten();
-            let branch = current_branch(&cwd);
-            state.git_runtime_store.mark_stale(&cwd);
-            let (status, meta) = refresh_checkout_status_in_store(&cwd, &state.git_runtime_store)?;
+            let outcome = commit_changes_sync(&cwd, add_all, raw_message.as_deref())?;
+            let (status, meta) = refresh_and_broadcast_checkout_status(&state, &cwd)?;
             Ok::<_, CheckoutOpError>(json!({
                 "ok": true,
-                "commitSha": sha,
-                "branch": branch,
-                "message": commit_message,
-                "generatedMessage": generated_message,
-                "metadataInstructions": metadata_instructions,
+                "commitSha": outcome.sha,
+                "branch": outcome.branch,
+                "message": outcome.message,
+                "generatedMessage": outcome.generated_message,
+                "metadataInstructions": outcome.metadata_instructions,
                 "status": status,
                 "meta": {
                     "refreshed": meta.refreshed,
@@ -1340,6 +1549,13 @@ pub fn handle_checkout_merge(
     let sender = sender.clone();
     tokio::spawn(async move {
         let req_id = req.request_id;
+        let cwd_for_lock = req
+            .extra
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let _repo_guard = lock_repo_mutation(&cwd_for_lock, &state.file_guard).await;
         let res = tokio::task::spawn_blocking(move || {
             let cwd_raw = req
                 .extra
@@ -1371,8 +1587,7 @@ pub fn handle_checkout_merge(
             let message = req.extra.get("message").and_then(Value::as_str);
 
             let mut payload = run_merge_sync(&cwd, &target, no_ff, squash, message)?;
-            state.git_runtime_store.mark_stale(&cwd);
-            let (status, _) = refresh_checkout_status_in_store(&cwd, &state.git_runtime_store)?;
+            let (status, _) = refresh_and_broadcast_checkout_status(&state, &cwd)?;
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert(
                     "status".to_owned(),
@@ -1414,6 +1629,13 @@ pub fn handle_checkout_merge_from_base(
     let sender = sender.clone();
     tokio::spawn(async move {
         let req_id = req.request_id;
+        let cwd_for_lock = req
+            .extra
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let _repo_guard = lock_repo_mutation(&cwd_for_lock, &state.file_guard).await;
         let res = tokio::task::spawn_blocking(move || {
             let cwd_raw = req
                 .extra
@@ -1429,8 +1651,7 @@ pub fn handle_checkout_merge_from_base(
                 .and_then(Value::as_str);
             let base = resolve_default_base_branch(&cwd, explicit_base)?;
             let mut payload = run_merge_sync(&cwd, &base, false, false, None)?;
-            state.git_runtime_store.mark_stale(&cwd);
-            let (status, _) = refresh_checkout_status_in_store(&cwd, &state.git_runtime_store)?;
+            let (status, _) = refresh_and_broadcast_checkout_status(&state, &cwd)?;
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("baseBranch".to_owned(), json!(base));
                 obj.insert(
@@ -1476,9 +1697,10 @@ pub fn handle_checkout_pull(
     tokio::spawn(async move {
         let req_id = req.request_id;
         let cwd_raw = req.cwd;
+        let _repo_guard = lock_repo_mutation(&cwd_raw, &state.file_guard).await;
         let res = tokio::task::spawn_blocking(move || {
             let cwd = validate_checkout_cwd(&cwd_raw, &state.file_guard)?;
-            let out = run_git(
+            let out = run_git_with_lock_retry(
                 ["pull", "--no-edit"],
                 GitRunOptions {
                     cwd: Some(&cwd),
@@ -1487,8 +1709,7 @@ pub fn handle_checkout_pull(
             )
             .map_err(CheckoutOpError::from_git)?;
             let conflicts = list_conflict_files(&cwd);
-            state.git_runtime_store.mark_stale(&cwd);
-            let (status, _) = refresh_checkout_status_in_store(&cwd, &state.git_runtime_store)?;
+            let (status, _) = refresh_and_broadcast_checkout_status(&state, &cwd)?;
             if !conflicts.is_empty() {
                 return Ok::<_, CheckoutOpError>(json!({
                     "ok": false,
@@ -1547,9 +1768,10 @@ pub fn handle_checkout_push(
     tokio::spawn(async move {
         let req_id = req.request_id;
         let cwd_raw = req.cwd;
+        let _repo_guard = lock_repo_mutation(&cwd_raw, &state.file_guard).await;
         let res = tokio::task::spawn_blocking(move || {
             let cwd = validate_checkout_cwd(&cwd_raw, &state.file_guard)?;
-            let out = run_git(
+            let out = run_git_with_lock_retry(
                 ["push"],
                 GitRunOptions {
                     cwd: Some(&cwd),
@@ -1569,8 +1791,7 @@ pub fn handle_checkout_push(
                     format!("{}{}", out.stdout_lossy(), stderr).trim(),
                 ));
             }
-            state.git_runtime_store.mark_stale(&cwd);
-            let (status, _) = refresh_checkout_status_in_store(&cwd, &state.git_runtime_store)?;
+            let (status, _) = refresh_and_broadcast_checkout_status(&state, &cwd)?;
             Ok::<_, CheckoutOpError>(json!({
                 "ok": true,
                 "output": format!("{}{}", out.stdout_lossy(), out.stderr_lossy()).trim(),
@@ -1612,6 +1833,7 @@ pub fn handle_checkout_discard_changes(
         let req_id = req.request_id;
         let cwd_raw = req.cwd;
         let raw_paths = req.paths;
+        let _repo_guard = lock_repo_mutation(&cwd_raw, &state.file_guard).await;
         let res = tokio::task::spawn_blocking(move || {
             let cwd = validate_checkout_cwd(&cwd_raw, &state.file_guard)?;
             if raw_paths.is_empty() {
@@ -1652,7 +1874,7 @@ pub fn handle_checkout_discard_changes(
                         )
                         .is_ok_and(|o| o.success());
                         if exists_in_head {
-                            run_git_checked(
+                            run_git_checked_with_lock_retry(
                                 [
                                     "restore",
                                     "--staged",
@@ -1669,7 +1891,7 @@ pub fn handle_checkout_discard_changes(
                             .map_err(CheckoutOpError::from_git)?;
                         } else {
                             // Newly staged file not present in HEAD: unstage and clean working copy.
-                            run_git_checked(
+                            run_git_checked_with_lock_retry(
                                 ["rm", "--cached", "--force", "--", &rel],
                                 GitRunOptions {
                                     cwd: Some(&cwd),
@@ -1677,7 +1899,7 @@ pub fn handle_checkout_discard_changes(
                                 },
                             )
                             .map_err(CheckoutOpError::from_git)?;
-                            let _ = run_git(
+                            let _ = run_git_with_lock_retry(
                                 ["clean", "-fd", "--", &rel],
                                 GitRunOptions {
                                     cwd: Some(&cwd),
@@ -1686,7 +1908,7 @@ pub fn handle_checkout_discard_changes(
                             );
                         }
                     } else {
-                        run_git_checked(
+                        run_git_checked_with_lock_retry(
                             ["rm", "--cached", "--force", "--", &rel],
                             GitRunOptions {
                                 cwd: Some(&cwd),
@@ -1694,7 +1916,7 @@ pub fn handle_checkout_discard_changes(
                             },
                         )
                         .map_err(CheckoutOpError::from_git)?;
-                        let _ = run_git(
+                        let _ = run_git_with_lock_retry(
                             ["clean", "-fd", "--", &rel],
                             GitRunOptions {
                                 cwd: Some(&cwd),
@@ -1703,7 +1925,7 @@ pub fn handle_checkout_discard_changes(
                         );
                     }
                 } else {
-                    run_git_checked(
+                    run_git_checked_with_lock_retry(
                         ["clean", "-fd", "--", &rel],
                         GitRunOptions {
                             cwd: Some(&cwd),
@@ -1715,8 +1937,7 @@ pub fn handle_checkout_discard_changes(
                 discarded.push(rel);
             }
 
-            state.git_runtime_store.mark_stale(&cwd);
-            let (status, _) = refresh_checkout_status_in_store(&cwd, &state.git_runtime_store)?;
+            let (status, _) = refresh_and_broadcast_checkout_status(&state, &cwd)?;
             Ok::<_, CheckoutOpError>(json!({
                 "ok": true,
                 "discarded": discarded,
@@ -1760,6 +1981,7 @@ pub fn handle_checkout_switch_branch(
         let req_id = req.request_id;
         let cwd_raw = req.cwd;
         let branch_raw = req.branch;
+        let _repo_guard = lock_repo_mutation(&cwd_raw, &state.file_guard).await;
         let res = tokio::task::spawn_blocking(move || {
             let cwd = validate_checkout_cwd(&cwd_raw, &state.file_guard)?;
             let branch = branch_raw.trim();
@@ -1771,7 +1993,7 @@ pub fn handle_checkout_switch_branch(
             }
             let created;
             if local_branch_exists(&cwd, branch) {
-                run_git_checked(
+                run_git_checked_with_lock_retry(
                     ["switch", "--end-of-options", branch],
                     GitRunOptions {
                         cwd: Some(&cwd),
@@ -1792,7 +2014,7 @@ pub fn handle_checkout_switch_branch(
                 )
                 .is_ok_and(|o| o.success());
                 if has_remote {
-                    run_git_checked(
+                    run_git_checked_with_lock_retry(
                         [
                             "switch",
                             "-c",
@@ -1808,7 +2030,7 @@ pub fn handle_checkout_switch_branch(
                     .map_err(CheckoutOpError::from_git)?;
                     created = false;
                 } else {
-                    run_git_checked(
+                    run_git_checked_with_lock_retry(
                         ["switch", "-c", branch],
                         GitRunOptions {
                             cwd: Some(&cwd),
@@ -1819,8 +2041,7 @@ pub fn handle_checkout_switch_branch(
                     created = true;
                 }
             }
-            state.git_runtime_store.mark_stale(&cwd);
-            let (status, _) = refresh_checkout_status_in_store(&cwd, &state.git_runtime_store)?;
+            let (status, _) = refresh_and_broadcast_checkout_status(&state, &cwd)?;
             Ok::<_, CheckoutOpError>(json!({
                 "ok": true,
                 "branch": branch,
@@ -1865,6 +2086,7 @@ pub fn handle_checkout_rename_branch(
         let req_id = req.request_id;
         let cwd_raw = req.cwd;
         let new_branch_raw = req.branch;
+        let _repo_guard = lock_repo_mutation(&cwd_raw, &state.file_guard).await;
         let res = tokio::task::spawn_blocking(move || {
             let cwd = validate_checkout_cwd(&cwd_raw, &state.file_guard)?;
             let new_branch = new_branch_raw.trim();
@@ -1875,7 +2097,7 @@ pub fn handle_checkout_rename_branch(
                 ));
             }
             let previous_branch = current_branch(&cwd);
-            run_git_checked(
+            run_git_checked_with_lock_retry(
                 ["branch", "-m", new_branch],
                 GitRunOptions {
                     cwd: Some(&cwd),
@@ -1883,8 +2105,7 @@ pub fn handle_checkout_rename_branch(
                 },
             )
             .map_err(CheckoutOpError::from_git)?;
-            state.git_runtime_store.mark_stale(&cwd);
-            let (status, _) = refresh_checkout_status_in_store(&cwd, &state.git_runtime_store)?;
+            let (status, _) = refresh_and_broadcast_checkout_status(&state, &cwd)?;
             Ok::<_, CheckoutOpError>(json!({
                 "ok": true,
                 "previousBranch": previous_branch,
@@ -1927,6 +2148,13 @@ pub fn handle_stash_save(
     let sender = sender.clone();
     tokio::spawn(async move {
         let req_id = req.request_id;
+        let cwd_for_lock = req
+            .extra
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let _repo_guard = lock_repo_mutation(&cwd_for_lock, &state.file_guard).await;
         let res = tokio::task::spawn_blocking(move || {
             let cwd_raw = req
                 .extra
@@ -1955,7 +2183,7 @@ pub fn handle_stash_save(
                 args.push("-m".to_owned());
                 args.push(msg.clone());
             }
-            let out = run_git_checked(
+            let out = run_git_checked_with_lock_retry(
                 &args,
                 GitRunOptions {
                     cwd: Some(&cwd),
@@ -1966,8 +2194,7 @@ pub fn handle_stash_save(
             let output = out.stdout_lossy();
             let saved = !output.contains("No local changes to save");
             let stashes = list_stashes_sync(&cwd)?;
-            state.git_runtime_store.mark_stale(&cwd);
-            let (status, _) = refresh_checkout_status_in_store(&cwd, &state.git_runtime_store)?;
+            let (status, _) = refresh_and_broadcast_checkout_status(&state, &cwd)?;
             Ok::<_, CheckoutOpError>(json!({
                 "ok": true,
                 "saved": saved,
@@ -2010,6 +2237,13 @@ pub fn handle_stash_pop(
     let sender = sender.clone();
     tokio::spawn(async move {
         let req_id = req.request_id;
+        let cwd_for_lock = req
+            .extra
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let _repo_guard = lock_repo_mutation(&cwd_for_lock, &state.file_guard).await;
         let res = tokio::task::spawn_blocking(move || {
             let cwd_raw = req
                 .extra
@@ -2030,7 +2264,7 @@ pub fn handle_stash_pop(
             if let Some(ref sel) = selector {
                 args.push(sel.clone());
             }
-            let out = run_git(
+            let out = run_git_with_lock_retry(
                 &args,
                 GitRunOptions {
                     cwd: Some(&cwd),
@@ -2040,8 +2274,7 @@ pub fn handle_stash_pop(
             .map_err(CheckoutOpError::from_git)?;
             let conflicts = list_conflict_files(&cwd);
             let stashes = list_stashes_sync(&cwd)?;
-            state.git_runtime_store.mark_stale(&cwd);
-            let (status, _) = refresh_checkout_status_in_store(&cwd, &state.git_runtime_store)?;
+            let (status, _) = refresh_and_broadcast_checkout_status(&state, &cwd)?;
             if !conflicts.is_empty() {
                 return Ok::<_, CheckoutOpError>(json!({
                     "ok": false,
@@ -2241,6 +2474,61 @@ pub fn handle_checkout_commit_file_diff(
     });
 }
 
+fn stage_or_unstage_paths_sync(
+    cwd: &Path,
+    is_stage: bool,
+    validated: &[String],
+) -> Result<(), CheckoutOpError> {
+    if is_stage {
+        let mut args = vec!["add".to_owned(), "--".to_owned()];
+        args.extend(validated.iter().cloned());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_git_checked_with_lock_retry(
+            arg_refs,
+            GitRunOptions {
+                cwd: Some(cwd),
+                ..Default::default()
+            },
+        )
+        .map_err(CheckoutOpError::from_git)?;
+    } else {
+        let has_head = head_commit(cwd)
+            .map_err(CheckoutOpError::from_git)?
+            .is_some();
+        if has_head {
+            let mut args = vec!["reset".to_owned(), "HEAD".to_owned(), "--".to_owned()];
+            args.extend(validated.iter().cloned());
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_git_checked_with_lock_retry(
+                arg_refs,
+                GitRunOptions {
+                    cwd: Some(cwd),
+                    ..Default::default()
+                },
+            )
+            .map_err(CheckoutOpError::from_git)?;
+        } else {
+            let mut args = vec![
+                "rm".to_owned(),
+                "--cached".to_owned(),
+                "--force".to_owned(),
+                "--".to_owned(),
+            ];
+            args.extend(validated.iter().cloned());
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_git_checked_with_lock_retry(
+                arg_refs,
+                GitRunOptions {
+                    cwd: Some(cwd),
+                    ..Default::default()
+                },
+            )
+            .map_err(CheckoutOpError::from_git)?;
+        }
+    }
+    Ok(())
+}
+
 /// Handles Lyrel extension Checkout RPCs (`lyrel.checkout.stage.request` and
 /// `lyrel.checkout.unstage.request`) without modifying the Paseo baseline
 /// `CheckoutForgeInbound` enum.
@@ -2297,6 +2585,7 @@ pub fn try_handle_lyrel_checkout_extension(
     let req_tag = tag.to_owned();
     let req_id_err = req_id.clone();
     tokio::spawn(async move {
+        let _repo_guard = lock_repo_mutation(&cwd_raw, &state.file_guard).await;
         let res = tokio::task::spawn_blocking(move || {
             let cwd = validate_checkout_cwd(&cwd_raw, &state.file_guard)?;
             if raw_paths.is_empty() {
@@ -2314,56 +2603,9 @@ pub fn try_handle_lyrel_checkout_extension(
                 validated.push(validate_repo_relative_path(&cwd, raw, &state.file_guard)?);
             }
 
-            if is_stage {
-                let mut args = vec!["add".to_owned(), "--".to_owned()];
-                args.extend(validated.iter().cloned());
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                run_git_checked(
-                    arg_refs,
-                    GitRunOptions {
-                        cwd: Some(&cwd),
-                        ..Default::default()
-                    },
-                )
-                .map_err(CheckoutOpError::from_git)?;
-            } else {
-                let has_head = head_commit(&cwd)
-                    .map_err(CheckoutOpError::from_git)?
-                    .is_some();
-                if has_head {
-                    let mut args = vec!["reset".to_owned(), "HEAD".to_owned(), "--".to_owned()];
-                    args.extend(validated.iter().cloned());
-                    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    run_git_checked(
-                        arg_refs,
-                        GitRunOptions {
-                            cwd: Some(&cwd),
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(CheckoutOpError::from_git)?;
-                } else {
-                    let mut args = vec![
-                        "rm".to_owned(),
-                        "--cached".to_owned(),
-                        "--force".to_owned(),
-                        "--".to_owned(),
-                    ];
-                    args.extend(validated.iter().cloned());
-                    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    run_git_checked(
-                        arg_refs,
-                        GitRunOptions {
-                            cwd: Some(&cwd),
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(CheckoutOpError::from_git)?;
-                }
-            }
+            stage_or_unstage_paths_sync(&cwd, is_stage, &validated)?;
 
-            state.git_runtime_store.mark_stale(&cwd);
-            let (status, _) = refresh_checkout_status_in_store(&cwd, &state.git_runtime_store)?;
+            let (status, _) = refresh_and_broadcast_checkout_status(&state, &cwd)?;
             let key = if is_stage { "staged" } else { "unstaged" };
             Ok::<_, CheckoutOpError>(json!({
                 "requestId": req_id,
@@ -2393,4 +2635,230 @@ pub fn try_handle_lyrel_checkout_extension(
         }
     });
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::{AccessService, ActiveSessionRegistry, DaemonKeyPair, NoopSignInPluginHook};
+    use crate::database::DaemonDatabase;
+    use crate::owned_subscriptions::SessionDelivery;
+    use crate::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
+    use crate::workspaces::{WorkspaceKind, WorkspaceRecord};
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn init_repo(dir: &Path) {
+        run_git_checked(["init", "-b", "main"], GitRunOptions { cwd: Some(dir), ..Default::default() })
+            .expect("git init");
+        run_git_checked(["config", "user.name", "Test"], GitRunOptions { cwd: Some(dir), ..Default::default() })
+            .expect("user.name");
+        run_git_checked(["config", "user.email", "t@local"], GitRunOptions { cwd: Some(dir), ..Default::default() })
+            .expect("user.email");
+        fs::write(dir.join("README.md"), "# repo\n").expect("write readme");
+        run_git_checked(["add", "."], GitRunOptions { cwd: Some(dir), ..Default::default() })
+            .expect("add");
+        run_git_checked(["commit", "-m", "init"], GitRunOptions { cwd: Some(dir), ..Default::default() })
+            .expect("commit");
+    }
+
+    #[test]
+    fn repo_relative_path_normalizes_windows_separators_and_blocks_traversal() {
+        let tmp = TempDir::new().expect("tempdir");
+        let guard = DaemonStateGuard::new(tmp.path().join("home"));
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+
+        assert_eq!(
+            validate_repo_relative_path(&repo, r"src\git\policy.ts", &guard).expect("valid win rel"),
+            "src/git/policy.ts"
+        );
+        assert_eq!(
+            validate_repo_relative_path(&repo, r".\src\app.tsx", &guard).expect("valid dot win rel"),
+            "src/app.tsx"
+        );
+        assert_eq!(
+            validate_repo_relative_path(&repo, "../secret", &guard)
+                .expect_err("traversal rejected")
+                .code,
+            CODE_PATH_FORBIDDEN
+        );
+        assert_eq!(
+            validate_repo_relative_path(&repo, r"C:\Windows\System32", &guard)
+                .expect_err("drive path rejected")
+                .code,
+            CODE_PATH_FORBIDDEN
+        );
+        assert_eq!(
+            validate_repo_relative_path(&repo, r"\\?\C:\repo\a.txt", &guard)
+                .expect_err("unc verbatim path rejected")
+                .code,
+            CODE_PATH_FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn parse_status_porcelain_z_normalizes_backslashes() {
+        let raw = b" M src\\editor\\BranchSwitcher.tsx\0?? docs\\notes.md\0";
+        let parsed = parse_status_porcelain_z(raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].path, "src/editor/BranchSwitcher.tsx");
+        assert!(parsed[0].unstaged);
+        assert_eq!(parsed[1].path, "docs/notes.md");
+        assert!(parsed[1].untracked);
+    }
+
+    #[tokio::test]
+    async fn refresh_and_broadcast_checkout_status_emits_update_for_workspace() {
+        let home = TempDir::new().expect("home");
+        let repo = TempDir::new().expect("repo");
+        init_repo(repo.path());
+
+        let db = Arc::new(DaemonDatabase::open(&home.path().join("lyrel.db")).expect("db"));
+        let keypair = DaemonKeyPair::load_or_generate(home.path()).expect("keypair");
+        let access = Arc::new(AccessService::new(
+            Arc::clone(&db),
+            home.path().to_path_buf(),
+            "srv_checkout_test".to_owned(),
+            keypair,
+            Arc::new(PasswordAttemptLimiter::new(PasswordAttemptLimiterConfig::default())),
+            Arc::new(NoopSignInPluginHook),
+        ));
+        let state = Arc::new(
+            SharedDaemonState::initialize_with_providers(
+                db,
+                access,
+                Arc::new(ActiveSessionRegistry::new()),
+                Arc::new(SessionDelivery::new()),
+                home.path().to_path_buf(),
+                Vec::new(),
+            )
+            .expect("init state"),
+        );
+
+        let now = "2026-12-31T00:00:00.000Z".to_owned();
+        state
+            .workspaces
+            .insert_record(WorkspaceRecord {
+                workspace_id: "ws_checkout_broadcast".to_owned(),
+                project_id: None,
+                kind: WorkspaceKind::LocalCheckout,
+                backing: "external_directory".to_owned(),
+                cwd: repo.path().to_string_lossy().into_owned(),
+                display_name: "repo".to_owned(),
+                title: None,
+                labels: None,
+                pinned: false,
+                unread: false,
+                background: false,
+                internal: false,
+                created_at: now.clone(),
+                updated_at: now,
+                archived_at: None,
+                last_user_message_at: None,
+                repo_root: Some(repo.path().to_string_lossy().into_owned()),
+                branch: Some("main".to_owned()),
+                base_ref: None,
+                directory_left_behind: None,
+                worktree_manager_plugin_id: None,
+                recovery: None,
+            })
+            .expect("insert ws");
+
+        let mut rx = state.subscribe_checkout_status();
+        fs::write(repo.path().join("README.md"), "changed\n").expect("dirty readme");
+
+        let (snap, _meta) =
+            refresh_and_broadcast_checkout_status(&state, repo.path()).expect("broadcast");
+        assert!(snap.is_dirty);
+
+        let evt = rx.try_recv().expect("checkout_status_update received");
+        assert_eq!(evt["workspaceId"], "ws_checkout_broadcast");
+        assert_eq!(evt["isDirty"], true);
+        assert_eq!(evt["unstagedCount"], 1);
+        assert!(evt["revision"].as_u64().unwrap_or(0) >= 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_index_lock_retry_recovers_once_lock_clears() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        init_repo(repo.path());
+        fs::write(repo.path().join("README.md"), "retry-content\n").expect("modify file");
+
+        let lock_path = repo.path().join(".git").join("index.lock");
+        fs::write(&lock_path, "locked").expect("create synthetic index.lock");
+
+        let lock_path_bg = lock_path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(160));
+            let _ = fs::remove_file(lock_path_bg);
+        });
+
+        let repo_path = repo.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            stage_or_unstage_paths_sync(&repo_path, true, &["README.md".to_owned()])
+        })
+        .await
+        .expect("join")
+        .expect("stage should retry past transient index.lock and succeed");
+
+        let outcome = commit_changes_sync(repo.path(), false, Some("commit after lock clears"))
+            .expect("commit after stage");
+        assert!(outcome.sha.is_some());
+        assert_eq!(outcome.message, "commit after lock clears");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_stage_and_commit_are_serialized_without_index_lock_error() {
+        let home = tempfile::tempdir().expect("home");
+        let repo = tempfile::tempdir().expect("tempdir");
+        init_repo(repo.path());
+        fs::write(repo.path().join("a.txt"), "alpha\n").expect("write a");
+        fs::write(repo.path().join("b.txt"), "beta\n").expect("write b");
+
+        let guard = Arc::new(DaemonStateGuard::new(home.path().to_path_buf()));
+        let cwd_raw = repo.path().to_string_lossy().into_owned();
+
+        let mut tasks = Vec::new();
+        for (idx, file) in ["a.txt", "b.txt"].into_iter().enumerate() {
+            let guard_ref = Arc::clone(&guard);
+            let cwd_task = cwd_raw.clone();
+            let repo_path = repo.path().to_path_buf();
+            let file_name = file.to_owned();
+            tasks.push(tokio::spawn(async move {
+                let _lock = lock_repo_mutation(&cwd_task, &guard_ref)
+                    .await
+                    .expect("repo lock");
+                tokio::task::spawn_blocking(move || {
+                    stage_or_unstage_paths_sync(&repo_path, true, std::slice::from_ref(&file_name))?;
+                    commit_changes_sync(
+                        &repo_path,
+                        false,
+                        Some(&format!("concurrent commit {idx}: {file_name}")),
+                    )
+                })
+                .await
+                .expect("join")
+            }));
+        }
+
+        for task in tasks {
+            let outcome = task
+                .await
+                .expect("join task")
+                .expect("serialized stage+commit must not fail with index.lock");
+            assert!(outcome.sha.is_some());
+        }
+
+        let log_out = run_git_checked(
+            ["rev-list", "--count", "HEAD"],
+            GitRunOptions {
+                cwd: Some(repo.path()),
+                config_overrides: SAFE_INSPECT_CONFIG,
+                ..Default::default()
+            },
+        )
+        .expect("rev-list");
+        assert_eq!(log_out.stdout_lossy().trim(), "3");
+    }
 }

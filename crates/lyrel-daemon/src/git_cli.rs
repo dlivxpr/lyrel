@@ -158,6 +158,19 @@ where
             Some(s) => break s,
             None => {
                 if start.elapsed() >= timeout {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        let pid = child.id();
+                        let _ = Command::new("taskkill.exe")
+                            .args(["/PID", &pid.to_string(), "/T", "/F"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .status();
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = stdout_handle.join();

@@ -1,4 +1,5 @@
 import { expect, test } from "nsh/test";
+import { watchDirectoryTree } from "./explorer_service";
 import {
   buildFileTreeItems,
   isHiddenExplorerEntry,
@@ -36,4 +37,17 @@ test("Explorer Files projection hides dotfiles by default and supports determini
 
 test("Explorer path projection normalizes separators without changing relative identity", () => {
   expect(normalizeRelPath("\\src\\ui\\button.tsx\\")).toBe("src/ui/button.tsx");
+  expect(normalizeRelPath(".\\src\\ui\\button.tsx")).toBe("src/ui/button.tsx");
+  expect(normalizeRelPath("./")).toBe("");
+  expect(normalizeRelPath(".")).toBe("");
+});
+
+test("watchDirectoryTree cleanup is idempotent and safe when host is missing or already disposed", () => {
+  const stop = watchDirectoryTree({
+    hostId: "missing-host-teardown-test",
+    cwd: "C:\\workspace\\repo",
+    onDirectoriesChanged: () => undefined,
+  });
+  stop();
+  stop();
 });

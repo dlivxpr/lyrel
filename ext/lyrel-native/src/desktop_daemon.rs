@@ -307,28 +307,59 @@ impl DesktopDaemon {
                 // Stale lock file left behind by an unclean exit: clean it up before respawning.
                 let _ = std::fs::remove_file(home.join("lyrel.pid"));
             }
-            let mut cmd = std::process::Command::new(&config.executable);
-            cmd.args(managed_daemon_spawn_args(
-                &config.executable,
-                &config.home,
-                &config.listen,
-            ));
+            let spawn_managed_command = |extra_flags: Option<u32>| {
+                let mut cmd = std::process::Command::new(&config.executable);
+                cmd.args(managed_daemon_spawn_args(
+                    &config.executable,
+                    &config.home,
+                    &config.listen,
+                ));
+                #[cfg(windows)]
+                if let Some(flags) = extra_flags {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(flags);
+                }
+                #[cfg(not(windows))]
+                let _ = extra_flags;
+                cmd.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                cmd.spawn()
+            };
+
             #[cfg(windows)]
             {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
+                let [primary_flags, fallback_flags] = windows_managed_daemon_flag_attempts();
+                match spawn_managed_command(Some(primary_flags)) {
+                    Ok(_) => {}
+                    Err(err) if err.raw_os_error() == Some(5 /* ERROR_ACCESS_DENIED */) => {
+                        spawn_managed_command(Some(fallback_flags)).map_err(|fallback_err| {
+                            coded_error(
+                                CODE_DAEMON_MANAGER_ERROR,
+                                format!("failed to spawn managed daemon: {fallback_err}"),
+                                false,
+                            )
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(coded_error(
+                            CODE_DAEMON_MANAGER_ERROR,
+                            format!("failed to spawn managed daemon: {err}"),
+                            false,
+                        ));
+                    }
+                }
             }
-            cmd.stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            cmd.spawn().map_err(|err| {
-                coded_error(
-                    CODE_DAEMON_MANAGER_ERROR,
-                    format!("failed to spawn managed daemon: {err}"),
-                    false,
-                )
-            })?;
+            #[cfg(not(windows))]
+            {
+                spawn_managed_command(None).map_err(|err| {
+                    coded_error(
+                        CODE_DAEMON_MANAGER_ERROR,
+                        format!("failed to spawn managed daemon: {err}"),
+                        false,
+                    )
+                })?;
+            }
 
             let timeout = std::time::Duration::from_millis(config.timeout_ms.unwrap_or(10_000));
             let deadline = std::time::Instant::now() + timeout;
@@ -1469,6 +1500,17 @@ fn normalize_version_str(raw: &str) -> &str {
     trimmed.strip_prefix('v').unwrap_or(trimmed)
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn windows_managed_daemon_flag_attempts() -> [u32; 2] {
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    // NOTE: Do NOT combine `DETACHED_PROCESS` with `CREATE_NO_WINDOW` — on Windows those flags
+    // are mutually exclusive and leave daemon subprocesses/ConPTY without a hidden console.
+    let base = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+    [base | CREATE_BREAKAWAY_FROM_JOB, base]
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn probe_sidecar_version(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
@@ -2546,5 +2588,18 @@ mod tests {
         assert!(running.contains("Supervisor: 12345"));
         assert!(running.contains("Version:    v0.1.0"));
         assert!(running.contains("Server ID:  srv_test"));
+    }
+
+    #[test]
+    fn windows_managed_daemon_flag_attempts_include_breakaway_with_fallback() {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let [primary, fallback] = windows_managed_daemon_flag_attempts();
+        assert_eq!(
+            primary,
+            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
+        );
+        assert_eq!(fallback, CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
 }

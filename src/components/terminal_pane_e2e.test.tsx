@@ -98,17 +98,210 @@ test("Desktop 1280x800 headless UI parity: AI CLI presets, Ctrl+J new tab strip,
   await app.waitUntil(() => !app.shows("id:terminal-find-bar"), { timeout: 5_000 });
 });
 
-test("Desktop 1280x800 headless UI parity: showToolbar=false mounts clean terminal canvas without toolbar bloat", async () => {
+test("Desktop 1280x800 Windows parity: profile picker, right-click ContextMenu, OS onFileDrop quoting, and commandBus shortcut routing", async () => {
   const app = await open("./TerminalPaneFixture.tsx", {
     platform: "windows",
     width: 1280,
     height: 800,
+    clipboard: "PASTED_VIA_CLIPBOARD",
+    reducedMotion: true,
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "C:\\Users\\dev\\repo",
+        workspaceId: "ws_win_1",
+        mockMode: true,
+        reducedMotion: true,
+        customTerminalNewTabCommand: true,
+      }),
+    },
+  });
+
+  await app.waitFor("id:terminal-pane");
+  await app.waitFor("id:terminal-view");
+  await app.waitUntil(() => app.texts("id:fixture-commands-log")[0] === "commands:zsh", {
+    timeout: 5_000,
+  });
+
+  // 1. Profile picker selects `cmd` and New Terminal launches with selected profile.
+  await app.press("id:terminal-profile-select");
+  await app.waitFor("Command Prompt");
+  await app.press("Command Prompt");
+  await app.press("id:terminal-create-btn");
+  await app.waitUntil(() => app.texts("id:fixture-commands-log")[0] === "commands:zsh,cmd", {
+    timeout: 5_000,
+  });
+
+  // 2. OS `onFileDrop` quotes Windows paths for the active shell (`cmd`).
+  await app.dropFiles("id:terminal-viewport-wrapper", [
+    "file:///C:/Users/O'Brien/My%20Docs/notes.txt",
+  ]);
+  await app.waitUntil(
+    () =>
+      (app.texts("id:fixture-inputs-log")[0] ?? "").includes(
+        "C:\\\\Users\\\\O'Brien\\\\My Docs\\\\notes.txt",
+      ),
+    { timeout: 5_000 },
+  );
+
+  // 3. Right-click ContextMenu surfaces Copy, Paste, Paste Escaped Path, Clear, Find, Split, Kill.
+  await app.rightClick("id:terminal-viewport-wrapper");
+  await app.waitFor("id:terminal-ctx-copy");
+  await app.waitFor("id:terminal-ctx-paste");
+  await app.waitFor("id:terminal-ctx-paste-path");
+  await app.waitFor("id:terminal-ctx-clear");
+  await app.waitFor("id:terminal-ctx-find");
+  await app.waitFor("id:terminal-ctx-split-right");
+  await app.waitFor("id:terminal-ctx-split-down");
+  await app.waitFor("id:terminal-ctx-kill");
+
+  await app.press("id:terminal-ctx-split-right");
+  await app.waitUntil(() => app.texts("id:fixture-splits-log")[0] === "splits:right", {
+    timeout: 5_000,
+  });
+
+  // 4. ContextMenu Find opens find bar; Escape returns focus to terminal.
+  await app.rightClick("id:terminal-viewport-wrapper");
+  await app.waitFor("id:terminal-ctx-find");
+  await app.press("id:terminal-ctx-find");
+  await app.waitFor("id:terminal-find-bar");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:terminal-find-bar"), { timeout: 5_000 });
+
+  // 5. `Ctrl+F` on Windows does NOT steal shell Ctrl+F; `Ctrl+Shift+F` opens Terminal Find.
+  await app.press("id:terminal-claim-size-btn");
+  await app.keyboard.press("ctrl+f");
+  await app.wait(80);
+  expect(app.shows("id:terminal-find-bar")).toBe(false);
+
+  // 5b. `Ctrl+Shift+V` on focused terminal pastes clipboard text via `overFocused` app-scope binding.
+  await app.press("id:terminal-view");
+  await app.waitUntil(
+    () => app.texts().some((s) => s === "Terminal keys active" || s === "终端按键独占"),
+    { timeout: 5_000 },
+  );
+  await app.keyboard.press("ctrl+shift+v");
+  await app.waitUntil(
+    () => (app.texts("id:fixture-inputs-log")[0] ?? "").includes("PASTED_VIA_CLIPBOARD"),
+    { timeout: 5_000 },
+  );
+
+  // 5c. Toolbar Actions menu button exposes Copy/Paste/Split/Kill reliably.
+  await app.press("id:terminal-actions-menu-btn");
+  await app.waitFor("id:terminal-toolbar-copy");
+  await app.waitFor("id:terminal-toolbar-paste");
+  await app.waitFor("id:terminal-toolbar-split-right");
+  await app.waitFor("id:terminal-toolbar-kill");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:terminal-toolbar-copy"), { timeout: 5_000 });
+
+  // Return focus to terminal before testing `terminal && !overlay` shortcuts (`ctrl+shift+f` / `ctrl+j`).
+  await app.press("id:terminal-claim-size-btn");
+  await app.waitUntil(
+    () => app.texts().some((s) => s === "Terminal keys active" || s === "终端按键独占"),
+    { timeout: 5_000 },
+  );
+  await app.keyboard.press("ctrl+shift+f");
+  await app.waitFor("id:terminal-find-bar");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:terminal-find-bar"), { timeout: 5_000 });
+
+  // 6. `Ctrl+J` routes through `commandBus` (does not bypass AppShell's `terminal.newTab`).
+  await app.keyboard.press("ctrl+j");
+  await app.waitUntil(() => app.texts("id:fixture-newtab-cmd-count")[0] === "newtab:1", {
+    timeout: 5_000,
+  });
+});
+
+test("Desktop 1280x800 Windows parity: listTerminals reattaches surviving PTYs on mount with scrollback replay", async () => {
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    reducedMotion: true,
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "C:\\Users\\dev\\repo",
+        workspaceId: "ws_recover",
+        mockMode: true,
+        reducedMotion: true,
+        preseededTerminals: [
+          {
+            terminalId: "term-surviving-1",
+            title: "PowerShell 7",
+            workspaceId: "ws_recover",
+            profileId: "pwsh",
+            alive: true,
+            replayOutput: "SURVIVED_SCROLLBACK_OK\r\n",
+          },
+          {
+            terminalId: "term-surviving-2",
+            title: "Command Prompt",
+            workspaceId: "ws_recover",
+            profileId: "cmd",
+            alive: true,
+            replayOutput: "SECOND_TAB_OK\r\n",
+          },
+        ],
+      }),
+    },
+  });
+
+  await app.waitFor("id:terminal-pane");
+  await app.waitFor("id:terminal-tabs-strip");
+  await app.waitFor("id:terminal-tab-term-surviving-1");
+  await app.waitFor("id:terminal-tab-term-surviving-2");
+  await app.waitUntil(
+    () => {
+      const ev = app.texts("id:fixture-event-log")[0] ?? "";
+      return ev.includes("replayBegin") && ev.includes("replayComplete");
+    },
+    { timeout: 5_000 },
+  );
+  // Must NOT spawn a duplicate terminal when surviving PTYs exist for the workspace.
+  expect(app.texts("id:fixture-commands-log")[0]).toBe("commands:");
+
+  // Find bar searches replayed scrollback from the surviving PTY.
+  await app.press("id:terminal-find-toggle-btn");
+  await app.waitFor("id:terminal-find-bar");
+  await app.type("id:terminal-find-input", "SURVIVED_SCROLLBACK_OK");
+  await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "1 / 1", {
+    timeout: 5_000,
+  });
+});
+
+test("Desktop 1280x800 headless UI parity: showToolbar=false mounts clean Paseo terminal canvas without toolbar, debug badges, or duplicate tab strip", async () => {
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    reducedMotion: true,
     storage: {
       [FIXTURE_KEY]: JSON.stringify({
         hostId: "mock",
         cwd: "/tmp/mock",
+        workspaceId: "ws_clean",
         mockMode: true,
         showToolbar: false,
+        reducedMotion: true,
+        preseededTerminals: [
+          {
+            terminalId: "term-clean-1",
+            title: "PowerShell 7",
+            workspaceId: "ws_clean",
+            profileId: "pwsh",
+            alive: true,
+            replayOutput: "CLEAN_LINE_ONE\r\nCLEAN_LINE_TWO\r\n",
+          },
+          {
+            terminalId: "term-clean-2",
+            title: "Command Prompt",
+            workspaceId: "ws_clean",
+            profileId: "cmd",
+            alive: true,
+          },
+        ],
       }),
     },
   });
@@ -116,6 +309,22 @@ test("Desktop 1280x800 headless UI parity: showToolbar=false mounts clean termin
   await app.waitFor("id:terminal-pane");
   await app.waitFor("id:terminal-view");
   expect(app.shows("id:terminal-toolbar")).toBe(false);
+  expect(app.shows("id:terminal-size-owner-badge")).toBe(false);
+  expect(app.shows("id:terminal-guard-badge")).toBe(false);
+  expect(app.shows("id:terminal-claim-size-btn")).toBe(false);
+  expect(app.shows("id:terminal-tabs-strip")).toBe(false);
+
+  // Killing the last terminal via ContextMenu in clean Paseo mode closes the hosting tab (`onClose`).
+  await app.rightClick("id:terminal-viewport-wrapper");
+  await app.waitFor("id:terminal-ctx-kill");
+  await app.press("id:terminal-ctx-kill");
+  await app.waitFor("id:terminal-view");
+  await app.rightClick("id:terminal-viewport-wrapper");
+  await app.waitFor("id:terminal-ctx-kill");
+  await app.press("id:terminal-ctx-kill");
+  await app.waitUntil(() => app.texts("id:fixture-close-count")[0] === "close:1", {
+    timeout: 5_000,
+  });
 });
 
 test("Mobile iOS (390x844) & Android (412x915) headless UI parity: TerminalAccessoryBar touch targets and clearInput() dispatch", async () => {
@@ -484,3 +693,268 @@ async function waitUntilAsync(
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for terminal condition`);
 }
+
+test("Desktop Windows R4 parity: window resize (1284x802 -> 960x640), Dark theme + DockArea remount, and right-click on terminal-view", async () => {
+  const lines = Array.from(
+    { length: 9 },
+    (_, i) => `\x1b[32mLINE_${i + 1}\x1b[0m \x1b[37mWHITE_${i + 1}\x1b[0m \x1b[90mGRAY_${i + 1}\x1b[0m`,
+  ).join("\r\n") + "\r\n";
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1284,
+    height: 802,
+    clipboard: "PASTED_VIA_CLIPBOARD",
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "C:\\Users\\dev\\repo",
+        workspaceId: "ws_win_r4",
+        mockMode: true,
+        useDockArea: true,
+        preseededTerminals: [
+          {
+            terminalId: "term-r4-1",
+            title: "Windows PowerShell",
+            workspaceId: "ws_win_r4",
+            profileId: "powershell",
+            alive: true,
+            replayOutput: lines,
+          },
+        ],
+      }),
+    },
+  });
+
+  await app.waitFor("id:terminal-pane");
+  await app.waitFor("id:terminal-view");
+  await app.waitUntil(() => app.texts().some((s) => s.includes("LINE_9")), { timeout: 5_000 });
+
+  // Window resize 1284x802 -> 960x640 preserves replayed lines and terminal state.
+  await app.setViewport(960, 640);
+  await app.wait(250);
+  await app.waitUntil(() => app.texts().some((s) => s.includes("LINE_9")), { timeout: 5_000 });
+
+  // DockArea tab switch + Dark theme switch + Pane unmount/remount preserves visible rows.
+  await app.press("id:fixture-dock-other-btn");
+  await app.waitFor("Other Tab", { timeout: 5_000 });
+  await app.press("id:fixture-dark-theme-btn");
+  await app.setColorScheme("dark");
+  await app.press("id:fixture-dock-other-btn");
+  await app.waitFor("id:terminal-view", { timeout: 5_000 });
+  await app.waitUntil(() => app.texts().some((s) => s.includes("LINE_9")), { timeout: 5_000 });
+
+  await app.press("id:fixture-toggle-pane-btn");
+  await app.waitUntil(() => !app.shows("id:terminal-view"), { timeout: 5_000 });
+  await app.press("id:fixture-toggle-pane-btn");
+  await app.waitFor("id:terminal-view", { timeout: 5_000 });
+  await app.waitUntil(() => app.texts().some((s) => s.includes("LINE_9")), { timeout: 5_000 });
+
+  // Right-click directly on terminal-view surfaces ContextMenu.
+  await app.rightClick("id:terminal-view");
+  await app.waitFor("id:terminal-ctx-copy", { timeout: 5_000 });
+  await app.keyboard.press("escape");
+});
+
+test("Desktop Windows R4 parity F3.1-F3.3: no Empty flash on attach, size owner preserved on resize, Light replay contrast, and multi-pane Ctrl+Shift+C/V", async () => {
+  const replay =
+    "\x1b[32mLINE_1\x1b[0m \x1b[37mCOPY_TOKEN_R4 COPY_TOKEN_R4\x1b[0m\r\n" +
+    "\x1b[97mBRIGHT_LIGHT_CONTRAST\x1b[0m\r\n";
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    colorScheme: "light",
+    clipboard: "CLIP_BEFORE_COPY",
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "C:\\Users\\dev\\repo",
+        workspaceId: "ws_win_r4_f3",
+        mockMode: true,
+        secondPane: true,
+        listTerminalsDelayMs: 180,
+        preseededTerminals: [
+          {
+            terminalId: "term-r4-f3",
+            title: "cmd.exe",
+            workspaceId: "ws_win_r4_f3",
+            profileId: "cmd",
+            alive: true,
+            replayOutput: replay,
+          },
+        ],
+      }),
+    },
+  });
+
+  // F3.2: terminal-view mounts immediately during async recovery (zero Empty flash).
+  await app.waitFor("id:terminal-pane");
+  expect(app.shows("id:fixture-primary-pane-host >> id:terminal-view")).toBe(true);
+  expect(app.shows("id:fixture-primary-pane-host >> id:terminal-empty-create-btn")).toBe(false);
+
+  // F3.1: Light-mode replayed rows render into the tree cleanly.
+  await app.waitUntil(() => app.texts().some((s) => s.includes("COPY_TOKEN_R4")), {
+    timeout: 5_000,
+  });
+  await app.waitUntil(() => app.texts().some((s) => s.includes("BRIGHT_LIGHT_CONTRAST")), {
+    timeout: 5_000,
+  });
+
+  // F3.2: Claim size ownership and verify resize preserves Size owner (not reverted to Passive viewer).
+  await app.press("id:terminal-claim-size-btn");
+  await app.waitUntil(
+    () => app.texts().some((s) => s === "Size owner" || s === "尺寸主控"),
+    { timeout: 5_000 },
+  );
+  await app.setViewport(960, 640);
+  await app.wait(250);
+  expect(app.texts().some((s) => s === "Size owner" || s === "尺寸主控")).toBe(true);
+  expect(app.texts().some((s) => s === "Passive viewer" || s === "被动查看")).toBe(false);
+
+  // F3.3: Even with a second TerminalPane mounted, Ctrl+Shift+V pastes into the focused terminal.
+  await app.press("id:terminal-view");
+  await app.waitUntil(
+    () => app.texts().some((s) => s === "Terminal keys active" || s === "终端按键独占"),
+    { timeout: 5_000 },
+  );
+  await app.keyboard.press("ctrl+shift+v");
+  await app.waitUntil(
+    () => (app.texts("id:fixture-inputs-log")[0] ?? "").includes("CLIP_BEFORE_COPY"),
+    { timeout: 5_000 },
+  );
+
+  // F3.3: Selecting text inside terminal-view and pressing Ctrl+Shift+C copies selection to clipboard.
+  let hasRealDisplay = false;
+  try {
+    hasRealDisplay = (await app.screenshot()).length > 0;
+  } catch {
+    hasRealDisplay = false;
+  }
+  await app.drag("text:LINE_1 COPY_TOKEN_R4 COPY_TOKEN_R4", { x: 200, y: 0 });
+  await app.keyboard.press("ctrl+shift+c");
+  await app.waitUntil(() => app.texts("id:fixture-copy-count")[0] === "copy:1", {
+    timeout: 5_000,
+  });
+  if (hasRealDisplay) {
+    // On real desktop targets (`--target windows`), verify OS selection copy actually populated clipboard.
+    await app.waitUntil(
+      () => {
+        const clip = app.clipboard();
+        return Boolean(clip && clip.includes("COPY_TOKEN_R4"));
+      },
+      { timeout: 5_000 },
+    );
+  }
+
+  // F3.3 leak guard: once focus leaves the terminal (or an overlay menu is open),
+  // Ctrl+Shift+C / Ctrl+Shift+V must NOT leak into the unfocused background terminal.
+  const inputsBeforeBlur = app.texts("id:fixture-inputs-log")[0] ?? "";
+  await app.press("id:fixture-blur-terminal-btn");
+  await app.waitUntil(
+    () => app.texts().some((s) => s === "Shell shortcuts active" || s === "全局快捷键可用"),
+    { timeout: 5_000 },
+  );
+  await app.keyboard.press("ctrl+shift+c");
+  await app.keyboard.press("ctrl+shift+v");
+  await app.wait(100);
+  expect(app.texts("id:fixture-copy-count")[0]).toBe("copy:1");
+  expect(app.texts("id:fixture-inputs-log")[0]).toBe(inputsBeforeBlur);
+
+  // Also verify with an overlay menu open.
+  await app.press("id:terminal-actions-menu-btn");
+  await app.waitFor("id:terminal-toolbar-copy", { timeout: 5_000 });
+  await app.keyboard.press("ctrl+shift+c");
+  await app.keyboard.press("ctrl+shift+v");
+  await app.wait(100);
+  expect(app.texts("id:fixture-copy-count")[0]).toBe("copy:1");
+  expect(app.texts("id:fixture-inputs-log")[0]).toBe(inputsBeforeBlur);
+  await app.keyboard.press("escape");
+});
+
+test("Desktop Windows Paseo alignment: floating Find overlay inside viewport wrapper and focus-click size ownership claim", async () => {
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    reducedMotion: true,
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "C:\\Users\\dev\\repo",
+        workspaceId: "ws_focus_claim",
+        mockMode: true,
+        reducedMotion: true,
+        initialTerminalId: "term-focus-1",
+        preseededTerminals: [
+          {
+            terminalId: "term-focus-1",
+            title: "Command Prompt",
+            workspaceId: "ws_focus_claim",
+            profileId: "cmd",
+            alive: true,
+            replayOutput: "FIND_TARGET_ROW\r\nSECOND_ROW\r\n",
+          },
+          {
+            terminalId: "term-focus-2",
+            title: "PowerShell",
+            workspaceId: "ws_focus_claim",
+            profileId: "powershell",
+            alive: true,
+          },
+        ],
+      }),
+    },
+  });
+
+  await app.waitFor("id:terminal-pane");
+  await app.waitFor("id:terminal-view");
+  await app.waitUntil(
+    () => app.texts("id:fixture-event-log")[0]?.includes("replayComplete") ?? false,
+    { timeout: 5_000 },
+  );
+
+  // initialTerminalId is set, so duplicate inner tab strip stays hidden even when multiple terminals exist.
+  expect(app.shows("id:terminal-tabs-strip")).toBe(false);
+
+  // Starts as passive viewer before any click/focus interaction.
+  await app.waitUntil(
+    () => app.texts("id:terminal-size-owner-badge").some((s) => s === "Passive viewer" || s === "被动查看"),
+    { timeout: 5_000 },
+  );
+  expect(app.texts("id:fixture-resize-log")[0]?.includes("claim:")).toBe(false);
+
+  // Clicking/focusing the terminal viewport automatically claims size ownership without pressing the toolbar claim button.
+  await app.press("id:terminal-view");
+  await app.waitUntil(
+    () => app.texts("id:fixture-resize-log")[0]?.includes("claim:") ?? false,
+    { timeout: 5_000 },
+  );
+  await app.waitUntil(
+    () => app.texts("id:terminal-size-owner-badge").some((s) => s === "Size owner" || s === "尺寸主控"),
+    { timeout: 5_000 },
+  );
+
+  // Floating Find overlay renders at top-right inside terminal-viewport-wrapper without pushing down terminal-view.
+  const viewBefore = app.layout("id:terminal-view");
+  const wrapperBox = app.layout("id:terminal-viewport-wrapper");
+  expect(viewBefore).not.toBeNull();
+  expect(wrapperBox).not.toBeNull();
+
+  await app.keyboard.press("ctrl+shift+f");
+  await app.waitFor("id:terminal-find-bar", { timeout: 5_000 });
+  const findBox = app.layout("id:terminal-find-bar");
+  const viewAfter = app.layout("id:terminal-view");
+  expect(findBox).not.toBeNull();
+  expect(viewAfter).not.toBeNull();
+  expect(viewAfter!.y).toBe(viewBefore!.y);
+  expect(viewAfter!.height).toBe(viewBefore!.height);
+  expect(findBox!.y).toBeGreaterThanOrEqual(wrapperBox!.y);
+  expect(findBox!.x + findBox!.width).toBeLessThanOrEqual(wrapperBox!.x + wrapperBox!.width + 1);
+
+  await app.type("id:terminal-find-input", "FIND_TARGET_ROW");
+  await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "1 / 1", {
+    timeout: 5_000,
+  });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:terminal-find-bar"), { timeout: 5_000 });
+});

@@ -303,6 +303,101 @@ export function formatByteSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export interface LocalFileReadPayload {
+  readonly name: string;
+  readonly mimeType: string;
+  readonly size: number;
+  readonly bytesBase64: string;
+}
+
+export interface LocalFileReader {
+  readLocalFileBytes(uriOrPath: string): Promise<LocalFileReadPayload>;
+}
+
+export interface PreparedLocalAttachment {
+  readonly name: string;
+  readonly mimeType: string;
+  readonly bytes: Uint8Array;
+  readonly dataUrl?: string;
+}
+
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_LOOKUP = (() => {
+  const table = new Int16Array(256).fill(-1);
+  for (let i = 0; i < BASE64_ALPHABET.length; i++) {
+    table[BASE64_ALPHABET.charCodeAt(i)] = i;
+  }
+  return table;
+})();
+
+/** Decodes a standard base64 string into bytes without requiring Node `Buffer`. */
+export function decodeBase64ToBytes(base64: string): Uint8Array {
+  const clean = base64.replace(/[\r\n\s]+/g, "");
+  if (!clean) return new Uint8Array(0);
+  const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  const outLen = Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+  const out = new Uint8Array(outLen);
+  let outIdx = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = BASE64_LOOKUP[clean.charCodeAt(i) & 0xff];
+    const b = BASE64_LOOKUP[clean.charCodeAt(i + 1) & 0xff];
+    const c = clean[i + 2] === "=" ? 0 : BASE64_LOOKUP[clean.charCodeAt(i + 2) & 0xff];
+    const d = clean[i + 3] === "=" ? 0 : BASE64_LOOKUP[clean.charCodeAt(i + 3) & 0xff];
+    if (a < 0 || b < 0 || c < 0 || d < 0) {
+      throw new Error("Invalid base64 payload");
+    }
+    const triple = (a << 18) | (b << 12) | (c << 6) | d;
+    if (outIdx < outLen) out[outIdx++] = (triple >> 16) & 0xff;
+    if (outIdx < outLen) out[outIdx++] = (triple >> 8) & 0xff;
+    if (outIdx < outLen) out[outIdx++] = triple & 0xff;
+  }
+  return out;
+}
+
+/** Encodes bytes to standard base64 without requiring Node `Buffer`. */
+export function encodeBytesToBase64(bytes: Uint8Array): string {
+  if (bytes.length === 0) return "";
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]!;
+    const hasB1 = i + 1 < bytes.length;
+    const hasB2 = i + 2 < bytes.length;
+    const b1 = hasB1 ? bytes[i + 1]! : 0;
+    const b2 = hasB2 ? bytes[i + 2]! : 0;
+    const triple = (b0 << 16) | (b1 << 8) | b2;
+    parts.push(
+      BASE64_ALPHABET[(triple >> 18) & 0x3f] +
+        BASE64_ALPHABET[(triple >> 12) & 0x3f] +
+        (hasB1 ? BASE64_ALPHABET[(triple >> 6) & 0x3f] : "=") +
+        (hasB2 ? BASE64_ALPHABET[triple & 0x3f] : "="),
+    );
+  }
+  return parts.join("");
+}
+
+/** Builds a safe raster image `data:` URL preview (explicitly excludes SVG). */
+export function buildSafeImageDataUrl(mimeType: string, bytesBase64: string): string | undefined {
+  const normalized = mimeType.trim().toLowerCase();
+  if (!ALLOWED_IMAGE_MIME_TYPES.has(normalized) || !bytesBase64) return undefined;
+  return `data:${normalized};base64,${bytesBase64}`;
+}
+
+/** Reads a `file://` URI or local path via `HostApi.readLocalFileBytes` for composer attach. */
+export async function readLocalUriAttachment(
+  reader: LocalFileReader,
+  uriOrPath: string,
+): Promise<PreparedLocalAttachment> {
+  const res = await reader.readLocalFileBytes(uriOrPath);
+  const bytes = decodeBase64ToBytes(res.bytesBase64);
+  const dataUrl = buildSafeImageDataUrl(res.mimeType, res.bytesBase64);
+  return {
+    name: res.name,
+    mimeType: res.mimeType,
+    bytes,
+    dataUrl,
+  };
+}
+
 function utf8ByteLength(text: string): number {
   let bytes = 0;
   for (let i = 0; i < text.length; i++) {

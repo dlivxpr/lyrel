@@ -124,9 +124,9 @@ export function WorktreeSetupCallout(props: WorktreeSetupCalloutProps): JSX.Elem
         return (
           <View
             testID={`worktree-setup-callout-${target.projectId}`}
-            class="gap-2 border-t border-border px-3 pt-3 pb-2"
+            class="gap-1.5 border-t border-border px-3 py-2"
           >
-            <View class="flex-row items-center justify-between gap-2">
+            <View class="flex-row items-center justify-between gap-1.5">
               <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
                 {t("sidebar.worktreeSetup.title")}
               </Text>
@@ -139,7 +139,7 @@ export function WorktreeSetupCallout(props: WorktreeSetupCalloutProps): JSX.Elem
                 onPress={() => dismiss(target.hostId, target.projectId)}
               />
             </View>
-            <Text class="text-xs leading-relaxed text-muted-foreground">
+            <Text class="text-xs leading-snug text-muted-foreground">
               {t("sidebar.worktreeSetup.description")}
             </Text>
             <Button

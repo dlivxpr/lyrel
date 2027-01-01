@@ -179,6 +179,10 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
   const branchAction = signal<"branchOff" | "checkOut">("branchOff");
   const baseRef = signal("");
   const newBranchName = signal("");
+  const branchValidating = signal(false);
+  const branchValid = signal<boolean | null>(null);
+  const branchValidationError = signal<string | null>(null);
+  const branchCollisionWarning = signal<string | null>(null);
   const existingWorktreePath = signal("");
   const branchOptions = signal<string[]>([]);
   const worktreeOptions = signal<DiscoveredWorktreeDto[]>([]);
@@ -193,6 +197,8 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
   let disposed = false;
   let fetchSeq = 0;
   let isolationFetchSeq = 0;
+  let branchValidationSeq = 0;
+  let branchValidationTimer: ReturnType<typeof setTimeout> | null = null;
   let ownedComposerApi: HostApi | null = null;
   let ownedComposerHostId: string | null = null;
 
@@ -250,6 +256,11 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     ownedComposerHostId = null;
     fetchSeq += 1;
     isolationFetchSeq += 1;
+    branchValidationSeq += 1;
+    if (branchValidationTimer) {
+      clearTimeout(branchValidationTimer);
+      branchValidationTimer = null;
+    }
   });
 
   // Sync initialProjectId prop updates (including explicit resets back to null).
@@ -425,6 +436,101 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     });
   });
 
+  const validateNewBranchLive = (rawName: string) => {
+    if (branchValidationTimer) {
+      clearTimeout(branchValidationTimer);
+      branchValidationTimer = null;
+    }
+    const trimmed = rawName.trim();
+    const seq = ++branchValidationSeq;
+    if (!trimmed || isolation() !== "new_worktree" || branchAction() !== "branchOff") {
+      branchValidating.set(false);
+      branchValid.set(null);
+      branchValidationError.set(null);
+      branchCollisionWarning.set(null);
+      return;
+    }
+
+    const host = activeHost();
+    const projId = selectedProjectId();
+    const proj = projId
+      ? projectsMirror().find((p) => p.hostId === host?.hostId && p.projectId === projId)
+      : null;
+    if (!host || host.state !== "connected" || !proj) {
+      branchValidating.set(false);
+      branchValid.set(null);
+      branchValidationError.set(null);
+      branchCollisionWarning.set(null);
+      return;
+    }
+
+    const checkedOutInWorktree = worktreeOptions().some((entry) => entry.branch === trimmed);
+    const localCollision = branchOptions().some(
+      (b) => b === trimmed || b === `refs/heads/${trimmed}`,
+    );
+    if (checkedOutInWorktree || localCollision) {
+      branchCollisionWarning.set(
+        t("newWorkspace.baseRefCheckedOutWarning", { ref: trimmed }),
+      );
+    } else {
+      branchCollisionWarning.set(null);
+    }
+
+    branchValid.set(null);
+    branchValidationError.set(null);
+    branchValidating.set(true);
+    branchValidationTimer = setTimeout(() => {
+      branchValidationTimer = null;
+      if (disposed || seq !== branchValidationSeq) return;
+      let api: HostApi | null = null;
+      try {
+        api = HostRuntime.getApi(host.hostId);
+        const apiRef = api;
+        void apiRef
+          .validateBranch(proj.rootPath, trimmed)
+          .then((res) => {
+            if (disposed || seq !== branchValidationSeq) return;
+            branchValid.set(Boolean(res.valid));
+            if (!res.valid) {
+              branchValidationError.set(t("composerDeep.worktreeBranchInvalid"));
+            } else if (checkedOutInWorktree || localCollision) {
+              branchValidationError.set(null);
+            } else {
+              branchValidationError.set(null);
+            }
+          })
+          .catch((err) => {
+            if (disposed || seq !== branchValidationSeq) return;
+            branchValid.set(false);
+            branchValidationError.set(String(err));
+          })
+          .finally(() => {
+            apiRef.dispose();
+            if (!disposed && seq === branchValidationSeq) {
+              branchValidating.set(false);
+            }
+          });
+      } catch {
+        api?.dispose();
+        if (!disposed && seq === branchValidationSeq) {
+          branchValidating.set(false);
+        }
+      }
+    }, 180);
+  };
+
+  effect(() => {
+    isolation();
+    branchAction();
+    selectedProjectId();
+    branchOptions();
+    worktreeOptions();
+    const cur = newBranchName();
+    queueMicrotask(() => {
+      if (!disposed) validateNewBranchLive(cur);
+    });
+  });
+
   const handleCreate = async (
     promptOverride?: string,
     clientMessageId?: string,
@@ -447,6 +553,16 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     const mode = launchMode();
     const text = (promptOverride ?? promptText()).trim();
 
+    if (isolation() === "new_worktree" && branchAction() === "branchOff") {
+      const candidateBranch = newBranchName().trim();
+      if (candidateBranch && branchValid() === false) {
+        errorText.set(
+          branchValidationError() ?? t("composerDeep.worktreeBranchInvalid"),
+        );
+        return;
+      }
+    }
+
     submitting.set(true);
     errorText.set(null);
 
@@ -459,6 +575,28 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
           (p) => p.hostId === host.hostId && p.projectId === projId,
         )
         : null;
+
+      if (isolation() === "new_worktree" && branchAction() === "branchOff" && proj) {
+        const candidateBranch = newBranchName().trim();
+        if (candidateBranch) {
+          const check = await api.validateBranch(proj.rootPath, candidateBranch);
+          if (!check.valid) {
+            branchValid.set(false);
+            branchValidationError.set(t("composerDeep.worktreeBranchInvalid"));
+            throw new Error(t("composerDeep.worktreeBranchInvalid"));
+          }
+          if (
+            worktreeOptions().some((entry) => entry.branch === candidateBranch) ||
+            branchOptions().includes(candidateBranch)
+          ) {
+            const msg = t("newWorkspace.baseRefCheckedOutWarning", {
+              ref: candidateBranch,
+            });
+            branchCollisionWarning.set(msg);
+            throw new Error(msg);
+          }
+        }
+      }
 
       const baseCwd = proj?.rootPath || defaultNoProjectWorkspaceCwd(host.url);
       const cwd = isolation() === "existing_worktree" ? existingWorktreePath().trim() || baseCwd : baseCwd;
@@ -897,28 +1035,31 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
             </View>
 
             {() => {
-              const externalWorktrees = worktreeOptions().filter((entry) => !entry.isMain && !entry.managed);
               const showExtraRow =
-                (isolation() !== "project_directory" && branchOptions().length > 0) ||
-                isolation() === "new_worktree" ||
-                isolation() === "existing_worktree" ||
+                isolation() !== "project_directory" ||
                 launchMode() === "terminal";
               if (!showExtraRow) return null;
               return (
                 <View testID="new-workspace-inline-options" class="mb-3 gap-1.5">
                   <View class="flex-row flex-wrap items-center gap-1.5">
-                    {isolation() !== "project_directory" && branchOptions().length > 0 ? (
-                      <Select
-                        testID="new-workspace-base-ref-select"
-                        variant="ghost"
-                        size="sm"
-                        presentation="auto"
-                        value={baseRef() || branchOptions()[0]}
-                        accessibilityLabel={t("composerDeep.worktreeBaseBranchLabel")}
-                        items={branchOptions().map((branch) => ({ value: branch, title: branch }))}
-                        onChange={({ value }) => { if (value) baseRef.set(value); }}
-                      />
-                    ) : null}
+                    {() => {
+                      const opts = branchOptions();
+                      if (isolation() === "project_directory" || opts.length === 0) {
+                        return null;
+                      }
+                      return (
+                        <Select
+                          testID="new-workspace-base-ref-select"
+                          variant="ghost"
+                          size="sm"
+                          presentation="auto"
+                          value={baseRef() || opts[0]}
+                          accessibilityLabel={t("composerDeep.worktreeBaseBranchLabel")}
+                          items={opts.map((branch) => ({ value: branch, title: branch }))}
+                          onChange={({ value }) => { if (value) baseRef.set(value); }}
+                        />
+                      );
+                    }}
                     {launchMode() === "terminal" ? (
                       <Select
                         testID="new-workspace-terminal-profile-select"
@@ -957,30 +1098,80 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                         <Input
                           testID="new-workspace-new-branch-input"
                           size="sm"
+                          invalid={branchValid() === false}
                           value={newBranchName()}
                           placeholder={t("composerDeep.worktreeBranchNamePlaceholder")}
                           accessibilityLabel={t("composerDeep.worktreeBranchNameLabel")}
-                          onChange={({ value }) => newBranchName.set(value)}
+                          onChange={({ value }) => {
+                            newBranchName.set(value);
+                            validateNewBranchLive(value);
+                          }}
                         />
                       ) : null}
                     </View>
                   ) : null}
-                  {isolation() === "existing_worktree" ? (
-                    <Select
-                      testID="new-workspace-existing-worktree-select"
-                      size="sm"
-                      presentation="auto"
-                      value={existingWorktreePath() || externalWorktrees[0]?.path || null}
-                      accessibilityLabel={t("composerDeep.worktreeExistingPathLabel")}
-                      items={externalWorktrees.map((entry) => ({ value: entry.path, title: entry.branch ?? entry.path }))}
-                      onChange={({ value }) => { if (value) existingWorktreePath.set(value); }}
-                    />
+                  {isolation() === "new_worktree" && branchAction() === "branchOff" ? (
+                    <>
+                      {() =>
+                        branchValidating() ? (
+                          <Text
+                            testID="new-workspace-branch-validation"
+                            class="text-xs text-muted-foreground"
+                          >
+                            {t("editorPanel.branchSwitcher.validating")}
+                          </Text>
+                        ) : branchValid() === false ? (
+                          <Text
+                            testID="new-workspace-branch-validation"
+                            role="alert"
+                            class="text-xs text-destructive"
+                          >
+                            {branchValidationError() ??
+                              t("composerDeep.worktreeBranchInvalid")}
+                          </Text>
+                        ) : branchCollisionWarning() ? (
+                          <Text
+                            testID="new-workspace-branch-collision-warning"
+                            role="alert"
+                            class="text-xs text-warning"
+                          >
+                            {branchCollisionWarning()}
+                          </Text>
+                        ) : newBranchName().trim() && branchValid() === true ? (
+                          <Text
+                            testID="new-workspace-branch-validation"
+                            class="text-xs text-success"
+                          >
+                            {t("composerDeep.worktreeBranchValid")}
+                          </Text>
+                        ) : null
+                      }
+                    </>
                   ) : null}
-                  {branchAction() === "checkOut" && baseRef() && worktreeOptions().some((entry) => entry.branch === baseRef()) ? (
-                    <Text testID="new-workspace-base-ref-warning" class="text-xs text-warning">
-                      {t("newWorkspace.baseRefCheckedOutWarning", { ref: baseRef() })}
-                    </Text>
-                  ) : null}
+                  {() => {
+                    if (isolation() !== "existing_worktree") return null;
+                    const externalWorktrees = worktreeOptions().filter((entry) => !entry.isMain && !entry.managed);
+                    return (
+                      <Select
+                        testID="new-workspace-existing-worktree-select"
+                        size="sm"
+                        presentation="auto"
+                        value={existingWorktreePath() || externalWorktrees[0]?.path || null}
+                        accessibilityLabel={t("composerDeep.worktreeExistingPathLabel")}
+                        items={externalWorktrees.map((entry) => ({ value: entry.path, title: entry.branch ?? entry.path }))}
+                        onChange={({ value }) => { if (value) existingWorktreePath.set(value); }}
+                      />
+                    );
+                  }}
+                  {() =>
+                    branchAction() === "checkOut" &&
+                    baseRef() &&
+                    worktreeOptions().some((entry) => entry.branch === baseRef()) ? (
+                      <Text testID="new-workspace-base-ref-warning" class="text-xs text-warning">
+                        {t("newWorkspace.baseRefCheckedOutWarning", { ref: baseRef() })}
+                      </Text>
+                    ) : null
+                  }
                 </View>
               );
             }}

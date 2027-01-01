@@ -6,6 +6,8 @@ import {
   projectPinnedWorkspaces,
   projectSidebarGroups,
   projectSidebarWorkspaceDisplay,
+  resolveSidebarWorkspaceLeadingState,
+  SIDEBAR_LEADING_STATE_PRIORITY,
   sidebarWorkspaceTitle,
   sortSidebarWorkspaces,
 } from "./sidebar_view_store";
@@ -98,4 +100,57 @@ test("Sidebar diff mode does not turn unavailable stats into zeroes or fall back
   const timestamp = projectSidebarWorkspaceDisplay(changed, "title", defaults);
   expect(timestamp.timestamp).toBe(lastPrompt);
   expect(timestamp.diff).toBe(undefined);
+});
+
+test("Sidebar leading rail resolves Paseo priority: needs_input > failed > running > waiting > unread > idle", () => {
+  expect(SIDEBAR_LEADING_STATE_PRIORITY).toEqual([
+    "needs_input",
+    "failed",
+    "running",
+    "waiting",
+    "unread",
+    "idle",
+  ]);
+
+  expect(
+    resolveSidebarWorkspaceLeadingState(
+      workspace("w1", { status: "running", unread: true, serviceHealth: "error" }),
+      { unread: true, attentionReason: "permission_request" },
+    ),
+  ).toBe("needs_input");
+
+  expect(
+    resolveSidebarWorkspaceLeadingState(
+      workspace("w2", { status: "running", unread: true }),
+      { unread: true, attentionReason: "error" },
+    ),
+  ).toBe("failed");
+
+  expect(
+    resolveSidebarWorkspaceLeadingState(
+      workspace("w3", { status: "running", unread: true }),
+      { unread: true, attentionReason: "finished" },
+    ),
+  ).toBe("running");
+
+  expect(
+    resolveSidebarWorkspaceLeadingState(
+      workspace("w4", { status: "waiting", unread: true }),
+      { unread: true, attentionReason: null },
+    ),
+  ).toBe("waiting");
+
+  expect(
+    resolveSidebarWorkspaceLeadingState(
+      workspace("w5", { status: "done", unread: true }),
+      { unread: true, attentionReason: "finished" },
+    ),
+  ).toBe("unread");
+
+  expect(
+    resolveSidebarWorkspaceLeadingState(
+      workspace("w6", { status: "done", unread: false }),
+      { unread: false, attentionReason: null },
+    ),
+  ).toBe("idle");
 });

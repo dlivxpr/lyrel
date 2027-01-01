@@ -27,7 +27,12 @@ import {
   type TrayOptions,
 } from "nsh/desktop";
 import { t } from "nsh/i18n";
-import type { PushBridgeStatusDto } from "lyrel-native";
+import {
+  HostRuntime,
+  type AgentAttentionEventDto,
+  type PushBridgeStatusDto,
+  type TerminalAttentionEventDto,
+} from "lyrel-native";
 import {
   isAccessDeniedError,
   parseClientError,
@@ -43,6 +48,7 @@ import {
   loadNotificationPreferences,
   normalizeNotificationPreferences,
   saveNotificationPreferences,
+  shouldDeliverAttentionNotification,
   type NotificationPreferences,
 } from "./preferences";
 import {
@@ -85,6 +91,29 @@ export interface LocalNotificationInput {
   readonly icon?: string | ImageAsset | null;
   /** Optional quick action buttons (stripped when `hidePreviews` is enabled). */
   readonly actions?: readonly NotificationAction[] | null;
+}
+
+/** Focus & visibility context evaluated before surfacing a local desktop/mobile alert. */
+export interface AttentionSuppressionContext {
+  readonly appVisible?: boolean;
+  readonly activeWorkspaceId?: string | null;
+  readonly activeAgentId?: string | null;
+  readonly activeTerminalId?: string | null;
+}
+
+export interface HostAttentionSubscriptionOptions {
+  /** Resolves the caller's live visibility and active focus target. */
+  readonly getContext?: () => AttentionSuppressionContext;
+  /** Optional observer invoked after evaluating an agent attention event. */
+  readonly onAgentAttention?: (
+    event: AgentAttentionEventDto,
+    displayed: boolean,
+  ) => Promise<void> | void;
+  /** Optional observer invoked after evaluating a terminal attention event. */
+  readonly onTerminalAttention?: (
+    event: TerminalAttentionEventDto,
+    displayed: boolean,
+  ) => Promise<void> | void;
 }
 
 export interface NotificationPlatformHint {
@@ -148,6 +177,18 @@ export interface NotificationService {
   requestPermission(): Promise<NotificationPermission>;
   /** Shows a local notification honoring `enabled`, `hidePreviews`, and platform degradation. */
   showLocalNotification(input: LocalNotificationInput): Promise<boolean>;
+  /** Evaluates focus/presence/preferences and shows a local notification for `agent_attention_required`. */
+  handleAgentAttention(
+    event: AgentAttentionEventDto,
+    context?: AttentionSuppressionContext,
+  ): Promise<boolean>;
+  /** Evaluates focus/presence/preferences and shows a local notification for `terminal_attention_required`. */
+  handleTerminalAttention(
+    event: TerminalAttentionEventDto,
+    context?: AttentionSuppressionContext,
+  ): Promise<boolean>;
+  /** Subscribes this service to `HostRuntime` agent & terminal attention events. */
+  subscribeHostAttention(options?: HostAttentionSubscriptionOptions): () => void;
   /** Reactive unread count reflected in `Notifications.setBadge` and Desktop `Tray`. */
   unreadCount(): number;
   /** Updates unread badge count (`>= 0` integer) and refreshes optional Desktop `Tray`. */
@@ -546,6 +587,147 @@ export function createNotificationService(
     }
   };
 
+  const isSuppressedByFocus = (
+    context: AttentionSuppressionContext | undefined,
+    target:
+      | { readonly kind: "agent"; readonly agentId: string; readonly workspaceId?: string | null }
+      | { readonly kind: "terminal"; readonly terminalId: string; readonly workspaceId?: string | null },
+  ): boolean => {
+    if (!context || context.appVisible === false) {
+      return false;
+    }
+    if (target.kind === "agent") {
+      if (context.activeAgentId) {
+        return context.activeAgentId === target.agentId;
+      }
+      return Boolean(target.workspaceId && context.activeWorkspaceId === target.workspaceId);
+    }
+    if (context.activeTerminalId) {
+      return context.activeTerminalId === target.terminalId;
+    }
+    return Boolean(target.workspaceId && context.activeWorkspaceId === target.workspaceId);
+  };
+
+  const handleAgentAttention = async (
+    event: AgentAttentionEventDto,
+    context?: AttentionSuppressionContext,
+  ): Promise<boolean> => {
+    if (!shouldDeliverAttentionNotification(prefsSignal(), { kind: "agent", reason: event.reason })) {
+      return false;
+    }
+    if (
+      isSuppressedByFocus(context, {
+        kind: "agent",
+        agentId: event.agentId,
+        workspaceId: event.workspaceId,
+      })
+    ) {
+      return false;
+    }
+    const reason = event.reason.trim().toLowerCase();
+    const defaultBody =
+      reason === "permission_request" || reason === "permission" || reason === "needs_input"
+        ? t("notifications.permissionRequiredBody")
+        : reason === "error" || reason === "failed"
+          ? t("notifications.agentErrorBody")
+          : t("notifications.agentFinishedBody");
+    const routeId = event.workspaceId
+      ? `agent:${event.hostId}:${event.agentId}:${event.workspaceId}`
+      : `agent:${event.hostId}:${event.agentId}`;
+    return showLocalNotification({
+      id: routeId,
+      title: event.title?.trim() || t("notifications.agentAttentionTitle"),
+      body: event.body?.trim() || defaultBody,
+      redactedTitle: t("notifications.agentAttentionTitle"),
+    });
+  };
+
+  const handleTerminalAttention = async (
+    event: TerminalAttentionEventDto,
+    context?: AttentionSuppressionContext,
+  ): Promise<boolean> => {
+    if (!shouldDeliverAttentionNotification(prefsSignal(), { kind: "terminal", reason: event.reason })) {
+      return false;
+    }
+    if (
+      isSuppressedByFocus(context, {
+        kind: "terminal",
+        terminalId: event.terminalId,
+        workspaceId: event.workspaceId,
+      })
+    ) {
+      return false;
+    }
+    const reason = event.reason.trim().toLowerCase();
+    const defaultBody =
+      reason === "finished"
+        ? t("notifications.agentFinishedBody")
+        : t("notifications.terminalNeedsInputBody");
+    const routeId = event.workspaceId
+      ? `terminal:${event.hostId}:${event.terminalId}:${event.workspaceId}`
+      : `terminal:${event.hostId}:${event.terminalId}`;
+    return showLocalNotification({
+      id: routeId,
+      title: event.title?.trim() || t("notifications.terminalAttentionTitle"),
+      body: defaultBody,
+      redactedTitle: t("notifications.terminalAttentionTitle"),
+    });
+  };
+
+  const subscribeHostAttention = (
+    subOptions?: HostAttentionSubscriptionOptions,
+  ): (() => void) => {
+    let active = true;
+    let stopAgent: (() => void) | null = null;
+    let stopTerminal: (() => void) | null = null;
+
+    if (typeof HostRuntime?.onAgentAttentionRequired === "function") {
+      try {
+        void HostRuntime.onAgentAttentionRequired((evt) => {
+          if (!active) return;
+          const ctx = subOptions?.getContext?.();
+          void handleAgentAttention(evt, ctx).then((displayed) => {
+            if (active) {
+              void subOptions?.onAgentAttention?.(evt, displayed);
+            }
+          });
+        }).then((stop) => {
+          if (!active) stop();
+          else stopAgent = stop;
+        }).catch(() => {});
+      } catch {
+        // Ignore in test environments without an active native pump owner.
+      }
+    }
+
+    if (typeof HostRuntime?.onTerminalAttentionRequired === "function") {
+      try {
+        void HostRuntime.onTerminalAttentionRequired((evt) => {
+          if (!active) return;
+          const ctx = subOptions?.getContext?.();
+          void handleTerminalAttention(evt, ctx).then((displayed) => {
+            if (active) {
+              void subOptions?.onTerminalAttention?.(evt, displayed);
+            }
+          });
+        }).then((stop) => {
+          if (!active) stop();
+          else stopTerminal = stop;
+        }).catch(() => {});
+      } catch {
+        // Ignore in test environments without an active native pump owner.
+      }
+    }
+
+    return () => {
+      active = false;
+      stopAgent?.();
+      stopAgent = null;
+      stopTerminal?.();
+      stopTerminal = null;
+    };
+  };
+
   return {
     start,
     stop,
@@ -561,6 +743,9 @@ export function createNotificationService(
     isPushDegradedLocalOnly: () => isWeb || pushStatusSignal().availability !== "available",
     requestPermission,
     showLocalNotification,
+    handleAgentAttention,
+    handleTerminalAttention,
+    subscribeHostAttention,
     unreadCount: () => unreadCountSignal(),
     setUnreadCount,
     registerActionHandler,

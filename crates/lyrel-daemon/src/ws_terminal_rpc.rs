@@ -39,13 +39,26 @@ struct ListFilter {
 }
 
 impl ListFilter {
-    fn normalize_cwd(raw: &str) -> &str {
-        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-            rest
+    fn normalize_cwd(raw: &str) -> String {
+        let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
         } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            rest
+            rest.to_owned()
         } else {
-            raw
+            raw.to_owned()
+        };
+        if cfg!(windows) {
+            let mut s = stripped.replace('/', r"\");
+            while s.len() > 3 && s.ends_with('\\') {
+                s.pop();
+            }
+            s
+        } else {
+            let mut s = stripped;
+            while s.len() > 1 && s.ends_with('/') {
+                s.pop();
+            }
+            s
         }
     }
 
@@ -53,9 +66,9 @@ impl ListFilter {
         self.cwd.as_deref().is_none_or(|c| {
             cwd.is_some_and(|actual| {
                 if cfg!(windows) {
-                    Self::normalize_cwd(actual).eq_ignore_ascii_case(Self::normalize_cwd(c))
+                    Self::normalize_cwd(actual).eq_ignore_ascii_case(&Self::normalize_cwd(c))
                 } else {
-                    actual == c
+                    Self::normalize_cwd(actual) == Self::normalize_cwd(c)
                 }
             })
         }) && self
@@ -1089,4 +1102,35 @@ fn parse_size(size: Option<&Value>) -> (u16, u16) {
         .unwrap_or(80)
         .clamp(1, u16::MAX as u64) as u16;
     (rows, cols)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_filter_matches_workspace_and_normalized_cwd() {
+        let filter = ListFilter {
+            cwd: Some(r"\\?\C:/Users/Dev/Repo/".to_owned()),
+            workspace_id: Some("ws_1".to_owned()),
+        };
+        if cfg!(windows) {
+            assert!(filter.matches(Some(r"c:\users\dev\repo"), Some("ws_1")));
+        } else {
+            assert!(filter.matches(Some(r"\\?\C:/Users/Dev/Repo"), Some("ws_1")));
+        }
+        assert!(!filter.matches(Some(r"C:\Users\Dev\Repo"), Some("ws_2")));
+    }
+
+    #[test]
+    fn terminal_ws_state_rebinds_slots_across_unsubscribe_and_reattach() {
+        let ws = TerminalWsState::new(SourceId::new(1), TerminalReplayMode::Chunked);
+        let slot1 = ws.allocate_slot("term_a").expect("slot1");
+        assert_eq!(ws.allocate_slot("term_a").expect("idempotent slot1"), slot1);
+        assert_eq!(ws.terminal_for_slot(slot1).as_deref(), Some("term_a"));
+        assert_eq!(ws.release_slot("term_a"), Some(slot1));
+        assert_eq!(ws.terminal_for_slot(slot1), None);
+        let slot2 = ws.allocate_slot("term_a").expect("reattach slot");
+        assert_eq!(ws.terminal_for_slot(slot2).as_deref(), Some("term_a"));
+    }
 }

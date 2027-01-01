@@ -103,6 +103,16 @@ export class CommandBus {
   private chordTimeout: ReturnType<typeof setTimeout> | undefined;
   private onBlocked?: (record: CommandExecutionRecord, when?: string) => void;
 
+  constructor(
+    private readonly keymapImpl: {
+      readonly bind: (
+        keystroke: string,
+        handler: () => void,
+        options?: KeyBindingOptions,
+      ) => () => void;
+    } = appKeymap,
+  ) {}
+
   /** Reactive revision counter bumped on command register/unregister. */
   revision(): number {
     return this.revisionSignal();
@@ -323,7 +333,11 @@ export class CommandBus {
   private applyKeymap(prefix: string, candidates: ReadonlyMap<string, { sequence: string; def?: CommandDefinition }>): void {
     for (const [stroke, binding] of this.boundShortcuts) {
       if (!candidates.has(stroke)) {
-        binding.stop();
+        try {
+          binding.stop();
+        } catch {
+          // Ignore teardown errors for stale native bindings.
+        }
         this.boundShortcuts.delete(stroke);
       }
     }
@@ -331,25 +345,36 @@ export class CommandBus {
       const signature = JSON.stringify([prefix, sequence, def?.id, def?.keyOptions]);
       const previous = this.boundShortcuts.get(stroke);
       if (previous?.signature === signature) continue;
-      previous?.stop();
-      const stop = appKeymap.bind(stroke, () => {
-        if (stroke === "escape" && this.chordPrefix()) {
-          this.resetChord();
-          return;
+      if (previous) {
+        try {
+          previous.stop();
+        } catch {
+          // Ignore teardown errors for replaced native bindings.
         }
-        if (stroke === "escape" && this.handleEscape()) return;
-        if (!def || !this.canExecute(def.id, "shortcut")) return;
-        const nextPrefix = prefix ? `${prefix} ${stroke}` : stroke;
-        if (nextPrefix !== sequence) {
-          this.resetChord();
-          this.chordPrefix.set(nextPrefix);
-          this.chordTimeout = setTimeout(() => this.resetChord(), 1000);
-        } else {
-          this.resetChord();
-          void this.execute(def.id, "shortcut");
-        }
-      }, { scope: "app", ...(stroke === "escape" ? { when: "always" as const, overFocused: true } : def?.keyOptions) });
-      this.boundShortcuts.set(stroke, { signature, stop });
+        this.boundShortcuts.delete(stroke);
+      }
+      try {
+        const stop = this.keymapImpl.bind(stroke, () => {
+          if (stroke === "escape" && this.chordPrefix()) {
+            this.resetChord();
+            return;
+          }
+          if (stroke === "escape" && this.handleEscape()) return;
+          if (!def || !this.canExecute(def.id, "shortcut")) return;
+          const nextPrefix = prefix ? `${prefix} ${stroke}` : stroke;
+          if (nextPrefix !== sequence) {
+            this.resetChord();
+            this.chordPrefix.set(nextPrefix);
+            this.chordTimeout = setTimeout(() => this.resetChord(), 1000);
+          } else {
+            this.resetChord();
+            void this.execute(def.id, "shortcut");
+          }
+        }, { scope: "app", ...(stroke === "escape" ? { when: "always" as const, overFocused: true } : def?.keyOptions) });
+        this.boundShortcuts.set(stroke, { signature, stop });
+      } catch (err) {
+        console.warn(`[actions/registry] skipped shortcut "${stroke}" for "${def?.id ?? "escape"}":`, err);
+      }
     }
   }
 

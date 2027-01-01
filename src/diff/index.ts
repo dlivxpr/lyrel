@@ -4,6 +4,22 @@ export {
   type ChangesSidePaneProps,
 } from "./ChangesSidePane";
 export {
+  buildChangedFilesTree,
+  changedFilesTreeToEntries,
+  collectChangedDirIds,
+  compressSingleChildChains,
+  flattenChangedFilesTree,
+  indexChangedFilesTree,
+  resolvePrimaryChangeGroup,
+  type ChangedFileNodeInput,
+  type ChangedFilesTreeDirNode,
+  type ChangedFilesTreeFileNode,
+  type ChangedFilesTreeFileRow,
+  type ChangedFilesTreeFolderRow,
+  type ChangedFilesTreeNode,
+  type ChangedFilesTreeRow,
+} from "./changed_files_tree";
+export {
   DiffFallbackCard,
   type DiffFallbackCardProps,
   type DiffFallbackReason,

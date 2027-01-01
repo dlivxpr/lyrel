@@ -268,6 +268,8 @@ fn windows_pipe_name_format_and_owner_only_dacl() {
 
     #[cfg(windows)]
     {
+        use lyrel_terminal_worker::ipc::IpcListener;
+
         let listener = IpcListener::bind_for_worker(dir.path(), std::process::id(), "dacl-test-1")
             .expect("bind worker pipe");
         let sddl = listener

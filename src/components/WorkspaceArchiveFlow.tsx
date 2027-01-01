@@ -10,6 +10,7 @@ import {
 } from "lyrel-native";
 import { commandBus } from "../actions";
 import { parseClientError } from "../runtime/errors";
+import { clearWorkspaceOwnedState } from "../store";
 import {
   AlertDialog,
   Badge,
@@ -37,6 +38,8 @@ export interface RunSafeArchiveOptions {
     message: string;
     undoWorkspace?: { hostId: string; workspaceId: string; name: string };
     keptRef?: string | null;
+    directoryLeftBehind?: boolean;
+    leftBehindReason?: string | null;
   }) => void;
 }
 
@@ -78,12 +81,13 @@ export async function runSafeArchiveWorkspaceFlow(
     }
 
     const handleSuccess = async (res: ArchiveWorkspaceResultDto) => {
+      clearWorkspaceOwnedState(options.workspaceId);
       await options.onArchived?.(res);
       let message: string;
       if (res.directoryLeftBehind) {
         message = t("shell.archive.leftBehindNotice", {
           name: options.workspaceName,
-          reason: res.leftBehindReason ?? "preserved",
+          reason: res.leftBehindReason ?? t("shell.archive.recoveryDirExists"),
         });
       } else {
         message = t("shell.actions.workspaceArchived", { name: options.workspaceName });
@@ -99,6 +103,8 @@ export async function runSafeArchiveWorkspaceFlow(
           name: options.workspaceName,
         },
         keptRef: res.keptRef,
+        directoryLeftBehind: res.directoryLeftBehind,
+        leftBehindReason: res.leftBehindReason ?? null,
       });
     };
 
@@ -120,17 +126,35 @@ export async function runSafeArchiveWorkspaceFlow(
       }
 
       const isDirty = warningCode === "worktree_dirty";
+      let description = isDirty
+        ? t("shell.archive.dirtyWarningBody", {
+            name: options.workspaceName,
+            tracked: entry?.dirty?.trackedFilesChanged ?? 0,
+            untracked: entry?.dirty?.untrackedTotal ?? 0,
+          })
+        : t("shell.archive.nonEmptyWarningBody", { name: options.workspaceName });
+      if (isDirty && entry?.dirty) {
+        const detailParts: string[] = [];
+        if (entry.dirty.trackedShortstat) {
+          detailParts.push(entry.dirty.trackedShortstat);
+        }
+        if (entry.dirty.untrackedSample.length > 0) {
+          const sample = entry.dirty.untrackedSample.slice(0, 5).join(", ");
+          const suffix =
+            entry.dirty.untrackedTotal > 5
+              ? ` (+${entry.dirty.untrackedTotal - 5})`
+              : "";
+          detailParts.push(`${sample}${suffix}`);
+        }
+        if (detailParts.length > 0) {
+          description = `${description}\n${detailParts.join(" · ")}`;
+        }
+      }
       const dialogRes = await AlertDialog.show({
         title: isDirty
           ? t("shell.archive.dirtyWarningTitle")
           : t("shell.archive.nonEmptyWarningTitle"),
-        description: isDirty
-          ? t("shell.archive.dirtyWarningBody", {
-              name: options.workspaceName,
-              tracked: entry?.dirty?.trackedFilesChanged ?? 0,
-              untracked: entry?.dirty?.untrackedTotal ?? 0,
-            })
-          : t("shell.archive.nonEmptyWarningBody", { name: options.workspaceName }),
+        description,
         actions: [
           { id: "cancel", label: t("shell.archive.cancel"), role: "cancel" },
           { id: "force", label: t("shell.archive.forceConfirm"), role: "destructive" },
@@ -503,6 +527,17 @@ export function ArchivedWorkspacesDialog(
                         {entry.keptRef ? (
                           <Text class="font-mono text-xs text-muted-foreground">
                             {t("shell.archive.recoveryKeptRef", { ref: entry.keptRef })}
+                          </Text>
+                        ) : null}
+                        {entry.directoryLeftBehind ? (
+                          <Text
+                            testID={`archived-left-behind-guidance-${entry.workspaceId}`}
+                            class="text-xs text-warning"
+                          >
+                            {t("shell.archive.leftBehindNotice", {
+                              name: entry.title ?? entry.displayName,
+                              reason: t("shell.archive.recoveryDirExists"),
+                            })}
                           </Text>
                         ) : null}
                       </View>

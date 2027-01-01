@@ -19,6 +19,7 @@ pub mod diagnostics;
 pub mod diff_service;
 pub mod directory_suggestions;
 pub mod directory_sync;
+pub mod directory_watch;
 pub mod embedded_web;
 pub mod file_guard;
 pub mod file_observer;

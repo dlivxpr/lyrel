@@ -17,10 +17,14 @@ import {
 } from "../composer";
 import {
   applyDiffStreamEvent,
+  getActiveDiffCompareKey,
   getComposerDraft,
   getGitDiff,
   getReviewDrafts,
   resetCodeWorkflowStore,
+  setActiveDiffScope,
+  setDiffFocusTarget,
+  setGitDiff,
 } from "../store";
 import { Badge, Button, Surface } from "../ui";
 import {
@@ -38,10 +42,13 @@ export interface DiffReviewFixtureConfig {
   cwd: string;
   wsA: string;
   wsB: string;
-  agentA: string;
-  agentB: string;
+  agentA?: string;
+  agentB?: string;
   forceDesktop: boolean;
-  mode: "daemon" | "two_text" | "fallback" | "changes_side_pane";
+  mode: "daemon" | "two_text" | "fallback" | "changes_side_pane" | "slice_b";
+  draftTarget?: boolean;
+  emptyFilesInitial?: boolean;
+  loadDelayMs?: number;
 }
 
 const TWO_TEXT_OLD = [
@@ -142,10 +149,134 @@ function makeFallbackSnapshot(): DiffSnapshotDto {
   };
 }
 
+function makeEmptyFilesSnapshot(): DiffSnapshotDto {
+  return {
+    slot: 5,
+    revision: 30,
+    baseRevision: 0,
+    baseSha: "111",
+    headSha: "WORKTREE",
+    mergeBaseSha: "",
+    entries: [
+      {
+        path: "README.md",
+        oldPath: null,
+        change: "modified",
+        content: "text",
+        additions: 1,
+        deletions: 0,
+        body: false,
+      },
+    ],
+    files: [],
+    diffTooLarge: false,
+    omitted: [],
+    errorCode: null,
+    errorMessage: null,
+  };
+}
+
+function makeSliceBSnapshot(scope: "default" | "unstaged" | "staged"): DiffSnapshotDto {
+  const suffix = scope === "unstaged" ? "unstaged" : scope === "staged" ? "staged" : "all";
+  return {
+    slot: 4,
+    revision: scope === "unstaged" ? 21 : scope === "staged" ? 22 : 20,
+    baseRevision: 0,
+    baseSha: "aaa111",
+    headSha: suffix,
+    mergeBaseSha: "000000",
+    entries: [
+      {
+        path: "src/first.ts",
+        oldPath: null,
+        change: "modified",
+        content: "text",
+        additions: 1,
+        deletions: 1,
+        body: true,
+      },
+      {
+        path: "src/second.ts",
+        oldPath: null,
+        change: "modified",
+        content: "text",
+        additions: 2,
+        deletions: 0,
+        body: true,
+      },
+    ],
+    files: [
+      {
+        path: "src/first.ts",
+        hunks: [
+          {
+            oldStart: 1,
+            oldCount: 1,
+            newStart: 1,
+            newCount: 1,
+            lines: [
+              {
+                kind: "remove",
+                content: 'const mode = "old";',
+                runs: [
+                  { style: "keyword", styleCode: 1, length: 5 },
+                  { style: "none", styleCode: 0, length: 8 },
+                  { style: "string", styleCode: 3, length: 5 },
+                  { style: "punctuation", styleCode: 15, length: 1 },
+                ],
+              },
+              {
+                kind: "add",
+                content: `const mode = "${suffix}";`,
+                runs: [
+                  { style: "keyword", styleCode: 1, length: 5 },
+                  { style: "none", styleCode: 0, length: 8 },
+                  { style: "string", styleCode: 3, length: suffix.length + 2 },
+                  { style: "punctuation", styleCode: 15, length: 1 },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        path: "src/second.ts",
+        hunks: [
+          {
+            oldStart: 10,
+            oldCount: 1,
+            newStart: 10,
+            newCount: 3,
+            lines: [
+              { kind: "context", content: "export function compute() {", runs: [] },
+              {
+                kind: "add",
+                content: "  const token = 42;",
+                runs: [
+                  { style: "none", styleCode: 0, length: 2 },
+                  { style: "keyword", styleCode: 1, length: 5 },
+                  { style: "none", styleCode: 0, length: 9 },
+                  { style: "number", styleCode: 4, length: 2 },
+                  { style: "punctuation", styleCode: 15, length: 1 },
+                ],
+              },
+              { kind: "add", content: "  return token;", runs: [] },
+            ],
+          },
+        ],
+      },
+    ],
+    diffTooLarge: false,
+    omitted: [],
+    errorCode: null,
+    errorMessage: null,
+  };
+}
+
 export function DiffReviewFixture(): JSX.Element {
   const cfg = signal<DiffReviewFixtureConfig | null>(null);
   const activeWs = signal<"A" | "B">("A");
-  const mode = signal<"daemon" | "two_text" | "fallback" | "changes_side_pane">("daemon");
+  const mode = signal<"daemon" | "two_text" | "fallback" | "changes_side_pane" | "slice_b">("daemon");
   const statusText = signal("booting");
   const diffEvents = signal(0);
   const compareKey = signal<string | undefined>(undefined);
@@ -155,6 +286,8 @@ export function DiffReviewFixture(): JSX.Element {
   const sentAttachmentsCount = signal(0);
   const loadRequests = signal(0);
   const failNextLoad = signal(false);
+  const lastHandoffInfo = signal("none");
+  let focusNonce = 100;
 
   let composerHandle: RichComposerHandle | null = null;
   let stopDiffEvents: (() => void) | null = null;
@@ -167,9 +300,10 @@ export function DiffReviewFixture(): JSX.Element {
     return activeWs() === "A" ? c.wsA : c.wsB;
   };
 
-  const activeAgentId = () => {
+  const activeAgentId = (): string | undefined => {
     const c = cfg();
     if (!c) return "boot";
+    if (c.draftTarget) return undefined;
     return activeWs() === "A" ? c.agentA : c.agentB;
   };
 
@@ -178,6 +312,9 @@ export function DiffReviewFixture(): JSX.Element {
     if (!c) return null;
     if (mode() === "fallback") return makeFallbackSnapshot();
     if (mode() === "two_text") return null;
+    if (mode() === "slice_b") {
+      return getGitDiff(c.serverId, c.cwd, getActiveDiffCompareKey(activeWsId()));
+    }
     return getGitDiff(c.serverId, c.cwd, compareKey());
   };
 
@@ -212,6 +349,10 @@ export function DiffReviewFixture(): JSX.Element {
     reason: DiffFallbackReason,
   ): Promise<LoadedDiffEntryResult | null> => {
     loadRequests.update((n) => n + 1);
+    const delay = cfg()?.loadDelayMs ?? 0;
+    if (delay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
     if (failNextLoad()) {
       failNextLoad.set(false);
       throw new Error("simulated timeout");
@@ -227,9 +368,9 @@ export function DiffReviewFixture(): JSX.Element {
             oldStart: 1,
             oldCount: 1,
             newStart: 1,
-            newCount: 1,
+            newCount: 2,
             lines: [
-              { kind: "remove", content: `// old ${entry.path}`, runs: [] },
+              { kind: "context", content: `# ${entry.path}`, runs: [] },
               { kind: "add", content: `// loaded on demand ${entry.path}`, runs: [] },
             ],
           },
@@ -254,6 +395,20 @@ export function DiffReviewFixture(): JSX.Element {
       if (parsed.mode === "daemon") {
         await HostRuntime.hosts();
         await subscribeDaemonDiff(parsed);
+      } else if (parsed.mode === "slice_b") {
+        if (parsed.emptyFilesInitial) {
+          setGitDiff(parsed.serverId, parsed.cwd, makeEmptyFilesSnapshot(), "default");
+          setDiffFocusTarget(parsed.wsA, {
+            path: "README.md",
+            section: "unstaged",
+            nonce: ++focusNonce,
+          });
+        } else {
+          setGitDiff(parsed.serverId, parsed.cwd, makeSliceBSnapshot("default"), "default");
+          setGitDiff(parsed.serverId, parsed.cwd, makeSliceBSnapshot("unstaged"), "unstaged");
+          setGitDiff(parsed.serverId, parsed.cwd, makeSliceBSnapshot("staged"), "staged");
+        }
+        statusText.set("ready_slice_b");
       } else {
         statusText.set("ready");
       }
@@ -326,6 +481,30 @@ export function DiffReviewFixture(): JSX.Element {
           >
             Fail next load
           </Button>
+          <Button
+            testID="fixture-focus-second"
+            variant="ghost"
+            size="sm"
+            onPress={() => {
+              focusNonce += 1;
+              setDiffFocusTarget(activeWsId(), {
+                path: "src/second.ts",
+                section: "unstaged",
+                line: 11,
+                nonce: focusNonce,
+              });
+            }}
+          >
+            Focus second.ts
+          </Button>
+          <Button
+            testID="fixture-sync-scope-committed"
+            variant="ghost"
+            size="sm"
+            onPress={() => setActiveDiffScope(activeWsId(), "committed")}
+          >
+            Scope committed
+          </Button>
 
           {() => (
             <Badge variant="outline" size="sm">
@@ -353,6 +532,12 @@ export function DiffReviewFixture(): JSX.Element {
           <Text testID="fixture-sent-atts" class="font-mono text-xs text-muted-foreground">
             {() => `sentAtts:${sentAttachmentsCount()}`}
           </Text>
+          <Text testID="fixture-active-compare-key" class="font-mono text-xs text-muted-foreground">
+            {() => `cmpKey:${getActiveDiffCompareKey(activeWsId())}`}
+          </Text>
+          <Text testID="fixture-handoff-info" class="font-mono text-xs text-muted-foreground">
+            {() => lastHandoffInfo()}
+          </Text>
         </Surface>
 
         {() => {
@@ -375,8 +560,10 @@ export function DiffReviewFixture(): JSX.Element {
             <View class="gap-2">
               <DiffReviewPanel
                 workspaceId={activeWsId()}
+                serverId={c.serverId}
+                cwd={c.cwd}
                 agentOrDraftId={activeAgentId()}
-                snapshot={activeSnapshot()}
+                snapshot={mode() === "slice_b" ? undefined : activeSnapshot()}
                 oldValue={mode() === "two_text" ? oldText() : undefined}
                 newValue={mode() === "two_text" ? newText() : undefined}
                 filePath={mode() === "two_text" ? "src/sample.ts" : undefined}
@@ -391,12 +578,19 @@ export function DiffReviewFixture(): JSX.Element {
                 onPackagedToComposer={() => {
                   void composerHandle?.reloadDraft();
                 }}
+                onSendToComposer={(handoff) => {
+                  lastHandoffInfo.set(
+                    `${handoff.kind}:${handoff.targetId}:${handoff.isDraftTarget}:${handoff.filePath ?? ""}`,
+                  );
+                  void composerHandle?.reloadDraft();
+                }}
                 class="min-h-80"
               />
 
               <RichComposer
                 workspaceId={activeWsId()}
                 agentId={activeAgentId()}
+                draftId={c.draftTarget ? "draft" : undefined}
                 cwd={c.cwd}
                 connected
                 isRunning={false}

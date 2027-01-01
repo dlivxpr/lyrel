@@ -148,9 +148,27 @@ impl Default for OpenCodeServiceConfig {
 struct ManagedRuntime {
     service: ResolvedOpenCodeService,
     child: Option<Child>,
+    stdout_task: Option<JoinHandle<()>>,
     active_sessions: usize,
     idle_generation: u64,
     idle_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for ManagedRuntime {
+    fn drop(&mut self) {
+        if let Some(task) = self.idle_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.stdout_task.take() {
+            task.abort();
+        }
+        if let Some(mut child) = self.child.take() {
+            if let Some(pid) = child.id() {
+                kill_managed_process_tree(pid);
+            }
+            let _ = child.start_kill();
+        }
+    }
 }
 
 /// Coordinates strict priority selection, managed helper lifecycle, and idle grace shutdown.
@@ -258,7 +276,7 @@ impl OpenCodeServiceManager {
             return Ok(existing.service.clone());
         }
 
-        let (service, child) = self
+        let (service, child, stdout_task) = self
             .select_or_spawn_service_with_custom(
                 bridge_env,
                 custom_env,
@@ -270,6 +288,7 @@ impl OpenCodeServiceManager {
         *guard = Some(ManagedRuntime {
             service: service.clone(),
             child,
+            stdout_task,
             active_sessions: 1,
             idle_generation: 0,
             idle_task: None,
@@ -387,7 +406,8 @@ impl OpenCodeServiceManager {
         custom_args: &[String],
         directory: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Result<(ResolvedOpenCodeService, Option<Child>), AgentProviderError> {
+    ) -> Result<(ResolvedOpenCodeService, Option<Child>, Option<JoinHandle<()>>), AgentProviderError>
+    {
         // Priority 1: Explicit configured URL (never registered in ledger, never stopped).
         if let Some(ref explicit) = self.config.explicit_url {
             let url = normalize_base_url(explicit).map_err(|err| AgentProviderError::Other {
@@ -423,6 +443,7 @@ impl OpenCodeServiceManager {
                     policy,
                 },
                 None,
+                None,
             ));
         }
 
@@ -441,7 +462,7 @@ impl OpenCodeServiceManager {
                 cancel,
             )
             .await?;
-            return Ok((ext, None));
+            return Ok((ext, None, None));
         }
 
         // Priority 3: Spawn managed `opencode serve` with `shell: false` and register in ledger.
@@ -498,7 +519,11 @@ impl OpenCodeServiceManager {
         custom_args: &[String],
         directory: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Result<(ResolvedOpenCodeService, Option<Child>), AgentProviderError> {
+    ) -> Result<(ResolvedOpenCodeService, Option<Child>, Option<JoinHandle<()>>), AgentProviderError>
+    {
+        if cancel.is_cancelled() || self.ledger.is_shutting_down() {
+            return Err(AgentProviderError::Cancelled);
+        }
         let binary = self.config.binary_path.clone().ok_or_else(|| {
             AgentProviderError::Unavailable("opencode binary not configured or found".to_owned())
         })?;
@@ -555,6 +580,9 @@ impl OpenCodeServiceManager {
             None => (program_str, base_args, env),
         };
 
+        if cancel.is_cancelled() || self.ledger.is_shutting_down() {
+            return Err(AgentProviderError::Cancelled);
+        }
         let mut cmd = TokioCommand::new(&final_program);
         cmd.args(&final_args)
             .envs(&final_env)
@@ -562,6 +590,16 @@ impl OpenCodeServiceManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(dir) = directory.map(Path::new).filter(|p| p.is_dir()) {
+            cmd.current_dir(dir);
+        } else if let Some(home_dir) = self.ledger.home_dir().filter(|p| p.is_dir()) {
+            cmd.current_dir(home_dir);
+        }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let mut child = cmd.spawn().map_err(|err| AgentProviderError::Other {
             code: "opencode_spawn_failed",
@@ -591,6 +629,9 @@ impl OpenCodeServiceManager {
         {
             Ok(rec) => rec,
             Err(err) => {
+                if pid > 0 {
+                    kill_managed_process_tree(pid);
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 if let Some(task) = stdout_task {
@@ -662,7 +703,7 @@ impl OpenCodeServiceManager {
 
         match startup_res {
             Ok(policy) => {
-                let child = spawn_guard.disarm();
+                let (child, stdout_task) = spawn_guard.disarm();
                 Ok((
                     ResolvedOpenCodeService {
                         source: OpenCodeServiceSource::Managed {
@@ -673,10 +714,14 @@ impl OpenCodeServiceManager {
                         policy,
                     },
                     child,
+                    stdout_task,
                 ))
             }
             Err(err) => {
                 if let Some(mut c) = spawn_guard.child.take() {
+                    if let Some(cpid) = c.id() {
+                        kill_managed_process_tree(cpid);
+                    }
                     let _ = c.kill().await;
                     let _ = c.wait().await;
                 }
@@ -698,17 +743,24 @@ struct ManagedSpawnDropGuard {
 }
 
 impl ManagedSpawnDropGuard {
-    fn disarm(mut self) -> Option<Child> {
-        self.stdout_task.take();
-        self.child.take()
+    fn disarm(mut self) -> (Option<Child>, Option<JoinHandle<()>>) {
+        let task = self.stdout_task.take();
+        let child = self.child.take();
+        (child, task)
     }
 }
 
 impl Drop for ManagedSpawnDropGuard {
     fn drop(&mut self) {
+        if let Some(task) = self.stdout_task.take() {
+            task.abort();
+        }
         if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
             let _ = self.ledger.remove(&self.record_id);
+            if let Some(pid) = child.id() {
+                kill_managed_process_tree(pid);
+            }
+            let _ = child.start_kill();
             self.auth_headers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -717,23 +769,49 @@ impl Drop for ManagedSpawnDropGuard {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.url_key);
-            if let Some(task) = self.stdout_task.take() {
-                task.abort();
-            }
         }
     }
 }
 
+fn kill_managed_process_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill.exe")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
 async fn stop_managed_runtime(mut rt: ManagedRuntime, ledger: &ManagedProcessLedger) {
-    if let Some(mut child) = rt.child.take() {
-        let _ = child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    if let Some(task) = rt.stdout_task.take() {
+        task.abort();
     }
     if let OpenCodeServiceSource::Managed {
-        ledger_record_id, ..
+        ref ledger_record_id,
+        ..
     } = rt.service.source
     {
-        let _ = ledger.remove(&ledger_record_id);
+        let _ = ledger.remove(ledger_record_id);
+    }
+    if let Some(mut child) = rt.child.take() {
+        if let Some(pid) = child.id() {
+            let _ = tokio::task::spawn_blocking(move || kill_managed_process_tree(pid)).await;
+        }
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
 }
 
@@ -902,7 +980,13 @@ async fn probe_binary_version(binary: &Path) -> Option<String> {
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let output = tokio::time::timeout(Duration::from_secs(2), cmd.output())
         .await
         .ok()?

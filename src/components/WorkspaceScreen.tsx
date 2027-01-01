@@ -4,6 +4,7 @@ import {
   Clipboard,
   computed,
   effect,
+  lifecycle,
   platform,
   signal,
   Text,
@@ -16,7 +17,13 @@ import {
 import { t } from "nsh/i18n";
 import { isAvailable as desktopAvailable, titleBar } from "nsh/desktop";
 import { HostRuntime, type DiffEntryDto, type HostApi, type TerminalProfileDto } from "lyrel-native";
-import { COMMAND_IDS, commandBus } from "../actions";
+import {
+  COMMAND_IDS,
+  commandBus,
+  formatShortcutLabel,
+  GLOBAL_NON_OVERLAY_WHEN,
+  type CommandDefinition,
+} from "../actions";
 import { openImportSessionSheet } from "./AppShell";
 import type { RichComposerHandle } from "../composer/RichComposer";
 import {
@@ -30,7 +37,9 @@ import {
 } from "../automation/workflows";
 import { BrowserTabPane, isRemoteHostUrl } from "../browser";
 import {
+  draftStore,
   generateIdempotencyKey,
+  makeDraftKey,
   parseProviderSnapshots,
   resolveAvailableModels,
   RichComposer,
@@ -44,6 +53,7 @@ import {
   type LoadedDiffEntryResult,
   type PackagedReviewBundle,
 } from "../diff";
+import type { DiffComposerHandoff } from "../diff/review_handoff";
 import {
   BranchSwitcher,
   EditorPanel,
@@ -53,6 +63,8 @@ import {
   revealWithDefaultFileManager,
   type CheckoutStatusSummary,
 } from "../editor";
+import { clearPreservedEditorDraft, requestActiveEditorSave } from "../editor/EditorPanel";
+import { fileBasename } from "../editor/file_routing";
 import { ExplorerSidebar } from "../explorer";
 import { ChangeRequestPanel, type ForgeViewDiffTarget } from "../forge";
 import {
@@ -61,21 +73,32 @@ import {
   type GitActionId,
   type GitPolicySnapshot,
 } from "../git";
+import { resolveDeviceType } from "../notifications";
 import { findPluginPanel, PluginPanelHost } from "../plugins";
 import { formatDeepLink, isMultiWindowSupported, navigate, type AppRoute } from "../router";
 import {
   applyDiffStreamEvent,
+  closeWorkspaceTab,
+  getActiveDiffCompareKey,
   getDiffCompareOverride,
+  getEditorDirtyPaths,
+  getEditorJumpTarget,
   getGitDiff,
+  normalizeSurfaceCwd,
   setDiffCompareOverride,
+  setDiffFocusTarget,
+  setEditorDirty,
+  setEditorJumpTarget,
   setFocusMode,
   setGitDiff,
+  setGitStatus,
   setShellStatusBanner,
 } from "../store";
 import {
   Button,
   ContextMenu,
   DockArea,
+  FileIcon,
   Icon,
   IconButton,
   Menu,
@@ -106,11 +129,15 @@ import {
   type RenamingWorkspaceTab,
 } from "./WorkspaceTabRenameModal";
 import {
+  clearWorkspaceAttention,
   findWorkspaceByIds,
   hostsMirror,
+  subscribeCheckoutChanges,
   type DirectoryWorkspaceView,
 } from "./directory_state";
 import { TerminalPane } from "./TerminalPane";
+
+const workspaceEditorSaveDefs = new WeakSet<CommandDefinition>();
 
 export type WorkspaceTabKind =
   | "agent"
@@ -151,6 +178,7 @@ export type WorkspaceTabItem =
     readonly kind: "terminal";
     readonly title: string;
     readonly terminalId?: string;
+    readonly terminalIds?: readonly string[];
     readonly profileId?: string;
     readonly autoCreateCommand?: string;
     readonly autoCreateArgs?: readonly string[];
@@ -167,6 +195,7 @@ export type WorkspaceTabItem =
     readonly kind: "editor";
     readonly title: string;
     readonly filePath?: string | null;
+    readonly pinned?: boolean;
   }
   | {
     readonly id: string;
@@ -731,6 +760,38 @@ export interface WorkspaceTabHistory {
   activeId: string;
 }
 
+function findRestorableDraftIdForWorkspace(workspaceId: string): string | null {
+  try {
+    const raw = draftStore.serialize();
+    const parsed = JSON.parse(raw) as Record<
+      string,
+      { text?: unknown; attachments?: unknown; updatedAt?: unknown }
+    >;
+    const prefix = `${workspaceId}::`;
+    let bestId: string | null = null;
+    let bestUpdatedAt = -1;
+    for (const [fullKey, entry] of Object.entries(parsed)) {
+      if (!fullKey.startsWith(prefix) || !entry || typeof entry !== "object") continue;
+      const draftId = fullKey.slice(prefix.length);
+      if (draftId !== "draft" && !draftId.startsWith("draft:")) continue;
+      const text = typeof entry.text === "string" ? entry.text : "";
+      const atts = Array.isArray(entry.attachments) ? entry.attachments : [];
+      if (text.trim().length === 0 && atts.length === 0) continue;
+      if (draftId === "draft") {
+        return "draft";
+      }
+      const updatedAt = typeof entry.updatedAt === "number" ? entry.updatedAt : 0;
+      if (updatedAt > bestUpdatedAt) {
+        bestUpdatedAt = updatedAt;
+        bestId = draftId;
+      }
+    }
+    return bestId;
+  } catch {
+    return null;
+  }
+}
+
 export function closeWorkspaceTabState(
   state: WorkspaceTabHistory,
   tabId: string,
@@ -964,6 +1025,27 @@ export function workspaceSidePaneOpen(): boolean {
  * - Active Tab content (`AgentSessionPane`, `TerminalPane`, `BrowserTabPane`, `EditorPanel`, etc.)
  * - Collapsible Resizable Right Side Pane (`[Files] [Changes] [+]`, plus `> Commit` footer in Changes)
  */
+function shortcutLabelFor(commandId: string, fallbackShortcut?: string): string | undefined {
+  const def = commandBus.getCommand(commandId);
+  const raw = (def ? commandBus.effectiveShortcut(def) : undefined) ?? fallbackShortcut;
+  return formatShortcutLabel(raw);
+}
+
+function mapChangeSectionToDiffSection(
+  section: string | undefined,
+): "staged" | "unstaged" | "untracked" | "committed" | undefined {
+  if (
+    section === "staged" ||
+    section === "unstaged" ||
+    section === "untracked" ||
+    section === "committed"
+  ) {
+    return section;
+  }
+  if (section === "conflicts") return "unstaged";
+  return undefined;
+}
+
 export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   const wsKey = () => `${props.workspace.hostId}:${props.workspace.workspaceId}`;
   effect(() => {
@@ -1052,9 +1134,14 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   let localSideDockRef: DockAreaRef | null = null;
   let nextTerminalSeq = 0;
   let nextDraftSeq = 0;
+  let nextEditorJumpNonce = 0;
+  let nextDiffFocusNonce = 0;
   let promotingTabSeq = 0;
   let promotingTabGuard: DockPromotionGuard | null = null;
   let promotingGuardTimer: ReturnType<typeof setTimeout> | null = null;
+  let selectPanelTimer: ReturnType<typeof setTimeout> | null = null;
+  let restoreWatchersTimer: ReturnType<typeof setTimeout> | null = null;
+  const suspendingHandlesForArchive = signal(false);
 
   const clearPromotingTabGuard = () => {
     promotingTabGuard = null;
@@ -1062,12 +1149,20 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       clearTimeout(promotingGuardTimer);
       promotingGuardTimer = null;
     }
+    if (selectPanelTimer !== null) {
+      clearTimeout(selectPanelTimer);
+      selectPanelTimer = null;
+    }
   };
 
   const armPromotingTabGuard = (key: string, targetId: string): number => {
     if (promotingGuardTimer !== null) {
       clearTimeout(promotingGuardTimer);
       promotingGuardTimer = null;
+    }
+    if (selectPanelTimer !== null) {
+      clearTimeout(selectPanelTimer);
+      selectPanelTimer = null;
     }
     const seq = ++promotingTabSeq;
     promotingTabGuard = { key, targetId, seq };
@@ -1093,12 +1188,27 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         dockRef?.selectPanel(targetId);
       }
     });
+    if (selectPanelTimer !== null) {
+      clearTimeout(selectPanelTimer);
+      selectPanelTimer = null;
+    }
+    selectPanelTimer = setTimeout(() => {
+      selectPanelTimer = null;
+      if (disposed) return;
+      if (
+        untracked(() => activeTabByWorkspace()[key]) === targetId &&
+        (!promotingTabGuard || promotingTabGuard.seq === guardSeq)
+      ) {
+        dockRef?.selectPanel(targetId);
+      }
+    }, 32);
   };
   const gitStatus = signal<CheckoutStatusSummary>(EMPTY_CHECKOUT_STATUS);
   const pendingGitActionId = signal<GitActionId | null>(null);
   let gitRefreshSeq = 0;
 
   const refreshHeaderGitStatus = async (forceRefresh = false): Promise<void> => {
+    if (suspendingHandlesForArchive()) return;
     const seq = ++gitRefreshSeq;
     const hostId = props.workspace.hostId;
     const cwd = props.workspace.cwd;
@@ -1111,6 +1221,9 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       api = HostRuntime.getApi(hostId);
       const raw = forceRefresh ? await api.checkoutRefresh(cwd) : await api.checkoutStatus(cwd);
       if (!disposed && seq === gitRefreshSeq) {
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          setGitStatus(resolveServerId(), cwd, raw as Record<string, unknown>);
+        }
         gitStatus.set(parseCheckoutStatus(raw));
       }
     } catch {
@@ -1204,7 +1317,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         ),
       pr: () => openUtilityTab("forge", t("shell.dock.forgeTab")),
       "archive-workspace": props.onArchiveWorkspace
-        ? () => props.onArchiveWorkspace?.(props.workspace)
+        ? () => { void triggerArchiveWorkspace(props.workspace); }
         : undefined,
     });
   };
@@ -1310,14 +1423,47 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     openTerminalTab(undefined, undefined, "right");
   };
 
+  const prevEditorSaveCandidate = commandBus.getCommand(COMMAND_IDS.editorSave);
+  const prevEditorSaveCommand =
+    prevEditorSaveCandidate && !workspaceEditorSaveDefs.has(prevEditorSaveCandidate)
+      ? prevEditorSaveCandidate
+      : undefined;
+  const workspaceEditorSaveDef = {
+    id: COMMAND_IDS.editorSave,
+    label: () => t("shortcutsV23.editorSave"),
+    shortcut: "mod+s",
+    when: GLOBAL_NON_OVERLAY_WHEN,
+    keyOptions: { when: "always" as const, overFocused: true },
+    disabled: () => disposed || getEditorDirtyPaths(props.workspace.workspaceId).length === 0,
+    run: async () => {
+      if (disposed) return;
+      await requestActiveEditorSave();
+    },
+  };
+  workspaceEditorSaveDefs.add(workspaceEditorSaveDef);
+  const unregisterWorkspaceEditorSave = commandBus.registerCommand(workspaceEditorSaveDef);
+
   cleanup(() => {
     disposed = true;
+    workspaceEditorSaveDefs.delete(workspaceEditorSaveDef);
     clearPromotingTabGuard();
     detachNewTabOverlay();
     if (newTabMenuTimer !== null) {
       clearTimeout(newTabMenuTimer);
       newTabMenuTimer = null;
     }
+    if (restoreWatchersTimer !== null) {
+      clearTimeout(restoreWatchersTimer);
+      restoreWatchersTimer = null;
+    }
+    const ownsEditorSave =
+      commandBus.getCommand(COMMAND_IDS.editorSave) === workspaceEditorSaveDef;
+    unregisterWorkspaceEditorSave();
+    if (ownsEditorSave && prevEditorSaveCommand) {
+      commandBus.registerCommand(prevEditorSaveCommand);
+    }
+    commandBus.setContextFlag("editor", false);
+    commandBus.setContextFlag("diff", false);
     if (activeSideDockRef === localSideDockRef) {
       activeSideDockRef = null;
     }
@@ -1374,12 +1520,34 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     selectPanelAcrossCommit(key, tab.id, guardSeq);
   };
 
-  const closeTab = (tabId: string) => {
+  const closeTab = (tabId: string, opts?: { skipHistory?: boolean }) => {
     clearPromotingTabGuard();
     const key = wsKey();
     const existing = tabsByWorkspace()[key] ?? [];
     const idx = existing.findIndex((tItem) => tItem.id === tabId);
     if (idx < 0) return;
+    const closingTab = existing[idx];
+    if (closingTab.kind === "editor" && closingTab.filePath) {
+      const wsId = props.workspace.workspaceId;
+      const norm = closingTab.filePath.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
+      clearPreservedEditorDraft(wsId, norm);
+      closeWorkspaceTab(wsId, `file:${norm}`);
+      setEditorDirty(wsId, norm, false);
+      const jump = getEditorJumpTarget(wsId);
+      if (jump?.path && jump.path.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/^\/+/, "") === norm) {
+        setEditorJumpTarget(wsId, null);
+      }
+    }
+    if (opts?.skipHistory) {
+      const remaining = existing.filter((tItem) => tItem.id !== tabId);
+      const curActive = activeTabId();
+      const nextActive =
+        curActive === tabId
+          ? remaining[Math.min(idx, remaining.length - 1)]?.id ?? ""
+          : curActive;
+      setTabsForCurrent(remaining, nextActive);
+      return;
+    }
     const history = closeWorkspaceTabState(
       {
         tabs: existing,
@@ -1514,6 +1682,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     }
   };
 
+  const nextDraftTabId = (): string => {
+    const tabs = untracked(() => currentTabs());
+    return tabs.some((item) => item.kind === "draft" && item.id === "draft")
+      ? `draft:${Date.now()}:${++nextDraftSeq}`
+      : "draft";
+  };
+
   const openDraftAgentTab = (initial?: {
     providerId?: string;
     modelId?: string;
@@ -1521,7 +1696,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     thinkingId?: string | null;
     providerOptions?: Record<string, unknown>;
   }) => {
-    const id = `draft:${Date.now()}:${++nextDraftSeq}`;
+    const id = nextDraftTabId();
     pushOrFocusTab({
       id,
       kind: "draft",
@@ -1579,6 +1754,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       title?: string;
       autoCreateCommand?: string;
       autoCreateArgs?: readonly string[];
+      preserveActive?: boolean;
     },
     _unused?: undefined,
     splitPlacement?: "right" | "bottom",
@@ -1586,9 +1762,14 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     const existing = untracked(() => currentTabs());
     if (opts?.terminalId) {
       const bound = existing.find(
-        (item) => item.kind === "terminal" && item.terminalId === opts.terminalId,
+        (item) =>
+          item.kind === "terminal" &&
+          (item.terminalId === opts.terminalId ||
+            item.terminalIds?.includes(opts.terminalId!) ||
+            item.id === `terminal:${opts.terminalId}`),
       );
       if (bound) {
+        if (opts.preserveActive) return;
         const key = wsKey();
         const guardSeq = armPromotingTabGuard(key, bound.id);
         activeTabByWorkspace.update((prev) => ({ ...prev, [key]: bound.id }));
@@ -1604,6 +1785,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       kind: "terminal",
       title: opts?.title ?? t("terminal.title"),
       terminalId: opts?.terminalId,
+      terminalIds: opts?.terminalId ? [opts.terminalId] : undefined,
       profileId: opts?.profileId,
       autoCreateCommand: opts?.autoCreateCommand,
       autoCreateArgs: opts?.autoCreateArgs,
@@ -1616,6 +1798,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       findFirstDockGroupId(existingLayout?.center) ??
       2;
     const next = [...existing, tab];
+    if (opts?.preserveActive && anchorId) {
+      batch(() => {
+        tabsByWorkspace.update((prev) => ({ ...prev, [key]: next }));
+        syncDockLayout(key, next, anchorId);
+      });
+      return;
+    }
     const guardSeq = armPromotingTabGuard(key, id);
     batch(() => {
       tabsByWorkspace.update((prev) => ({ ...prev, [key]: next }));
@@ -1661,14 +1850,26 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       let changed = false;
       const updated = list.map((item) => {
         if (item.id === tabId && item.kind === "terminal") {
-          if (item.terminalId === terminalId && (!title || item.title === title)) {
+          const knownIds =
+            item.terminalIds ?? (item.terminalId ? [item.terminalId] : []);
+          const nextIds = knownIds.includes(terminalId)
+            ? knownIds
+            : [...knownIds, terminalId];
+          const nextTitle =
+            title && title.trim().length > 0 ? title : item.title;
+          if (
+            item.terminalId === terminalId &&
+            item.title === nextTitle &&
+            nextIds === knownIds
+          ) {
             return item;
           }
           changed = true;
           return {
             ...item,
             terminalId,
-            title: title && title.trim().length > 0 ? title : item.title,
+            terminalIds: nextIds,
+            title: nextTitle,
           };
         }
         return item;
@@ -1758,17 +1959,291 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     });
   };
 
-  const openEditorTab = (relPath?: string | null) => {
-    const fileTitle = relPath
-      ? relPath.split("/").pop() ?? relPath
-      : t("shell.dock.editorTab");
-    const id = relPath ? `editor:${relPath}` : "editor:default";
-    pushOrFocusTab({
-      id,
-      kind: "editor",
-      title: fileTitle,
-      filePath: relPath ?? null,
+  const pinEditorTab = (tabId: string) => {
+    const key = wsKey();
+    tabsByWorkspace.update((prev) => {
+      const list = prev[key] ?? [];
+      let changed = false;
+      const updated = list.map((item) => {
+        if (item.id === tabId && item.kind === "editor" && item.pinned === false) {
+          changed = true;
+          return { ...item, pinned: true };
+        }
+        return item;
+      });
+      return changed ? { ...prev, [key]: updated } : prev;
     });
+  };
+
+  const openEditorTab = (
+    relPath?: string | null,
+    options?: { line?: number; column?: number; preview?: boolean },
+  ) => {
+    const wsId = props.workspace.workspaceId;
+    const norm = relPath
+      ? relPath.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/^\/+/, "")
+      : "";
+    if (!norm) {
+      const existingEditor = untracked(() =>
+        currentTabs().find((item) => item.kind === "editor"),
+      );
+      if (existingEditor) {
+        pushOrFocusTab(existingEditor);
+        return;
+      }
+      pushOrFocusTab({
+        id: "editor",
+        kind: "editor",
+        title: t("shell.dock.editorTab"),
+        filePath: null,
+        pinned: true,
+      });
+      return;
+    }
+
+    if (options?.line !== undefined || options?.column !== undefined) {
+      setEditorJumpTarget(wsId, {
+        path: norm,
+        line: options?.line,
+        column: options?.column,
+        preview: options?.preview,
+        nonce: ++nextEditorJumpNonce,
+      });
+    }
+
+    const key = wsKey();
+    const tabId = `file:${norm}`;
+    const existing = untracked(() => currentTabs());
+    const found = existing.find((item) => item.id === tabId);
+    if (found) {
+      if (options?.preview === false && found.kind === "editor" && found.pinned === false) {
+        pinEditorTab(tabId);
+      }
+      const guardSeq = armPromotingTabGuard(key, found.id);
+      batch(() => {
+        activeTabByWorkspace.update((prev) => ({ ...prev, [key]: found.id }));
+        syncDockLayout(key, existing, found.id);
+      });
+      selectPanelAcrossCommit(key, found.id, guardSeq);
+      return;
+    }
+
+    const isPreview = options?.preview === true;
+    const nextTab: WorkspaceTabItem = {
+      id: tabId,
+      kind: "editor",
+      title: fileBasename(norm),
+      filePath: norm,
+      pinned: !isPreview,
+    };
+
+    if (isPreview) {
+      const previewTab = existing.find(
+        (item): item is Extract<WorkspaceTabItem, { kind: "editor" }> =>
+          item.kind === "editor" && Boolean(item.filePath) && item.pinned === false,
+      );
+      if (previewTab && previewTab.filePath) {
+        const oldPath = previewTab.filePath;
+        const replaced = replaceWorkspaceTabInPlaceState(
+          {
+            tabs: existing,
+            layout: untracked(() => dockLayoutByWorkspace()[key]),
+            activeId: untracked(() => activeTabId()),
+          },
+          previewTab.id,
+          nextTab,
+        );
+        const guardSeq = armPromotingTabGuard(key, nextTab.id);
+        batch(() => {
+          tabsByWorkspace.update((prev) => ({ ...prev, [key]: replaced.tabs }));
+          activeTabByWorkspace.update((prev) => ({ ...prev, [key]: nextTab.id }));
+          dockLayoutByWorkspace.update((prev) => ({ ...prev, [key]: replaced.layout }));
+        });
+        const oldJump = getEditorJumpTarget(wsId);
+        if (oldJump?.path && oldJump.path.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/^\/+/, "") === oldPath) {
+          setEditorJumpTarget(wsId, null);
+        }
+        if (!getEditorDirtyPaths(wsId).includes(oldPath)) {
+          clearPreservedEditorDraft(wsId, oldPath);
+          setEditorDirty(wsId, oldPath, false);
+        }
+        selectPanelAcrossCommit(key, nextTab.id, guardSeq);
+        return;
+      }
+    }
+
+    pushOrFocusTab(nextTab);
+  };
+
+  const refreshActiveDiffSnapshot = () => {
+    if (suspendingHandlesForArchive()) return;
+    const ws = props.workspace;
+    const wsId = ws.workspaceId;
+    const cmpKey = getActiveDiffCompareKey(wsId);
+    const server = resolveServerId();
+    const override = getDiffCompareOverride(wsId);
+    let diffApi: HostApi | null = null;
+    try {
+      diffApi = HostRuntime.getApi(ws.hostId);
+      const diffApiRef = diffApi;
+      void diffApiRef
+        .checkoutDiffGet(ws.cwd, {
+          mode: override?.mode ?? "working_tree",
+        })
+        .then((snap) => {
+          if (!disposed) {
+            setGitDiff(server, ws.cwd, snap, cmpKey);
+            activeCompareKey.set(cmpKey);
+          }
+        })
+        .catch(() => {})
+        .finally(() => diffApiRef.dispose());
+    } catch {
+      diffApi?.dispose();
+    }
+    void refreshHeaderGitStatus(true);
+  };
+
+  const activeDraftTabId = (): string => {
+    const cur = activeTab();
+    if (cur && cur.kind === "draft") return cur.id;
+    const firstDraft = currentTabs().find((item) => item.kind === "draft");
+    return firstDraft?.id ?? "draft";
+  };
+
+  const handleDiffSendToComposer = async (handoff: DiffComposerHandoff): Promise<void> => {
+    const key = wsKey();
+    if (!handoff.isDraftTarget) {
+      const agentTabId = `agent:${handoff.targetId}`;
+      const agentTab = currentTabs().find((item) => item.id === agentTabId);
+      if (agentTab) {
+        pushOrFocusTab(agentTab);
+      }
+      const handle = composers().get(`${key}:${agentTabId}`);
+      await handle?.reloadDraft();
+      handle?.focus();
+      return;
+    }
+
+    const existingDraft =
+      currentTabs().find((item) => item.kind === "draft" && item.id === handoff.targetId) ??
+      currentTabs().find((item) => item.kind === "draft");
+    if (existingDraft) {
+      const dstKey = makeDraftKey(handoff.workspaceId, existingDraft.id);
+      const existingAtts = draftStore.getDraft(dstKey).attachments;
+      if (!existingAtts.some((a) => a.id === handoff.attachment.id)) {
+        draftStore.setAttachments(dstKey, [...existingAtts, handoff.attachment]);
+        void draftStore.persistToStorage();
+      }
+      pushOrFocusTab(existingDraft);
+      const handle = composers().get(`${key}:${existingDraft.id}`);
+      await handle?.reloadDraft();
+      handle?.focus();
+      return;
+    }
+
+    const newId = nextDraftTabId();
+    const srcKey = makeDraftKey(handoff.workspaceId, handoff.targetId);
+    const dstKey = makeDraftKey(handoff.workspaceId, newId);
+    const srcAtts = draftStore.getDraft(srcKey).attachments;
+    const merged = srcAtts.some((a) => a.id === handoff.attachment.id)
+      ? srcAtts
+      : [...srcAtts, handoff.attachment];
+    draftStore.setAttachments(dstKey, merged);
+    void draftStore.persistToStorage();
+    pushOrFocusTab({
+      id: newId,
+      kind: "draft",
+      title: t("workspaceHeader.newAgentDraftTitle"),
+    });
+    queueMicrotask(() => {
+      if (disposed) return;
+      const handle = composers().get(`${key}:${newId}`);
+      void handle?.reloadDraft();
+      handle?.focus();
+    });
+  };
+
+  const injectPathMentionToComposer = (rawPath: string) => {
+    const norm = rawPath
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^(?:\.\/)+/, "")
+      .replace(/^\/+/, "");
+    if (!norm) return;
+    const token = `@${norm} `;
+    const key = wsKey();
+    const cur = activeTab();
+    const tabs = currentTabs();
+    const targetTab =
+      (cur && (cur.kind === "agent" || cur.kind === "draft") ? cur : undefined) ??
+      tabs.find((item) => item.kind === "agent") ??
+      tabs.find((item) => item.kind === "draft");
+    if (targetTab) {
+      const handle = composers().get(`${key}:${targetTab.id}`);
+      if (handle) {
+        if (cur?.id !== targetTab.id) {
+          pushOrFocusTab(targetTab);
+        }
+        handle.pasteText(token);
+        handle.focus();
+        return;
+      }
+    }
+    const newId = nextDraftTabId();
+    const draftKey = makeDraftKey(props.workspace.workspaceId, newId);
+    const prevText = draftStore.getDraft(draftKey).text;
+    const nextText = prevText
+      ? `${prevText}${prevText.endsWith(" ") ? "" : " "}${token}`
+      : token;
+    draftStore.updateDraft(draftKey, { text: nextText });
+    void draftStore.persistToStorage();
+    pushOrFocusTab({
+      id: newId,
+      kind: "draft",
+      title: t("workspaceHeader.newAgentDraftTitle"),
+    });
+    queueMicrotask(() => {
+      if (disposed) return;
+      const handle = composers().get(`${key}:${newId}`);
+      void handle?.reloadDraft();
+      handle?.focus();
+    });
+  };
+
+  const triggerArchiveWorkspace = async (ws: DirectoryWorkspaceView) => {
+    if (!props.onArchiveWorkspace || disposed) return;
+    if (restoreWatchersTimer !== null) {
+      clearTimeout(restoreWatchersTimer);
+      restoreWatchersTimer = null;
+    }
+    suspendingHandlesForArchive.set(true);
+    if (ws.kind === "worktree") {
+      closeTabsMatching((tab) => tab.kind === "terminal");
+      let api: HostApi | null = null;
+      try {
+        api = HostRuntime.getApi(ws.hostId);
+        const terms = await api.listTerminals(null, ws.workspaceId);
+        for (const term of terms) {
+          if (term.alive) {
+            await api.killTerminal(term.terminalId).catch(() => {});
+          }
+        }
+      } catch {
+        // Best-effort cleanup before Windows worktree removal.
+      } finally {
+        api?.dispose();
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    if (disposed) return;
+    props.onArchiveWorkspace(ws);
+    restoreWatchersTimer = setTimeout(() => {
+      restoreWatchersTimer = null;
+      if (!disposed) {
+        suspendingHandlesForArchive.set(false);
+      }
+    }, 5_000);
   };
 
   const isConnectedLocalHost = (): boolean => {
@@ -2011,7 +2486,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     try {
       api = HostRuntime.getApi(ws.hostId);
       const apiRef = api;
-      void apiRef
+      const profilesTask = apiRef
         .listTerminalProfiles()
         .then((list) => {
           if (!disposed) terminalProfiles.set(list);
@@ -2019,7 +2494,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         .catch(() => {
           // Optional profile fetch.
         });
-      void apiRef
+      const agentsTask = apiRef
         .listAgents(false, false)
         .then((raw) => {
           if (disposed) return;
@@ -2039,11 +2514,48 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         })
         .catch(() => {
           // Offline host or empty agents list.
-        })
-        .finally(() => {
-          apiRef.dispose();
-          if (showSpinner && !disposed) loadingAgents.set(false);
         });
+      const terminalsTask = apiRef
+        .listTerminals(null, ws.workspaceId)
+        .then((terms) => {
+          if (disposed || !Array.isArray(terms)) return;
+          const existing = untracked(() => tabsByWorkspace()[key] ?? []);
+          const closedItems = untracked(() => closedTabsByWorkspace()[key] ?? []);
+          const hadActive = Boolean(untracked(() => activeTabByWorkspace()[key]));
+          for (const term of terms) {
+            if (!term.alive || !term.terminalId) continue;
+            const alreadyBound = existing.some(
+              (item) =>
+                item.kind === "terminal" &&
+                (item.terminalId === term.terminalId ||
+                  item.terminalIds?.includes(term.terminalId) ||
+                  item.id === `terminal:${term.terminalId}`),
+            );
+            const wasClosed = closedItems.some(
+              (item) =>
+                item.id === `terminal:${term.terminalId}` ||
+                (item.kind === "terminal" &&
+                  (item.terminalId === term.terminalId ||
+                    item.terminalIds?.includes(term.terminalId))),
+            );
+            if (alreadyBound || wasClosed) {
+              continue;
+            }
+            openTerminalTab({
+              terminalId: term.terminalId,
+              title: term.title,
+              profileId: term.profileId ?? undefined,
+              preserveActive: hadActive,
+            });
+          }
+        })
+        .catch(() => {
+          // Optional surviving terminal recovery.
+        });
+      void Promise.allSettled([profilesTask, agentsTask, terminalsTask]).finally(() => {
+        apiRef.dispose();
+        if (showSpinner && !disposed) loadingAgents.set(false);
+      });
     } catch {
       api?.dispose();
       if (showSpinner) {
@@ -2124,6 +2636,49 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         const hadTabs = untracked(() => (tabsByWorkspace()[key]?.length ?? 0) > 0);
         syncWorkspaceAgents(key, ws, !hadTabs);
         void refreshHeaderGitStatus(false);
+        void draftStore.hydrateFromStorage().then(() => {
+          if (disposed || untracked(() => wsIdentity()) !== key) return;
+          if (
+            props.initialAgentId ||
+            props.initialTerminalId ||
+            props.initialTabKind === "terminal"
+          ) {
+            return;
+          }
+          const existing = untracked(() => tabsByWorkspace()[key] ?? []);
+          if (existing.some((item) => item.kind === "agent" || item.kind === "draft")) {
+            return;
+          }
+          const closedIds = new Set(
+            untracked(() => (closedTabsByWorkspace()[key] ?? []).map((item) => item.id)),
+          );
+          const restoredId = findRestorableDraftIdForWorkspace(ws.workspaceId);
+          if (!restoredId || closedIds.has(restoredId)) return;
+          const hadActive = Boolean(untracked(() => activeTabByWorkspace()[key]));
+          const restoredTab: WorkspaceTabItem = {
+            id: restoredId,
+            kind: "draft",
+            title: t("workspaceHeader.newAgentDraftTitle"),
+          };
+          const next = [...existing, restoredTab];
+          const nextActive = hadActive
+            ? untracked(() => activeTabByWorkspace()[key]!)
+            : restoredId;
+          const guardSeq = !hadActive ? armPromotingTabGuard(key, restoredId) : 0;
+          batch(() => {
+            tabsByWorkspace.update((prev) => ({ ...prev, [key]: next }));
+            activeTabByWorkspace.update((prev) => ({ ...prev, [key]: nextActive }));
+            syncDockLayout(key, next, nextActive);
+          });
+          if (!hadActive) {
+            selectPanelAcrossCommit(key, restoredId, guardSeq);
+          }
+          queueMicrotask(() => {
+            if (disposed) return;
+            const handle = composers().get(`${key}:${restoredId}`);
+            void handle?.reloadDraft();
+          });
+        });
       }
     });
 
@@ -2216,15 +2771,109 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       }
     });
 
+    const stopCheckoutChanges = subscribeCheckoutChanges((ev) => {
+      if (disposed || !effectActive || suspendingHandlesForArchive()) return;
+      if (ev.hostId !== ws.hostId) return;
+      const matchesWs = Boolean(ev.workspaceId && ev.workspaceId === ws.workspaceId);
+      const matchesCwd = Boolean(
+        ev.cwd && ws.cwd && normalizeSurfaceCwd(ev.cwd) === normalizeSurfaceCwd(ws.cwd),
+      );
+      if (!matchesWs && !matchesCwd) return;
+      void refreshHeaderGitStatus(true);
+      const cmpKey = getActiveDiffCompareKey(ws.workspaceId);
+      const server = resolveServerId();
+      const diffOpen =
+        untracked(() => activeTab()?.kind === "diff") ||
+        untracked(
+          () =>
+            sidePaneOpenSignal() &&
+            sideDockHasActivePanel(sideDockLayoutSignal().center, "changes"),
+        );
+      if (diffOpen || getGitDiff(server, ws.cwd || ".", cmpKey)) {
+        const override = getDiffCompareOverride(ws.workspaceId);
+        let diffApi: HostApi | null = null;
+        try {
+          diffApi = HostRuntime.getApi(ws.hostId);
+          const diffApiRef = diffApi;
+          void diffApiRef
+            .checkoutDiffGet(ws.cwd, {
+              mode: override?.mode ?? "working_tree",
+            })
+            .then((snap) => {
+              if (!disposed && effectActive) {
+                setGitDiff(server, ws.cwd, snap, cmpKey);
+                activeCompareKey.set(cmpKey);
+              }
+            })
+            .catch(() => {})
+            .finally(() => diffApiRef.dispose());
+        } catch {
+          diffApi?.dispose();
+        }
+      }
+    });
+
     return () => {
       effectActive = false;
+      stopCheckoutChanges();
       stopHostEvents?.();
       stopHostEvents = null;
     };
   });
 
+  // Keep commandBus context flags (`editor`, `diff`) and presence focus synced on active tab changes.
+  let lastReportedPresenceKey = "";
+  effect(() => {
+    const tab = activeTab();
+    const ws = props.workspace;
+    const isEditor = tab?.kind === "editor";
+    const isDiff = tab?.kind === "diff";
+    const focusedAgentId = tab?.kind === "agent" ? tab.agentId : null;
+    const focusedTerminalId = tab?.kind === "terminal" ? (tab.terminalId ?? null) : null;
+    const presenceKey = `${ws.hostId}:${ws.workspaceId}:${focusedAgentId ?? ""}:${focusedTerminalId ?? ""}`;
+    const shouldReportPresence = presenceKey !== lastReportedPresenceKey;
+    if (shouldReportPresence) {
+      lastReportedPresenceKey = presenceKey;
+    }
+    queueMicrotask(() => {
+      if (disposed) return;
+      commandBus.setContextFlag("editor", isEditor);
+      commandBus.setContextFlag("diff", isDiff);
+      if (!shouldReportPresence) return;
+      let api: HostApi | null = null;
+      try {
+        api = HostRuntime.getApi(ws.hostId);
+        api.sendNotification({
+          type: "client_heartbeat",
+          deviceType: resolveDeviceType({ desktop: platform.desktop, os: platform.os }),
+          focusedAgentId,
+          focusedTerminalId,
+          lastActivityAt: new Date().toISOString(),
+          appVisible: lifecycle() === "active",
+        });
+      } catch {
+        // Presence reporting is strictly fail-open.
+      } finally {
+        api?.dispose();
+      }
+    });
+  });
+
+  // Clear unread/attention state whenever the active workspace is visible and focused.
+  effect(() => {
+    const ws = props.workspace;
+    if (lifecycle() !== "active") return;
+    if (!ws.unread && !ws.attentionReason) return;
+    queueMicrotask(() => {
+      if (!disposed) {
+        void clearWorkspaceAttention(ws.hostId, ws.workspaceId).catch(() => {});
+      }
+    });
+  });
+
   // Live Git diff subscription whenever side-pane Changes OR a main diff tab is visible (SPC-09).
   effect(() => {
+    if (suspendingHandlesForArchive()) return;
     const sideLayout = sideDockLayoutSignal();
     const sideVisible = sidePaneOpenSignal() && sideDockHasActivePanel(sideLayout.center, "changes");
     const mainDiffVisible = activeTab()?.kind === "diff";
@@ -2245,9 +2894,12 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       api = HostRuntime.getApi(hostId);
       const apiRef = api;
       stopDiffEvents = apiRef.onDiffEvent(cwd, (ev) => {
-        if (!active) return;
+        if (!active || suspendingHandlesForArchive()) return;
+        const cmpKey = getActiveDiffCompareKey(wsId);
         applyDiffStreamEvent(ev);
-        activeCompareKey.set(ev.compareKey);
+        setGitDiff(ev.serverId, ev.cwd, ev.snapshot, cmpKey);
+        activeCompareKey.set(cmpKey);
+        void refreshHeaderGitStatus(false);
       });
       subscribeInFlight = true;
       void apiRef
@@ -2264,16 +2916,24 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             return;
           }
           subscriptionId = sub.subscriptionId;
-          activeCompareKey.set(sub.compareKey);
-          if (sub.reused && !getGitDiff(server, cwd, sub.compareKey)) {
+          const cmpKey = getActiveDiffCompareKey(wsId);
+          activeCompareKey.set(cmpKey);
+          const existingSnap =
+            getGitDiff(server, cwd, cmpKey) ?? getGitDiff(server, cwd, sub.compareKey);
+          if (sub.reused && !existingSnap) {
             try {
               const snap = await apiRef.checkoutDiffGet(cwd, {
                 mode: override?.mode ?? "working_tree",
               });
-              if (active) setGitDiff(server, cwd, snap, sub.compareKey);
+              if (active) {
+                setGitDiff(server, cwd, snap, sub.compareKey);
+                setGitDiff(server, cwd, snap, cmpKey);
+              }
             } catch {
               // Non-git directory.
             }
+          } else if (existingSnap && !getGitDiff(server, cwd, cmpKey)) {
+            setGitDiff(server, cwd, existingSnap, cmpKey);
           }
         })
         .catch(() => {
@@ -2317,7 +2977,11 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       case "browser":
         return <Icon name="globe" size="sm" tone="muted-foreground" />;
       case "editor":
-        return <Icon name="file" size="sm" tone="muted-foreground" />;
+        return tab.filePath ? (
+          <FileIcon fileName={tab.filePath} size="sm" />
+        ) : (
+          <Icon name="file" size="sm" tone="muted-foreground" />
+        );
       case "diff":
         return <Icon name="file-diff" size="sm" tone="muted-foreground" />;
       case "branches":
@@ -2380,7 +3044,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             onReplaceWithDraft={async (sel) => {
               await archiveAgentById(tab.agentId);
               replaceTabInPlace(tab.id, {
-                id: `draft:${Date.now()}:${++nextDraftSeq}`,
+                id: nextDraftTabId(),
                 kind: "draft",
                 title: t("workspaceHeader.newAgentDraftTitle"),
                 providerId: sel.provider || undefined,
@@ -2402,7 +3066,11 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               })
             }
             onWorkspaceLinkJump={(link) => {
-              openEditorTab(link.path);
+              openEditorTab(link.path, {
+                line: link.line,
+                column: link.column,
+                preview: true,
+              });
             }}
           />
         );
@@ -2434,11 +3102,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         );
       case "subagent": {
         const parentId = tab.parentAgentId ?? "";
-        const parentTab = currentTabs().find(
-          (item): item is Extract<WorkspaceTabItem, { kind: "agent" }> =>
-            item.kind === "agent" && item.agentId === parentId,
+        const parentTab = untracked(() =>
+          currentTabs().find(
+            (item): item is Extract<WorkspaceTabItem, { kind: "agent" }> =>
+              item.kind === "agent" && item.agentId === parentId,
+          ),
         );
-        const parentMeta = agentMetaById()[parentId];
+        const parentMeta = untracked(() => agentMetaById()[parentId]);
         const resolvedParentTitle = parentTab?.title ?? parentMeta?.title ?? null;
         const resolvedParentProvider = parentTab?.providerId ?? parentMeta?.provider ?? null;
         return (
@@ -2472,9 +3142,11 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             initialTerminalId={tab.terminalId}
             initialProfileId={tab.profileId}
             autoCreate={!tab.terminalId}
+            reattachExisting={false}
             autoCreateCommand={tab.autoCreateCommand}
             autoCreateArgs={tab.autoCreateArgs ? [...tab.autoCreateArgs] : undefined}
             showToolbar={false}
+            onClose={() => closeTab(tab.id, { skipHistory: true })}
             onTerminalAttached={(term) =>
               bindTerminalTabIdentity(tab.id, term.terminalId, term.title)
             }
@@ -2482,7 +3154,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             onSplitTerminal={(direction) =>
               openTerminalTab(undefined, undefined, direction === "down" ? "bottom" : "right")
             }
-            onWorkspaceLinkJump={(link) => openEditorTab(link.path)}
+            onWorkspaceLinkJump={(link) =>
+              openEditorTab(link.path, {
+                line: link.line,
+                column: link.column,
+                preview: true,
+              })
+            }
           />
         );
       case "browser":
@@ -2500,6 +3178,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           />
         );
       case "editor":
+        if (suspendingHandlesForArchive()) {
+          return (
+            <View class="flex-1 items-center justify-center p-4">
+              <Spinner size="sm" />
+            </View>
+          );
+        }
         return (
           <EditorPanel
             testID={`workspace-editor-pane-${tab.id}`}
@@ -2507,23 +3192,49 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             serverId={resolveServerId()}
             cwd={ws.cwd}
             workspaceId={ws.workspaceId}
-            openFilePath={tab.filePath ?? null}
-            hideTabBar
+            boundFilePath={tab.filePath ?? undefined}
+            hideTabBar={Boolean(tab.filePath)}
+            onPromotePreview={() => pinEditorTab(tab.id)}
           />
         );
-      case "diff":
+      case "diff": {
+        if (suspendingHandlesForArchive()) {
+          return (
+            <View class="flex-1 items-center justify-center p-4">
+              <Spinner size="sm" />
+            </View>
+          );
+        }
+        const compareKey = getActiveDiffCompareKey(ws.workspaceId);
         return (
           <DiffReviewPanel
             testID={`workspace-diff-pane-${tab.id}`}
             workspaceId={ws.workspaceId}
+            serverId={resolveServerId()}
+            cwd={ws.cwd}
             agentOrDraftId={targetReviewAgentId()}
-            snapshot={getGitDiff(resolveServerId(), ws.cwd || ".", activeCompareKey())}
+            draftComposerId={activeDraftTabId()}
+            snapshot={
+              getGitDiff(resolveServerId(), ws.cwd || ".", compareKey) ??
+              getGitDiff(resolveServerId(), ws.cwd || ".", activeCompareKey())
+            }
+            hideScopeControls
+            onRefresh={refreshActiveDiffSnapshot}
             reviewTargets={reviewAgentTargets()}
             onDirectSendReview={handleDirectSendReview}
+            onSendToComposer={(handoff) => void handleDiffSendToComposer(handoff)}
             onLoadEntryOnDemand={(entry) => handleLoadDiffEntryOnDemand(entry)}
           />
         );
+      }
       case "branches":
+        if (suspendingHandlesForArchive()) {
+          return (
+            <View class="flex-1 items-center justify-center p-4">
+              <Spinner size="sm" />
+            </View>
+          );
+        }
         return (
           <BranchSwitcher
             testID={`workspace-branches-pane-${tab.id}`}
@@ -2531,10 +3242,17 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             serverId={resolveServerId()}
             cwd={ws.cwd}
             workspaceId={ws.workspaceId}
-            onOpenFile={(relPath) => openEditorTab(relPath)}
+            onOpenFile={(relPath) => openEditorTab(relPath, { preview: true })}
           />
         );
       case "forge":
+        if (suspendingHandlesForArchive()) {
+          return (
+            <View class="flex-1 items-center justify-center p-4">
+              <Spinner size="sm" />
+            </View>
+          );
+        }
         return (
           <ChangeRequestPanel
             testID={`workspace-forge-pane-${tab.id}`}
@@ -2582,6 +3300,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
 
   const renderSidePanePanel = (tab: SidePaneTabKind): JSX.Element => {
     const ws = props.workspace;
+    if (suspendingHandlesForArchive() && (tab === "files" || tab === "changes" || tab === "terminal")) {
+      return (
+        <View class="flex-1 items-center justify-center p-4">
+          <Spinner size="sm" />
+        </View>
+      );
+    }
     if (tab === "files") {
       return (
         <ExplorerSidebar
@@ -2590,8 +3315,16 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           cwd={ws.cwd}
           workspaceId={ws.workspaceId}
           hideModeTabs
-          onOpenFile={(evt) => openEditorTab(evt.path)}
-          onOpenDiff={() => openUtilityTab("diff", t("shell.dock.diffTab"))}
+          onOpenFile={(evt) => openEditorTab(evt.path, { preview: !evt.pinned })}
+          onAddToChat={({ path }) => injectPathMentionToComposer(path)}
+          onOpenDiff={(evt) => {
+            setDiffFocusTarget(ws.workspaceId, {
+              path: evt.path,
+              section: mapChangeSectionToDiffSection(evt.section),
+              nonce: ++nextDiffFocusNonce,
+            });
+            openUtilityTab("diff", t("shell.dock.diffTab"));
+          }}
           onOpenCommitDiff={(evt) => {
             setDiffCompareOverride(ws.workspaceId, {
               mode: "range",
@@ -2611,8 +3344,16 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           serverId={resolveServerId()}
           cwd={ws.cwd}
           workspaceId={ws.workspaceId}
-          onOpenFileDiff={() => openUtilityTab("diff", t("shell.dock.diffTab"))}
+          onOpenFileDiff={(target) => {
+            setDiffFocusTarget(ws.workspaceId, {
+              path: target.path,
+              section: mapChangeSectionToDiffSection(target.section),
+              nonce: ++nextDiffFocusNonce,
+            });
+            openUtilityTab("diff", t("shell.dock.diffTab"));
+          }}
           onOpenFullDiff={() => openUtilityTab("diff", t("shell.dock.diffTab"))}
+          onOpenBranchManager={() => openUtilityTab("branches", t("shell.dock.branchesTab"))}
           onOpenCommitDiff={(commit) => {
             setDiffCompareOverride(ws.workspaceId, {
               mode: "range",
@@ -2622,6 +3363,8 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             openUtilityTab("diff", t("shell.dock.diffTab"));
           }}
           onRequestResolveConflicts={() => openUtilityTab("branches", t("shell.dock.branchesTab"))}
+          onOpenFile={(relPath) => openEditorTab(relPath, { preview: true })}
+          onAddToChat={(relPath) => injectPathMentionToComposer(relPath)}
           onGitChanged={() => void refreshHeaderGitStatus(true)}
         />
       );
@@ -2634,7 +3377,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           cwd={ws.cwd}
           workspaceId={ws.workspaceId}
           managedWorktree={props.workspace.kind === "worktree"}
-          onOpenFile={(relPath) => openEditorTab(relPath)}
+          onOpenFile={(relPath) => openEditorTab(relPath, { preview: true })}
           onGitChanged={() => void refreshHeaderGitStatus(true)}
         />
       );
@@ -2673,7 +3416,14 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           workspaceId={ws.workspaceId}
           cwd={ws.cwd}
           autoCreate
-          onWorkspaceLinkJump={(link) => openEditorTab(link.path)}
+          showToolbar={false}
+          onWorkspaceLinkJump={(link) =>
+            openEditorTab(link.path, {
+              line: link.line,
+              column: link.column,
+              preview: true,
+            })
+          }
         />
       );
     }
@@ -2687,7 +3437,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           workspaceId={ws.workspaceId}
           cwd={ws.cwd}
           hideHeader
-          onWorkspaceLinkJump={(link) => openEditorTab(link.path)}
+          onWorkspaceLinkJump={(link) =>
+            openEditorTab(link.path, {
+              line: link.line,
+              column: link.column,
+              preview: true,
+            })
+          }
         />
       ) : (
         <View class="flex-1 items-center justify-center p-4">
@@ -2725,7 +3481,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       <ResizablePanel minSize={400} class="min-h-0 flex-1 bg-background">
         <View testID="workspace-main-column" class="min-h-0 flex-1 bg-background">
           {/* Top 36pt Workspace Header (hidden in Focus mode, aligned horizontally with Sidebar top bar) */}
-          {!props.focusMode ? (
+          {() => (!props.focusMode ? (
           <WindowDragBar
             testID="workspace-header-bar"
             safeLeft={!props.sidebarOpen}
@@ -2895,7 +3651,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     <MenuSeparator />
                     <MenuItem
                       destructive
-                      onSelect={() => props.onArchiveWorkspace?.(props.workspace)}
+                      onSelect={() => { void triggerArchiveWorkspace(props.workspace); }}
                     >
                       {t("shell.sidebar.contextArchive")}
                     </MenuItem>
@@ -2990,7 +3746,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               />
             </View>
           </WindowDragBar>
-          ) : null}
+          ) : null)}
 
           {/* Main Workspace DockArea (split, reorder, zoom, keep-alive, drag-out pop-out — SPC-04) */}
           <View class="min-h-0 flex-1 bg-background">
@@ -3015,61 +3771,60 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                 </View>
               ) : null
             }
-            {() => {
-              if (loadingAgents() && currentTabs().length === 0) {
-                return (
-                  <View class="flex-1 items-center justify-center gap-2">
+            <View class="relative min-h-0 flex-1">
+              {() =>
+                loadingAgents() && currentTabs().length === 0 ? (
+                  <View class="absolute inset-0 z-10 flex-1 items-center justify-center gap-2 bg-background">
                     <Spinner size="md" />
                     <Text class="text-xs text-muted-foreground">
                       {t("ui.pending")}
                     </Text>
                   </View>
-                );
+                ) : null
               }
-              return (
-                <DockArea
-                  testID="workspace-dock-area"
-                  compact={platform.desktop ? false : undefined}
-                  class="min-h-0 flex-1 bg-background"
-                  tabBarClass="min-h-9 flex-row items-center gap-0.5 border-b border-border bg-surface-0 px-1.5"
-                  tabClass="min-w-0 flex-row items-center rounded-md border border-transparent p-0 focus-visible:ring-2 focus-visible:ring-ring"
-                  layout={currentDockLayout()}
-                  ref={(ref) => {
-                    dockRef = ref;
-                    props.onDockRefChange?.(ref, {
-                      splitActiveSide: splitActiveTabSide,
-                      splitTerminalSide,
-                      openTerminal: () => openTerminalTab(),
-                      showNewTabMenu: () => {
-                        if (newTabMenuTimer !== null) clearTimeout(newTabMenuTimer);
-                        newTabMenuTimer = setTimeout(() => {
-                          newTabMenuTimer = null;
-                          if (!disposed) openNewTabMenu();
-                        }, 180);
-                      },
-                      newAgent: () => createNewAgentTab(),
-                      openBrowser: () => openBrowserTab(),
-                      openEditor: openEditorTab,
-                      openDiff: () => openUtilityTab("diff", t("shell.dock.diffTab")),
-                      closeTab: () => closeTab(activeTabId()),
-                      reopenTab: reopenClosedTab,
-                      selectTab: (index, relative) => {
-                        clearPromotingTabGuard();
-                        const tabs = currentTabs();
-                        if (!tabs.length) return;
-                        const current = tabs.findIndex((tab) => tab.id === activeTabId());
-                        const selected = tabs[relative ? (current + index + tabs.length) % tabs.length : index];
-                        if (selected) {
-                          setTabsForCurrent(tabs, selected.id);
-                          dockRef?.selectPanel(selected.id);
-                        }
-                      },
-                      activeComposer: () => composers().get(`${wsKey()}:${activeTabId()}`),
-                      tabCount: () => currentTabs().length,
-                      hasClosedTab: () => Boolean(closedTabsByWorkspace()[wsKey()]?.length),
-                    });
-                  }}
-                  onLayoutChange={({ layout }) => {
+              <DockArea
+              testID="workspace-dock-area"
+              compact={platform.desktop ? false : undefined}
+              class="min-h-0 flex-1 bg-background"
+              tabBarClass="min-h-9 flex-row items-center gap-0.5 border-b border-border bg-surface-0 px-1.5"
+              tabClass="min-w-0 flex-row items-center rounded-md border border-transparent p-0 focus-visible:ring-2 focus-visible:ring-ring"
+              layout={currentDockLayout()}
+              ref={(ref) => {
+                dockRef = ref;
+                props.onDockRefChange?.(ref, {
+                  splitActiveSide: splitActiveTabSide,
+                  splitTerminalSide,
+                  openTerminal: () => openTerminalTab(),
+                  showNewTabMenu: () => {
+                    if (newTabMenuTimer !== null) clearTimeout(newTabMenuTimer);
+                    newTabMenuTimer = setTimeout(() => {
+                      newTabMenuTimer = null;
+                      if (!disposed) openNewTabMenu();
+                    }, 180);
+                  },
+                  newAgent: () => createNewAgentTab(),
+                  openBrowser: () => openBrowserTab(),
+                  openEditor: openEditorTab,
+                  openDiff: () => openUtilityTab("diff", t("shell.dock.diffTab")),
+                  closeTab: () => closeTab(activeTabId()),
+                  reopenTab: reopenClosedTab,
+                  selectTab: (index, relative) => {
+                    clearPromotingTabGuard();
+                    const tabs = currentTabs();
+                    if (!tabs.length) return;
+                    const current = tabs.findIndex((tab) => tab.id === activeTabId());
+                    const selected = tabs[relative ? (current + index + tabs.length) % tabs.length : index];
+                    if (selected) {
+                      setTabsForCurrent(tabs, selected.id);
+                      dockRef?.selectPanel(selected.id);
+                    }
+                  },
+                  activeComposer: () => composers().get(`${wsKey()}:${activeTabId()}`),
+                  tabCount: () => currentTabs().length,
+                  hasClosedTab: () => Boolean(closedTabsByWorkspace()[wsKey()]?.length),
+                });
+              }}
+              onLayoutChange={({ layout }) => {
                     const key = wsKey();
                     const tabs = untracked(() => tabsByWorkspace()[key] ?? []);
                     const nextLayout = applyWorkspaceDockLayoutEvent(
@@ -3164,14 +3919,15 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     </View>
                   )}
                   renderTab={({ panel, active }) => {
-                    const tabs = currentTabs();
+                    const tabs = untracked(() => currentTabs());
                     const tabIndex = tabs.findIndex((item) => item.id === panel);
                     const tab = tabIndex >= 0 ? tabs[tabIndex] : undefined;
                     if (!tab) return <View />;
                     const liveTab = () =>
                       currentTabs().find((item) => item.id === panel) ?? tab;
-                    const tabCount = tabs.length;
+                    const tabCount = () => currentTabs().length;
                     const canRename = tab.kind === "agent" || tab.kind === "terminal";
+                    let lastFileTabPressAt = 0;
                     return (
                       <ContextMenu
                         testID={`workspace-tab-context-menu-${tab.id}`}
@@ -3183,8 +3939,34 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                                 closeTab(tab.id);
                               }
                             }}
+                            onPress={() => {
+                              const key = wsKey();
+                              const curActive = untracked(() => activeTabId());
+                              if (curActive !== tab.id) {
+                                const guardSeq = armPromotingTabGuard(key, tab.id);
+                                batch(() => {
+                                  activeTabByWorkspace.update((prev) => ({
+                                    ...prev,
+                                    [key]: tab.id,
+                                  }));
+                                  syncDockLayout(key, untracked(() => currentTabs()), tab.id);
+                                });
+                                selectPanelAcrossCommit(key, tab.id, guardSeq);
+                                if (tab.kind === "editor" && tab.filePath) {
+                                  lastFileTabPressAt = Date.now();
+                                }
+                                return;
+                              }
+                              if (tab.kind === "editor" && tab.filePath) {
+                                const now = Date.now();
+                                if (now - lastFileTabPressAt <= 420) {
+                                  pinEditorTab(tab.id);
+                                }
+                                lastFileTabPressAt = now;
+                              }
+                            }}
                             class={`h-7 min-w-14 shrink flex-row items-center gap-1 rounded-md px-2 ${
-                              tabCount >= 5 ? "max-w-[136px]" : "max-w-40"
+                              tabCount() >= 5 ? "max-w-[136px]" : "max-w-40"
                             } ${
                               active
                                 ? "bg-surface-2 text-foreground"
@@ -3195,6 +3977,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                               {() => renderTabIcon(liveTab())}
                               <Text
                                 class={`min-w-0 flex-1 truncate text-xs ${
+                                  (() => {
+                                    const cur = liveTab();
+                                    return cur.kind === "editor" && cur.pinned === false
+                                      ? "italic "
+                                      : "";
+                                  })()
+                                }${
                                   active
                                     ? "font-medium text-foreground"
                                     : "text-muted-foreground"
@@ -3202,6 +3991,23 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                               >
                                 {() => liveTab().title}
                               </Text>
+                              {() =>
+                                tab.kind === "editor" &&
+                                (tab.filePath
+                                  ? getEditorDirtyPaths(props.workspace.workspaceId).includes(tab.filePath)
+                                  : getEditorDirtyPaths(props.workspace.workspaceId).length > 0) ? (
+                                  <Text
+                                    testID={
+                                      tab.filePath
+                                        ? `workspace-editor-dirty-dot-${tab.filePath}`
+                                        : "workspace-editor-dirty-dot"
+                                    }
+                                    class="shrink-0 text-xs leading-none text-primary"
+                                  >
+                                    ●
+                                  </Text>
+                                ) : null
+                              }
                             </View>
                             <IconButton
                               testID={`workspace-tab-close-${tab.id}`}
@@ -3287,23 +4093,36 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                         <MenuItem
                           testID={`tab-menu-close-left-${tab.id}`}
                           icon="arrow-left-to-line"
-                          disabled={tabIndex <= 0}
-                          onSelect={() => closeTabsMatching((_, idx) => idx < tabIndex)}
+                          disabled={(() => {
+                            const idx = currentTabs().findIndex((item) => item.id === panel);
+                            return idx <= 0;
+                          })()}
+                          onSelect={() => {
+                            const idx = currentTabs().findIndex((item) => item.id === panel);
+                            if (idx > 0) closeTabsMatching((_, i) => i < idx);
+                          }}
                         >
                           {t("workspace.tabs.menu.closeLeft")}
                         </MenuItem>
                         <MenuItem
                           testID={`tab-menu-close-right-${tab.id}`}
                           icon="arrow-right-to-line"
-                          disabled={tabIndex >= tabCount - 1}
-                          onSelect={() => closeTabsMatching((_, idx) => idx > tabIndex)}
+                          disabled={(() => {
+                            const list = currentTabs();
+                            const idx = list.findIndex((item) => item.id === panel);
+                            return idx < 0 || idx >= list.length - 1;
+                          })()}
+                          onSelect={() => {
+                            const idx = currentTabs().findIndex((item) => item.id === panel);
+                            if (idx >= 0) closeTabsMatching((_, i) => i > idx);
+                          }}
                         >
                           {t("workspace.tabs.menu.closeRight")}
                         </MenuItem>
                         <MenuItem
                           testID={`tab-menu-close-others-${tab.id}`}
                           icon="copy-x"
-                          disabled={tabCount <= 1}
+                          disabled={tabCount() <= 1}
                           onSelect={() => closeTabsMatching((item) => item.id !== tab.id)}
                         >
                           {t("workspace.tabs.menu.closeOthers")}
@@ -3362,7 +4181,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                         <MenuItem
                           testID="workspace-tab-more-split-right"
                           icon="columns-2"
-                          shortcut="⌘D"
+                          shortcut={shortcutLabelFor(COMMAND_IDS.dockSplitSide, "mod+\\")}
                           onSelect={() => splitActiveTabSide()}
                         >
                           {t("workspace.tabs.actions.splitRight")}
@@ -3370,7 +4189,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                         <MenuItem
                           testID="workspace-tab-more-split-down"
                           icon="rows-2"
-                          shortcut="⇧⌘D"
+                          shortcut={shortcutLabelFor(COMMAND_IDS.dockToggleBottom)}
                           onSelect={() => openTerminalTab(undefined, undefined, "bottom")}
                         >
                           {t("workspace.tabs.actions.splitDown")}
@@ -3387,6 +4206,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                   renderPanel={({ id }) => {
                     if (id === "explorer:files") {
                       const ws = props.workspace;
+                      if (suspendingHandlesForArchive()) {
+                        return (
+                          <View class="flex-1 items-center justify-center p-4">
+                            <Spinner size="sm" />
+                          </View>
+                        );
+                      }
                       return (
                         <ExplorerSidebar
                           hostId={ws.hostId}
@@ -3394,12 +4220,22 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                           cwd={ws.cwd}
                           workspaceId={ws.workspaceId}
                           hideModeTabs
-                          onOpenFile={(evt) => openEditorTab(evt.path)}
-                          onOpenDiff={() => openUtilityTab("diff", t("shell.dock.diffTab"))}
+                          onOpenFile={(evt) => openEditorTab(evt.path, { preview: !evt.pinned })}
+                          onAddToChat={({ path }) => injectPathMentionToComposer(path)}
+                          onOpenDiff={(evt) => {
+                            setDiffFocusTarget(ws.workspaceId, {
+                              path: evt.path,
+                              section: mapChangeSectionToDiffSection(evt.section),
+                              nonce: ++nextDiffFocusNonce,
+                            });
+                            openUtilityTab("diff", t("shell.dock.diffTab"));
+                          }}
                         />
                       );
                     }
-                    const tab = currentTabs().find((item) => item.id === id);
+                    const tab = untracked(() =>
+                      currentTabs().find((item) => item.id === id),
+                    );
                     if (!tab) return <View />;
                     return renderMainTabBody(tab);
                   }}
@@ -3437,8 +4273,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     </View>
                   )}
                 />
-              );
-            }}
+            </View>
           </View>
         </View>
       </ResizablePanel>
@@ -3510,8 +4345,55 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     </View>
                   }
                 >
-                  {SIDE_PANE_TAB_IDS.map((tab) => (
-                    <MenuItem onSelect={() => openWorkspaceSidePaneTab(tab)}>
+                  <MenuItem
+                    icon="file-diff"
+                    onSelect={() => openWorkspaceSidePaneTab("changes")}
+                  >
+                    {sidePaneTabLabel("changes")}
+                  </MenuItem>
+                  <MenuItem
+                    icon="terminal"
+                    shortcut={formatShortcutLabel("mod+j")}
+                    onSelect={() => openTerminalTab()}
+                  >
+                    {t("terminal.title")}
+                  </MenuItem>
+                  <MenuItem
+                    icon="file-diff"
+                    shortcut={formatShortcutLabel("mod+shift+g")}
+                    onSelect={() => openUtilityTab("diff", t("shell.dock.diffTab"))}
+                  >
+                    {t("shell.dock.diffTab")}
+                  </MenuItem>
+                  <MenuItem
+                    icon="square-pen"
+                    shortcut={formatShortcutLabel("mod+shift+a")}
+                    onSelect={() => openDraftAgentTab()}
+                  >
+                    {t("shell.dock.newAgentTab")}
+                  </MenuItem>
+                  {terminalProfiles().length > 0 ? <MenuSeparator /> : null}
+                  {terminalProfiles().map((profile) => (
+                    <MenuItem
+                      icon="terminal"
+                      onSelect={() =>
+                        openTerminalTab({
+                          profileId: profile.id,
+                          title: profile.label,
+                        })
+                      }
+                    >
+                      {profile.label}
+                    </MenuItem>
+                  ))}
+                  <MenuSeparator />
+                  {SIDE_PANE_TAB_IDS.filter(
+                    (tab) => tab !== "changes" && tab !== "terminal" && tab !== "agent",
+                  ).map((tab) => (
+                    <MenuItem
+                      icon={sidePaneTabIcon(tab)}
+                      onSelect={() => openWorkspaceSidePaneTab(tab)}
+                    >
                       {sidePaneTabLabel(tab)}
                     </MenuItem>
                   ))}
@@ -3947,28 +4829,31 @@ function WorkspaceNewTabMenu(props: {
               testID: "workspace-new-tab-menu-agent",
               icon: "square-pen",
               label: t("workspaceHeader.tabAgent"),
-              shortcut: "⇧⌘A",
+              shortcut: shortcutLabelFor(COMMAND_IDS.agentNewTab, "mod+shift+a"),
               onPress: () => choose(() => props.onNewAgent()),
             })}
             {renderRow({
               testID: "workspace-new-tab-menu-terminal",
               icon: "terminal",
               label: t("workspaceHeader.tabTerminal"),
-              shortcut: "⌘J",
+              shortcut: shortcutLabelFor(
+                COMMAND_IDS.terminalNewTab,
+                platform.os === "macos" ? "ctrl+shift+`" : "mod+j",
+              ),
               onPress: () => choose(() => props.onOpenTerminal()),
             })}
             {renderRow({
               testID: "workspace-new-tab-menu-diff",
               icon: "file-diff",
               label: t("shell.dock.diffTab"),
-              shortcut: "⇧⌘G",
+              shortcut: shortcutLabelFor(COMMAND_IDS.diffNewTab, "mod+shift+g"),
               onPress: () => choose(() => props.onOpenDiff()),
             })}
             {renderRow({
               testID: "workspace-new-tab-menu-browser",
               icon: "globe",
               label: t("workspaceHeader.tabBrowser"),
-              shortcut: "⇧⌘B",
+              shortcut: shortcutLabelFor(COMMAND_IDS.browserNewTab, "mod+shift+b"),
               onPress: () => choose(() => props.onOpenBrowser()),
             })}
             <View class="my-1 h-px bg-border" />
@@ -3991,6 +4876,7 @@ function WorkspaceNewTabMenu(props: {
                 <View class="my-1 h-px bg-border" />
                 {profs.map((prof) =>
                   renderRow({
+                    testID: `workspace-new-tab-menu-profile-${prof.id}`,
                     icon: "terminal",
                     label: prof.label,
                     onPress: () =>

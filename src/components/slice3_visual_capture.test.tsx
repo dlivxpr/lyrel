@@ -50,18 +50,25 @@ test("Visual capture: Explorer sidebar (light normal & dark normal)", async () =
     storage: { [SLICE3_VISUAL_FIXTURE_KEY]: JSON.stringify(cfg) },
   });
 
-  await app.waitFor("id:visual-explorer-files-files-tree", { timeout: 15_000 });
-  await app.waitFor("id:visual-explorer-changes-changes-tree", { timeout: 15_000 });
-  await app.waitFor("id:visual-explorer-changes-change-row-staged-src/index.ts", { timeout: 15_000 });
-  await app.waitFor("id:visual-explorer-changes-change-row-unstaged-src/watcher.ts", { timeout: 15_000 });
-  await captureIfGraphical(app, "explorer-light-normal.png");
+  try {
+    await app.waitFor("id:visual-explorer-files-files-tree", { timeout: 15_000 });
+    await app.waitFor("id:visual-explorer-changes-changes-tree", { timeout: 15_000 });
+    await app.waitFor("id:visual-explorer-changes-change-row-staged-src/index.ts", { timeout: 15_000 });
+    await app.waitFor("id:visual-explorer-changes-change-row-unstaged-src/watcher.ts", { timeout: 15_000 });
+    await captureIfGraphical(app, "explorer-light-normal.png");
 
-  await app.setColorScheme("dark");
-  await app.waitFor("id:visual-explorer-files-files-tree");
-  await captureIfGraphical(app, "explorer-dark-normal.png");
-  expect(app.shows("id:visual-explorer-changes-changes-tree")).toBe(true);
-  await app.press("id:fixture-stop-daemon-btn");
-  await app.waitFor("id:fixture-daemon-stopped");
+    await app.setColorScheme("dark");
+    await app.waitFor("id:visual-explorer-files-files-tree");
+    await captureIfGraphical(app, "explorer-dark-normal.png");
+    expect(app.shows("id:visual-explorer-changes-changes-tree")).toBe(true);
+  } finally {
+    try {
+      await app.press("id:fixture-stop-daemon-btn");
+      await app.waitFor("id:fixture-daemon-stopped", { timeout: 5_000 });
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
 });
 
 test("Visual capture: DiffView with hunk fold & inline review editor (light normal & dark reduced)", async () => {
@@ -126,24 +133,34 @@ test("Visual capture: Editor Stale-write conflict banner (light normal & dark re
     storage: { [SLICE3_VISUAL_FIXTURE_KEY]: JSON.stringify(cfgLight) },
   });
 
-  await appLight.waitFor("id:editor-code-view", { timeout: 15_000 });
-  await appLight.waitUntil(() => appLight.texts("id:editor-active-path")[0] === "main.ts", {
-    timeout: 15_000,
-  });
-  await appLight.clear("id:editor-code-view");
-  await appLight.type(
-    "id:editor-code-view",
-    "export function createBanner(): string {\n  return 'local-unsaved-draft';\n}\n",
-  );
-  await appLight.waitUntil(() => appLight.shows("id:editor-tab-dirty-main.ts"), {
-    timeout: 10_000,
-  });
-  await appLight.press("id:fixture-trigger-stale-btn");
-  await appLight.waitFor("id:editor-stale-conflict-banner", { timeout: 10_000 });
-  await captureIfGraphical(appLight, "editor-stale-light-normal.png");
-  expect(appLight.shows("id:editor-stale-conflict-banner")).toBe(true);
-  await appLight.press("id:fixture-stop-daemon-btn");
-  await appLight.waitFor("id:fixture-daemon-stopped");
+  try {
+    await appLight.waitFor("id:editor-code-view", { timeout: 15_000 });
+    await appLight.waitUntil(
+      () =>
+        appLight.shows("id:editor-tab-main.ts") &&
+        appLight.texts().some((line) => line.includes("DaemonConfig")),
+      { timeout: 15_000 },
+    );
+    await appLight.clear("id:editor-code-view");
+    await appLight.type(
+      "id:editor-code-view",
+      "export function createBanner(): string {\n  return 'local-unsaved-draft';\n}\n",
+    );
+    await appLight.waitUntil(() => appLight.shows("id:editor-tab-dirty-main.ts"), {
+      timeout: 10_000,
+    });
+    await appLight.press("id:fixture-trigger-stale-btn");
+    await appLight.waitFor("id:editor-stale-conflict-banner", { timeout: 10_000 });
+    await captureIfGraphical(appLight, "editor-stale-light-normal.png");
+    expect(appLight.shows("id:editor-stale-conflict-banner")).toBe(true);
+  } finally {
+    try {
+      await appLight.press("id:fixture-stop-daemon-btn");
+      await appLight.waitFor("id:fixture-daemon-stopped", { timeout: 5_000 });
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
 
   const cfgDark: Slice3VisualFixtureConfig = {
     mode: "editor",
@@ -161,24 +178,34 @@ test("Visual capture: Editor Stale-write conflict banner (light normal & dark re
     locale: "en-US",
     storage: { [SLICE3_VISUAL_FIXTURE_KEY]: JSON.stringify(cfgDark) },
   });
-  await appDark.waitFor("id:editor-code-view", { timeout: 15_000 });
-  await appDark.waitUntil(() => appDark.texts("id:editor-active-path")[0] === "main.ts", {
-    timeout: 15_000,
-  });
-  await appDark.clear("id:editor-code-view");
-  await appDark.type(
-    "id:editor-code-view",
-    "export function createBanner(): string {\n  return 'local-unsaved-draft-dark';\n}\n",
-  );
-  await appDark.waitUntil(() => appDark.shows("id:editor-tab-dirty-main.ts"), {
-    timeout: 10_000,
-  });
-  await appDark.press("id:fixture-trigger-stale-btn");
-  await appDark.waitFor("id:editor-stale-conflict-banner", { timeout: 10_000 });
-  await captureIfGraphical(appDark, "editor-stale-dark-reduced.png");
-  expect(appDark.shows("id:editor-stale-conflict-banner")).toBe(true);
-  await appDark.press("id:fixture-stop-daemon-btn");
-  await appDark.waitFor("id:fixture-daemon-stopped");
+  try {
+    await appDark.waitFor("id:editor-code-view", { timeout: 15_000 });
+    await appDark.waitUntil(
+      () =>
+        appDark.shows("id:editor-tab-main.ts") &&
+        appDark.texts().some((line) => line.includes("DaemonConfig")),
+      { timeout: 15_000 },
+    );
+    await appDark.clear("id:editor-code-view");
+    await appDark.type(
+      "id:editor-code-view",
+      "export function createBanner(): string {\n  return 'local-unsaved-draft-dark';\n}\n",
+    );
+    await appDark.waitUntil(() => appDark.shows("id:editor-tab-dirty-main.ts"), {
+      timeout: 10_000,
+    });
+    await appDark.press("id:fixture-trigger-stale-btn");
+    await appDark.waitFor("id:editor-stale-conflict-banner", { timeout: 10_000 });
+    await captureIfGraphical(appDark, "editor-stale-dark-reduced.png");
+    expect(appDark.shows("id:editor-stale-conflict-banner")).toBe(true);
+  } finally {
+    try {
+      await appDark.press("id:fixture-stop-daemon-btn");
+      await appDark.waitFor("id:fixture-daemon-stopped", { timeout: 5_000 });
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
 });
 
 test("Visual capture: Forge PR/MR panel with CI check disclosure expanded (light normal & dark reduced)", async () => {

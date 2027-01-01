@@ -290,3 +290,43 @@ fn constant_time_hash_eq(expected: &str, provided: &str) -> bool {
 fn now_iso8601() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_clears_all_attention_while_mark_as_read_preserves_needs_input() {
+        let tracker = TerminalActivityTracker::new();
+        let token = tracker.register_or_get_token("term_act_1");
+        assert!(tracker.verify_token_constant_time("term_act_1", &token));
+
+        let t1 = tracker.record_event("term_act_1", "working").unwrap();
+        assert_eq!(t1.snapshot.state, TerminalActivityState::Working);
+        let t2 = tracker.record_event("term_act_1", "idle").unwrap();
+        assert_eq!(
+            t2.snapshot.attention_reason,
+            Some(TerminalAttentionReason::Finished)
+        );
+
+        let read_finished = tracker.mark_as_read("term_act_1").unwrap();
+        assert!(!read_finished.snapshot.requires_attention);
+        assert_eq!(read_finished.snapshot.attention_reason, None);
+
+        let t3 = tracker.record_event("term_act_1", "needs-input").unwrap();
+        assert_eq!(
+            t3.snapshot.attention_reason,
+            Some(TerminalAttentionReason::NeedsInput)
+        );
+        let read_needs_input = tracker.mark_as_read("term_act_1").unwrap();
+        assert!(read_needs_input.snapshot.requires_attention);
+        assert_eq!(
+            read_needs_input.snapshot.attention_reason,
+            Some(TerminalAttentionReason::NeedsInput)
+        );
+
+        let focused = tracker.focus_terminal("term_act_1").unwrap();
+        assert!(!focused.snapshot.requires_attention);
+        assert_eq!(focused.snapshot.attention_reason, None);
+    }
+}

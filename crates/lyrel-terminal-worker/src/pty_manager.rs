@@ -3,9 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use thiserror::Error;
@@ -121,12 +123,15 @@ struct ManagedTerminal {
     cwd: Option<String>,
     created_at: String,
     alive: AtomicBool,
+    kill_initiated: AtomicBool,
+    kill_in_flight: (Mutex<bool>, Condvar),
     exit_code: Mutex<Option<i32>>,
     latest_revision: AtomicU64,
     vt: Mutex<Box<dyn VtEngine + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    reader_done: (Mutex<bool>, Condvar),
 }
 
 impl ManagedTerminal {
@@ -147,6 +152,67 @@ impl ManagedTerminal {
             exit_code,
             latest_revision: self.latest_revision.load(Ordering::Acquire),
         }
+    }
+
+    fn release_pty_handles(&self) {
+        *self.writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.master.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn mark_reader_done(&self) {
+        let (lock, cv) = &self.reader_done;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cv.notify_all();
+    }
+
+    fn wait_reader_done(&self, timeout: Duration) {
+        let (lock, cv) = &self.reader_done;
+        let deadline = Instant::now() + timeout;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let Some(remain) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, res) = cv
+                .wait_timeout(done, remain)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn begin_kill(&self) -> KillInFlightGuard<'_> {
+        let (lock, cv) = &self.kill_in_flight;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = true;
+        cv.notify_all();
+        KillInFlightGuard {
+            kill_in_flight: &self.kill_in_flight,
+        }
+    }
+
+    fn wait_kill_finished(&self) {
+        let (lock, cv) = &self.kill_in_flight;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active {
+            active = cv.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct KillInFlightGuard<'a> {
+    kill_in_flight: &'a (Mutex<bool>, Condvar),
+}
+
+impl Drop for KillInFlightGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cv) = self.kill_in_flight;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = false;
+        cv.notify_all();
     }
 }
 
@@ -216,13 +282,21 @@ impl PtyManager {
             })
             .map_err(|e| PtyError::Backend(e.to_string()))?;
 
-        let program = params.command.unwrap_or_else(default_shell);
+        let program = params
+            .command
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(default_shell);
         let mut cmd = CommandBuilder::new(&program);
         for arg in &params.args {
             cmd.arg(arg);
         }
-        let normalized_cwd = params.cwd.as_deref().map(normalize_verbatim_prefix);
+        let normalized_cwd = params.cwd.as_deref().map(normalize_spawn_cwd);
         if let Some(ref cwd) = normalized_cwd {
+            if !Path::new(cwd).is_dir() {
+                return Err(PtyError::Backend(format!(
+                    "working directory does not exist: {cwd}"
+                )));
+            }
             cmd.cwd(cwd);
         }
         let mut env = params.env.clone();
@@ -273,12 +347,15 @@ impl PtyManager {
             cwd: normalized_cwd,
             created_at: now_iso8601(),
             alive: AtomicBool::new(true),
+            kill_initiated: AtomicBool::new(false),
+            kill_in_flight: (Mutex::new(false), Condvar::new()),
             exit_code: Mutex::new(None),
             latest_revision: AtomicU64::new(0),
             vt: Mutex::new(vt_engine),
-            writer: Mutex::new(writer),
-            master: Mutex::new(pair.master),
+            writer: Mutex::new(Some(writer)),
+            master: Mutex::new(Some(pair.master)),
             killer: Mutex::new(killer),
+            reader_done: (Mutex::new(false), Condvar::new()),
         });
 
         {
@@ -352,6 +429,7 @@ impl PtyManager {
                         Err(_) => break,
                     }
                 }
+                term_for_reader.mark_reader_done();
             })
             .map_err(|e| PtyError::Backend(format!("failed to spawn PTY reader thread: {e}")))?;
 
@@ -369,6 +447,19 @@ impl PtyManager {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = exit_code;
                 term_for_wait.alive.store(false, Ordering::Release);
+                // Drop stdin writer immediately, wait briefly for buffered PTY output to drain,
+                // then drop ConPTY `MasterPty` (`ClosePseudoConsole`) so `conhost.exe` exits
+                // promptly without holding CWD/worktree directory locks.
+                *term_for_wait.writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                term_for_wait.wait_reader_done(Duration::from_millis(150));
+                term_for_wait.release_pty_handles();
+                // Wait for any in-flight `kill` call to finish releasing handles and returning
+                // its ack before emitting `TerminalExit`, so `kill_terminal_response` precedes
+                // `terminal_stream_exit` on RPC streams.
+                term_for_wait.wait_kill_finished();
+                if term_for_wait.kill_initiated.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(35));
+                }
                 let revision = term_for_wait.latest_revision.fetch_add(1, Ordering::AcqRel) + 1;
                 on_exit(TerminalExitEvent {
                     terminal_id: term_for_wait.terminal_id.clone(),
@@ -449,7 +540,10 @@ impl PtyManager {
         if !term.alive.load(Ordering::Acquire) {
             return Err(PtyError::AlreadyExited(term.terminal_id.clone()));
         }
-        let mut writer = term.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer_guard = term.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let writer = writer_guard
+            .as_mut()
+            .ok_or_else(|| PtyError::AlreadyExited(term.terminal_id.clone()))?;
         writer.write_all(data)?;
         writer.flush()?;
         Ok(())
@@ -472,15 +566,29 @@ impl PtyManager {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let term = self.lookup(terminal_id)?;
-        let master = term.master.lock().unwrap_or_else(|e| e.into_inner());
-        master
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| PtyError::Backend(e.to_string()))?;
+        if !term.alive.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        {
+            let dims = term.dims.lock().unwrap_or_else(|e| e.into_inner());
+            if *dims == (cols, rows) {
+                return Ok(());
+            }
+        }
+        {
+            let master_guard = term.master.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(master) = master_guard.as_ref() else {
+                return Ok(());
+            };
+            master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| PtyError::Backend(e.to_string()))?;
+        }
         *term.dims.lock().unwrap_or_else(|e| e.into_inner()) = (cols, rows);
         {
             let mut vt = term.vt.lock().unwrap_or_else(|e| e.into_inner());
@@ -489,20 +597,11 @@ impl PtyManager {
         Ok(())
     }
 
-    /// Terminates a single terminal's underlying process.
+    /// Terminates a single terminal's underlying process tree and closes ConPTY handles
+    /// so no zombie child or pseudo-console handle keeps CWD/worktree directory locks.
     pub fn kill(&self, terminal_id: &str) -> Result<(), PtyError> {
         let term = self.lookup(terminal_id)?;
-        if term.alive.load(Ordering::Acquire) {
-            let mut killer = term.killer.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(err) = killer.kill() {
-                // On Windows, `portable-pty`'s ConPTY killer can return OS error 0 after succeeding.
-                #[cfg(windows)]
-                if err.raw_os_error() == Some(0) {
-                    return Ok(());
-                }
-                return Err(PtyError::Backend(err.to_string()));
-            }
-        }
+        terminate_managed_terminal(&term)?;
         Ok(())
     }
 
@@ -513,10 +612,7 @@ impl PtyManager {
             by_id.values().cloned().collect()
         };
         for term in terms {
-            if term.alive.load(Ordering::Acquire) {
-                let mut killer = term.killer.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = killer.kill();
-            }
+            let _ = terminate_managed_terminal(&term);
         }
     }
 
@@ -534,7 +630,19 @@ fn default_vt_factory() -> VtEngineFactory {
 }
 
 /// Strips Windows `\\?\` extended-length verbatim prefixes so `cmd.exe` does not treat
-/// drive-letter paths as UNC paths and fall back to `C:\Windows`.
+/// drive-letter paths as UNC paths and fall back to `C:\Windows`, and normalizes `/` to `\`.
+fn normalize_spawn_cwd(path: &str) -> String {
+    let stripped = normalize_verbatim_prefix(path);
+    #[cfg(windows)]
+    {
+        stripped.replace('/', r"\")
+    }
+    #[cfg(not(windows))]
+    {
+        stripped
+    }
+}
+
 fn normalize_verbatim_prefix(path: &str) -> String {
     #[cfg(windows)]
     {
@@ -546,6 +654,61 @@ fn normalize_verbatim_prefix(path: &str) -> String {
         }
     }
     path.to_owned()
+}
+
+fn terminate_managed_terminal(term: &ManagedTerminal) -> Result<(), PtyError> {
+    let _kill_guard = term.begin_kill();
+    if term.alive.load(Ordering::Acquire) && !term.kill_initiated.swap(true, Ordering::AcqRel) {
+        if let Some(pid) = term.pid {
+            kill_process_tree(pid);
+        }
+        let mut killer = term.killer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = killer.kill() {
+            // On Windows, `portable-pty`'s ConPTY killer can return OS error 0 after succeeding,
+            // or fail if `taskkill /T /F` already reaped the process.
+            let ignore = {
+                #[cfg(windows)]
+                {
+                    matches!(err.raw_os_error(), Some(0) | Some(5) | Some(87))
+                        || !term.alive.load(Ordering::Acquire)
+                }
+                #[cfg(not(windows))]
+                {
+                    !term.alive.load(Ordering::Acquire)
+                }
+            };
+            if !ignore {
+                term.release_pty_handles();
+                return Err(PtyError::Backend(err.to_string()));
+            }
+        }
+    }
+    term.release_pty_handles();
+    term.wait_reader_done(Duration::from_millis(800));
+    Ok(())
+}
+
+#[cfg(windows)]
+fn kill_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let _ = Command::new("taskkill.exe")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+#[cfg(not(windows))]
+fn kill_process_tree(pid: u32) {
+    // Best-effort group termination for POSIX shells spawned as session leaders.
+    unsafe {
+        let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
 }
 
 fn default_shell() -> String {
@@ -761,6 +924,91 @@ mod tests {
         assert!(
             combined.contains("TERM=xterm-256color"),
             "expected TERM=xterm-256color in PTY output, got: {combined:?}"
+        );
+    }
+
+    #[test]
+    fn resize_and_kill_release_child_tree_and_cwd_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let worktree_dir = tmp.path().join("wt-lock-test");
+        std::fs::create_dir_all(&worktree_dir).unwrap();
+
+        let exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let exited_cb = Arc::clone(&exited);
+        let mgr = PtyManager::new(
+            Arc::new(|_| {}),
+            Arc::new(move |_| {
+                let (lock, cv) = &*exited_cb;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }),
+        );
+
+        #[cfg(windows)]
+        let (cmd, args) = (
+            "cmd.exe".to_owned(),
+            vec![
+                "/C".to_owned(),
+                "powershell.exe -NoProfile -Command \"Start-Sleep -Seconds 30\"".to_owned(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (cmd, args) = (
+            "/bin/sh".to_owned(),
+            vec!["-c".to_owned(), "sleep 30".to_owned()],
+        );
+
+        let term = mgr
+            .spawn(SpawnTerminalParams {
+                terminal_id: Some("term-kill-lock".to_owned()),
+                command: Some(cmd),
+                args,
+                cwd: Some(worktree_dir.to_string_lossy().into_owned()),
+                env: BTreeMap::new(),
+                cols: 80,
+                rows: 24,
+                title: Some("lock-test".to_owned()),
+            })
+            .expect("spawn child tree");
+
+        // Resize twice: changed dimensions + redundant no-op.
+        mgr.resize(&term.terminal_id, 100, 32).expect("resize 100x32");
+        mgr.resize(&term.terminal_id, 100, 32).expect("noop resize");
+        let info = mgr.get(&term.terminal_id).expect("info");
+        assert_eq!((info.cols, info.rows), (100, 32));
+
+        // Let grandchild process start holding worktree CWD.
+        std::thread::sleep(Duration::from_millis(300));
+        mgr.kill(&term.terminal_id).expect("kill tree");
+
+        let (lock, cv) = &*exited;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (g, _) = cv.wait_timeout(done, rem).unwrap();
+            done = g;
+        }
+        assert!(*done, "terminal waiter did not observe exit after kill");
+
+        // Resizing an already-exited terminal must be a safe no-op.
+        mgr.resize(&term.terminal_id, 90, 28)
+            .expect("resize after exit must not fail");
+
+        // Removing the worktree CWD directory must succeed promptly (no zombie handles).
+        let mut removed = false;
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&worktree_dir).is_ok() {
+                removed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            removed,
+            "expected worktree directory to be unlocked and removable after kill"
         );
     }
 }

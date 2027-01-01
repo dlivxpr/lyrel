@@ -113,6 +113,9 @@ pub struct WorkspaceRecord {
     /// Whether this workspace is pinned in the sidebar.
     #[serde(default)]
     pub pinned: bool,
+    /// Whether this workspace is explicitly marked unread.
+    #[serde(default)]
+    pub unread: bool,
     /// Whether this is a background workspace.
     #[serde(default)]
     pub background: bool,
@@ -258,6 +261,7 @@ impl WorkspaceRegistry {
             title: normalize_optional_text(title),
             labels: None,
             pinned: false,
+            unread: false,
             background,
             internal,
             created_at: now.clone(),
@@ -455,6 +459,18 @@ impl WorkspaceRegistry {
         })
     }
 
+    /// Updates a workspace's unread flag and persists it in SQLite.
+    pub fn set_unread(
+        &self,
+        workspace_id: &str,
+        unread: bool,
+    ) -> Result<WorkspaceRecord, WorkspaceError> {
+        self.mutate_record(workspace_id, move |rec| {
+            rec.unread = unread;
+            rec.updated_at = now_iso();
+        })
+    }
+
     /// Updates **Last prompt** timestamp strictly when `origin == PromptOrigin::Human`
     /// (including in archived workspaces). Non-human origins never advance it.
     ///
@@ -622,4 +638,49 @@ fn normalize_optional_text(input: Option<String>) -> Option<String> {
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn set_unread_persists_and_legacy_records_default_to_false() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(DaemonDatabase::open(&dir.path().join("lyrel.db")).unwrap());
+        let reg = WorkspaceRegistry::new(Arc::clone(&db));
+
+        let ws_dir = dir.path().join("project");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let created = reg
+            .create_directory_workspace(None, &ws_dir, Some("Demo".to_owned()), false, false)
+            .unwrap();
+        assert!(!created.unread);
+
+        let marked = reg.set_unread(&created.workspace_id, true).unwrap();
+        assert!(marked.unread);
+        assert!(
+            reg.get(&created.workspace_id)
+                .unwrap()
+                .expect("persisted")
+                .unread
+        );
+
+        let cleared = reg.set_unread(&created.workspace_id, false).unwrap();
+        assert!(!cleared.unread);
+        assert!(
+            !reg.get(&created.workspace_id)
+                .unwrap()
+                .expect("persisted")
+                .unread
+        );
+
+        // Legacy JSON missing `unread` deserializes cleanly with `unread == false`.
+        let mut legacy_val = serde_json::to_value(&created).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("unread");
+        let parsed: WorkspaceRecord = serde_json::from_value(legacy_val).unwrap();
+        assert!(!parsed.unread);
+    }
 }

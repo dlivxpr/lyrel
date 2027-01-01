@@ -125,9 +125,18 @@ export function mapHighlightStyleToEditorToken(style: string): EditorToken | nul
   }
 }
 
-/** Normalizes a repo-relative path to forward slashes with no leading slash. */
+/** Normalizes a repo-relative path to forward slashes with no Windows verbatim or leading slash. */
 export function normalizeDiffPath(path: string): string {
-  return path.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  let s = path.trim().replace(/\\/g, "/");
+  if (s.startsWith("//?/UNC/") || s.startsWith("//?/unc/")) {
+    s = `//${s.slice(8)}`;
+  } else if (s.startsWith("//?/") || s.startsWith("//./")) {
+    s = s.slice(4);
+  }
+  while (s.startsWith("./")) {
+    s = s.slice(2);
+  }
+  return s.replace(/^\/+/, "");
 }
 
 /** Best-effort language identifier derived from a repo-relative file path. */

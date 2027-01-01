@@ -96,6 +96,33 @@ export function normalizeNotificationPreferences(raw: unknown): NotificationPref
   };
 }
 
+/** Evaluates whether a daemon attention event should trigger a local notification under `prefs`. */
+export function shouldDeliverAttentionNotification(
+  prefs: NotificationPreferences,
+  event:
+    | { readonly kind: "agent"; readonly reason: string }
+    | { readonly kind: "terminal"; readonly reason: string },
+): boolean {
+  if (!prefs.enabled) return false;
+  const reason = event.reason.trim().toLowerCase();
+  if (event.kind === "agent") {
+    if (reason === "permission_request" || reason === "permission" || reason === "needs_input") {
+      return prefs.events.agentPermission;
+    }
+    if (reason === "error" || reason === "failed") {
+      return prefs.events.agentError;
+    }
+    if (reason === "finished" || reason === "done" || reason === "idle") {
+      return prefs.events.agentFinished;
+    }
+    return true;
+  }
+  if (reason === "finished") {
+    return prefs.events.terminalFinished;
+  }
+  return prefs.events.terminalNeedsInput;
+}
+
 /** Converts client preferences to the Daemon `PushTokenPreferences` wire shape. */
 export function toWirePushPreferences(prefs: NotificationPreferences): WirePushTokenPreferences {
   const filters: WirePluginPushFilter[] = Object.keys(prefs.pluginFilters)

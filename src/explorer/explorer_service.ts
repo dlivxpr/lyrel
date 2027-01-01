@@ -7,13 +7,21 @@
  */
 import {
   HostRuntime,
+  type DirectoryWatchUpdateEventDto,
   type FileDownloadTokenDto,
   type FileUploadResultDto,
   type HostApi,
 } from "lyrel-native";
-import { setDirectoryListing, setGitStatus } from "../store";
+import { subscribeDirectoryChanges } from "../components/directory_state";
+import {
+  getDirectoryListing,
+  normalizeSurfaceCwd,
+  setDirectoryListing,
+  setGitStatus,
+} from "../store";
 import {
   EXPLORER_MAX_UPLOAD_BYTES,
+  joinRelPath,
   normalizeRelPath,
   parentRelPath,
   parseCheckoutCommits,
@@ -56,12 +64,40 @@ export async function loadDirectoryListing(
     api.fileExplorerList(cwd, norm.length > 0 ? norm : undefined),
   );
   if (isStale?.()) return;
+  const resolvedPath = normalizeRelPath(res.path || norm);
+  const entries = res.entries.map((entry) => ({
+    ...entry,
+    path: normalizeRelPath(entry.path || joinRelPath(resolvedPath, entry.name)),
+  }));
+  const previous = getDirectoryListing(serverId, cwd, norm);
+  if (
+    previous &&
+    previous.path === resolvedPath &&
+    previous.entries.length === entries.length &&
+    entries.every((entry, idx) => {
+      const prev = previous.entries[idx];
+      return (
+        prev.name === entry.name &&
+        prev.path === entry.path &&
+        prev.kind === entry.kind &&
+        prev.size === entry.size &&
+        prev.modifiedAt === entry.modifiedAt
+      );
+    })
+  ) {
+    return;
+  }
   setDirectoryListing(serverId, cwd, norm, {
     cwd: res.cwd || cwd,
-    path: normalizeRelPath(res.path || norm),
-    entries: res.entries,
+    path: resolvedPath,
+    entries,
     updatedAt: Date.now(),
   });
+}
+
+function isMissingDirectoryError(err: unknown): boolean {
+  const msg = String(err ?? "").toLowerCase();
+  return msg.includes("not_found") || msg.includes("enoent") || msg.includes("not_a_directory");
 }
 
 /** Loads the root directory plus all expanded folder paths in sequence/parallel safely. */
@@ -79,11 +115,158 @@ export async function loadExpandedDirectories(
   }
   await Promise.all(
     Array.from(targets).map((rel) =>
-      loadDirectoryListing(hostId, serverId, cwd, rel, isStale).catch(() => {
-        // An expanded folder may have been deleted externally; skip cleanly.
+      loadDirectoryListing(hostId, serverId, cwd, rel, isStale).catch((err) => {
+        if (rel && !isStale?.() && isMissingDirectoryError(err)) {
+          setDirectoryListing(serverId, cwd, rel, null);
+        }
       }),
     ),
   );
+}
+
+/** Extracts normalized parent & directory paths affected by a `lyrel.fs.directory.update` batch. */
+export function collectAffectedDirectoryPaths(changedPaths: readonly string[]): string[] {
+  const dirs = new Set<string>();
+  for (const raw of changedPaths) {
+    const norm = normalizeRelPath(raw);
+    if (!norm) {
+      dirs.add("");
+      continue;
+    }
+    dirs.add(parentRelPath(norm));
+    dirs.add(norm);
+  }
+  return Array.from(dirs);
+}
+
+/**
+ * Subscribes to live directory-tree updates (`lyrel.fs.directory.*`) via
+ * `HostApi.subscribeDirectoryWatch` + `subscribeDirectoryChanges` / `HostRuntime.onDirectoryUpdate`,
+ * returning a synchronous cleanup disposer. Fails gracefully when unsupported.
+ */
+export function watchDirectoryTree(options: {
+  readonly hostId: string;
+  readonly cwd: string;
+  readonly onDirectoriesChanged: (affectedDirs: readonly string[]) => void;
+}): () => void {
+  let disposed = false;
+  let subscriptionId: string | null = null;
+  let stopStateListener: (() => void) | null = null;
+  let stopRuntimeListener: (() => void) | null = null;
+  const targetCwd = normalizeSurfaceCwd(options.cwd);
+
+  const handleEvent = (event: DirectoryWatchUpdateEventDto) => {
+    if (disposed || event.hostId !== options.hostId) return;
+    const matchesSub = subscriptionId !== null && event.subscriptionId === subscriptionId;
+    const matchesCwd = Boolean(event.cwd) && normalizeSurfaceCwd(event.cwd) === targetCwd;
+    if (!matchesSub && !matchesCwd) return;
+    const affected = collectAffectedDirectoryPaths(event.changedPaths);
+    options.onDirectoriesChanged(affected);
+  };
+
+  stopStateListener = subscribeDirectoryChanges(handleEvent);
+  if (typeof HostRuntime.onDirectoryUpdate === "function") {
+    void Promise.resolve(HostRuntime.onDirectoryUpdate(handleEvent))
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          stopRuntimeListener = stop;
+        }
+      })
+      .catch(() => {
+        // Ignore in headless/non-pump environments.
+      });
+  }
+
+  const unsubscribeWatch = (subId: string) => {
+    try {
+      const api = HostRuntime.getApi(options.hostId);
+      let apiDisposed = false;
+      const disposeSafely = () => {
+        if (apiDisposed) return;
+        apiDisposed = true;
+        try {
+          api.dispose();
+        } catch {
+          // ignore already-disposed HostApi
+        }
+      };
+      if (typeof api.unsubscribeDirectoryWatch === "function") {
+        try {
+          void Promise.resolve(api.unsubscribeDirectoryWatch(subId))
+            .catch(() => undefined)
+            .finally(disposeSafely);
+        } catch {
+          disposeSafely();
+        }
+      } else {
+        disposeSafely();
+      }
+    } catch {
+      // Host may already be disconnected/archived during teardown.
+    }
+  };
+
+  try {
+    const subApi = HostRuntime.getApi(options.hostId);
+    let subApiDisposed = false;
+    const disposeSubApi = () => {
+      if (subApiDisposed) return;
+      subApiDisposed = true;
+      try {
+        subApi.dispose();
+      } catch {
+        // ignore already-disposed HostApi
+      }
+    };
+    if (typeof subApi.subscribeDirectoryWatch === "function") {
+      try {
+        void Promise.resolve(subApi.subscribeDirectoryWatch(options.cwd, ""))
+          .then((res) => {
+            disposeSubApi();
+            if (disposed) {
+              if (res?.subscriptionId) {
+                unsubscribeWatch(res.subscriptionId);
+              }
+              return;
+            }
+            subscriptionId = res?.subscriptionId ?? null;
+          })
+          .catch(() => {
+            disposeSubApi();
+          });
+      } catch {
+        disposeSubApi();
+      }
+    } else {
+      disposeSubApi();
+    }
+  } catch {
+    // ignore unsupported/disconnected host during setup
+  }
+
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      stopStateListener?.();
+    } catch {
+      // ignore
+    }
+    stopStateListener = null;
+    try {
+      stopRuntimeListener?.();
+    } catch {
+      // ignore
+    }
+    stopRuntimeListener = null;
+    const subId = subscriptionId;
+    subscriptionId = null;
+    if (subId) {
+      unsubscribeWatch(subId);
+    }
+  };
 }
 
 /** Refreshes Git checkout status into the `(serverId, cwd)` directory-backed cache. */
@@ -199,7 +382,8 @@ export async function stageExplorerPaths(
   cwd: string,
   paths: string[],
 ): Promise<CheckoutStatusView> {
-  const raw = await withApi(hostId, (api) => api.checkoutStage(cwd, paths));
+  const normPaths = paths.map(normalizeRelPath).filter(Boolean);
+  const raw = await withApi(hostId, (api) => api.checkoutStage(cwd, normPaths));
   setGitStatus(serverId, cwd, asStatusRecord(raw));
   return parseCheckoutStatus(raw);
 }
@@ -211,7 +395,8 @@ export async function unstageExplorerPaths(
   cwd: string,
   paths: string[],
 ): Promise<CheckoutStatusView> {
-  const raw = await withApi(hostId, (api) => api.checkoutUnstage(cwd, paths));
+  const normPaths = paths.map(normalizeRelPath).filter(Boolean);
+  const raw = await withApi(hostId, (api) => api.checkoutUnstage(cwd, normPaths));
   setGitStatus(serverId, cwd, asStatusRecord(raw));
   return parseCheckoutStatus(raw);
 }
@@ -223,8 +408,9 @@ export async function discardExplorerPaths(
   cwd: string,
   paths: string[],
 ): Promise<CheckoutStatusView> {
+  const normPaths = paths.map(normalizeRelPath).filter(Boolean);
   const raw = await withApi(hostId, (api) =>
-    api.checkoutDiscardChanges(cwd, paths),
+    api.checkoutDiscardChanges(cwd, normPaths),
   );
   setGitStatus(serverId, cwd, asStatusRecord(raw));
   await loadDirectoryListing(hostId, serverId, cwd, "").catch(() => undefined);

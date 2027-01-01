@@ -93,21 +93,25 @@ test("Desktop windows 1280x800 E2E: real daemon binary diff stream, inline comme
       { timeout: 10_000 },
     );
 
-    // Desktop defaults to split layout and can toggle to unified.
+    // Desktop defaults to split layout and can toggle to unified via single Paseo toggle button.
     await app.waitFor("id:diff-review-view");
-    expect(app.accessibility("id:diff-layout-split")?.pressed).toBe("true");
-    await app.press("id:diff-layout-unified");
-    await app.waitUntil(() => app.accessibility("id:diff-layout-unified")?.pressed === "true");
-    await app.press("id:diff-layout-split");
-    await app.waitUntil(() => app.accessibility("id:diff-layout-split")?.pressed === "true");
+    expect(app.accessibility("id:diff-layout-toggle")?.selected).toBe(true);
+    await app.press("id:diff-layout-toggle");
+    await app.waitUntil(() => app.accessibility("id:diff-layout-toggle")?.selected !== true);
+    await app.press("id:diff-layout-toggle");
+    await app.waitUntil(() => app.accessibility("id:diff-layout-toggle")?.selected === true);
 
-    // Wait for hunkBounds overview ruler to receive at least one hunk.
-    await app.waitUntil(() => {
-      const c = app.texts("id:diff-overview-count")[0] ?? "0";
-      return Number(c) >= 1;
-    });
+    // Wait for slim hunkBounds overview ruler to receive at least one hunk.
+    await app.waitFor("id:diff-ruler-hunk-0");
 
-    // Inline Review draft add -> edit -> verify per-file count badge.
+    // Review comment send controls are hidden when 0 drafts exist (Paseo ReviewFeedbackAction parity).
+    expect(app.layout("id:diff-review-target-input")).toBeNull();
+    expect(app.layout("id:diff-review-target-select")).toBeNull();
+    expect(app.layout("id:diff-package-composer-btn")).toBeNull();
+    expect(app.layout("id:diff-direct-send-btn")).toBeNull();
+    expect(app.layout("id:diff-floating-feedback-pill")).toBeNull();
+
+    // Inline Review draft add -> edit -> verify per-file count badge (no redundant persistent notice banner).
     await app.press("id:diff-add-comment-btn");
     await app.waitFor("id:review-add-editor");
     // Empty submit shows inline validation error.
@@ -117,15 +121,19 @@ test("Desktop windows 1280x800 E2E: real daemon binary diff stream, inline comme
     await app.type("id:review-add-input", "Use explicit error code here");
     await app.press("id:review-add-save");
     await app.waitUntil(() => app.texts("id:fixture-draft-count")[0] === "drafts:1");
+    expect(app.layout("id:diff-review-notice")).toBeNull();
     await app.waitFor("id:diff-file-draft-count-README_md");
     expect(app.texts("id:diff-file-draft-count-README_md")[0]).toBe("1");
-    // Floating Paseo-parity bottom feedback handoff pill surfaces with draft count.
+    // Floating Paseo-parity bottom feedback handoff pill surfaces with draft count; menu actions stay tucked inside popover.
     await app.waitFor("id:diff-floating-feedback-pill");
     expect(
       app.texts("id:diff-floating-feedback-pill").some((t) => t.includes("1")),
     ).toBe(true);
+    expect(app.layout("id:diff-package-composer-btn")).toBeNull();
 
-    // Package review drafts into Composer Attachment tray and preview the structured Markdown.
+    // Open floating feedback popover and package review drafts into Composer Attachment tray.
+    await app.press("id:diff-floating-feedback-pill");
+    await app.waitFor("id:diff-package-composer-btn");
     await app.press("id:diff-package-composer-btn");
     await app.waitUntil(() => app.texts("id:fixture-ws-att-count")[0] === "wsAtts:1");
     await app.waitFor("id:composer-attachment-tray");
@@ -157,10 +165,8 @@ test("Desktop windows 1280x800 E2E: real daemon binary diff stream, inline comme
     await app.waitUntil(() => app.texts("id:fixture-draft-count")[0] === "drafts:1");
     await app.waitFor("id:composer-attachment-tray");
 
-    // Edit & Delete inline comment inside DiffView annotation card.
-    const editBtn = app.texts().find((t) => t === "Edit");
-    expect(editBtn).toBe("Edit");
-    await app.press("role:button[Edit]");
+    // Edit & Delete inline comment inside compact Paseo-style CommentRow card.
+    await app.press("role:button[Edit review comment]");
     await app.waitFor("Save");
     await app.type("label:Write a review comment for this line...", " — updated");
     await app.press("role:button[Save]");
@@ -216,8 +222,13 @@ test("Desktop windows 1280x800 (dark, zh-CN): two-text hunk revert/accept, expan
   });
 
   await app.waitFor("id:diff-review-view");
-  await app.waitUntil(() => app.texts("id:diff-overview-count")[0] === "2");
-  expect(app.texts()).toContain("Diff 评审");
+  await app.waitFor("id:diff-ruler-hunk-0");
+  await app.waitFor("id:diff-ruler-hunk-1");
+  expect(app.texts("id:diff-stats-summary").join(" ")).toContain("+");
+  expect(app.layout("id:diff-overview-count")).toBeNull();
+  // Hidden review feedback controls when 0 drafts exist.
+  expect(app.layout("id:diff-package-composer-btn")).toBeNull();
+  expect(app.layout("id:diff-direct-send-btn")).toBeNull();
 
   await app.press("id:diff-ignore-whitespace-toggle");
   await app.press("id:diff-soft-wrap-toggle");
@@ -230,10 +241,13 @@ test("Desktop windows 1280x800 (dark, zh-CN): two-text hunk revert/accept, expan
   expect(diffViewBox).not.toBeNull();
   expect(actionsBarBox!.y + actionsBarBox!.height).toBeLessThanOrEqual(diffViewBox!.y + 4);
 
-  // Toolbar buttons must wrap inside viewport width without right-edge clipping.
-  const directSendBox = app.layout("id:diff-direct-send-btn");
-  expect(directSendBox).not.toBeNull();
-  expect(directSendBox!.x + directSendBox!.width).toBeLessThanOrEqual(1280);
+  // Single compact toolbar row fits inside viewport width without right-edge clipping.
+  const statsBox = app.layout("id:diff-stats-summary");
+  const sendFileBox = app.layout("id:diff-send-file-to-chat");
+  expect(statsBox).not.toBeNull();
+  expect(sendFileBox).not.toBeNull();
+  expect(sendFileBox!.x + sendFileBox!.width).toBeLessThanOrEqual(1280);
+  expect(Math.abs(statsBox!.y - sendFileBox!.y)).toBeLessThanOrEqual(10);
 
   // 3x hunk fold toggle width stability check (Paseo parity).
   const expandWidth1 = app.layout("id:diff-expand-toggle")?.width ?? 0;
@@ -251,11 +265,11 @@ test("Desktop windows 1280x800 (dark, zh-CN): two-text hunk revert/accept, expan
 
   await app.press("id:diff-hunk-revert-0");
   await app.waitUntil(() => app.texts("id:fixture-hunk-action")[0] === "hunk:revert:0");
-  await app.waitUntil(() => app.texts("id:diff-overview-count")[0] === "1");
+  await app.waitUntil(() => !app.shows("id:diff-ruler-hunk-1"));
 
   await app.press("id:diff-hunk-accept-0");
   await app.waitUntil(() => app.texts("id:fixture-hunk-action")[0] === "hunk:accept:0");
-  await app.waitUntil(() => app.texts("id:diff-overview-count")[0] === "0");
+  await app.waitUntil(() => !app.shows("id:diff-ruler-hunk-0"));
 });
 
 test("Fallback cards: diffTooLarge, omitted, and binary entries defer body rendering and support manual load-on-demand + error retry", async () => {
@@ -328,9 +342,8 @@ test("Mobile ios 390x844 (dark, reducedMotion) & android 412x915: defaults to un
   });
 
   await ios.waitFor("id:diff-review-view");
-  expect(ios.accessibility("id:diff-layout-unified")?.pressed).toBe("true");
-  const pkgHeight = ios.layout("id:diff-package-composer-btn")?.height ?? 0;
-  expect(pkgHeight).toBeGreaterThanOrEqual(44);
+  expect(ios.accessibility("id:diff-layout-toggle")?.selected).not.toBe(true);
+  expect(ios.layout("id:diff-package-composer-btn")).toBeNull();
 
   // selectLineOnPress selects line on code tap.
   await ios.press("text:const a = 10;");
@@ -343,6 +356,13 @@ test("Mobile ios 390x844 (dark, reducedMotion) & android 412x915: defaults to un
   await ios.type("id:review-add-input", "Mobile review note");
   await ios.press("id:review-add-save");
   await ios.waitUntil(() => ios.texts("id:fixture-draft-count")[0] === "drafts:1");
+  await ios.waitFor("id:diff-floating-feedback-pill");
+  const pillHeight = ios.layout("id:diff-floating-feedback-pill")?.height ?? 0;
+  expect(pillHeight).toBeGreaterThanOrEqual(44);
+  await ios.press("id:diff-floating-feedback-pill");
+  await ios.waitFor("id:diff-package-composer-btn");
+  const pkgHeight = ios.layout("id:diff-package-composer-btn")?.height ?? 0;
+  expect(pkgHeight).toBeGreaterThanOrEqual(44);
   await ios.press("id:diff-package-composer-btn");
   await ios.waitFor("id:composer-attachment-tray");
 
@@ -357,7 +377,7 @@ test("Mobile ios 390x844 (dark, reducedMotion) & android 412x915: defaults to un
   });
 
   await android.waitFor("id:diff-review-view");
-  expect(android.accessibility("id:diff-layout-unified")?.pressed).toBe("true");
+  expect(android.accessibility("id:diff-layout-toggle")?.selected).not.toBe(true);
   await android.waitFor("id:diff-fallback-dist_bundle_js");
 });
 
@@ -416,17 +436,22 @@ test("DiffReviewPanel at 550px center-dock width: wraps toolbar without clipping
 
   await app.waitFor("id:diff-review-view");
   await app.waitFor("id:diff-stats-summary");
-  // Single non-duplicated stat readout inside diff-stats-summary.
+  // Compact single-row +N -M stat readout inside diff-stats-summary without wrapping at 550px.
   const statTexts = app.texts("id:diff-stats-summary");
   expect(statTexts.length).toBe(1);
-  expect(statTexts[0]).toContain("file");
+  expect(statTexts[0]).toContain("+");
+  expect(statTexts[0]).toContain("−");
 
-  const nextHunkBox = app.layout("id:diff-hunk-next");
-  const directSendBox = app.layout("id:diff-direct-send-btn");
-  expect(nextHunkBox).not.toBeNull();
-  expect(directSendBox).not.toBeNull();
-  expect(nextHunkBox!.x + nextHunkBox!.width).toBeLessThanOrEqual(550);
-  expect(directSendBox!.x + directSendBox!.width).toBeLessThanOrEqual(550);
+  const statsBox = app.layout("id:diff-stats-summary");
+  const layoutBox = app.layout("id:diff-layout-toggle");
+  const sendFileBox = app.layout("id:diff-send-file-to-chat");
+  expect(statsBox).not.toBeNull();
+  expect(layoutBox).not.toBeNull();
+  expect(sendFileBox).not.toBeNull();
+  expect(layoutBox!.x + layoutBox!.width).toBeLessThanOrEqual(550);
+  expect(sendFileBox!.x + sendFileBox!.width).toBeLessThanOrEqual(550);
+  expect(Math.abs(statsBox!.y - sendFileBox!.y)).toBeLessThanOrEqual(8);
+  expect(app.layout("id:diff-direct-send-btn")).toBeNull();
 });
 
 test("ChangesSidePane hydrates real non-zero diff stats on mount via checkoutDiffGet", async () => {
@@ -516,4 +541,152 @@ test("ChangesSidePane hydrates real non-zero diff stats on mount via checkoutDif
       // ignore cleanup failures
     }
   }
+});
+
+test("Desktop windows 1280x800 (Slice B): DiffFocusTarget auto-expand & scroll, scope sync, per-file collapse preservation, and draft composer handoff", async () => {
+  const cfg: DiffReviewFixtureConfig = {
+    hostId: "offline",
+    serverId: "srv_slice_b",
+    cwd: "C:\\Repo\\SliceB",
+    wsA: "ws_slice_b_a",
+    wsB: "ws_slice_b_b",
+    forceDesktop: true,
+    mode: "slice_b",
+    draftTarget: true,
+  };
+
+  const app = await open("./DiffReviewFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    colorScheme: "light",
+    locale: "en-US",
+    storage: { [DIFF_FIXTURE_STORAGE_KEY]: JSON.stringify(cfg) },
+  });
+
+  await app.waitFor("id:diff-review-view");
+  await app.waitUntil(() => app.texts("id:fixture-status")[0] === "ready_slice_b");
+  await app.waitFor("id:diff-file-header-src_first_ts");
+  await app.waitFor("id:diff-file-header-src_second_ts");
+
+  // 1. Collapse src/second.ts and verify per-file collapse state survives split <-> unified toggle.
+  await app.press("id:diff-file-header-src_second_ts");
+  await app.waitUntil(
+    () => app.accessibility("id:diff-file-header-src_second_ts")?.expanded === false,
+  );
+  await app.press("id:diff-layout-toggle");
+  await app.waitUntil(() => app.accessibility("id:diff-layout-toggle")?.selected !== true);
+  expect(app.accessibility("id:diff-file-header-src_second_ts")?.expanded).toBe(false);
+  await app.press("id:diff-layout-toggle");
+  await app.waitUntil(() => app.accessibility("id:diff-layout-toggle")?.selected === true);
+  expect(app.accessibility("id:diff-file-header-src_second_ts")?.expanded).toBe(false);
+
+  // 2. DiffFocusTarget advances nonce -> auto-expands src/second.ts and focuses it.
+  await app.press("id:fixture-focus-second");
+  await app.waitUntil(
+    () => app.accessibility("id:diff-file-header-src_second_ts")?.expanded === true,
+  );
+  await app.waitFor("id:diff-focused-file");
+  expect(app.texts("id:diff-focused-file")[0]).toBe("src/second.ts");
+
+  // 2b. Selecting a gutter line number triggers onLineSelectionChange -> floating action bar -> Add to chat.
+  await app.press("text:11");
+  await app.waitFor("id:diff-selection-action-bar");
+  await app.waitFor("id:diff-selection-add-to-chat");
+  await app.waitFor("id:diff-selection-add-comment");
+  await app.press("id:diff-selection-add-to-chat");
+  await app.waitUntil(() =>
+    (app.texts("id:fixture-handoff-info")[0] ?? "").startsWith("diff_selection:draft:true:"),
+  );
+  await app.waitFor("id:composer-attachment-tray");
+  expect(
+    app.texts("id:composer-attachment-tray").some((t) => t.includes("L11")),
+  ).toBe(true);
+
+  // 3. Scope sync between store (ChangesSidePane) and DiffReviewPanel.
+  await app.press("id:fixture-sync-scope-committed");
+  await app.waitUntil(
+    () => app.texts("id:fixture-active-compare-key")[0] === "cmpKey:staged",
+  );
+  await app.waitUntil(() => app.texts().some((t) => t.includes("staged")));
+
+  // Switch scope back via DiffReviewPanel Select to Uncommitted.
+  await app.press("id:diff-scope-select");
+  await app.waitFor("text:Uncommitted");
+  await app.press("text:Uncommitted");
+  await app.waitUntil(
+    () => app.texts("id:fixture-active-compare-key")[0] === "cmpKey:unstaged",
+  );
+  await app.waitUntil(() => app.texts().some((t) => t.includes("unstaged")));
+
+  // 4. Whole-file diff handoff to `draft` Composer target when agentId is undefined.
+  await app.press("id:diff-send-file-to-chat");
+  await app.waitUntil(() =>
+    (app.texts("id:fixture-handoff-info")[0] ?? "").startsWith("file_diff:draft:true:"),
+  );
+  await app.waitFor("id:composer-attachment-tray");
+  expect(
+    app.texts("id:composer-attachment-tray").some((t) => t.includes("Diff:")),
+  ).toBe(true);
+
+  // 5. Inline review comment & floating feedback pill popover also work on `draft` target.
+  await app.press("id:diff-add-comment-btn");
+  await app.waitFor("id:review-add-editor");
+  await app.type("id:review-add-input", "Draft workspace comment");
+  await app.press("id:review-add-save");
+  await app.waitFor("id:diff-floating-feedback-pill");
+  expect(app.accessibility("id:diff-floating-feedback-pill")?.disabled).not.toBe("true");
+  await app.press("id:diff-floating-feedback-pill");
+  await app.waitFor("id:diff-package-composer-btn");
+  await app.press("id:diff-package-composer-btn");
+  await app.waitUntil(() =>
+    (app.texts("id:fixture-handoff-info")[0] ?? "").startsWith("review_comments:draft:true:"),
+  );
+  expect(
+    app.texts("id:composer-attachment-tray").some((t) => t.includes("Review (1)")),
+  ).toBe(true);
+});
+
+test("Desktop windows 1280x800 (Slice B race fix): Add to chat awaits onLoadEntryOnDemand when snap.files is initially empty and guards duplicate clicks", async () => {
+  const cfg: DiffReviewFixtureConfig = {
+    hostId: "offline",
+    serverId: "srv_slice_b_ondemand",
+    cwd: "C:\\Repo\\OnDemand",
+    wsA: "ws_ondemand_a",
+    wsB: "ws_ondemand_b",
+    forceDesktop: true,
+    mode: "slice_b",
+    draftTarget: true,
+    emptyFilesInitial: true,
+    loadDelayMs: 60,
+  };
+
+  const app = await open("./DiffReviewFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    colorScheme: "light",
+    locale: "en-US",
+    storage: { [DIFF_FIXTURE_STORAGE_KEY]: JSON.stringify(cfg) },
+  });
+
+  await app.waitFor("id:diff-review-panel");
+  await app.waitUntil(() => app.texts("id:fixture-status")[0] === "ready_slice_b");
+  await app.waitFor("id:diff-focused-file");
+  expect(app.texts("id:diff-focused-file")[0]).toBe("README.md");
+
+  // Rapidly click Add to chat twice while snap.files is still empty -> should await
+  // onLoadEntryOnDemand once, populate patchText, and deliver to draft composer.
+  await app.waitFor("id:diff-send-file-to-chat");
+  await app.press("id:diff-send-file-to-chat");
+  await app.press("id:diff-send-file-to-chat");
+
+  await app.waitUntil(() =>
+    (app.texts("id:fixture-handoff-info")[0] ?? "").startsWith("file_diff:draft:true:README.md"),
+  );
+  expect(app.texts("id:fixture-load-requests")[0]).toBe("loads:1");
+  await app.waitFor("id:composer-attachment-tray");
+  expect(
+    app.texts("id:composer-attachment-tray").some((t) => t.includes("Diff: README.md")),
+  ).toBe(true);
 });

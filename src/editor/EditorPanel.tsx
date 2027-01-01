@@ -13,28 +13,34 @@ import {
 } from "nsh";
 import { t } from "nsh/i18n";
 import { HostApi, HostRuntime } from "lyrel-native";
-import { commandBus, evaluateWhen, GLOBAL_NON_OVERLAY_WHEN } from "../actions";
+import {
+  COMMAND_IDS,
+  commandBus,
+  evaluateWhen,
+  GLOBAL_NON_OVERLAY_WHEN,
+} from "../actions";
 import {
   addComposerAttachment,
   closeWorkspaceTab,
   codeFontFamily,
   codeFontSize,
   contentFontSize,
+  getEditorJumpTarget,
   getWorkspaceTabs,
   openWorkspaceTab,
   pinWorkspaceTab,
   setActiveWorkspaceTab,
+  setEditorDirty,
+  setEditorJumpTarget,
   setFilePreview,
   type ComposerDraftAttachment,
   type WorkspaceTabEntry,
 } from "../store";
 import {
-  Badge,
   Button,
   DiffView,
   Editor,
   Empty,
-  FileIcon,
   Icon,
   IconButton,
   Input,
@@ -52,9 +58,11 @@ import {
 } from "../ui";
 import { readExternalTargetProjection } from "./external_targets";
 import {
+  applyLineSeparator,
   buildImageDataUri,
   buildMergeConflictAttachment,
   detectEditorLanguage,
+  detectLineSeparator,
   detectPreviewRoute,
   fileBasename,
   findMergeConflicts,
@@ -63,6 +71,7 @@ import {
   isPlatformUnavailableError,
   isStaleWriteConflictError,
   joinAbsPath,
+  type LineSeparator,
   type MergeConflictBlock,
   type PreviewRouteKind,
 } from "./file_routing";
@@ -87,6 +96,7 @@ interface FileBufferState {
   readonly contentEncoding: string;
   readonly diskContent: string;
   readonly draftContent: string;
+  readonly lineSeparator: LineSeparator;
   readonly revision: string;
   readonly modifiedAt: string;
   readonly dirty: boolean;
@@ -118,6 +128,10 @@ export interface EditorPanelProps {
   initialFiles?: string[];
   /** Optional repo-relative file path requested to open/focus reactively. */
   openFilePath?: string | null;
+  /** Binds this panel instance strictly to a single file path (top-level file tab mode). */
+  boundFilePath?: string | null;
+  /** Called when editing a preview buffer so a parent top-level file tab promotes to pinned. */
+  onPromotePreview?: () => void;
   /** Optional 0-based line to jump to once active file is ready. */
   jumpToLine?: number | null;
   /** Hides the internal editor tab bar when hosted inside an outer DockArea that owns tabs. */
@@ -137,11 +151,59 @@ export interface EditorPanelProps {
 }
 
 function normalizeRelPath(relPath: string): string {
-  return relPath.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  return relPath
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/^\/+/, "");
 }
 
 function fileTabId(relPath: string): string {
   return `file:${normalizeRelPath(relPath)}`;
+}
+
+interface PreservedEditorDraft {
+  readonly draftContent: string;
+  readonly diskContent: string;
+  readonly revision: string;
+  readonly modifiedAt: string;
+}
+
+const preservedDraftsByKey = new Map<string, PreservedEditorDraft>();
+
+function preservedDraftKey(workspaceId: string, relPath: string): string {
+  return `${workspaceId}:${normalizeRelPath(relPath)}`;
+}
+
+/** Drops any unsaved draft snapshot cached for a closed or discarded file tab. */
+export function clearPreservedEditorDraft(workspaceId: string, relPath: string): void {
+  const norm = normalizeRelPath(relPath);
+  if (!norm) return;
+  preservedDraftsByKey.delete(preservedDraftKey(workspaceId, norm));
+}
+
+const activeEditorSaveHandlers = new Set<{
+  isFocused: () => boolean;
+  save: () => Promise<boolean>;
+}>();
+
+/**
+ * Saves the active dirty buffer in the most recently focused (or active) `EditorPanel`, if any.
+ * Used by shell-level `COMMAND_IDS.editorSave` (`mod+s`) when focus is outside the editor.
+ */
+export async function requestActiveEditorSave(): Promise<boolean> {
+  const handlers = Array.from(activeEditorSaveHandlers);
+  for (let i = handlers.length - 1; i >= 0; i -= 1) {
+    if (handlers[i].isFocused() && (await handlers[i].save())) {
+      return true;
+    }
+  }
+  for (let i = handlers.length - 1; i >= 0; i -= 1) {
+    if (await handlers[i].save()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function makeInitialBuffer(relPath: string): FileBufferState {
@@ -157,6 +219,7 @@ function makeInitialBuffer(relPath: string): FileBufferState {
     contentEncoding: "utf-8",
     diskContent: "",
     draftContent: "",
+    lineSeparator: "\n",
     revision: "",
     modifiedAt: "",
     dirty: false,
@@ -185,7 +248,6 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
   let editorRef: EditorRef | undefined;
   let disposed = false;
   let unlistenRuntime: (() => void) | null = null;
-  let stopSaveKey: (() => void) | null = null;
   const loadSeqByPath = new Map<string, number>();
   const subscribingPaths = new Set<string>();
   const subscribedByPath = new Map<
@@ -194,6 +256,16 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
   >();
   const lastRequestedOpenPath = { value: null as string | null };
   const lastJumpKey = { value: null as string | null };
+  const lastJumpTargetNonce = { value: null as number | null };
+  const lastTabPress = { id: null as string | null, at: 0 };
+  const pendingReveal = signal<{
+    path: string;
+    zeroLine: number;
+    zeroCol: number;
+    key: string;
+  } | null>(null);
+  const editorMountRevision = signal(0);
+  const containerFocused = signal(false);
 
   const buffers = signal<Record<string, FileBufferState>>({});
   const softWrap = signal(false);
@@ -208,20 +280,37 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
   const replaceNotice = signal<string | null>(null);
   const activeConflictIndex = signal(0);
   const cursorPos = signal<{ line: number; column: number }>({ line: 1, column: 1 });
-  let stopFindKey: (() => void) | null = null;
   let stopFindEscapeKey: (() => void) | null = null;
 
   const reduced = () => Boolean(props.reducedMotion ?? reduceMotion());
+
+  const boundPath = (): string | null =>
+    props.boundFilePath ? normalizeRelPath(props.boundFilePath) : null;
 
   const fileTabs = (): readonly WorkspaceTabEntry[] =>
     getWorkspaceTabs(props.workspaceId).filter((tab) => tab.kind === "file");
 
   const activeTab = (): WorkspaceTabEntry | null => {
+    const bp = boundPath();
+    if (bp) {
+      return (
+        fileTabs().find((tab) => tab.path && normalizeRelPath(tab.path) === bp) ?? {
+          id: fileTabId(bp),
+          kind: "file",
+          title: fileBasename(bp),
+          path: bp,
+          pinned: true,
+          active: true,
+        }
+      );
+    }
     const tabs = fileTabs();
     return tabs.find((tab) => tab.active) ?? tabs[0] ?? null;
   };
 
   const activePath = (): string | null => {
+    const bp = boundPath();
+    if (bp) return bp;
     const tab = activeTab();
     return tab?.path ? normalizeRelPath(tab.path) : null;
   };
@@ -336,6 +425,7 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
 
       const route = detectPreviewRoute(norm, res.mimeType, res.isBinary);
       const content = res.content ?? "";
+      const lineSeparator = detectLineSeparator(content);
 
       setFilePreview(props.serverId, props.cwd, norm, {
         cwd: res.cwd,
@@ -349,6 +439,16 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
         size: res.size,
       });
 
+      const preserved = preservedDraftsByKey.get(preservedDraftKey(props.workspaceId, norm));
+      const restorePreserved =
+        Boolean(preserved) &&
+        (route === "text" || route === "markdown") &&
+        preserved!.draftContent !== content &&
+        (preserved!.revision === res.revision || preserved!.diskContent === content);
+      const effectiveDraft = restorePreserved ? preserved!.draftContent : content;
+      const effectiveDirty = restorePreserved;
+
+      setEditorDirty(props.workspaceId, norm, effectiveDirty);
       updateBuffer(norm, (prev) => ({
         ...prev,
         route,
@@ -358,10 +458,11 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
         isBinary: res.isBinary,
         contentEncoding: res.contentEncoding,
         diskContent: content,
-        draftContent: content,
+        draftContent: effectiveDraft,
+        lineSeparator,
         revision: res.revision,
         modifiedAt: res.modifiedAt,
-        dirty: false,
+        dirty: effectiveDirty,
         loading: false,
         loadError: null,
         saveError: null,
@@ -391,13 +492,15 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
     const norm = normalizeRelPath(relPath);
     if (!norm) return;
     const isAlreadyOpen = Boolean(buffers()[norm]);
-    openWorkspaceTab(props.workspaceId, {
-      id: fileTabId(norm),
-      kind: "file",
-      title: fileBasename(norm),
-      path: norm,
-      pinned,
-    });
+    if (!boundPath()) {
+      openWorkspaceTab(props.workspaceId, {
+        id: fileTabId(norm),
+        kind: "file",
+        title: fileBasename(norm),
+        path: norm,
+        pinned,
+      });
+    }
     if (!isAlreadyOpen) {
       void loadFile(norm);
     } else if (!subscribedByPath.has(norm)) {
@@ -407,9 +510,14 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
 
   const closeFileTab = (relPath: string): void => {
     const norm = normalizeRelPath(relPath);
+    clearPreservedEditorDraft(props.workspaceId, norm);
+    if (normalizeRelPath(getEditorJumpTarget(props.workspaceId)?.path ?? "") === norm) {
+      setEditorJumpTarget(props.workspaceId, null);
+    }
     closeWorkspaceTab(props.workspaceId, fileTabId(norm));
     void unsubscribeFile(norm);
     loadSeqByPath.delete(norm);
+    setEditorDirty(props.workspaceId, norm, false);
     buffers.update((prev) => {
       const next = { ...prev };
       delete next[norm];
@@ -493,6 +601,8 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
       });
 
       if (!latest.dirty) {
+        const lineSeparator = detectLineSeparator(diskContent);
+        setEditorDirty(props.workspaceId, normPath, false);
         updateBuffer(normPath, (prev) => ({
           ...prev,
           route: detectPreviewRoute(normPath, res.mimeType, res.isBinary),
@@ -502,6 +612,7 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
           contentEncoding: res.contentEncoding,
           diskContent,
           draftContent: diskContent,
+          lineSeparator,
           revision: res.revision,
           modifiedAt: res.modifiedAt,
           dirty: false,
@@ -549,7 +660,7 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
         : (buf.conflict?.diskRevision || null)
       : buf.revision || null;
 
-    const contentToSave = buf.draftContent;
+    const contentToSave = applyLineSeparator(buf.draftContent, buf.lineSeparator);
     updateBuffer(norm, (prev) => ({ ...prev, saving: true, saveError: null }));
 
     const api = HostRuntime.getApi(props.hostId);
@@ -576,13 +687,25 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
         size: res.size,
       });
 
+      const stillDirty = applyLineSeparator(buffers()[norm]?.draftContent ?? "", buf.lineSeparator) !== contentToSave;
+      if (!stillDirty) {
+        clearPreservedEditorDraft(props.workspaceId, norm);
+      } else {
+        preservedDraftsByKey.set(preservedDraftKey(props.workspaceId, norm), {
+          draftContent: buffers()[norm]?.draftContent ?? "",
+          diskContent: contentToSave,
+          revision: res.revision,
+          modifiedAt: res.modifiedAt,
+        });
+      }
+      setEditorDirty(props.workspaceId, norm, stillDirty);
       updateBuffer(norm, (prev) => ({
         ...prev,
         diskContent: contentToSave,
         revision: res.revision,
         modifiedAt: res.modifiedAt,
         size: res.size,
-        dirty: prev.draftContent !== contentToSave,
+        dirty: stillDirty,
         saving: false,
         saveError: null,
         conflict: null,
@@ -625,12 +748,15 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
 
   const reloadDiskVersion = (relPath: string): void => {
     const norm = normalizeRelPath(relPath);
+    clearPreservedEditorDraft(props.workspaceId, norm);
+    setEditorDirty(props.workspaceId, norm, false);
     updateBuffer(norm, (prev) => {
       if (!prev.conflict) return prev;
       return {
         ...prev,
         draftContent: prev.conflict.diskContent,
         diskContent: prev.conflict.diskContent,
+        lineSeparator: detectLineSeparator(prev.conflict.diskContent),
         revision: prev.conflict.diskRevision,
         modifiedAt: prev.conflict.diskModifiedAt,
         dirty: false,
@@ -751,20 +877,36 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
   };
 
   const handleEditorChange = (nextValue: string): void => {
+    if (!containerFocused()) {
+      containerFocused.set(true);
+    }
     const p = activePath();
     if (!p) return;
     const prev = buffers()[p];
     if (!prev || prev.readOnly) return;
-    const dirty = nextValue !== prev.diskContent;
+    const preserved = applyLineSeparator(nextValue, prev.lineSeparator);
+    const dirty = preserved !== prev.diskContent;
     if (dirty) {
-      const currentTab = fileTabs().find((tab) => tab.id === fileTabId(p));
-      if (currentTab && !currentTab.pinned) {
-        pinWorkspaceTab(props.workspaceId, fileTabId(p));
+      preservedDraftsByKey.set(preservedDraftKey(props.workspaceId, p), {
+        draftContent: preserved,
+        diskContent: prev.diskContent,
+        revision: prev.revision,
+        modifiedAt: prev.modifiedAt,
+      });
+      if (!boundPath()) {
+        const currentTab = fileTabs().find((tab) => tab.id === fileTabId(p));
+        if (currentTab && !currentTab.pinned) {
+          pinWorkspaceTab(props.workspaceId, fileTabId(p));
+        }
       }
+      props.onPromotePreview?.();
+    } else {
+      clearPreservedEditorDraft(props.workspaceId, p);
     }
+    setEditorDirty(props.workspaceId, p, dirty);
     updateBuffer(p, (curr) => ({
       ...curr,
-      draftContent: nextValue,
+      draftContent: preserved,
       dirty,
       notice: null,
     }));
@@ -829,6 +971,63 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
     }
   });
 
+  // Reactively handle `EditorJumpTarget` (`path`, `line`, `column`, `preview`, `nonce`).
+  effect(() => {
+    const jump = getEditorJumpTarget(props.workspaceId);
+    if (!jump || !jump.path) return;
+    const norm = normalizeRelPath(jump.path);
+    if (!norm) return;
+    const bp = boundPath();
+    if (bp && norm !== bp) return;
+    if (jump.nonce !== lastJumpTargetNonce.value) {
+      lastJumpTargetNonce.value = jump.nonce;
+      const pinned = jump.preview === undefined ? true : !jump.preview;
+      const hasLocation = jump.line !== undefined || jump.column !== undefined;
+      const zeroLine = Math.max(0, Math.floor((jump.line ?? 1) - 1));
+      const zeroCol = Math.max(0, Math.floor((jump.column ?? 1) - 1));
+      void Promise.resolve().then(() => {
+        if (disposed) return;
+        if (hasLocation) {
+          pendingReveal.set({
+            path: norm,
+            zeroLine,
+            zeroCol,
+            key: `jump:${jump.nonce}:${norm}:${zeroLine}:${zeroCol}`,
+          });
+        }
+        openFile(norm, pinned);
+      });
+    }
+  });
+
+  // Clean up subscriptions and dirty state for replaced unpinned preview tabs.
+  effect(() => {
+    if (boundPath()) return;
+    const openSet = new Set(
+      fileTabs()
+        .map((tab) => (tab.path ? normalizeRelPath(tab.path) : ""))
+        .filter(Boolean),
+    );
+    const currentBuffers = buffers();
+    const orphaned = Object.keys(currentBuffers).filter((p) => !openSet.has(p));
+    if (orphaned.length === 0) return;
+    void Promise.resolve().then(() => {
+      if (disposed) return;
+      for (const p of orphaned) {
+        void unsubscribeFile(p);
+        loadSeqByPath.delete(p);
+        setEditorDirty(props.workspaceId, p, false);
+      }
+      buffers.update((prev) => {
+        const next = { ...prev };
+        for (const p of orphaned) {
+          delete next[p];
+        }
+        return next;
+      });
+    });
+  });
+
   // Auto-hydrate persisted active workspace file tab if EditorPanel remounted (e.g., returning from Settings).
   effect(() => {
     const p = activePath();
@@ -840,38 +1039,154 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
     });
   });
 
-  // Reactively jump to requested line once active file finishes loading.
+  // Reactively queue legacy `props.jumpToLine` (0-based) as a pending reveal.
   effect(() => {
     const target = props.jumpToLine;
     const buf = activeBuffer();
     if (target === null || target === undefined || !buf || buf.loading) return;
-    const key = `${buf.path}:${target}`;
+    const zeroLine = Math.max(0, Math.floor(target));
+    const key = `prop:${buf.path}:${zeroLine}`;
     if (key !== lastJumpKey.value) {
       lastJumpKey.value = key;
       const targetPath = buf.path;
-      const switchSource = buf.route === "markdown" && buf.markdownViewMode === "preview";
       void Promise.resolve().then(() => {
         if (disposed) return;
-        if (switchSource) {
-          updateBuffer(targetPath, (prev) => ({ ...prev, markdownViewMode: "source" }));
-        }
-        editorRef?.goToLine(target);
+        pendingReveal.set({
+          path: targetPath,
+          zeroLine,
+          zeroCol: 0,
+          key,
+        });
       });
     }
   });
 
+  // Apply pending `line:col` reveal once target file finishes loading and <Editor> mounts.
+  effect(() => {
+    const reveal = pendingReveal();
+    const _mountRev = editorMountRevision();
+    const buf = activeBuffer();
+    if (!reveal || !buf || buf.loading || buf.path !== reveal.path) return;
+    if (buf.route !== "text" && buf.route !== "markdown") return;
+    const switchSource = buf.route === "markdown" && buf.markdownViewMode === "preview";
+    if (switchSource) {
+      void Promise.resolve().then(() => {
+        if (!disposed) {
+          updateBuffer(buf.path, (prev) => ({ ...prev, markdownViewMode: "source" }));
+        }
+      });
+      return;
+    }
+    if (!editorRef) return;
+    const refSnapshot = editorRef;
+    const lines = buf.draftContent.split(/\r?\n/);
+    const maxLine = Math.max(0, lines.length - 1);
+    const clampedLine = Math.min(Math.max(0, reveal.zeroLine), maxLine);
+    const maxCol = lines[clampedLine]?.length ?? 0;
+    const clampedCol = Math.min(Math.max(0, reveal.zeroCol), maxCol);
+    void Promise.resolve().then(() => {
+      if (disposed) return;
+      pendingReveal.set(null);
+      refSnapshot.goToLine(clampedLine);
+      refSnapshot.setSelections([
+        {
+          anchor: { line: clampedLine, column: clampedCol },
+          head: { line: clampedLine, column: clampedCol },
+        },
+      ]);
+      cursorPos.set({ line: clampedLine + 1, column: clampedCol + 1 });
+    });
+  });
+
+  // Register active save handler for shell fallback and container-scoped `mod+s` / `mod+f`.
+  const saveActiveHandler = {
+    isFocused: () => containerFocused(),
+    save: async (): Promise<boolean> => {
+      const buf = activeBuffer();
+      if (!buf || !buf.dirty || buf.readOnly || buf.saving) return false;
+      await saveFile(buf.path);
+      return true;
+    },
+  };
+  activeEditorSaveHandlers.add(saveActiveHandler);
+
+  // Bind `mod+s` while focused or while the active buffer has unsaved edits, keeping
+  // `EditorPanel` above `commandBus.syncKeymap()` microtask rebinds on Windows.
+  effect(() => {
+    const shouldBindSave = containerFocused() || Boolean(activeBuffer()?.dirty);
+    if (!shouldBindSave) return;
+    let active = true;
+    const runSaveShortcut = () => {
+      if (!evaluateWhen(GLOBAL_NON_OVERLAY_WHEN, commandBus.context())) return;
+      const p = activePath();
+      if (!p) return;
+      const buf = activeBuffer();
+      if (!buf || !buf.dirty || buf.readOnly || buf.saving) return;
+      if (commandBus.getCommand(COMMAND_IDS.editorSave)) {
+        void commandBus.execute(COMMAND_IDS.editorSave, "shortcut").then((handled) => {
+          if (disposed) return;
+          const cur = buffers()[p];
+          if (!handled || (cur && cur.dirty && !cur.saving)) {
+            void saveFile(p);
+          }
+        });
+      } else {
+        void saveFile(p);
+      }
+    };
+    const bindSave = () =>
+      appKeymap.bind("mod+s", runSaveShortcut, {
+        scope: "app",
+        when: "always",
+        overFocused: true,
+      });
+    let unbindSave = bindSave();
+    queueMicrotask(() => {
+      if (!active || disposed) return;
+      unbindSave();
+      unbindSave = bindSave();
+    });
+    return () => {
+      if (!active) return;
+      active = false;
+      unbindSave();
+    };
+  });
+
+  // Bind container-scoped `mod+f` while focus is inside `EditorPanel`.
+  effect(() => {
+    if (!containerFocused()) return;
+    let active = true;
+    const unbindFind = appKeymap.bind(
+      "mod+f",
+      () => {
+        if (!evaluateWhen(GLOBAL_NON_OVERLAY_WHEN, commandBus.context())) return;
+        if (!isEditableText()) return;
+        findOpen.set(true);
+        replaceNotice.set(null);
+      },
+      { scope: "app", when: "always", overFocused: true },
+    );
+    return () => {
+      if (!active) return;
+      active = false;
+      unbindFind();
+    };
+  });
+
   cleanup(() => {
     disposed = true;
-    stopSaveKey?.();
-    stopSaveKey = null;
-    stopFindKey?.();
-    stopFindKey = null;
+    activeEditorSaveHandlers.delete(saveActiveHandler);
     stopFindEscapeKey?.();
     stopFindEscapeKey = null;
     unlistenRuntime?.();
     const paths = Array.from(subscribedByPath.keys());
+    const preserveDirty = Boolean(boundPath());
     for (const p of paths) {
       void unsubscribeFile(p);
+      if (!preserveDirty) {
+        setEditorDirty(props.workspaceId, p, false);
+      }
     }
   });
 
@@ -913,6 +1228,9 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
       testID={props.testID ?? "editor-panel"}
       accessibilityLabel={t("editorPanel.accessibilityLabel")}
       class="flex-1 bg-background"
+      onFocusIn={() => containerFocused.set(true)}
+      onFocusOut={() => containerFocused.set(false)}
+      onPressDown={() => containerFocused.set(true)}
     >
       {/* Tab Bar (hidden when embedded in DockArea via `hideTabBar`) */}
       {() =>
@@ -940,6 +1258,16 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                       value={tab.id}
                       selected={tab.active}
                       size="sm"
+                      onPress={() => {
+                        const now = Date.now();
+                        const isDouble =
+                          lastTabPress.id === tab.id && now - lastTabPress.at <= 450;
+                        lastTabPress.id = tab.id;
+                        lastTabPress.at = now;
+                        if (isDouble && !tab.pinned) {
+                          pinWorkspaceTab(props.workspaceId, tab.id);
+                        }
+                      }}
                     >
                       <View class="flex-row items-center gap-1.5">
                         <Text
@@ -951,11 +1279,13 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                         </Text>
                         {() =>
                           isDirty() ? (
-                            <View
+                            <Text
                               testID={`editor-tab-dirty-${p}`}
                               accessibilityLabel={t("editorPanel.dirtyLabel")}
-                              class="size-2 rounded-full bg-warning"
-                            />
+                              class="text-xs leading-none text-warning"
+                            >
+                              {"●"}
+                            </Text>
                           ) : null
                         }
                         {() =>
@@ -995,41 +1325,9 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
           />
         ) : (
           <View class="flex-1">
-            {/* Toolbar: sleek single Paseo metadata + compact actions row */}
-            <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-3 py-1">
-              <View class="min-w-0 flex-row flex-wrap items-center gap-2">
-                {() => {
-                  const p = activeBuffer()?.path ?? "";
-                  return p ? <FileIcon fileName={p} size="sm" /> : null;
-                }}
-                {() => {
-                  const p = activeBuffer()?.path ?? "";
-                  const parts = p.split("/").filter(Boolean);
-                  if (parts.length <= 1) return null;
-                  const parentTrail = parts.slice(0, -1).join(" › ");
-                  return (
-                    <Text
-                      testID="editor-breadcrumb-dir"
-                      class="font-mono text-xs text-muted-foreground"
-                    >
-                      {`${parentTrail} ›`}
-                    </Text>
-                  );
-                }}
-                <Text
-                  testID="editor-active-path"
-                  class="font-mono text-xs font-medium text-foreground"
-                >
-                  {() => activeBuffer()?.path ?? ""}
-                </Text>
-                <Badge testID="editor-language-badge" variant="outline" size="sm">
-                  <Text class="text-xs font-medium text-foreground">
-                    {() => {
-                      const buf = activeBuffer();
-                      return buf ? (buf.language ?? buf.mimeType) : "";
-                    }}
-                  </Text>
-                </Badge>
+            {/* Toolbar: minimal Paseo single-line metadata bar */}
+            <View class="flex-row items-center justify-between gap-2 border-b border-border bg-background px-3 py-1.5">
+              <View class="min-w-0 flex-1 flex-row items-center gap-2 overflow-hidden">
                 {() => {
                   const buf = activeBuffer();
                   if (!buf) return null;
@@ -1038,7 +1336,7 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                       ? buf.draftContent.split("\n").length
                       : 0;
                   return (
-                    <View class="flex-row items-center gap-2">
+                    <View class="shrink-0 flex-row items-center gap-2">
                       <Text
                         testID="editor-file-size"
                         class="text-xs text-muted-foreground tabular-nums"
@@ -1058,51 +1356,35 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                 }}
                 {() => {
                   const buf = activeBuffer();
-                  if (!buf) return null;
+                  if (!buf || (!buf.saving && !buf.dirty)) return null;
                   if (buf.saving) {
                     return (
-                      <Badge testID="editor-save-state" variant="secondary" size="sm">
-                        {t("editorPanel.savingLabel")}
-                      </Badge>
-                    );
-                  }
-                  if (buf.dirty) {
-                    return (
-                      <Badge testID="editor-save-state" variant="warning" size="sm">
-                        {t("editorPanel.dirtyLabel")}
-                      </Badge>
+                      <View class="shrink-0 flex-row items-center gap-1">
+                        <Spinner size="sm" />
+                        <Text testID="editor-save-state" class="text-xs text-muted-foreground">
+                          {t("editorPanel.savingLabel")}
+                        </Text>
+                      </View>
                     );
                   }
                   return (
-                    <Badge testID="editor-save-state" variant="success" size="sm">
-                      {t("editorPanel.cleanLabel")}
-                    </Badge>
+                    <View class="shrink-0 flex-row items-center gap-1">
+                      <View class="size-1.5 rounded-full bg-warning" />
+                      <Text
+                        testID="editor-save-state"
+                        class="text-xs font-medium text-warning"
+                      >
+                        {t("editorPanel.dirtyLabel")}
+                      </Text>
+                    </View>
                   );
                 }}
               </View>
 
-              <View class="flex-row flex-wrap items-center gap-1">
-                {() => {
-                  const buf = activeBuffer();
-                  if (
-                    !buf ||
-                    !isEditableText() ||
-                    (buf.route === "markdown" && buf.markdownViewMode === "preview")
-                  ) {
-                    return null;
-                  }
-                  return (
-                    <Text
-                      testID="editor-cursor-pos"
-                      class="pr-1 font-mono text-xs text-muted-foreground tabular-nums"
-                    >
-                      {`Ln ${cursorPos().line}, Col ${cursorPos().column}`}
-                    </Text>
-                  );
-                }}
+              <View class="shrink-0 flex-row items-center gap-1.5">
                 {() =>
                   activeRoute() === "markdown" ? (
-                    <View class="flex-row items-center gap-0.5 rounded-full bg-surface-2 p-0.5">
+                    <View class="shrink-0 flex-row items-center gap-0.5 rounded-full bg-surface-2 p-0.5">
                       <Button
                         testID="editor-md-preview-btn"
                         size="sm"
@@ -1147,140 +1429,125 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                   ) : null
                 }
 
+                {() => {
+                  const buf = activeBuffer();
+                  if (
+                    !buf ||
+                    !isEditableText() ||
+                    (buf.route === "markdown" && buf.markdownViewMode === "preview")
+                  ) {
+                    return null;
+                  }
+                  return (
+                    <Text
+                      testID="editor-cursor-pos"
+                      class="shrink-0 font-mono text-xs text-muted-foreground tabular-nums"
+                    >
+                      {`Ln ${cursorPos().line}, Col ${cursorPos().column}`}
+                    </Text>
+                  );
+                }}
+
+                {() => {
+                  const buf = activeBuffer();
+                  if (!buf || !isEditableText() || (!buf.dirty && !buf.saving)) return null;
+                  return (
+                    <Button
+                      testID="editor-save-btn"
+                      size="sm"
+                      variant="primary"
+                      disabled={Boolean(buf.readOnly) || Boolean(buf.saving)}
+                      loading={Boolean(buf.saving)}
+                      reducedMotion={reduced()}
+                      onPress={() => {
+                        const p = activePath();
+                        if (p) void saveFile(p);
+                      }}
+                    >
+                      {t("editorPanel.saveButton")}
+                    </Button>
+                  );
+                }}
+
                 {() =>
                   isEditableText() ? (
-                    <View class="flex-row flex-wrap items-center gap-1">
-                      <Button
-                        testID="editor-readonly-toggle"
-                        size="sm"
-                        variant={activeBuffer()?.readOnly ? "secondary" : "outline"}
-                        reducedMotion={reduced()}
-                        onPress={() => {
-                          const p = activePath();
-                          if (p) {
-                            updateBuffer(p, (prev) => ({
-                              ...prev,
-                              readOnly: !prev.readOnly,
-                            }));
-                          }
-                        }}
-                      >
-                        {() => (
-                          <View class="flex-row items-center gap-1">
-                            <Icon
-                              name={activeBuffer()?.readOnly ? "lock" : "lock-open"}
-                              size="xs"
-                              tone={activeBuffer()?.readOnly ? "foreground" : "muted-foreground"}
-                            />
-                            <Text class="text-xs font-medium text-foreground">
-                              {activeBuffer()?.readOnly
-                                ? t("editorPanel.readOnlyToggle")
-                                : t("editorPanel.editableToggle")}
-                            </Text>
-                          </View>
-                        )}
-                      </Button>
-                      <Button
-                        testID="editor-wrap-toggle"
-                        size="sm"
-                        variant={softWrap() ? "secondary" : "outline"}
-                        reducedMotion={reduced()}
-                        onPress={() => softWrap.update((v) => !v)}
-                      >
-                        <View class="flex-row items-center gap-1">
-                          <Icon
-                            name="text-wrap"
-                            size="xs"
-                            tone={softWrap() ? "foreground" : "muted-foreground"}
-                          />
-                          <Text class="text-xs font-medium text-foreground">
-                            {t("editorPanel.softWrapToggle")}
-                          </Text>
+                    <Menu
+                      trigger={
+                        <View
+                          testID="editor-more-menu"
+                          role="button"
+                          accessibilityLabel={t("workspace.git.actions.moreOptions")}
+                          class="size-6 items-center justify-center rounded-md hover:bg-surface-hover"
+                        >
+                          <Icon name="more-horizontal" size="xs" tone="muted-foreground" />
                         </View>
-                      </Button>
-                      <Button
-                        testID="editor-fold-toggle"
-                        size="sm"
-                        variant="outline"
-                        reducedMotion={reduced()}
-                        onPress={() => {
-                          if (foldedAll()) {
-                            editorRef?.setFolds([]);
-                            foldedAll.set(false);
-                          } else {
-                            editorRef?.foldLevel(1);
-                            foldedAll.set(true);
-                          }
-                        }}
-                      >
-                        {() => (
-                          <View class="flex-row items-center gap-1">
-                            <Icon
-                              name={foldedAll() ? "list-chevrons-up-down" : "list-chevrons-down-up"}
-                              size="xs"
-                              tone="muted-foreground"
-                            />
-                            <Text class="text-xs font-medium text-foreground">
+                      }
+                    >
+                      {() => {
+                        const buf = activeBuffer();
+                        const proj = readExternalTargetProjection();
+                        const fileMgr = proj.registry.find(
+                          (item) => item.kind === "fileManager" && item.platform === proj.platform,
+                        );
+                        const revealLabel = fileMgr
+                          ? t("workspace.fileActions.revealIn", { target: fileMgr.label })
+                          : t("workspaceHeader.showInFileManager");
+                        return (
+                          <>
+                            <MenuItem
+                              testID="editor-find-toggle"
+                              icon="search"
+                              onSelect={() => {
+                                findOpen.update((v) => !v);
+                                replaceNotice.set(null);
+                              }}
+                            >
+                              {t("editorPanel.findToggle")}
+                            </MenuItem>
+                            <MenuItem
+                              testID="editor-wrap-toggle"
+                              icon="text-wrap"
+                              checked={softWrap()}
+                              onSelect={() => softWrap.update((v) => !v)}
+                            >
+                              {t("editorPanel.softWrapToggle")}
+                            </MenuItem>
+                            <MenuItem
+                              testID="editor-fold-toggle"
+                              icon={foldedAll() ? "list-chevrons-up-down" : "list-chevrons-down-up"}
+                              onSelect={() => {
+                                if (foldedAll()) {
+                                  editorRef?.setFolds([]);
+                                  foldedAll.set(false);
+                                } else {
+                                  editorRef?.foldLevel(1);
+                                  foldedAll.set(true);
+                                }
+                              }}
+                            >
                               {foldedAll()
                                 ? t("editorPanel.unfoldAllButton")
                                 : t("editorPanel.foldAllButton")}
-                            </Text>
-                          </View>
-                        )}
-                      </Button>
-                      <Button
-                        testID="editor-find-toggle"
-                        size="sm"
-                        variant={findOpen() ? "secondary" : "outline"}
-                        reducedMotion={reduced()}
-                        onPress={() => {
-                          findOpen.update((v) => !v);
-                          replaceNotice.set(null);
-                        }}
-                      >
-                        <View class="flex-row items-center gap-1">
-                          <Icon
-                            name="search"
-                            size="xs"
-                            tone={findOpen() ? "foreground" : "muted-foreground"}
-                          />
-                          <Text class="text-xs font-medium text-foreground">
-                            {t("editorPanel.findToggle")}
-                          </Text>
-                        </View>
-                      </Button>
-                      <Menu
-                        testID="editor-external-menu"
-                        trigger={
-                          <View
-                            accessibilityLabel={t("workspaceHeader.openInDefaultApp")}
-                            class="h-7 items-center justify-center rounded-(--radius) border border-border px-2 hover:bg-accent"
-                          >
-                            <Icon name="external-link" size="xs" tone="muted-foreground" />
-                          </View>
-                        }
-                      >
-                        {() => {
-                          const proj = readExternalTargetProjection();
-                          const fileMgr = proj.registry.find(
-                            (item) => item.kind === "fileManager" && item.platform === proj.platform,
-                          );
-                          const revealLabel = fileMgr
-                            ? t("workspace.fileActions.revealIn", { target: fileMgr.label })
-                            : t("workspaceHeader.showInFileManager");
-                          return (
-                            <>
-                              {proj.editors.map((ed) => (
-                                <MenuItem
-                                  icon="external-link"
-                                  onSelect={() => {
-                                    const p = activePath();
-                                    if (p) void handleNativePathAction(p, "open");
-                                  }}
-                                >
-                                  {t("workspace.fileActions.openIn", { target: ed.label })}
-                                </MenuItem>
-                              ))}
+                            </MenuItem>
+                            <MenuItem
+                              testID="editor-readonly-toggle"
+                              icon={buf?.readOnly ? "lock" : "lock-open"}
+                              checked={Boolean(buf?.readOnly)}
+                              onSelect={() => {
+                                const p = activePath();
+                                if (p) {
+                                  updateBuffer(p, (prev) => ({
+                                    ...prev,
+                                    readOnly: !prev.readOnly,
+                                  }));
+                                }
+                              }}
+                            >
+                              {buf?.readOnly
+                                ? t("editorPanel.readOnlyToggle")
+                                : t("editorPanel.editableToggle")}
+                            </MenuItem>
+                            {proj.editors.map((ed) => (
                               <MenuItem
                                 icon="external-link"
                                 onSelect={() => {
@@ -1288,40 +1555,31 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                                   if (p) void handleNativePathAction(p, "open");
                                 }}
                               >
-                                {t("workspace.fileActions.openInDefaultApp")}
+                                {t("workspace.fileActions.openIn", { target: ed.label })}
                               </MenuItem>
-                              <MenuItem
-                                icon="folder-open"
-                                onSelect={() => {
-                                  const p = activePath();
-                                  if (p) void handleNativePathAction(p, "reveal");
-                                }}
-                              >
-                                {revealLabel}
-                              </MenuItem>
-                            </>
-                          );
-                        }}
-                      </Menu>
-                      <Button
-                        testID="editor-save-btn"
-                        size="sm"
-                        variant="primary"
-                        disabled={
-                          !activeBuffer()?.dirty ||
-                          Boolean(activeBuffer()?.readOnly) ||
-                          Boolean(activeBuffer()?.saving)
-                        }
-                        loading={Boolean(activeBuffer()?.saving)}
-                        reducedMotion={reduced()}
-                        onPress={() => {
-                          const p = activePath();
-                          if (p) void saveFile(p);
-                        }}
-                      >
-                        {t("editorPanel.saveButton")}
-                      </Button>
-                    </View>
+                            ))}
+                            <MenuItem
+                              icon="external-link"
+                              onSelect={() => {
+                                const p = activePath();
+                                if (p) void handleNativePathAction(p, "open");
+                              }}
+                            >
+                              {t("workspace.fileActions.openInDefaultApp")}
+                            </MenuItem>
+                            <MenuItem
+                              icon="folder-open"
+                              onSelect={() => {
+                                const p = activePath();
+                                if (p) void handleNativePathAction(p, "reveal");
+                              }}
+                            >
+                              {revealLabel}
+                            </MenuItem>
+                          </>
+                        );
+                      }}
+                    </Menu>
                   ) : null
                 }
               </View>
@@ -1838,10 +2096,13 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
               }
 
               return (
-                <View class="flex-1 p-1">
+                <View class="flex-1">
                   <Editor
                     ref={(r) => {
                       editorRef = r;
+                      if (r) {
+                        editorMountRevision.update((n) => n + 1);
+                      }
                     }}
                     testID="editor-code-view"
                     value={activeBuffer()?.draftContent ?? ""}
@@ -1873,42 +2134,14 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                       }
                     }}
                     onFocus={() => {
-                      stopSaveKey?.();
-                      stopSaveKey = appKeymap.bind(
-                        "mod+s",
-                        () => {
-                          if (
-                            disposed ||
-                            !evaluateWhen(GLOBAL_NON_OVERLAY_WHEN, commandBus.context())
-                          ) {
-                            return;
-                          }
-                          const p = activePath();
-                          if (p) void saveFile(p);
-                        },
-                        { when: "always", forFocus: true },
-                      );
-                      stopFindKey?.();
-                      stopFindKey = appKeymap.bind(
-                        "mod+f",
-                        () => {
-                          if (
-                            disposed ||
-                            !evaluateWhen(GLOBAL_NON_OVERLAY_WHEN, commandBus.context())
-                          ) {
-                            return;
-                          }
-                          findOpen.set(true);
-                          replaceNotice.set(null);
-                        },
-                        { when: "always", forFocus: true },
-                      );
+                      containerFocused.set(true);
                     }}
-                    onBlur={() => {
-                      stopSaveKey?.();
-                      stopSaveKey = null;
-                      stopFindKey?.();
-                      stopFindKey = null;
+                    onFindWithSelection={({ query }) => {
+                      findOpen.set(true);
+                      replaceNotice.set(null);
+                      if (query) {
+                        findQuery.set(query);
+                      }
                     }}
                     onSearchChange={({ result }) => searchResult.set(result)}
                     class="flex-1"

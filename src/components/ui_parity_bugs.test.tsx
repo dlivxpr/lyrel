@@ -375,8 +375,10 @@ test("Slice 5 Integration Regression: TerminalPane toolbar hidden, + Diff menu, 
   await app.waitFor("id:slice3-workspace-root");
   await app.waitFor("id:workspace-dock-area");
 
-  // FAIL-3: TerminalPane inside WorkspaceScreen uses clean Paseo canvas (showToolbar={false})
+  // Paseo clean canvas parity: TerminalPane inside WorkspaceScreen hides inner toolbar/tab strip (`showToolbar={false}`)
+  await app.waitFor("id:terminal-viewport-wrapper", { timeout: 1500 });
   expect(app.shows("id:terminal-toolbar")).toBe(false);
+  expect(app.shows("id:terminal-tabs-strip")).toBe(false);
 
   // FAIL-4: New Tab menu includes Diff (`⇧⌘G`) and opens center DiffReviewPanel
   await app.press("id:workspace-new-tab-btn");

@@ -44,6 +44,7 @@ use crate::daemon_config::DaemonConfigStore;
 use crate::database::DaemonDatabase;
 use crate::diff_service::{DiffService, DiffServiceConfig};
 use crate::directory_sync::{DirectorySyncService, SyncCollectionService};
+use crate::directory_watch::DirectoryWatchManager;
 use crate::embedded_web::{
     build_static_response, is_forbidden_static_rel_path, serve_embedded_or_spa,
 };
@@ -54,7 +55,10 @@ use crate::file_transfer::{
 };
 use crate::forge::ForgeRegistry;
 use crate::fs_service::FsFileSubscriptionManager;
-use crate::git_root_watcher::{GitRootWatcherConfig, GitRootWatcherManager};
+use crate::git_root_watcher::{
+    DEFAULT_CHECKOUT_STATUS_DEBOUNCE, GitRootWatcherConfig, GitRootWatcherManager,
+    WorkspaceCheckoutWatcher, spawn_debounced_checkout_status_forwarder,
+};
 use crate::heartbeat::HeartbeatStore;
 use crate::hub_controller::{
     DirectHubRemote, HubCliAuthStore, HubControllerOptions, HubRelationshipController,
@@ -178,6 +182,8 @@ pub struct SharedDaemonState {
     pub file_observer: Arc<FileObserverService>,
     /// Active file subscriptions multiplexed onto `file_observer` and `owned_subscriptions`.
     pub fs_subscriptions: Arc<FsFileSubscriptionManager>,
+    /// Active `lyrel.fs.directory.*` directory watch subscriptions multiplexed onto `file_observer`.
+    pub directory_watch: Arc<DirectoryWatchManager>,
     /// Small-file binary upload/download store and opaque token issuer.
     pub file_transfer: Arc<FileTransferStore>,
     /// Agent lifecycle, dual-lane scheduler, timeline, queues, snapshots, and heartbeats.
@@ -198,6 +204,8 @@ pub struct SharedDaemonState {
     pub git_runtime_store: Arc<WorkspaceGitRuntimeStore>,
     /// Global non-recursive `.git` root watcher running independently of connected clients.
     pub git_root_watcher: Arc<GitRootWatcherManager>,
+    /// Working-tree watcher pushing debounced `checkout_status_update` on file edits/creates.
+    pub checkout_worktree_watcher: Arc<WorkspaceCheckoutWatcher>,
     /// Binary `diff` (`0x40`–`0x42`) subscription service with `RecordCache` & UTF-16 highlighting.
     pub diff_service: Arc<DiffService>,
     /// Multi-**Forge** registry covering 5 brands / 3 adapter families.
@@ -244,9 +252,53 @@ pub struct SharedDaemonState {
     advertised_direct_endpoint: Mutex<Option<DirectEndpoint>>,
     /// Optional relay pairing URL carrying a protected `#offer=` (set by Relay controller in Ticket 03).
     relay_pairing_url: Mutex<Option<String>>,
+    /// Broadcast channel pushing live `checkout_status_update` events to connected sessions.
+    checkout_status_tx: tokio::sync::broadcast::Sender<serde_json::Value>,
+    /// Broadcast channel pushing live `workspace_update` events to connected sessions.
+    workspace_update_tx: tokio::sync::broadcast::Sender<serde_json::Value>,
 }
 
 impl SharedDaemonState {
+    /// Subscribes to live `checkout_status_update` payloads.
+    pub fn subscribe_checkout_status(&self) -> tokio::sync::broadcast::Receiver<serde_json::Value> {
+        self.checkout_status_tx.subscribe()
+    }
+
+    /// Broadcasts a `checkout_status_update` event (`CheckoutForgeOutbound::CheckoutStatusUpdate`)
+    /// to all subscribed/connected WebSocket sessions.
+    pub fn broadcast_checkout_status_update(
+        &self,
+        workspace_id: &str,
+        cwd: &str,
+        revision: u64,
+        summary: serde_json::Value,
+    ) {
+        let mut payload = match summary {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        payload.insert("workspaceId".to_owned(), json!(workspace_id));
+        payload.insert("cwd".to_owned(), json!(cwd));
+        payload.insert("revision".to_owned(), json!(revision));
+        let _ = self
+            .checkout_status_tx
+            .send(serde_json::Value::Object(payload));
+    }
+
+    /// Subscribes to live `workspace_update` payloads.
+    pub fn subscribe_workspace_updates(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<serde_json::Value> {
+        self.workspace_update_tx.subscribe()
+    }
+
+    /// Broadcasts a `workspace_update` event (`WorkspacesOutbound::WorkspaceUpdate`) to
+    /// connected WebSocket sessions.
+    pub fn broadcast_workspace_update(&self, workspace: &crate::workspaces::WorkspaceRecord) {
+        let _ = self
+            .workspace_update_tx
+            .send(json!({ "workspace": workspace }));
+    }
     /// Records the supervisor IPC endpoint, managed ownership flag, and worker PID.
     pub fn set_runtime_metadata(
         &self,
@@ -321,9 +373,10 @@ impl SharedDaemonState {
         self
     }
 
-    /// Starts any deferred global non-recursive `.git` root watchers inside the active runtime.
+    /// Starts any deferred global `.git` root and working-tree checkout watchers inside the active runtime.
     pub fn start_git_root_watchers(&self) {
         self.git_root_watcher.ensure_started();
+        self.checkout_worktree_watcher.ensure_started();
     }
 
     /// Replaces the default [`ForgeRegistry`] (e.g. to inject fake CLI executables in tests).
@@ -640,6 +693,10 @@ impl SharedDaemonState {
             Arc::clone(&file_observer),
             Arc::clone(&file_guard),
         ));
+        let directory_watch = Arc::new(DirectoryWatchManager::new(
+            Arc::clone(&file_observer),
+            Arc::clone(&file_guard),
+        ));
         let file_transfer = Arc::new(FileTransferStore::new(
             lyrel_home.clone(),
             (*file_guard).clone(),
@@ -662,9 +719,15 @@ impl SharedDaemonState {
         }));
         let auto_archive = Arc::new(AutoArchiveCoordinator::new(lyrel_home.clone()));
         let git_runtime_store = Arc::new(WorkspaceGitRuntimeStore::new());
+        let checkout_worktree_watcher = Arc::new(WorkspaceCheckoutWatcher::new(
+            Arc::clone(&file_observer),
+            daemon_shutdown.clone(),
+        ));
         if let Ok(active_ws) = workspaces.list(true, false) {
             for ws in active_ws {
-                git_runtime_store.register_workspace(&ws.workspace_id, Path::new(&ws.cwd));
+                let ws_path = Path::new(&ws.cwd);
+                git_runtime_store.register_workspace(&ws.workspace_id, ws_path);
+                checkout_worktree_watcher.register_workspace(&ws.workspace_id, ws_path);
             }
         }
         let git_root_watcher = Arc::new(GitRootWatcherManager::new(
@@ -807,6 +870,8 @@ impl SharedDaemonState {
         let config_for_browser = Arc::clone(&daemon_config);
         browser_tools
             .set_enabled_check(Arc::new(move || config_for_browser.browser_tools_enabled()));
+        let (checkout_status_tx, _) = tokio::sync::broadcast::channel(256);
+        let (workspace_update_tx, _) = tokio::sync::broadcast::channel(256);
         Ok(Self {
             database,
             access,
@@ -831,6 +896,7 @@ impl SharedDaemonState {
             file_guard,
             file_observer,
             fs_subscriptions,
+            directory_watch,
             file_transfer,
             agents,
             browser_tools,
@@ -841,6 +907,7 @@ impl SharedDaemonState {
             terminals,
             git_runtime_store,
             git_root_watcher,
+            checkout_worktree_watcher,
             diff_service,
             forge_registry,
             auto_archive,
@@ -867,6 +934,8 @@ impl SharedDaemonState {
             relay: Mutex::new(None),
             advertised_direct_endpoint: Mutex::new(None),
             relay_pairing_url: Mutex::new(None),
+            checkout_status_tx,
+            workspace_update_tx,
         })
     }
 }
@@ -909,6 +978,7 @@ pub struct DaemonHttpServer {
     tunnels: Arc<TunnelManager>,
     speech: Arc<SpeechService>,
     plugins: Arc<PluginRuntimeService>,
+    managed_processes: Arc<ManagedProcessLedger>,
     listener_manager: Arc<crate::tailscale_listeners::DaemonListenerManager>,
     task: JoinHandle<()>,
 }
@@ -979,6 +1049,11 @@ impl DaemonHttpServer {
         state
             .notifications
             .start_background_forwarders(Arc::clone(&state), shutdown.clone());
+        drop(spawn_debounced_checkout_status_forwarder(
+            Arc::clone(&state),
+            DEFAULT_CHECKOUT_STATUS_DEBOUNCE,
+            shutdown.clone(),
+        ));
         let daemon_shutdown = state.daemon_shutdown.clone();
         let mcp_server = Arc::clone(&state.mcp_server);
         mcp_server.start_on_addr(local_addr);
@@ -986,6 +1061,7 @@ impl DaemonHttpServer {
         let workspace_scripts = Arc::clone(&state.workspace_scripts);
         let speech = Arc::clone(&state.speech);
         let plugins = Arc::clone(&state.plugins);
+        let managed_processes = Arc::clone(&state.managed_processes);
         // If a running `required: true` plugin exits unexpectedly, fail closed by cancelling
         // both `daemon_shutdown` and the HTTP server shutdown token.
         let mut fatal_rx = plugins.fatal_rx();
@@ -1035,6 +1111,7 @@ impl DaemonHttpServer {
             tunnels,
             speech,
             plugins,
+            managed_processes,
             listener_manager,
             task,
         })
@@ -1047,9 +1124,12 @@ impl DaemonHttpServer {
 
     /// Triggers graceful shutdown and waits for the HTTP server task to finish.
     pub async fn shutdown(self) {
+        self.managed_processes.begin_shutdown();
         self.daemon_shutdown.cancel();
         self.shutdown.cancel();
         self.listener_manager.stop_all();
+        let ledger = Arc::clone(&self.managed_processes);
+        let _ = tokio::task::spawn_blocking(move || ledger.shutdown_helpers()).await;
         self.plugins.shutdown_all().await;
         self.mcp_server.shutdown().await;
         self.workspace_scripts.shutdown().await;
@@ -2284,5 +2364,46 @@ mod tests {
                 .and_then(|v| v.as_str())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn broadcast_checkout_status_update_emits_expected_wire_payload() {
+        use crate::access::{DaemonKeyPair, NoopSignInPluginHook};
+        use crate::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
+
+        let home = tempfile::tempdir().expect("temp home");
+        let db = Arc::new(DaemonDatabase::open(&home.path().join("lyrel.db")).expect("open db"));
+        let kp = DaemonKeyPair::load_or_generate(home.path()).expect("kp");
+        let access = Arc::new(AccessService::new(
+            Arc::clone(&db),
+            home.path().to_path_buf(),
+            "srv_checkout_test".to_owned(),
+            kp,
+            Arc::new(PasswordAttemptLimiter::new(
+                PasswordAttemptLimiterConfig::default(),
+            )),
+            Arc::new(NoopSignInPluginHook),
+        ));
+        let state = SharedDaemonState::initialize(
+            db,
+            access,
+            Arc::new(ActiveSessionRegistry::new()),
+            Arc::new(SessionDelivery::new()),
+            home.path().to_path_buf(),
+        )
+        .expect("init state");
+        let mut rx = state.subscribe_checkout_status();
+        state.broadcast_checkout_status_update(
+            "ws_1",
+            "C:/repo",
+            42,
+            json!({ "branch": "main", "isDirty": true }),
+        );
+        let payload = rx.try_recv().expect("checkout status payload");
+        assert_eq!(payload["workspaceId"], "ws_1");
+        assert_eq!(payload["cwd"], "C:/repo");
+        assert_eq!(payload["revision"], 42);
+        assert_eq!(payload["branch"], "main");
+        assert_eq!(payload["isDirty"], true);
     }
 }

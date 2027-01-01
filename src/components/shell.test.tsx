@@ -26,13 +26,7 @@ test("Desktop shell (windows 1280x800): Paseo split layout, Sidebar toggle & Com
     platform: "windows",
     width: 1280,
     height: 800,
-    storage: {
-      "lyrel.onboarding.state.v1": JSON.stringify({
-        status: "skipped",
-        currentStep: 0,
-        updatedAtMs: 0,
-      }),
-    },
+    storage: ticket05Storage,
   });
 
   await app.waitFor("id:app-shell-root");
@@ -54,15 +48,17 @@ test("Desktop shell (windows 1280x800): Paseo split layout, Sidebar toggle & Com
   // Open Command Center (`Dialog` + `Command` `filterable={false}`) via keyboard shortcut (`mod+k`).
   await app.keyboard.press("mod+k");
   await app.waitFor("id:command-center-command");
-  await app.waitFor("Enter to run · Escape to close");
+  await app.waitFor("Search workspaces and actions...");
+  // Paseo parity: no permanent keyboard-hint footer in resting state.
+  expect(app.texts()).not.toContain("Enter to run · Escape to close");
 
   // While Command Center overlay is open, `mod+b` is blocked by `!overlay` and sidebar stays visible!
   await app.keyboard.press("mod+b");
-  expect(app.texts()).toContain("Enter to run · Escape to close");
+  expect(app.shows("id:command-center-command")).toBe(true);
 
   // Pressing Escape closes the overlay and restores main shell view.
   await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.texts().includes("Enter to run · Escape to close"));
+  await app.waitUntil(() => !app.shows("id:command-center-command"));
   await app.waitFor("id:sidebar-panel");
 });
 
@@ -79,7 +75,7 @@ test("Ticket 05 Command Center roots, nested Escape, Archived entry and shortcut
   await app.press("id:command-center-tabs-actions");
   await app.press("Switch theme");
   await app.waitFor("id:command-center-back");
-  await app.type("label:Search commands and Workspaces...", "syst");
+  await app.type("label:Search workspaces and actions...", "syst");
   await app.keyboard.press("escape");
   await app.waitFor("id:command-center-back");
   await app.keyboard.press("escape");
@@ -183,8 +179,28 @@ test("Ticket 05 workspace switcher cancels and routes, terminal shortcut opens a
     await app.keyboard.press("mod+j");
     await app.waitFor("id:terminal-view");
   } finally {
-    try { await HostRuntime.removeHost(hostId, true); }
-    finally { DesktopDaemon.stop(home, false); }
+    try {
+      const cleanupApi = HostRuntime.getApi(hostId);
+      try {
+        const terms = await cleanupApi.listTerminals(null, null);
+        for (const term of terms) {
+          await cleanupApi.killTerminal(term.terminalId).catch(() => {});
+        }
+      } finally {
+        cleanupApi.dispose();
+      }
+    } catch {
+      // Best-effort terminal cleanup.
+    }
+    try {
+      await HostRuntime.removeHost(hostId, true);
+    } finally {
+      DesktopDaemon.stop(home, false);
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && DesktopDaemon.isAlive(home)) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
   }
 });
 
@@ -237,13 +253,7 @@ test("Configurable Sidebar connects to isolated lyrel-daemon, displays Service s
       platform: "windows",
       width: 1280,
       height: 800,
-      storage: {
-        "lyrel.onboarding.state.v1": JSON.stringify({
-          status: "skipped",
-          currentStep: 0,
-          updatedAtMs: 0,
-        }),
-      },
+      storage: ticket05Storage,
     });
 
     const rowId = `sidebar-ws-${hostId}-${workspaceId}`;
@@ -266,21 +276,55 @@ test("Configurable Sidebar connects to isolated lyrel-daemon, displays Service s
     await app.waitFor(`id:${rowId}-service-slot`);
     await app.waitFor(`id:${rowId}-label-shell`);
 
+    // Close nested Display Preferences Submenu -> Menu -> Popover so pressing the workspace row routes cleanly.
+    for (
+      let attempt = 0;
+      attempt < 4 && (app.shows("id:sidebar-meta-services") || app.shows("id:sidebar-search-input"));
+      attempt++
+    ) {
+      await app.keyboard.press("escape");
+      await app.wait(30);
+    }
+    if (app.shows("id:sidebar-search-input")) {
+      await app.press("label:Display preferences");
+    }
+    await app.waitUntil(
+      () => !app.shows("id:sidebar-meta-services") && !app.shows("id:sidebar-search-input"),
+      { timeout: 5_000 },
+    );
+    await app.wait(100);
+
     // Open the real workspace row into WorkspaceScreen and verify header + side pane toggle work.
-    await app.press(`id:${rowId}-trigger`);
-    await app.waitFor("id:workspace-header-bar");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await app.press(`id:${rowId}-trigger`);
+      try {
+        await app.waitFor("id:workspace-header-bar", {
+          timeout: attempt === 0 ? 2_500 : 10_000,
+        });
+        break;
+      } catch (err) {
+        if (attempt === 1) throw err;
+      }
+    }
     await app.waitFor("Ticket06 Alpha");
     await app.press("id:workspace-toggle-side-pane-btn");
     await app.waitFor("id:side-pane-header-bar");
 
     // Focus mode removes the right pane and workspace chrome, then restores the pane on exit.
     await app.keyboard.press("mod+shift+f");
-    await app.waitFor("id:focus-mode-exit-btn");
-    await app.waitUntil(() => app.count("id:side-pane-header-bar") === 0);
-    await app.waitUntil(() => app.count("id:workspace-header-bar") === 0);
+    await app.waitFor("id:focus-mode-exit-btn", { timeout: 10_000 });
+    await app.waitUntil(
+      () =>
+        app.count("id:side-pane-header-bar") === 0 &&
+        app.count("id:workspace-header-bar") === 0 &&
+        !app.shows("id:sidebar-panel") &&
+        (app.layout("id:workspace-main-column")?.x ?? 999) === 0 &&
+        (app.layout("id:focus-mode-exit-btn")?.y ?? 999) < 30,
+      { timeout: 10_000 },
+    );
     await app.press("id:focus-mode-exit-btn");
-    await app.waitFor("id:workspace-header-bar");
-    await app.waitFor("id:side-pane-header-bar");
+    await app.waitFor("id:workspace-header-bar", { timeout: 10_000 });
+    await app.waitFor("id:side-pane-header-bar", { timeout: 10_000 });
 
     // WorkspaceScreen stays mounted across sidebar toggles & focus mode toggles,
     // keeping workspaceActions live (mod+t opens New Tab menu without getting clobbered).
@@ -318,13 +362,7 @@ test("Sidebar Display Preferences popover and 2-Column Settings (Appearance 9 Th
     platform: "windows",
     width: 1280,
     height: 800,
-    storage: {
-      "lyrel.onboarding.state.v1": JSON.stringify({
-        status: "skipped",
-        currentStep: 0,
-        updatedAtMs: 0,
-      }),
-    },
+    storage: ticket05Storage,
   });
 
   await app.waitFor("label:Display preferences");

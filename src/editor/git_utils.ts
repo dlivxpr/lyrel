@@ -105,6 +105,27 @@ function strArr(obj: Record<string, unknown>, key: string): string[] {
   return val.filter((item): item is string => typeof item === "string");
 }
 
+/**
+ * Normalizes a repository-relative path exchanged across TSX/daemon boundaries
+ * to POSIX forward slashes (`/`), stripping leading `./` and any Windows `\\?\` prefix.
+ */
+export function normalizeGitRelPath(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^\\\\\?\\/, "")
+    .replace(/\\/g, "/")
+    .replace(/\/+/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/^\/+/, "")
+    .replace(/\/+$/, "");
+}
+
+function normalizedPathArr(obj: Record<string, unknown>, key: string): string[] {
+  return strArr(obj, key)
+    .map(normalizeGitRelPath)
+    .filter((p) => p.length > 0);
+}
+
 /** Parses `checkout_status_response` / `checkout.refresh.response` (or a raw status object). */
 export function parseCheckoutStatus(raw: unknown): CheckoutStatusSummary {
   const p = unwrapPayload(raw);
@@ -126,10 +147,10 @@ export function parseCheckoutStatus(raw: unknown): CheckoutStatusSummary {
     behindOfOrigin: optNum(s, "behindOfOrigin"),
     defaultBranch: optStr(s, "defaultBranch"),
     hasConflicts: Boolean(s.hasConflicts),
-    conflictFiles: strArr(s, "conflictFiles"),
-    staged: strArr(s, "staged"),
-    unstaged: strArr(s, "unstaged"),
-    untracked: strArr(s, "untracked"),
+    conflictFiles: normalizedPathArr(s, "conflictFiles"),
+    staged: normalizedPathArr(s, "staged"),
+    unstaged: normalizedPathArr(s, "unstaged"),
+    untracked: normalizedPathArr(s, "untracked"),
   };
 }
 

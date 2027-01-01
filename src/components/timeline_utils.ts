@@ -301,6 +301,7 @@ export function resolveTimelineImagePresentation(
 interface RichNodeLike {
   type?: string;
   text?: string;
+  attrs?: Record<string, unknown>;
   content?: RichNodeLike[];
 }
 
@@ -325,6 +326,16 @@ function extractInlineText(node: RichNodeLike): string {
   }
   if (node.type === "hardBreak") {
     return "\n";
+  }
+  if (node.type === "mention") {
+    const attrs = node.attrs && typeof node.attrs === "object" ? node.attrs : null;
+    const rawId = typeof attrs?.id === "string" ? attrs.id.trim() : "";
+    const rawLabel = typeof attrs?.label === "string" ? attrs.label.trim() : "";
+    const raw = (rawId || rawLabel)
+      .replace(/\\/g, "/")
+      .replace(/^(?:\.\/)+/, "");
+    if (!raw) return "";
+    return raw.startsWith("@") ? raw : `@${raw}`;
   }
   if (!Array.isArray(node.content)) return "";
   let out = "";

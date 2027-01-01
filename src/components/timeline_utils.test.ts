@@ -152,6 +152,32 @@ test("extractPlainTextFromRichDoc reads paragraphs and hardBreaks cleanly", () =
   expect(extractPlainTextFromRichDoc(null)).toBe("");
 });
 
+test("extractPlainTextFromRichDoc serializes @mention nodes with POSIX paths", () => {
+  const doc = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "Review " },
+          {
+            type: "mention",
+            attrs: { id: "src\\composer\\RichComposer.tsx", label: "RichComposer.tsx" },
+          },
+          { type: "text", text: " and " },
+          {
+            type: "mention",
+            attrs: { label: "./README.md" },
+          },
+        ],
+      },
+    ],
+  };
+  expect(extractPlainTextFromRichDoc(doc)).toBe(
+    "Review @src/composer/RichComposer.tsx and @README.md",
+  );
+});
+
 test("computeAnchorAfterPrepend preserves visible row index and offset", () => {
   expect(computeAnchorAfterPrepend(3, -12, 8)).toEqual({
     index: 11,

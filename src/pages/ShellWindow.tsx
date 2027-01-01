@@ -1,4 +1,4 @@
-import { cleanup, effect, lifecycle, platform, signal, untracked, View, windowSize, type JSX, type Point } from "nsh";
+import { cleanup, computed, effect, lifecycle, platform, signal, untracked, View, windowSize, type JSX, type Point } from "nsh";
 import { HostRuntime } from "lyrel-native";
 import { Application, focusedWindow, isAvailable as desktopAvailable, Menu, Window } from "nsh/desktop";
 import { t } from "nsh/i18n";
@@ -17,6 +17,7 @@ import {
   projectsMirror,
   refreshDirectoryMirror,
   startDirectorySync,
+  workspacesMirror,
 } from "../components/directory_state";
 import { MobileShell } from "../components/MobileShell";
 import { AddProjectDialog } from "../composer/ProjectWorkspaceDialogs";
@@ -34,6 +35,7 @@ import {
   createColdStartDeepLinkGuard,
   createNotificationService,
   createPresenceReporter,
+  getAppNotificationService,
   resolveDeviceType,
   setAppNotificationService,
 } from "../notifications";
@@ -271,19 +273,46 @@ export function RootShell(): JSX.Element {
     },
   });
   setAppNotificationService(notificationService);
+  const activeNotificationService = getAppNotificationService();
+  let stopAttentionListeners: (() => void) | null = null;
   const onboardingHydrated = signal(false);
   const onboardingProjectPickerOpen = signal(false);
   let onboardingAutoOpened = false;
   queueMicrotask(() => {
     if (disposed) return;
-    notificationService.start();
-    void notificationService.hydrate();
+    activeNotificationService.start();
+    void activeNotificationService.hydrate();
+    stopAttentionListeners = activeNotificationService.subscribeHostAttention({
+      getContext: () => {
+        const route = currentRoute();
+        return {
+          appVisible: lifecycle() === "active",
+          activeWorkspaceId:
+            route.kind === "workspace" || route.kind === "agent" || route.kind === "terminal"
+              ? (route.workspaceId ?? null)
+              : null,
+          activeAgentId: route.kind === "agent" ? route.agentId : null,
+          activeTerminalId: route.kind === "terminal" ? (route.terminalId ?? null) : null,
+        };
+      },
+    });
     void hydrateOnboardingState().then(() => {
       if (!disposed) onboardingHydrated.set(true);
     });
     void ensureLocalDesktopDaemon();
     // Activate installed signed client extensions once at app root (fail-open, SPC-11).
     void activateSignedExtensions().catch(() => { });
+  });
+
+  effect(() => {
+    const unreadTotal = workspacesMirror().filter(
+      (ws) => Boolean(ws.unread || ws.attentionReason),
+    ).length;
+    queueMicrotask(() => {
+      if (!disposed) {
+        void activeNotificationService.setUnreadCount(unreadTotal);
+      }
+    });
   });
 
   effect(() => {
@@ -321,6 +350,16 @@ export function RootShell(): JSX.Element {
   effect(() => {
     const state = lifecycle();
     presenceReporter.reportVisibility(state === "active");
+    queueMicrotask(() => {
+      if (!disposed) void presenceReporter.flushNow();
+    });
+  });
+  effect(() => {
+    const connectedIds = hostsMirror()
+      .filter((h) => h.state === "connected")
+      .map((h) => h.hostId)
+      .join(",");
+    if (!connectedIds) return;
     queueMicrotask(() => {
       if (!disposed) void presenceReporter.flushNow();
     });
@@ -371,18 +410,22 @@ export function RootShell(): JSX.Element {
   cleanup(() => {
     disposed = true;
     presenceReporter.stop();
-    notificationService.stop();
+    stopAttentionListeners?.();
+    stopAttentionListeners = null;
+    activeNotificationService.stop();
     stopCommands();
     stopRouter();
     stopDir?.();
     for (const stop of stops) stop();
   });
 
+  const useDesktopShell = computed(() => platform.desktop && windowSize().width >= 600);
+
   return (
     <View class="flex-1">
       <Head title={formatRouteTitle(currentRoute())} />
       {() =>
-        platform.desktop && windowSize().width >= 600 ? (
+        useDesktopShell() ? (
           <AppShell
             renderSettings={() => <SettingsPage />}
             renderGallery={() => <GalleryPage />}

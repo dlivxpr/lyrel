@@ -169,6 +169,9 @@ function DiffViewImpl(props: DiffViewProps): JSX.Element {
       onScroll={props.onScroll}
       onHunkBoundsChange={props.onHunkBoundsChange}
       onVisibleRangeChange={props.onVisibleRangeChange}
+      focusable={props.focusable}
+      onFocusIn={props.onFocusIn}
+      onFocusOut={props.onFocusOut}
       role={props.role}
       accessibilityLabel={props.accessibilityLabel ?? t("code.diff.accessibilityLabel")}
       accessibilityHint={props.accessibilityHint}

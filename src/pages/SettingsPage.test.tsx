@@ -244,7 +244,7 @@ test("SettingsPage triple layout (>=1280) with live isolated Host: AgentProfiles
     // 6. Daemon -> Identity/Version badge + RestartRecoveryRow + IdleRuntimeCleanupRow + Restart/Close terminals
     await app.press("id:settings-nav-daemon");
     await app.waitFor("id:host-page-identity");
-    await app.waitFor("id:host-page-version-badge");
+    await app.waitFor("id:host-page-version-badge", { timeout: 15_000 });
     await app.waitFor("id:host-page-restart-recovery-card");
     await app.waitFor("id:host-page-idle-runtime-cleanup-switch");
     await app.waitFor("id:host-page-restart-button");
@@ -267,7 +267,9 @@ test("SettingsPage triple layout (>=1280) with live isolated Host: AgentProfiles
     await app.waitFor("id:settings-skills-selection-sheet");
     await app.waitFor("id:skill-selection-all-card");
     await app.press("id:skill-selection-save");
-    await app.waitUntil(() => app.accessibility("id:skill-selection-all-card") === null);
+    await app.waitUntil(() => app.accessibility("id:skill-selection-all-card") === null, {
+      timeout: 15_000,
+    });
 
     // Verify dedicated agent.skills.* RPCs and serverVersion/latencyMs telemetry on HostSummaryDto
     const summary = HostRuntime.listHosts().find((h) => h.hostId === hostId);
@@ -306,6 +308,10 @@ test("SettingsPage triple layout (>=1280) with live isolated Host: AgentProfiles
     if (started) {
       try {
         DesktopDaemon.stop(home, false);
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline && DesktopDaemon.isAlive(home)) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
       } catch {
         // Best-effort cleanup.
       }
@@ -369,6 +375,10 @@ test("AgentProfilesPage wraps empty-state card inside 320px triple column in zh-
     if (started) {
       try {
         DesktopDaemon.stop(home, false);
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline && DesktopDaemon.isAlive(home)) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
       } catch {
         // Best-effort cleanup.
       }

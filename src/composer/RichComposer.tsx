@@ -2,7 +2,6 @@ import {
   cleanup,
   computed,
   effect,
-  keymap,
   platform,
   untracked,
   Scroll,
@@ -15,7 +14,7 @@ import {
 } from "nsh";
 import { t } from "nsh/i18n";
 import type { HostApi } from "lyrel-native";
-import { commandBus } from "../actions";
+import { commandBus, formatShortcutLabel } from "../actions";
 import {
   AdaptiveModalSheet,
   Button,
@@ -56,8 +55,11 @@ import {
   type ComposerResponseDensity,
 } from "./composer_density";
 import {
+  buildSafeImageDataUrl,
   createForkChatHistoryAttachment,
+  encodeBytesToBase64,
   foldLongPasteToAttachment,
+  readLocalUriAttachment,
   shouldFoldLongPaste,
   toDaemonAttachments,
   validateFileAttachment,
@@ -458,6 +460,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
 
   const sending = signal(false);
   const inputFocused = signal(false);
+  const fileDragActive = signal(false);
   const dictationOverlayActive = signal(false);
   const mobileContextOpen = signal(false);
   const composerCardAnchor = signal<ViewRef | null>(null);
@@ -469,13 +472,32 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   const attachments = signal<ComposerAttachment[]>([]);
   const catalogs = signal<ProviderCatalogSnapshot[]>([]);
   let draftPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  let hasLocalEdits = false;
+  const flushDraftPersistence = () => {
+    if (draftPersistTimer !== null) {
+      clearTimeout(draftPersistTimer);
+      draftPersistTimer = null;
+    }
+    void draftStore.persistToStorage();
+  };
+  const scheduleDraftPersistence = (delayMs = 100) => {
+    if (draftPersistTimer !== null) {
+      clearTimeout(draftPersistTimer);
+    }
+    draftPersistTimer = setTimeout(() => {
+      draftPersistTimer = null;
+      void draftStore.persistToStorage();
+    }, delayMs);
+  };
   void draftStore.hydrateFromStorage();
   cleanup(() => {
     if (draftPersistTimer !== null) {
       clearTimeout(draftPersistTimer);
       draftPersistTimer = null;
     }
-    void draftStore.persistToStorage();
+    if (hasLocalEdits || draftStore.isHydrated()) {
+      void draftStore.persistToStorage();
+    }
   });
   const options = signal<DraftOptionSelection>({
     provider: props.initialProvider ?? "",
@@ -511,6 +533,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   let currentDraftKey = resolveDraftKey();
   let lastAppliedDraftKey: string | null = null;
   let disposed = false;
+  let ignoreNextProgrammaticErrorClear = false;
 
   const isAnySuggestionOpen = () => mentionOpen() || slashOpen();
 
@@ -544,12 +567,17 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
 
   const injectDictatedText = (text: string) => {
     if (!text) return;
+    hasLocalEdits = true;
     if (activeRef) {
       activeRef.insertText(text);
     } else {
       session.insertContent(text, "text");
     }
-    draftTextMirror.set(extractPlainTextFromRichDoc(session.getJSON()));
+    const doc = session.getJSON();
+    const plain = extractPlainTextFromRichDoc(doc) || session.getText();
+    draftTextMirror.set(plain);
+    draftStore.updateDraft(currentDraftKey, { text: plain, doc });
+    scheduleDraftPersistence();
     if (errorMessage()) {
       errorMessage.set(null);
     }
@@ -568,11 +596,12 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   pasteFoldPlugin.handlePaste((_slice, clipboard) => {
     const pasted = extractClipboardPlainText(clipboard);
     if (pasted && shouldFoldLongPaste(pasted)) {
+      hasLocalEdits = true;
       const chip = foldLongPasteToAttachment(pasted);
       const next = [...attachments(), chip];
       attachments.set(next);
       draftStore.setAttachments(currentDraftKey, next);
-      void draftStore.persistToStorage();
+      flushDraftPersistence();
       const lineCount =
         typeof chip.metadata?.lineCount === "number" ? chip.metadata.lineCount : 0;
       noticeMessage.set(
@@ -1143,7 +1172,9 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     name: string;
     mimeType: string;
     bytes: Uint8Array;
+    dataUrl?: string;
   }): Promise<void> => {
+    hasLocalEdits = true;
     const isImage = input.mimeType.trim().toLowerCase().startsWith("image/");
     const validation = isImage
       ? validateImageAttachment({
@@ -1162,6 +1193,12 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       return;
     }
 
+    const previewDataUrl =
+      input.dataUrl ??
+      (isImage && input.bytes.byteLength <= 4 * 1024 * 1024
+        ? buildSafeImageDataUrl(input.mimeType, encodeBytesToBase64(input.bytes))
+        : undefined);
+
     const tempId = `att_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
     const pendingChip: ComposerAttachment = {
       id: tempId,
@@ -1169,12 +1206,14 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       label: input.name,
       mimeType: input.mimeType,
       sizeBytes: input.bytes.byteLength,
+      dataUrl: previewDataUrl,
       status: "uploading",
     };
 
     const withPending = [...attachments(), pendingChip];
     attachments.set(withPending);
     draftStore.setAttachments(currentDraftKey, withPending);
+    flushDraftPersistence();
     errorMessage.set(null);
 
     const api = props.getApi?.();
@@ -1186,6 +1225,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       );
       attachments.set(updated);
       draftStore.setAttachments(currentDraftKey, updated);
+      flushDraftPersistence();
       errorMessage.set(t("composer.disconnected"));
       return;
     }
@@ -1212,7 +1252,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       );
       attachments.set(updated);
       draftStore.setAttachments(currentDraftKey, updated);
-      void draftStore.persistToStorage();
+      flushDraftPersistence();
     } catch (err) {
       const msg = String(err);
       const updated = attachments().map((a) =>
@@ -1220,7 +1260,40 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       );
       attachments.set(updated);
       draftStore.setAttachments(currentDraftKey, updated);
+      flushDraftPersistence();
       errorMessage.set(msg);
+    }
+  };
+
+  const attachFromLocalUriOrPath = async (uriOrPath: string): Promise<void> => {
+    const trimmed = uriOrPath.trim();
+    if (!trimmed) return;
+    const api = props.getApi?.();
+    if (api && typeof api.readLocalFileBytes === "function") {
+      try {
+        const prepared = await readLocalUriAttachment(api, trimmed);
+        await attachAndUploadFile(prepared);
+        return;
+      } catch (err) {
+        errorMessage.set(String(err));
+        return;
+      }
+    }
+    try {
+      const fsPromises = await import("fs/promises");
+      const localPath = trimmed.startsWith("file://")
+        ? decodeURIComponent(trimmed.replace(/^file:\/\/\/?/i, (m) => (m.length === 8 && /^[A-Za-z]:/.test(trimmed.slice(8)) ? "" : "/")))
+        : trimmed;
+      const rawBytes = await fsPromises.readFile(localPath);
+      const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+      const name = localPath.split(/[\\/]/).pop() ?? "file";
+      await attachAndUploadFile({
+        name,
+        mimeType: inferMimeTypeFromName(name),
+        bytes,
+      });
+    } catch (err) {
+      errorMessage.set(api ? String(err) : t("composer.disconnected"));
     }
   };
 
@@ -1232,10 +1305,48 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         bytes: file.data,
       });
     }
+    if (Array.isArray(paste.uris)) {
+      for (const uri of paste.uris) {
+        await attachFromLocalUriOrPath(uri);
+      }
+    }
     if (paste.tooLarge.length > 0) {
       errorMessage.set(
         t("composerDeep.attachmentPasteTooLarge", { name: paste.tooLarge[0].name }),
       );
+    }
+  };
+
+  const handleFileDrop = async (evt: {
+    uris: string[];
+    files: Array<{ file: File | null; name: string; type: string; size: number; status: "read" | "tooLarge" }>;
+  }) => {
+    if (props.readonly) return;
+    if (Array.isArray(evt.uris) && evt.uris.length > 0) {
+      for (const uri of evt.uris) {
+        await attachFromLocalUriOrPath(uri);
+      }
+      return;
+    }
+    if (Array.isArray(evt.files) && evt.files.length > 0) {
+      for (const entry of evt.files) {
+        if (entry.status === "tooLarge") {
+          errorMessage.set(t("composerDeep.attachmentPasteTooLarge", { name: entry.name }));
+          continue;
+        }
+        if (entry.file) {
+          try {
+            const buf = await entry.file.arrayBuffer();
+            await attachAndUploadFile({
+              name: entry.name || entry.file.name,
+              mimeType: entry.type || entry.file.type || inferMimeTypeFromName(entry.name),
+              bytes: new Uint8Array(buf),
+            });
+          } catch (err) {
+            errorMessage.set(String(err));
+          }
+        }
+      }
     }
   };
 
@@ -1287,7 +1398,9 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     const builtInCmd = resolveBuiltInClientSlashCommand(text, activeAttachments.length > 0);
     if (builtInCmd === "clear") {
       recall.reset();
+      hasLocalEdits = true;
       draftStore.clearDraft(currentDraftKey);
+      flushDraftPersistence();
       attachments.set([]);
       errorMessage.set(null);
       lastSendFailed.set(false);
@@ -1307,7 +1420,9 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     if (builtInCmd === "exit") {
       if (props.onArchiveAgent) {
         recall.reset();
+        hasLocalEdits = true;
         draftStore.clearDraft(currentDraftKey);
+        flushDraftPersistence();
         draftTextMirror.set("");
         if (activeRef) {
           await activeRef.setDocJson(EMPTY_RICH_DOC);
@@ -1355,10 +1470,11 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
 
       // Confirmed delivery -> clear draft & ROTATE to fresh idempotencyKey.
       recall.reset();
+      hasLocalEdits = false;
       const rotated = draftStore.confirmSent(currentDraftKey);
       activeIdempotencyKey.set(rotated.idempotencyKey);
       lastSendFailed.set(false);
-      void draftStore.persistToStorage();
+      flushDraftPersistence();
 
       if (res?.payload?.status === "out_of_band") {
         const cmdLabel = res.payload.result?.outOfBand?.command ?? text;
@@ -1376,6 +1492,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       lastSendFailed.set(true);
       attachments.set(prevAttachments);
       draftTextMirror.set(rawPrevText);
+      ignoreNextProgrammaticErrorClear = true;
       try {
         if (activeRef) {
           await activeRef.setDocJson(prevDoc);
@@ -1391,7 +1508,10 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
           session.setContent(fallback, "json");
         }
       }
-      void draftStore.persistToStorage();
+      setTimeout(() => {
+        ignoreNextProgrammaticErrorClear = false;
+      }, 150);
+      flushDraftPersistence();
       errorMessage.set(t("composer.sendFailed", { error: msg }));
     } finally {
       sending.set(false);
@@ -1418,11 +1538,12 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       const raw = await props.onSteer(text, idempotencyKey, serializedAttachments, sel);
       const outcome = parseSteerResponse(raw);
       if (outcome.kind === "accepted") {
+        hasLocalEdits = false;
         const rotated = draftStore.confirmSent(currentDraftKey);
         activeIdempotencyKey.set(rotated.idempotencyKey);
         lastSendFailed.set(false);
         attachments.set([]);
-        void draftStore.persistToStorage();
+        flushDraftPersistence();
         if (activeRef) {
           await activeRef.setDocJson(EMPTY_RICH_DOC);
         } else {
@@ -1434,10 +1555,12 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
             : t("composerTracks.steerAcceptedNotice"),
         );
       } else if (outcome.kind === "queued") {
+        hasLocalEdits = false;
         const rotated = draftStore.confirmSent(currentDraftKey);
         activeIdempotencyKey.set(rotated.idempotencyKey);
         lastSendFailed.set(false);
         attachments.set([]);
+        flushDraftPersistence();
         if (activeRef) {
           await activeRef.setDocJson(EMPTY_RICH_DOC);
         } else {
@@ -1529,8 +1652,10 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     } else {
       session.setContent(nextDoc, "json");
     }
+    hasLocalEdits = true;
     draftStore.updateDraft(currentDraftKey, { text: merged, doc: nextDoc });
     draftTextMirror.set(merged);
+    flushDraftPersistence();
     props.onDismissRetractedSteers?.();
   };
 
@@ -1543,10 +1668,11 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   };
 
   const removeAttachment = (attachmentId: string) => {
+    hasLocalEdits = true;
     const next = attachments().filter((a) => a.id !== attachmentId);
     attachments.set(next);
     draftStore.setAttachments(currentDraftKey, next);
-    void draftStore.persistToStorage();
+    flushDraftPersistence();
   };
 
   const restoreQueueItem = (item: QueueItemDto) => {
@@ -1558,6 +1684,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     } else {
       session.setContent(nextDoc, "json");
     }
+    hasLocalEdits = true;
     draftTextMirror.set(text);
     draftStore.updateDraft(currentDraftKey, { text, doc: nextDoc });
     if (draft?.attachments) {
@@ -1572,6 +1699,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       options.set(nextOptions);
       draftStore.setOptions(currentDraftKey, nextOptions);
     }
+    flushDraftPersistence();
     focusEditor();
     props.onRestoreQueueItem?.(item);
   };
@@ -1579,17 +1707,18 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   const handleOptionsChange = (next: DraftOptionSelection) => {
     options.set(next);
     draftStore.setOptions(currentDraftKey, next);
-    void draftStore.persistToStorage();
+    flushDraftPersistence();
     props.onOptionsChange?.(next);
   };
 
   const pasteTextHelper = (text: string): boolean => {
     if (shouldFoldLongPaste(text)) {
+      hasLocalEdits = true;
       const chip = foldLongPasteToAttachment(text);
       const next = [...attachments(), chip];
       attachments.set(next);
       draftStore.setAttachments(currentDraftKey, next);
-      void draftStore.persistToStorage();
+      flushDraftPersistence();
       const lineCount =
         typeof chip.metadata?.lineCount === "number" ? chip.metadata.lineCount : 0;
       noticeMessage.set(
@@ -1634,6 +1763,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   };
 
   const setDraftTextProgrammatically = (text: string) => {
+    hasLocalEdits = true;
     const nextDoc = docFromPlainText(text);
     if (activeRef) {
       void activeRef.setDocJson(nextDoc);
@@ -1642,6 +1772,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     }
     draftStore.updateDraft(currentDraftKey, { text, doc: nextDoc });
     draftTextMirror.set(text);
+    flushDraftPersistence();
     focusEditor();
   };
 
@@ -1709,10 +1840,12 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       pasteText: pasteTextHelper,
       attachFile: attachAndUploadFile,
       addForkHistory: (input) => {
+        hasLocalEdits = true;
         const chip = createForkChatHistoryAttachment(input);
         const next = [...attachments(), chip];
         attachments.set(next);
         draftStore.setAttachments(currentDraftKey, next);
+        flushDraftPersistence();
       },
       reloadDraft: () => applyDraftToUI(currentDraftKey),
       getCurrentIdempotencyKey: () => activeIdempotencyKey(),
@@ -1722,8 +1855,12 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   effect(() => {
     const nextKey = resolveDraftKey();
     if (nextKey !== lastAppliedDraftKey) {
+      if (lastAppliedDraftKey !== null) {
+        flushDraftPersistence();
+      }
       lastAppliedDraftKey = nextKey;
       currentDraftKey = nextKey;
+      hasLocalEdits = false;
       queueMicrotask(() => {
         if (disposed || currentDraftKey !== nextKey) return;
         void applyDraftToUI(nextKey);
@@ -1740,6 +1877,18 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     return () => {
       stopDraftSub();
     };
+  });
+
+  effect(() => {
+    const rev = draftStore.hydrationRevision();
+    if (rev === 0) return;
+    const key = currentDraftKey;
+    queueMicrotask(() => {
+      if (disposed || currentDraftKey !== key || hasLocalEdits) return;
+      if (draftTextMirror().length > 0 || attachments().length > 0) return;
+      void applyDraftToUI(key);
+      syncEnterCapturing();
+    });
   });
 
   effect(() => {
@@ -1814,8 +1963,12 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     const stopUpdate = session.on("update", () => {
       if (disposed) return;
       const doc = session.getJSON();
-      const plain = session.getText();
+      const plain = extractPlainTextFromRichDoc(doc) || session.getText();
+      if (plain.length > 0 || attachments().length > 0) {
+        hasLocalEdits = true;
+      }
       draftStore.updateDraft(currentDraftKey, { text: plain, doc });
+      scheduleDraftPersistence();
       handleSuggestionUpdate("mention", session.suggestion("mention"));
       handleSuggestionUpdate("slash", session.suggestion("slash"));
     });
@@ -1862,6 +2015,14 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     <View
       canDrop={() => true}
       onDrop={handleDrop}
+      onFileDragEnter={() => {
+        if (!props.readonly) fileDragActive.set(true);
+      }}
+      onFileDragLeave={() => fileDragActive.set(false)}
+      onFileDrop={(e) => {
+        fileDragActive.set(false);
+        void handleFileDrop(e);
+      }}
       class={props.flush ? "w-full" : "w-full items-center bg-background px-5 pt-1 pb-4"}
     >
       {/* Floating anchored `@` mention / `/` slash command popover (outside gap-2.5 column so closed state takes 0px) */}
@@ -2233,8 +2394,10 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                     metadata: attachment.metadata,
                   };
                   const next = [...attachments(), chip];
+                  hasLocalEdits = true;
                   attachments.set(next);
                   draftStore.setAttachments(currentDraftKey, next);
+                  flushDraftPersistence();
                 }}
               />
             );
@@ -2324,9 +2487,11 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                 : `w-full gap-3 rounded-2xl border bg-surface-1 px-4 pt-4 pb-3 transition-colors duration-200 motion-reduce:transition-none ${
                     props.readonly
                       ? "border-border border-dotted opacity-85"
-                      : inputFocused()
-                        ? "border-border-focus"
-                        : "border-border"
+                      : fileDragActive()
+                        ? "border-primary"
+                        : inputFocused()
+                          ? "border-border-focus"
+                          : "border-border"
                   }`
             }
           >
@@ -2360,10 +2525,13 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
               onFocusIn={() => {
                 inputFocused.set(true);
                 commandBus.setContextFlag("composer_focused", true);
+                commandBus.setContextFlag("composer", true);
               }}
               onFocusOut={() => {
                 inputFocused.set(false);
                 commandBus.setContextFlag("composer_focused", false);
+                commandBus.setContextFlag("composer", false);
+                flushDraftPersistence();
               }}
               class={
                 isDesktop()
@@ -2389,15 +2557,11 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                     textChanged = nextText !== prevMirror;
                     draftTextMirror.set(nextText);
                     syncEnterCapturing();
-                    if (draftPersistTimer !== null) clearTimeout(draftPersistTimer);
-                    draftPersistTimer = setTimeout(() => {
-                      draftPersistTimer = null;
-                      void draftStore.persistToStorage();
-                    }, 350);
+                    scheduleDraftPersistence();
                   } catch {
                     // Keep existing mirror if editor state is mid-transition.
                   }
-                  if (textChanged && errorMessage()) {
+                  if (textChanged && errorMessage() && !ignoreNextProgrammaticErrorClear) {
                     errorMessage.set(null);
                   }
                 }}
@@ -2414,7 +2578,15 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                   testID="composer-focus-hint"
                   class="pointer-events-none select-none pt-1 font-mono text-xs text-muted-foreground/70"
                 >
-                  {t("composer.input.focusHint", { shortcut: keymap.label("mod+l") })}
+                  {t("composer.input.focusHint", {
+                    shortcut:
+                      formatShortcutLabel(
+                        (() => {
+                          const def = commandBus.getCommand("composer.focus");
+                          return def ? commandBus.effectiveShortcut(def) : "mod+l";
+                        })(),
+                      ) ?? "Ctrl+L",
+                  })}
                 </Text>
               ) : null
             }
@@ -2501,18 +2673,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                               });
                               const path = Array.isArray(picked) ? picked[0] : picked;
                               if (typeof path === "string" && path.trim()) {
-                                const fsPromises = await import("fs/promises");
-                                const rawBytes = await fsPromises.readFile(path);
-                                const bytes =
-                                  rawBytes instanceof Uint8Array
-                                    ? rawBytes
-                                    : new Uint8Array(rawBytes);
-                                const name = path.split(/[\\/]/).pop() ?? "image.png";
-                                await attachAndUploadFile({
-                                  name,
-                                  mimeType: inferMimeTypeFromName(name),
-                                  bytes,
-                                });
+                                await attachFromLocalUriOrPath(path);
                               }
                             } catch (err) {
                               errorMessage.set(String(err));
@@ -2532,18 +2693,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                               });
                               const path = Array.isArray(picked) ? picked[0] : picked;
                               if (typeof path === "string" && path.trim()) {
-                                const fsPromises = await import("fs/promises");
-                                const rawBytes = await fsPromises.readFile(path);
-                                const bytes =
-                                  rawBytes instanceof Uint8Array
-                                    ? rawBytes
-                                    : new Uint8Array(rawBytes);
-                                const name = path.split(/[\\/]/).pop() ?? "file";
-                                await attachAndUploadFile({
-                                  name,
-                                  mimeType: inferMimeTypeFromName(name),
-                                  bytes,
-                                });
+                                await attachFromLocalUriOrPath(path);
                               }
                             } catch (err) {
                               errorMessage.set(String(err));

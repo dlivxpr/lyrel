@@ -6,8 +6,12 @@
 import { batch, signal } from "nsh";
 import {
   HostRuntime,
+  type AgentAttentionEventDto,
+  type CheckoutStatusUpdateEventDto,
+  type DirectoryWatchUpdateEventDto,
   type HostSummaryDto,
   type MergedWorkspaceLabelDto,
+  type TerminalAttentionEventDto,
 } from "lyrel-native";
 import { applyScriptStatusUpdate } from "../automation/scripts/store";
 import { createHostUsageClient } from "../usage/api";
@@ -44,6 +48,12 @@ export interface DirectoryWorkspaceView {
   readonly connectedHostRoute?: string | null;
   /** Optional count of active **Subagent** sessions discovered for this Workspace. */
   readonly subagentCount?: number;
+  /** Whether this workspace currently has daemon-persisted unread activity. */
+  readonly unread?: boolean;
+  /** Highest-priority active attention badge reason derived from live events. */
+  readonly attentionReason?: "permission_request" | "finished" | "error" | null;
+  /** Latest pushed Git checkout revision for live reactive status updates. */
+  readonly checkoutRevision?: number;
 }
 
 export interface DirectoryProjectView {
@@ -64,10 +74,20 @@ const hydratedWorkspaceHostsSignal = signal<ReadonlySet<string>>(new Set());
 let directoryRefreshId = 0;
 const lastErrorSignal = signal<string | null>(null);
 const selectedWorkspaceKeySignal = signal<string | null>(null);
+const workspaceAttentionReasonSignal = signal<
+  ReadonlyMap<string, "permission_request" | "finished" | "error">
+>(new Map());
+const workspaceCheckoutRevisionSignal = signal<ReadonlyMap<string, number>>(new Map());
 
 const subscriptionStops = new Map<string, () => void>();
 const scriptStatusStops = new Map<string, () => void>();
+const checkoutChangeListeners = new Set<(event: CheckoutStatusUpdateEventDto) => void>();
+const directoryChangeListeners = new Set<(event: DirectoryWatchUpdateEventDto) => void>();
 let runtimeEventStop: (() => void) | null = null;
+let checkoutStatusStop: (() => void) | null = null;
+let directoryUpdateStop: (() => void) | null = null;
+let agentAttentionStop: (() => void) | null = null;
+let terminalAttentionStop: (() => void) | null = null;
 let hostsAccessorStop = false;
 
 export function hostsMirror(): HostSummaryDto[] {
@@ -122,6 +142,121 @@ export function findWorkspaceByIds(
   return workspacesMirrorSignal().find(
     (w) => w.hostId === hostId && w.workspaceId === workspaceId,
   );
+}
+
+function workspaceCompositeKey(hostId: string, workspaceId: string): string {
+  return `${hostId}::${workspaceId}`;
+}
+
+function normalizeAttentionReason(
+  reason: string | undefined | null,
+): "permission_request" | "finished" | "error" {
+  if (reason === "permission_request" || reason === "needs_input") {
+    return "permission_request";
+  }
+  if (reason === "error" || reason === "failed") {
+    return "error";
+  }
+  return "finished";
+}
+
+function patchWorkspaceMirrorFields(
+  hostId: string,
+  workspaceId: string,
+  patch: Partial<Pick<DirectoryWorkspaceView, "unread" | "attentionReason" | "checkoutRevision">>,
+): void {
+  const current = workspacesMirrorSignal();
+  let changed = false;
+  const next = current.map((ws) => {
+    if (ws.hostId !== hostId || ws.workspaceId !== workspaceId) return ws;
+    changed = true;
+    return { ...ws, ...patch };
+  });
+  if (changed) {
+    workspacesMirrorSignal.set(next);
+  }
+}
+
+export async function markWorkspaceUnread(
+  hostId: string,
+  workspaceId: string,
+): Promise<boolean> {
+  const api = HostRuntime.getApi(hostId);
+  try {
+    const ok = await api.markWorkspaceUnread(workspaceId);
+    if (ok) {
+      patchWorkspaceMirrorFields(hostId, workspaceId, { unread: true });
+    }
+    return ok;
+  } finally {
+    api.dispose();
+  }
+}
+
+export async function clearWorkspaceAttention(
+  hostId: string,
+  workspaceId: string,
+): Promise<boolean> {
+  const api = HostRuntime.getApi(hostId);
+  try {
+    const ok = await api.clearWorkspaceAttention(workspaceId);
+    if (ok) {
+      const nextReasons = new Map(workspaceAttentionReasonSignal());
+      const key = workspaceCompositeKey(hostId, workspaceId);
+      const currentReason = nextReasons.get(key) ?? null;
+      const preservedReason =
+        currentReason === "permission_request" ? "permission_request" : null;
+      if (preservedReason === null) {
+        nextReasons.delete(key);
+      }
+      batch(() => {
+        workspaceAttentionReasonSignal.set(nextReasons);
+        patchWorkspaceMirrorFields(hostId, workspaceId, {
+          unread: false,
+          attentionReason: preservedReason,
+        });
+      });
+    }
+    return ok;
+  } finally {
+    api.dispose();
+  }
+}
+
+export function workspaceAttentionSignal(
+  hostId: string,
+  workspaceId: string,
+): () => {
+  readonly unread: boolean;
+  readonly attentionReason: "permission_request" | "finished" | "error" | null;
+} {
+  const key = workspaceCompositeKey(hostId, workspaceId);
+  return () => {
+    const ws = findWorkspaceByIds(hostId, workspaceId);
+    const reason = workspaceAttentionReasonSignal().get(key) ?? ws?.attentionReason ?? null;
+    return {
+      unread: Boolean(ws?.unread),
+      attentionReason: reason,
+    };
+  };
+}
+
+export function subscribeCheckoutChanges(
+  listener: (event: CheckoutStatusUpdateEventDto) => void,
+): () => void {
+  checkoutChangeListeners.add(listener);
+  return () => {
+    checkoutChangeListeners.delete(listener);
+  };
+}
+
+export function subscribeDirectoryChanges(
+  listener: (event: DirectoryWatchUpdateEventDto) => void,
+): () => void {
+  directoryChangeListeners.add(listener);
+  return () => {
+    directoryChangeListeners.delete(listener);
+  };
 }
 
 function asArray<T>(val: unknown): T[] {
@@ -261,6 +396,14 @@ export async function refreshDirectoryMirror(options?: {
               typeof w.connectedHostRoute === "string" ? w.connectedHostRoute : null,
             subagentCount:
               typeof w.subagentCount === "number" ? w.subagentCount : undefined,
+            unread: Boolean(w.unread),
+            attentionReason:
+              workspaceAttentionReasonSignal().get(
+                workspaceCompositeKey(host.hostId, workspaceId),
+              ) ?? null,
+            checkoutRevision: workspaceCheckoutRevisionSignal().get(
+              workspaceCompositeKey(host.hostId, workspaceId),
+            ),
           });
         }
       } catch (err) {
@@ -329,6 +472,57 @@ export async function startDirectorySync(): Promise<() => void> {
         applyUsageStreamEvent(evt.kind, evt.detail);
         return;
       }
+      if (evt.kind === "workspaceUpdate" && evt.detail) {
+        try {
+          const parsed = JSON.parse(evt.detail) as {
+            workspace?: {
+              workspaceId?: string;
+              id?: string;
+              unread?: boolean;
+              archivedAt?: string | null;
+            };
+          };
+          const ws = parsed.workspace;
+          const wsId = String(ws?.workspaceId ?? ws?.id ?? "");
+          if (wsId) {
+            const key = workspaceCompositeKey(evt.hostId, wsId);
+            if (ws?.archivedAt) {
+              const currentWorkspaces = workspacesMirrorSignal();
+              const nextWorkspaces = currentWorkspaces.filter(
+                (item) => !(item.hostId === evt.hostId && item.workspaceId === wsId),
+              );
+              const nextReasons = new Map(workspaceAttentionReasonSignal());
+              const hadReason = nextReasons.delete(key);
+              batch(() => {
+                if (nextWorkspaces.length !== currentWorkspaces.length) {
+                  workspacesMirrorSignal.set(nextWorkspaces);
+                }
+                if (hadReason) {
+                  workspaceAttentionReasonSignal.set(nextReasons);
+                }
+              });
+            } else {
+              const unread = Boolean(ws?.unread);
+              const currentReason = workspaceAttentionReasonSignal().get(key) ?? null;
+              const nextReason =
+                !unread && currentReason !== "permission_request" ? null : currentReason;
+              if (nextReason === null && currentReason !== null) {
+                const nextReasons = new Map(workspaceAttentionReasonSignal());
+                nextReasons.delete(key);
+                workspaceAttentionReasonSignal.set(nextReasons);
+              }
+              patchWorkspaceMirrorFields(evt.hostId, wsId, {
+                unread,
+                attentionReason: nextReason,
+              });
+            }
+          }
+        } catch {
+          // Ignore malformed workspaceUpdate detail and fall back to refreshDirectoryMirror.
+        }
+        void refreshDirectoryMirror();
+        return;
+      }
       if (
         evt.kind === "hostAdded" ||
         evt.kind === "hostUpdated" ||
@@ -366,6 +560,90 @@ export async function startDirectorySync(): Promise<() => void> {
     });
   }
 
+  if (!checkoutStatusStop && typeof HostRuntime.onCheckoutStatusUpdate === "function") {
+    try {
+      checkoutStatusStop = await HostRuntime.onCheckoutStatusUpdate((evt) => {
+        const nextRevs = new Map(workspaceCheckoutRevisionSignal());
+        const targetIds = new Set<string>();
+        if (evt.workspaceId) {
+          targetIds.add(evt.workspaceId);
+        } else if (evt.cwd) {
+          for (const ws of workspacesMirrorSignal()) {
+            if (ws.hostId === evt.hostId && ws.cwd === evt.cwd) {
+              targetIds.add(ws.workspaceId);
+            }
+          }
+        }
+        batch(() => {
+          for (const wsId of targetIds) {
+            nextRevs.set(workspaceCompositeKey(evt.hostId, wsId), evt.revision);
+            patchWorkspaceMirrorFields(evt.hostId, wsId, {
+              checkoutRevision: evt.revision,
+            });
+          }
+          workspaceCheckoutRevisionSignal.set(nextRevs);
+        });
+        for (const listener of checkoutChangeListeners) {
+          listener(evt);
+        }
+      });
+    } catch {
+      // Ignore in test environments without an active native pump owner.
+    }
+  }
+
+  if (!directoryUpdateStop && typeof HostRuntime.onDirectoryUpdate === "function") {
+    try {
+      directoryUpdateStop = await HostRuntime.onDirectoryUpdate((evt) => {
+        for (const listener of directoryChangeListeners) {
+          listener(evt);
+        }
+      });
+    } catch {
+      // Ignore in test environments without an active native pump owner.
+    }
+  }
+
+  if (!agentAttentionStop && typeof HostRuntime.onAgentAttentionRequired === "function") {
+    try {
+      agentAttentionStop = await HostRuntime.onAgentAttentionRequired((evt: AgentAttentionEventDto) => {
+        if (!evt.workspaceId) return;
+        const reason = normalizeAttentionReason(evt.reason);
+        const nextReasons = new Map(workspaceAttentionReasonSignal());
+        nextReasons.set(workspaceCompositeKey(evt.hostId, evt.workspaceId), reason);
+        batch(() => {
+          workspaceAttentionReasonSignal.set(nextReasons);
+          patchWorkspaceMirrorFields(evt.hostId, evt.workspaceId!, {
+            unread: true,
+            attentionReason: reason,
+          });
+        });
+      });
+    } catch {
+      // Ignore in test environments without an active native pump owner.
+    }
+  }
+
+  if (!terminalAttentionStop && typeof HostRuntime.onTerminalAttentionRequired === "function") {
+    try {
+      terminalAttentionStop = await HostRuntime.onTerminalAttentionRequired((evt: TerminalAttentionEventDto) => {
+        if (!evt.workspaceId) return;
+        const reason = normalizeAttentionReason(evt.reason);
+        const nextReasons = new Map(workspaceAttentionReasonSignal());
+        nextReasons.set(workspaceCompositeKey(evt.hostId, evt.workspaceId), reason);
+        batch(() => {
+          workspaceAttentionReasonSignal.set(nextReasons);
+          patchWorkspaceMirrorFields(evt.hostId, evt.workspaceId!, {
+            unread: true,
+            attentionReason: reason,
+          });
+        });
+      });
+    } catch {
+      // Ignore in test environments without an active native pump owner.
+    }
+  }
+
   if (!hostsAccessorStop) {
     hostsAccessorStop = true;
     try {
@@ -397,6 +675,22 @@ export function stopDirectorySync(): void {
     runtimeEventStop();
     runtimeEventStop = null;
   }
+  if (checkoutStatusStop) {
+    checkoutStatusStop();
+    checkoutStatusStop = null;
+  }
+  if (directoryUpdateStop) {
+    directoryUpdateStop();
+    directoryUpdateStop = null;
+  }
+  if (agentAttentionStop) {
+    agentAttentionStop();
+    agentAttentionStop = null;
+  }
+  if (terminalAttentionStop) {
+    terminalAttentionStop();
+    terminalAttentionStop = null;
+  }
   for (const stop of subscriptionStops.values()) {
     stop();
   }
@@ -415,6 +709,10 @@ export function resetDirectoryMirror(): void {
   workspacesMirrorSignal.set([]);
   projectsMirrorSignal.set([]);
   mergedLabelsMirrorSignal.set([]);
+  workspaceAttentionReasonSignal.set(new Map());
+  workspaceCheckoutRevisionSignal.set(new Map());
+  checkoutChangeListeners.clear();
+  directoryChangeListeners.clear();
   loadingSignal.set(false);
   initialSyncSettledSignal.set(false);
   lastErrorSignal.set(null);

@@ -135,13 +135,15 @@ export function isHiddenExplorerEntry(name: string): boolean {
   return trimmed.startsWith(".") && trimmed !== "." && trimmed !== "..";
 }
 
-/** Normalizes a repo-relative path to forward slashes without leading/trailing slashes. */
+/** Normalizes a repo-relative path to forward slashes without leading/trailing slashes or `./`. */
 export function normalizeRelPath(raw: string): string {
-  return raw
+  const normalized = raw
     .trim()
     .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
     .replace(/^\/+/, "")
     .replace(/\/+$/, "");
+  return normalized === "." ? "" : normalized;
 }
 
 /** Joins a repo-relative parent path with a child entry name. */
@@ -435,10 +437,11 @@ export function buildChangesTreeGroups(
 export function buildChangesTreeItems(
   status: CheckoutStatusView,
   filterQuery: string,
+  labelForGroup?: (group: ChangeGroupId) => string,
 ): TreeItem[] {
   return buildChangesTreeGroups(status, filterQuery).map((group) => ({
     id: `group:${group.id}`,
-    label: group.id,
+    label: labelForGroup ? labelForGroup(group.id) : group.id,
     children: group.files.map((file) => ({
       id: `change:${group.id}:${file.path}`,
       label: baseName(file.path),

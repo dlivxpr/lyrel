@@ -22,9 +22,14 @@ import {
 import {
   buildReviewDraftAttachment,
   ensureReviewAnnotationExtension,
+  formatDiffSelectionSnippet,
+  formatFileDiffHandoff,
   formatReviewDraftsMarkdown,
+  packageDiffSnippetToComposer,
   packageReviewDraftsToComposer,
+  resolveReviewComposerTarget,
 } from "./review_handoff";
+import { normalizeDiffPath } from "./diff_projection";
 
 function sampleSnapshot(): DiffSnapshotDto {
   return {
@@ -268,11 +273,15 @@ describe("diff_projection", () => {
     expect(totals.tooLargeCount).toBe(1);
   });
 
-  test("detects language identifier from repo-relative file path", () => {
+  test("detects language identifier from repo-relative and Windows file paths", () => {
     expect(detectLanguageFromPath("src/app.tsx")).toBe("tsx");
     expect(detectLanguageFromPath("crates/daemon/src/lib.rs")).toBe("rust");
     expect(detectLanguageFromPath("README.md")).toBe("markdown");
     expect(detectLanguageFromPath("Makefile")).toBeNull();
+    expect(detectLanguageFromPath(String.raw`\\?\C:\repo.v1\src\App.TSX`)).toBe("tsx");
+    expect(detectLanguageFromPath(String.raw`.\crates\lyrel-daemon\src\diff_service.rs`)).toBe("rust");
+    expect(normalizeDiffPath(String.raw`\\?\src\components\Panel.tsx`)).toBe("src/components/Panel.tsx");
+    expect(normalizeDiffPath(String.raw`.\src\a.ts`)).toBe("src/a.ts");
   });
 });
 
@@ -396,6 +405,59 @@ describe("review_handoff", () => {
       }),
     ).toBeNull();
     expect(buildReviewDraftAttachment("ws_alpha", [])).toBeNull();
+  });
+
+  test("formats diff selection snippets and whole-file diffs and hands off to draft composer target when agentId is absent", () => {
+    expect(resolveReviewComposerTarget(undefined, undefined)).toBe("draft");
+    expect(resolveReviewComposerTarget("", "draft:9")).toBe("draft:9");
+    expect(resolveReviewComposerTarget("agent_1", "draft:9")).toBe("agent_1");
+
+    const snippetMd = formatDiffSelectionSnippet({
+      filePath: String.raw`\\?\src\app.ts`,
+      side: "new",
+      startLine: 10,
+      endLine: 12,
+      text: "const x = ```fence```;\nreturn x;",
+    });
+    expect(snippetMd).toContain("### `src/app.ts` (new L10-12)");
+    expect(snippetMd).toContain("````typescript");
+    expect(snippetMd).toContain("return x;");
+
+    const fileDiffMd = formatFileDiffHandoff({
+      filePath: String.raw`src\app.ts`,
+      patch: "@@ -1,1 +1,2 @@\n+const y = 2;",
+      change: "modified",
+      additions: 1,
+      deletions: 0,
+    });
+    expect(fileDiffMd).toContain("### Diff: `src/app.ts` (modified, +1 / -0)");
+    expect(fileDiffMd).toContain("```diff");
+    expect(fileDiffMd).toContain("+const y = 2;");
+
+    const handoff = packageDiffSnippetToComposer({
+      workspaceId: "ws_draft_only",
+      agentOrDraftId: undefined,
+      kind: "diff_selection",
+      filePath: "src/app.ts",
+      side: "new",
+      startLine: 10,
+      endLine: 12,
+      markdown: snippetMd,
+    });
+    expect(handoff.targetId).toBe("draft");
+    expect(handoff.isDraftTarget).toBe(true);
+    expect(handoff.attachment.kind).toBe("text_snippet");
+
+    const draftKey = makeDraftKey("ws_draft_only", "draft");
+    const draftAtts = draftStore.getDraft(draftKey).attachments;
+    expect(draftAtts.length).toBe(1);
+    expect(draftAtts[0].label).toBe("src/app.ts:L10-12");
+
+    const daemonAtts = toDaemonAttachments(draftAtts);
+    expect(daemonAtts[0].type).toBe("text_snippet");
+    expect(String(daemonAtts[0].text)).toContain("### `src/app.ts` (new L10-12)");
+    expect(getComposerDraft("ws_draft_only").attachments.length).toBe(1);
+    expect(getComposerDraft("ws_other").attachments.length).toBe(0);
   });
 });
 

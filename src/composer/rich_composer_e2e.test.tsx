@@ -3,6 +3,7 @@ import os from "os";
 import path from "path";
 import process from "process";
 import { DesktopDaemon, HostRuntime } from "lyrel-native";
+import { DRAFTS_STORAGE_KEY, makeDraftKey } from "./draft_store";
 
 const FIXTURE_10_KEY = "lyrel.fixture.10";
 
@@ -140,6 +141,7 @@ test("Desktop 1280x800 E2E: @ and / suggestions, /mock handled-command, /clear, 
     });
     await HostRuntime.connect(hostId);
     const api = HostRuntime.getApi(hostId);
+    await api.setProviderPreferences({ provider: "opencode", enabled: false });
 
     const projRes = (await api.addProject(projDir)) as {
       payload: { project: { projectId: string } };
@@ -325,6 +327,7 @@ test("Mobile 390x844 iOS E2E: explicit Send button strategy and daemon slash pop
     });
     await HostRuntime.connect(hostId);
     const api = HostRuntime.getApi(hostId);
+    await api.setProviderPreferences({ provider: "opencode", enabled: false });
 
     const projRes = (await api.addProject(projDir)) as {
       payload: { project: { projectId: string } };
@@ -475,6 +478,7 @@ test("Desktop 1280x800 E2E: Add Project via directory_suggestions, New Workspace
     });
     await HostRuntime.connect(hostId);
     const api = HostRuntime.getApi(hostId);
+    await api.setProviderPreferences({ provider: "opencode", enabled: false });
 
     const app = await open("./RichComposerFixture.tsx", {
       platform: "windows",
@@ -564,4 +568,163 @@ test("Desktop 1280x800 E2E: Ctrl+L focus hint visibility and Shift+Enter newline
   await app.waitFor("id:composer-retry-key-notice");
 
   app.quit();
+});
+
+test("Desktop 1280x800 E2E: paste.uris, onFileDrop OS drag-drop, and post-hydration draft restore with @mention", async () => {
+  const home = isolatedTempHome("lyrel-e2e-slice-e-composer");
+  const projDir = path.resolve(".");
+  const bin = daemonBinaryPath();
+  const hostId = `e2e_slice_e_comp_${Date.now()}`;
+  let managedStarted = false;
+
+  const pastedPath = path.resolve("README.md");
+  const droppedPath = path.resolve("DESIGN.md");
+
+  const toFileUri = (p: string) => {
+    const slashed = p.replace(/\\/g, "/");
+    return slashed.startsWith("/") ? `file://${slashed}` : `file:///${slashed}`;
+  };
+
+  try {
+    const probe = await DesktopDaemon.startManaged({
+      home,
+      executable: bin,
+      listen: "127.0.0.1:0",
+      timeoutMs: 15_000,
+    });
+    managedStarted = true;
+    const listen = probe.listen as string;
+
+    await HostRuntime.addHost({
+      hostId,
+      label: "Slice E Composer Daemon",
+      url: `ws://${listen}/ws`,
+      transport: "directWs",
+    });
+    await HostRuntime.connect(hostId);
+    const api = HostRuntime.getApi(hostId);
+    await api.setProviderPreferences({ provider: "opencode", enabled: false });
+
+    const projRes = (await api.addProject(projDir)) as {
+      payload: { project: { projectId: string } };
+    };
+    const wsRes = (await api.createDirectoryWorkspace(
+      projDir,
+      projRes.payload.project.projectId,
+      "Slice E WS",
+      "idem-slice-e-ws",
+    )) as {
+      payload: { workspace: { workspaceId: string } };
+    };
+    const workspaceId = wsRes.payload.workspace.workspaceId;
+
+    const agentARes = (await api.createAgent({
+      provider: "mock",
+      model: "e2e-fast-stream",
+      cwd: projDir,
+      workspaceId,
+      title: "Agent A",
+    })) as { payload: { agent: { id: string } } };
+    const agentBRes = (await api.createAgent({
+      provider: "mock",
+      model: "e2e-fast-stream",
+      cwd: projDir,
+      workspaceId,
+      title: "Agent B",
+    })) as { payload: { agent: { id: string } } };
+
+    const agentId = agentARes.payload.agent.id;
+    const agentIdB = agentBRes.payload.agent.id;
+    const draftKey = makeDraftKey(workspaceId, agentId);
+    const seededDrafts = {
+      [draftKey]: {
+        key: draftKey,
+        text: "Hydrated prompt @README.md",
+        doc: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                { type: "text", text: "Hydrated prompt " },
+                { type: "mention", attrs: { id: "README.md", label: "README.md" } },
+              ],
+            },
+          ],
+        },
+        attachments: [],
+        options: {
+          provider: "mock",
+          model: null,
+          mode: null,
+          thinking: null,
+          options: {},
+        },
+        idempotencyKey: "cmsg_seeded_slice_e",
+        sendStatus: "idle",
+        lastError: null,
+        updatedAt: Date.now(),
+      },
+    };
+
+    const app = await open("./RichComposerFixture.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      storage: {
+        [DRAFTS_STORAGE_KEY]: JSON.stringify(seededDrafts),
+        [FIXTURE_10_KEY]: JSON.stringify({
+          mode: "composer-live",
+          hostId,
+          workspaceId,
+          agentId,
+          agentIdB,
+          cwd: projDir,
+          forceDesktop: true,
+        }),
+      },
+    });
+
+    await app.waitFor("id:rich-composer");
+    // 1. Async draft hydration restores persisted text + @mention node after Storage.getItem resolves.
+    await app.waitUntil(() =>
+      app.texts("id:composer-rich-editor").some((line) => line.includes("Hydrated prompt")),
+    );
+
+    // 2. Windows Explorer paste.uris attaches and uploads via HostApi.readLocalFileBytes.
+    await app.paste("id:composer-rich-editor", { uris: [toFileUri(pastedPath)] });
+    await app.waitFor("README.md");
+    await app.waitUntil(() => !app.texts().includes("Uploading..."));
+
+    // 3. OS file drag-drop (`onFileDrop`) attaches and uploads via HostApi.readLocalFileBytes.
+    await app.dropFiles("id:rich-composer", [toFileUri(droppedPath)]);
+    await app.waitFor("DESIGN.md");
+    await app.waitUntil(() => !app.texts().includes("Uploading..."));
+
+    // 4. Switching tabs flushes updated draft attachments cleanly into Storage.
+    await app.press("id:fixture-switch-agent-b");
+    await app.waitFor(`Active: ${agentIdB}`);
+    await app.waitUntil(() => {
+      const raw = app.storage()[DRAFTS_STORAGE_KEY];
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as Record<string, { attachments?: Array<{ label: string }> }>;
+      const atts = parsed[draftKey]?.attachments ?? [];
+      return atts.some((a) => a.label === "README.md") && atts.some((a) => a.label === "DESIGN.md");
+    });
+
+    await HostRuntime.removeHost(hostId, true);
+    api.dispose();
+  } finally {
+    if (managedStarted) {
+      try {
+        DesktopDaemon.stop(home, false);
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline && DesktopDaemon.isAlive(home)) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
 });

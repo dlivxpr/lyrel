@@ -1,4 +1,4 @@
-import { Text, View, type JSX } from "nsh";
+import { View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { Button, type DiffHunkBounds } from "../ui";
 
@@ -24,9 +24,9 @@ export interface DiffOverviewRulerProps {
 }
 
 /**
- * Semantic `hunkBounds`-driven overview ruler beside `DiffView`.
- * Displays proportional clickable tick marks for every hunk plus a live
- * viewport position indicator using theme tokens only.
+ * Slim `hunkBounds`-driven overview ruler beside `DiffView`.
+ * Displays clickable proportional color bars for every hunk plus a subtle
+ * viewport position thumb on a borderless 10px track.
  */
 export function DiffOverviewRuler(props: DiffOverviewRulerProps): JSX.Element {
   const safeContentHeight = () => {
@@ -45,82 +45,76 @@ export function DiffOverviewRuler(props: DiffOverviewRulerProps): JSX.Element {
       testID={props.testID ?? "diff-overview-ruler"}
       role="region"
       accessibilityLabel={t("diffReview.overviewRulerLabel")}
-      class="w-10 items-center gap-1 rounded-(--radius) border border-border bg-muted/40 py-1"
+      class="relative w-2.5 shrink-0 self-stretch overflow-hidden"
     >
-      <View class="relative w-6 flex-1 overflow-hidden rounded-sm bg-muted/60">
-        {() => {
-          const total = safeContentHeight();
-          const vpH = props.viewportHeight;
-          if (vpH <= 0 || total <= 0) return null;
-          const topPct = Math.max(0, Math.min(100, (props.scrollY / total) * 100));
-          const heightPct = Math.max(6, Math.min(100 - topPct, (vpH / total) * 100));
+      {() => {
+        const total = safeContentHeight();
+        const vpH = props.viewportHeight;
+        if (vpH <= 0 || total <= 0) return null;
+        const topPct = Math.max(0, Math.min(100, (props.scrollY / total) * 100));
+        const heightPct = Math.max(6, Math.min(100 - topPct, (vpH / total) * 100));
+        return (
+          <View
+            testID="diff-overview-viewport"
+            class="pointer-events-none absolute left-0.5 right-0.5 rounded-full bg-foreground/10"
+            style={{
+              top: `${topPct}%`,
+              height: `${heightPct}%`,
+            }}
+          />
+        );
+      }}
+
+      {() => {
+        const total = safeContentHeight();
+        return props.hunkBounds.map((entry) => {
+          const topPct = Math.max(
+            0,
+            Math.min(95, (entry.bounds.origin.y / total) * 100),
+          );
+          const heightPct = Math.max(
+            3,
+            Math.min(100 - topPct, (entry.bounds.size.height / total) * 100),
+          );
+          const isActive = props.activeHunkIndex === entry.index;
+          const decision = props.hunkDecisions?.[String(entry.index)];
+          const markerColor =
+            decision === "reverted"
+              ? "bg-diff-remove-foreground"
+              : decision === "accepted"
+                ? "bg-success"
+                : isActive
+                  ? "bg-primary"
+                  : "bg-diff-add-foreground/80";
+
           return (
             <View
-              testID="diff-overview-viewport"
-              class="absolute left-0 right-0 rounded-sm bg-primary/15 border border-primary/40"
               style={{
+                position: "absolute",
+                left: 2,
+                right: 2,
                 top: `${topPct}%`,
                 height: `${heightPct}%`,
+                minHeight: 4,
               }}
-            />
+            >
+              <Button
+                testID={`diff-ruler-hunk-${entry.index}`}
+                variant="ghost"
+                size="sm"
+                hitSlop={6}
+                reducedMotion={props.reducedMotion}
+                accessibilityLabel={t("diffReview.hunkMarkLabel", {
+                  index: entry.index + 1,
+                })}
+                class={`h-full w-full min-h-0 rounded-full p-0 ${markerColor}`}
+                style={{ minHeight: 4 }}
+                onPress={() => props.onJumpToHunk(entry.index)}
+              />
+            </View>
           );
-        }}
-
-        {() => {
-          const total = safeContentHeight();
-          return props.hunkBounds.map((entry) => {
-            const topPct = Math.max(
-              0,
-              Math.min(92, (entry.bounds.origin.y / total) * 100),
-            );
-            const heightPct = Math.max(
-              6,
-              Math.min(100 - topPct, (entry.bounds.size.height / total) * 100),
-            );
-            const isActive = props.activeHunkIndex === entry.index;
-            const decision = props.hunkDecisions?.[String(entry.index)];
-            const markerColor =
-              decision === "reverted"
-                ? "bg-diff-remove-foreground"
-                : decision === "accepted"
-                  ? "bg-success"
-                  : isActive
-                    ? "bg-primary"
-                    : "bg-diff-add-foreground";
-
-            return (
-              <View
-                style={{
-                  position: "absolute",
-                  left: 1,
-                  right: 1,
-                  top: `${topPct}%`,
-                  height: `${heightPct}%`,
-                }}
-              >
-                <Button
-                  testID={`diff-ruler-hunk-${entry.index}`}
-                  variant="ghost"
-                  size="sm"
-                  reducedMotion={props.reducedMotion}
-                  accessibilityLabel={t("diffReview.hunkMarkLabel", {
-                    index: entry.index + 1,
-                  })}
-                  class={`h-full w-full rounded-sm p-0 ${markerColor}`}
-                  onPress={() => props.onJumpToHunk(entry.index)}
-                />
-              </View>
-            );
-          });
-        }}
-      </View>
-
-      <Text
-        testID="diff-overview-count"
-        class="text-xs text-muted-foreground tabular-nums"
-      >
-        {() => String(props.hunkBounds.length)}
-      </Text>
+        });
+      }}
     </View>
   );
 }

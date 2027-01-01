@@ -24,6 +24,68 @@ export interface SidebarProjectionOptions {
   readonly maxRowsPerGroup?: number;
 }
 
+/** Paseo-aligned Workspace leading rail state priority (highest urgency first). */
+export type SidebarLeadingState =
+  | "needs_input"
+  | "failed"
+  | "running"
+  | "waiting"
+  | "unread"
+  | "idle";
+
+export const SIDEBAR_LEADING_STATE_PRIORITY: readonly SidebarLeadingState[] = [
+  "needs_input",
+  "failed",
+  "running",
+  "waiting",
+  "unread",
+  "idle",
+] as const;
+
+export interface WorkspaceAttentionSnapshot {
+  readonly unread?: boolean;
+  readonly attentionReason?: "permission_request" | "finished" | "error" | null;
+}
+
+/**
+ * Resolves the single leading-rail indicator state for a Sidebar workspace row
+ * strictly in Paseo priority order: `needs_input` > `failed` > `running` > `waiting` > `unread` > `idle`.
+ */
+export function resolveSidebarWorkspaceLeadingState(
+  workspace: Pick<DirectoryWorkspaceView, "status" | "unread" | "attentionReason" | "serviceHealth">,
+  attention?: WorkspaceAttentionSnapshot,
+): SidebarLeadingState {
+  const status = workspace.status?.trim().toLowerCase() ?? "";
+  const reason = attention?.attentionReason ?? workspace.attentionReason ?? null;
+  const unread = Boolean(attention?.unread ?? workspace.unread);
+
+  if (
+    reason === "permission_request" ||
+    status === "needs_input" ||
+    status === "permission_request"
+  ) {
+    return "needs_input";
+  }
+  if (
+    reason === "error" ||
+    status === "failed" ||
+    status === "error" ||
+    workspace.serviceHealth === "error"
+  ) {
+    return "failed";
+  }
+  if (status === "running" || status === "working") {
+    return "running";
+  }
+  if (status === "waiting") {
+    return "waiting";
+  }
+  if (unread || reason === "finished" || status === "attention") {
+    return "unread";
+  }
+  return "idle";
+}
+
 /** Returns the display title selected by Sidebar preferences. */
 export function sidebarWorkspaceTitle(workspace: DirectoryWorkspaceView, source: SidebarTitleSource): string {
   if (source === "branch" && workspace.branch) return workspace.branch;

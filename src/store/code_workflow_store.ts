@@ -92,6 +92,22 @@ export interface WorkspaceTabEntry {
   readonly active: boolean;
 }
 
+export interface DiffFocusTarget {
+  readonly path: string;
+  readonly section?: "staged" | "unstaged" | "untracked" | "committed";
+  readonly hunkId?: string;
+  readonly line?: number;
+  readonly nonce: number;
+}
+
+export interface EditorJumpTarget {
+  readonly path: string;
+  readonly line?: number;
+  readonly column?: number;
+  readonly preview?: boolean;
+  readonly nonce: number;
+}
+
 const DEFAULT_DIFF_KEY = "default";
 
 const EMPTY_COMPOSER_DRAFT: WorkspaceComposerDraft = {
@@ -127,6 +143,9 @@ const diffCompareOverrideByWs = signal<Record<string, DiffCompareOverride | null
 const composerDraftByWs = signal<Record<string, WorkspaceComposerDraft>>({});
 const explorerTreeByWs = signal<Record<string, ExplorerTreeState>>({});
 const openTabsByWs = signal<Record<string, WorkspaceTabEntry[]>>({});
+const diffFocusTargetByWs = signal<Record<string, DiffFocusTarget | null>>({});
+const editorJumpTargetByWs = signal<Record<string, EditorJumpTarget | null>>({});
+const editorDirtyPathsByWs = signal<Record<string, readonly string[]>>({});
 
 // ── Normalization helpers ────────────────────────────────────────────────────
 
@@ -151,7 +170,11 @@ export function directoryKey(serverId: string, cwd: string): string {
 }
 
 function normalizeRelPath(relPath: string): string {
-  return relPath.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  return relPath
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/^\/+/, "");
 }
 
 function normalizeDiffKey(compareKey?: string): string {
@@ -391,6 +414,100 @@ export function setDiffCompareOverride(
   diffCompareOverrideByWs.set(next);
 }
 
+export function getActiveDiffCompareKey(workspaceId: string): string {
+  const override = getDiffCompareOverride(workspaceId);
+  if (!override || override.mode === "working_tree") {
+    return DEFAULT_DIFF_KEY;
+  }
+  if (override.mode === "unstaged" || override.mode === "staged") {
+    return override.mode;
+  }
+  if (override.mode === "commit") {
+    return `commit:${override.head ?? override.base ?? "HEAD"}`;
+  }
+  return `range:${override.base ?? ""}..${override.head ?? "HEAD"}`;
+}
+
+export function setActiveDiffScope(
+  workspaceId: string,
+  scope: "all" | "uncommitted" | "committed",
+): void {
+  if (scope === "all") {
+    setDiffCompareOverride(workspaceId, { mode: "working_tree" });
+  } else if (scope === "uncommitted") {
+    setDiffCompareOverride(workspaceId, { mode: "unstaged" });
+  } else {
+    setDiffCompareOverride(workspaceId, { mode: "staged" });
+  }
+}
+
+export function getDiffFocusTarget(workspaceId: string): DiffFocusTarget | null {
+  return diffFocusTargetByWs()[workspaceId] ?? null;
+}
+
+export function setDiffFocusTarget(
+  workspaceId: string,
+  target: DiffFocusTarget | null,
+): void {
+  const next = { ...diffFocusTargetByWs() };
+  if (target === null) {
+    delete next[workspaceId];
+  } else {
+    next[workspaceId] = {
+      ...target,
+      path: normalizeRelPath(target.path),
+    };
+  }
+  diffFocusTargetByWs.set(next);
+}
+
+export function getEditorJumpTarget(workspaceId: string): EditorJumpTarget | null {
+  return editorJumpTargetByWs()[workspaceId] ?? null;
+}
+
+export function setEditorJumpTarget(
+  workspaceId: string,
+  target: EditorJumpTarget | null,
+): void {
+  const next = { ...editorJumpTargetByWs() };
+  if (target === null) {
+    delete next[workspaceId];
+  } else {
+    next[workspaceId] = {
+      ...target,
+      path: normalizeRelPath(target.path),
+    };
+  }
+  editorJumpTargetByWs.set(next);
+}
+
+export function getEditorDirtyPaths(workspaceId: string): readonly string[] {
+  return editorDirtyPathsByWs()[workspaceId] ?? [];
+}
+
+export function setEditorDirty(
+  workspaceId: string,
+  relPath: string,
+  dirty: boolean,
+): void {
+  const normPath = normalizeRelPath(relPath);
+  if (!normPath) return;
+  const current = editorDirtyPathsByWs();
+  const prev = current[workspaceId] ?? [];
+  const nextPaths = dirty
+    ? prev.includes(normPath)
+      ? prev
+      : [...prev, normPath].sort()
+    : prev.filter((p) => p !== normPath);
+  const next = { ...current };
+  if (nextPaths.length === 0) {
+    delete next[workspaceId];
+  } else {
+    next[workspaceId] = nextPaths;
+  }
+  editorDirtyPathsByWs.set(next);
+}
+
 export function getComposerDraft(workspaceId: string): WorkspaceComposerDraft {
   return composerDraftByWs()[workspaceId] ?? EMPTY_COMPOSER_DRAFT;
 }
@@ -591,6 +708,8 @@ export function clearWorkspaceOwnedState(workspaceId: string): void {
   batch(() => {
     clearReviewDrafts(workspaceId);
     setDiffCompareOverride(workspaceId, null);
+    setDiffFocusTarget(workspaceId, null);
+    setEditorJumpTarget(workspaceId, null);
     clearComposerDraft(workspaceId);
     const ex = { ...explorerTreeByWs() };
     delete ex[workspaceId];
@@ -598,6 +717,9 @@ export function clearWorkspaceOwnedState(workspaceId: string): void {
     const tabs = { ...openTabsByWs() };
     delete tabs[workspaceId];
     openTabsByWs.set(tabs);
+    const dirty = { ...editorDirtyPathsByWs() };
+    delete dirty[workspaceId];
+    editorDirtyPathsByWs.set(dirty);
   });
 }
 
@@ -611,6 +733,9 @@ export function resetCodeWorkflowStore(): void {
     dirListingsByDir.set({});
     reviewDraftsByWs.set({});
     diffCompareOverrideByWs.set({});
+    diffFocusTargetByWs.set({});
+    editorJumpTargetByWs.set({});
+    editorDirtyPathsByWs.set({});
     composerDraftByWs.set({});
     explorerTreeByWs.set({});
     openTabsByWs.set({});

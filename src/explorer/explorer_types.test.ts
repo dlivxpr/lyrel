@@ -67,13 +67,16 @@ test("buildChangesTreeGroups pins Git merge conflicts at the very top and separa
 test("path and entry name guards reject traversal, separators, and reserved keypair names", () => {
   expect(joinRelPath("", "a.ts")).toBe("a.ts");
   expect(joinRelPath("src/ui", "Tree.tsx")).toBe("src/ui/Tree.tsx");
+  expect(joinRelPath(".\\src\\ui\\", ".\\Tree.tsx")).toBe("src/ui/Tree.tsx");
   expect(parentRelPath("src/ui/Tree.tsx")).toBe("src/ui");
+  expect(parentRelPath(".\\src\\ui\\Tree.tsx")).toBe("src/ui");
   expect(parentRelPath("README.md")).toBe("");
 
   expect(validateEntryName("notes.md")).toBe("ok");
   expect(validateEntryName("")).toBe("required");
   expect(validateEntryName("../secret")).toBe("invalid");
   expect(validateEntryName("sub/file.ts")).toBe("invalid");
+  expect(validateEntryName("sub\\file.ts")).toBe("invalid");
   expect(validateEntryName("client-keypair.json")).toBe("invalid");
   expect(validateEntryName("client-keypair.json.bak")).toBe("invalid");
 

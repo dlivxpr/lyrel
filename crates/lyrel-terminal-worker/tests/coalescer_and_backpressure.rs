@@ -572,8 +572,12 @@ fn worker_drops_stalled_controller_over_4mib_without_killing_pty() {
         }
     }
     // Now `stalled` stops calling `read_next()`, then trigger the PTY flood!
+    #[cfg(windows)]
+    let trigger = b"go\r\n";
+    #[cfg(not(windows))]
+    let trigger = b"go\n";
     healthy
-        .send_pty_input(created.terminal_slot, b"go\n")
+        .send_pty_input(created.terminal_slot, trigger)
         .expect("trigger flood");
 
     // Drain flood on `healthy` controller until >= 5.5 MiB received.

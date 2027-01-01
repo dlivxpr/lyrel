@@ -113,6 +113,10 @@ async fn send_rpc(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
     msg: Value,
 ) -> Value {
+    let expected_req_id = msg
+        .get("requestId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
     let envelope = json!({ "type": "session", "message": msg });
     ws.send(Message::Text(envelope.to_string().into()))
         .await
@@ -128,7 +132,26 @@ async fn send_rpc(
         let inner = v["message"].clone();
         // Skip asynchronous status/update pushes if any.
         let ty = inner["type"].as_str().unwrap_or("");
-        if ty == "workspace_update" || ty == "project.update" {
+        if matches!(
+            ty,
+            "workspace_update"
+                | "project.update"
+                | "checkout_status_update"
+                | "directory_sync"
+                | "lyrel.fs.directory.update"
+                | "agent_attention_required"
+                | "terminal_attention_required"
+                | "status.usage_report_changed"
+        ) {
+            continue;
+        }
+        if let Some(ref exp) = expected_req_id
+            && let Some(got) = inner
+                .get("requestId")
+                .or_else(|| inner.get("payload").and_then(|p| p.get("requestId")))
+                .and_then(Value::as_str)
+            && got != exp
+        {
             continue;
         }
         return inner;
@@ -341,9 +364,14 @@ async fn worktree_isolation_decoupling_discovery_and_external_preservation() {
     assert_eq!(managed_ws["backing"], "worktree");
     assert_eq!(managed_ws["branch"], "feat/managed-wt");
     let managed_cwd = PathBuf::from(managed_ws["cwd"].as_str().unwrap());
-    let expected_worktrees_root = fs::canonicalize(home.path().join("worktrees"))
-        .unwrap_or_else(|_| home.path().join("worktrees"));
-    assert!(managed_cwd.starts_with(&expected_worktrees_root));
+    let expected_worktrees_root =
+        lyrel_daemon::file_guard::resolve_best_effort(&home.path().join("worktrees"));
+    assert!(
+        managed_cwd.starts_with(&expected_worktrees_root),
+        "managed_cwd {} should start with {}",
+        managed_cwd.display(),
+        expected_worktrees_root.display()
+    );
     let marker = read_worktree_ownership_marker(&managed_cwd).expect("lyrel/worktree.json");
     assert_eq!(marker.managed_by, "lyrel");
 
@@ -808,6 +836,7 @@ async fn safe_archive_3_classes_dirty_unborn_nested_ownership_kept_commits_and_r
             title: None,
             labels: None,
             pinned: false,
+            unread: false,
             background: false,
             internal: false,
             created_at: now.clone(),

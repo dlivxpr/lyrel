@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::atomic_fs::{read_file_with_retry, write_json_atomic};
 use crate::plugins::hooks::PluginHookDispatcher;
 use crate::terminal_activity::{
     ActivityError, ActivityTransition, TerminalActivitySnapshot, TerminalActivityTracker,
@@ -251,6 +252,17 @@ impl TerminalServiceConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedTerminalMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_id: Option<String>,
+}
+
 struct ManagedTerminalMeta {
     info: TerminalInfo,
     worker_record_id: String,
@@ -259,6 +271,7 @@ struct ManagedTerminalMeta {
     profile_id: Option<String>,
     size_owner: Option<u64>,
     viewers: BTreeSet<u64>,
+    exited_confirmed: bool,
 }
 
 struct PendingWaiters {
@@ -810,6 +823,7 @@ pub struct TerminalService {
     activity_url: Mutex<Option<String>>,
     workers: Mutex<BTreeMap<String, Arc<WorkerConnection>>>,
     terminals: Mutex<BTreeMap<String, ManagedTerminalMeta>>,
+    persisted_meta: Mutex<BTreeMap<String, PersistedTerminalMeta>>,
     events_tx: broadcast::Sender<TerminalDaemonEvent>,
     launch_lock: tokio::sync::Mutex<()>,
     incompatible_worker_error: Mutex<Option<String>>,
@@ -821,6 +835,7 @@ impl TerminalService {
     /// Initializes a new [`TerminalService`] and adopts any live compatible workers in `home`.
     pub fn initialize(config: TerminalServiceConfig) -> Arc<Self> {
         let profiles = TerminalProfileStore::open(&config.home);
+        let persisted_meta = load_persisted_terminal_meta(&config.home);
         let (events_tx, _) = broadcast::channel(2048);
         let svc = Arc::new(Self {
             config: Mutex::new(config),
@@ -829,6 +844,7 @@ impl TerminalService {
             activity_url: Mutex::new(None),
             workers: Mutex::new(BTreeMap::new()),
             terminals: Mutex::new(BTreeMap::new()),
+            persisted_meta: Mutex::new(persisted_meta),
             events_tx,
             launch_lock: tokio::sync::Mutex::new(()),
             incompatible_worker_error: Mutex::new(None),
@@ -1009,26 +1025,46 @@ impl TerminalService {
                         capabilities: vec![CAP_TERMINAL_CHUNKED_REPLAY.to_owned()],
                         catch_up_on_slow: true,
                     });
-                    // Populate initial terminal inventory from the worker's record snapshot.
-                    // Exact live state is refreshed via `list_terminals` when queried.
+                    // Populate initial terminal inventory from the worker's record snapshot,
+                    // restoring workspace/agent/profile associations across `keepTerminals: true` restarts.
                     {
                         let mut slot_map =
                             conn.slot_to_id.lock().unwrap_or_else(|e| e.into_inner());
                         let mut terms = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+                        let saved = self
+                            .persisted_meta
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         for t in &record.terminals {
                             slot_map.insert(t.terminal_slot, t.terminal_id.clone());
                             self.activity.register_or_get_token(&t.terminal_id);
-                            terms.entry(t.terminal_id.clone()).or_insert_with(|| {
-                                ManagedTerminalMeta {
+                            let meta_restored = saved.get(&t.terminal_id).cloned().unwrap_or_default();
+                            terms
+                                .entry(t.terminal_id.clone())
+                                .and_modify(|existing| {
+                                    if !t.alive {
+                                        existing.exited_confirmed = true;
+                                    }
+                                    if existing.workspace_id.is_none() {
+                                        existing.workspace_id = meta_restored.workspace_id.clone();
+                                    }
+                                    if existing.agent_id.is_none() {
+                                        existing.agent_id = meta_restored.agent_id.clone();
+                                    }
+                                    if existing.profile_id.is_none() {
+                                        existing.profile_id = meta_restored.profile_id.clone();
+                                    }
+                                })
+                                .or_insert_with(|| ManagedTerminalMeta {
+                                    exited_confirmed: !t.alive,
                                     info: t.clone(),
                                     worker_record_id: record.record_id.clone(),
-                                    workspace_id: None,
-                                    agent_id: None,
-                                    profile_id: None,
+                                    workspace_id: meta_restored.workspace_id,
+                                    agent_id: meta_restored.agent_id,
+                                    profile_id: meta_restored.profile_id,
                                     size_owner: None,
                                     viewers: BTreeSet::new(),
-                                }
-                            });
+                                });
                         }
                     }
                     self.workers
@@ -1170,16 +1206,36 @@ impl TerminalService {
                 .await
             {
                 let mut map = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+                let saved = self
+                    .persisted_meta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 for t in terminals {
                     self.activity.register_or_get_token(&t.terminal_id);
+                    let meta_restored = saved.get(&t.terminal_id).cloned().unwrap_or_default();
                     map.entry(t.terminal_id.clone())
-                        .and_modify(|m| m.info = t.clone())
+                        .and_modify(|m| {
+                            if !t.alive {
+                                m.exited_confirmed = true;
+                            }
+                            m.info = t.clone();
+                            if m.workspace_id.is_none() {
+                                m.workspace_id = meta_restored.workspace_id.clone();
+                            }
+                            if m.agent_id.is_none() {
+                                m.agent_id = meta_restored.agent_id.clone();
+                            }
+                            if m.profile_id.is_none() {
+                                m.profile_id = meta_restored.profile_id.clone();
+                            }
+                        })
                         .or_insert_with(|| ManagedTerminalMeta {
+                            exited_confirmed: !t.alive,
                             info: t,
                             worker_record_id: conn.record_id.clone(),
-                            workspace_id: None,
-                            agent_id: None,
-                            profile_id: None,
+                            workspace_id: meta_restored.workspace_id,
+                            agent_id: meta_restored.agent_id,
+                            profile_id: meta_restored.profile_id,
                             size_owner: None,
                             viewers: BTreeSet::new(),
                         });
@@ -1187,7 +1243,7 @@ impl TerminalService {
             }
         }
 
-        let normalized_cwd_filter = cwd_filter.map(normalize_verbatim_cwd);
+        let normalized_cwd_filter = cwd_filter.map(normalize_cwd_for_match);
         let out = self
             .terminals
             .lock()
@@ -1196,7 +1252,7 @@ impl TerminalService {
             .filter(|m| {
                 normalized_cwd_filter
                     .as_deref()
-                    .is_none_or(|c| m.info.cwd.as_deref() == Some(c))
+                    .is_none_or(|c| m.info.cwd.as_deref().is_some_and(|actual| cwd_matches(actual, c)))
             })
             .filter(|m| workspace_filter.is_none_or(|ws| m.workspace_id.as_deref() == Some(ws)))
             .map(|m| self.build_daemon_info(m))
@@ -1313,11 +1369,12 @@ impl TerminalService {
         };
 
         let meta = ManagedTerminalMeta {
+            exited_confirmed: !created.alive,
             info: created,
             worker_record_id: worker.record_id.clone(),
             workspace_id: params.workspace_id.clone(),
             agent_id: params.agent_id.clone(),
-            profile_id: resolved.profile_id,
+            profile_id: resolved.profile_id.clone(),
             size_owner: None,
             viewers: BTreeSet::new(),
         };
@@ -1326,6 +1383,14 @@ impl TerminalService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(terminal_id.clone(), meta);
+        self.save_persisted_terminal_meta(
+            &terminal_id,
+            PersistedTerminalMeta {
+                workspace_id: params.workspace_id.clone(),
+                agent_id: params.agent_id.clone(),
+                profile_id: resolved.profile_id,
+            },
+        );
 
         let _ = self.events_tx.send(TerminalDaemonEvent::TerminalsChanged {
             terminal_id,
@@ -1422,6 +1487,9 @@ impl TerminalService {
             let meta = terms
                 .get_mut(terminal_id)
                 .ok_or_else(|| TerminalServiceError::NotFound(terminal_id.to_owned()))?;
+            if !terminal_info.alive {
+                meta.exited_confirmed = true;
+            }
             meta.info = terminal_info;
             meta.viewers.insert(source_id);
             self.build_daemon_info(meta)
@@ -1576,6 +1644,7 @@ impl TerminalService {
             self.build_daemon_info(meta)
         };
         self.activity.remove(terminal_id);
+        self.remove_persisted_terminal_meta(terminal_id);
         let _ = self.events_tx.send(TerminalDaemonEvent::TerminalsChanged {
             terminal_id: terminal_id.to_owned(),
             cwd: removed_info.cwd.clone(),
@@ -1584,6 +1653,152 @@ impl TerminalService {
             removed: true,
         });
         Ok(removed_info)
+    }
+
+    /// Terminates every terminal belonging to `workspace_id` or rooted at/inside `cwd` and waits
+    /// until the worker confirms child/PTY teardown so directory locks are released on Windows.
+    pub async fn kill_terminals_for_workspace(
+        &self,
+        workspace_id: &str,
+        cwd: Option<&Path>,
+    ) -> usize {
+        let mut candidates = BTreeSet::new();
+        if let Ok(all_terms) = self.list_terminals(None, None).await {
+            for t in all_terms {
+                let ws_match = t.workspace_id.as_deref() == Some(workspace_id);
+                let cwd_match = cwd.is_some_and(|w| {
+                    t.cwd
+                        .as_deref()
+                        .is_some_and(|tc| terminal_cwd_matches_or_is_under(tc, w))
+                });
+                if ws_match || cwd_match {
+                    candidates.insert(t.terminal_id);
+                }
+            }
+        }
+        {
+            let terms = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = self
+                .persisted_meta
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (tid, meta) in terms.iter() {
+                let saved_ws = saved.get(tid).and_then(|s| s.workspace_id.as_deref());
+                let ws_match = meta.workspace_id.as_deref() == Some(workspace_id)
+                    || saved_ws == Some(workspace_id);
+                let cwd_match = cwd.is_some_and(|w| {
+                    meta.info
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|tc| terminal_cwd_matches_or_is_under(tc, w))
+                });
+                if ws_match || cwd_match {
+                    candidates.insert(tid.clone());
+                }
+            }
+            for (tid, s) in saved.iter() {
+                if s.workspace_id.as_deref() == Some(workspace_id) && terms.contains_key(tid) {
+                    candidates.insert(tid.clone());
+                }
+            }
+        }
+
+        let mut killed = Vec::new();
+        for tid in candidates {
+            if self.kill_terminal(&tid).await.is_ok() {
+                killed.push(tid);
+            }
+        }
+
+        if !killed.is_empty() {
+            // Wait until worker `TerminalExit` or `ListTerminals` confirms every killed terminal
+            // has exited and dropped ConPTY handles (not merely `meta.info.alive == false`).
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+            loop {
+                let unresolved: Vec<String> = {
+                    let terms = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+                    let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+                    killed
+                        .iter()
+                        .filter(|tid| {
+                            let Some(meta) = terms.get(tid.as_str()) else {
+                                return false;
+                            };
+                            if meta.exited_confirmed {
+                                return false;
+                            }
+                            workers
+                                .get(&meta.worker_record_id)
+                                .is_some_and(|w| !w.is_closed())
+                        })
+                        .cloned()
+                        .collect()
+                };
+                if unresolved.is_empty() || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+
+                let workers_snapshot: Vec<Arc<WorkerConnection>> = self
+                    .workers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .filter(|w| !w.is_closed())
+                    .cloned()
+                    .collect();
+                for conn in workers_snapshot {
+                    if let Ok(ControlMessage::ListTerminalsResult { terminals }) = conn
+                        .rpc(ControlMessage::ListTerminals, |w, tx| w.list.push_back(tx))
+                        .await
+                    {
+                        let mut by_id = std::collections::HashMap::with_capacity(terminals.len());
+                        for t in terminals {
+                            by_id.insert(t.terminal_id.clone(), t);
+                        }
+                        let mut terms = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+                        for tid in &unresolved {
+                            if let Some(meta) = terms.get_mut(tid)
+                                && meta.worker_record_id == conn.record_id
+                            {
+                                match by_id.get(tid) {
+                                    None => meta.exited_confirmed = true,
+                                    Some(info) if !info.alive => {
+                                        meta.info = info.clone();
+                                        meta.exited_confirmed = true;
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let still_waiting = {
+                    let terms = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+                    let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+                    killed.iter().any(|tid| {
+                        terms.get(tid.as_str()).is_some_and(|m| {
+                            !m.exited_confirmed
+                                && workers
+                                    .get(&m.worker_record_id)
+                                    .is_some_and(|w| !w.is_closed())
+                        })
+                    })
+                };
+                if !still_waiting || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+
+            #[cfg(windows)]
+            {
+                // Yield briefly after ConPTY `ClosePseudoConsole` / `conhost.exe` release so
+                // Windows kernel directory handles finish closing before worktree deletion.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        killed.len()
     }
 
     /// Captures a terminal's current ANSI screen + scrollback snapshot, optionally stripping ANSI
@@ -1790,6 +2005,7 @@ impl TerminalService {
                 return;
             };
             meta.info.alive = false;
+            meta.exited_confirmed = true;
             meta.info.exit_code = exit_code;
             meta.info.latest_revision = meta.info.latest_revision.max(rev);
             self.build_daemon_info(meta)
@@ -1820,6 +2036,37 @@ impl TerminalService {
             terminal: Box::new(Some(info)),
             removed: false,
         });
+    }
+
+    fn save_persisted_terminal_meta(&self, terminal_id: &str, meta: PersistedTerminalMeta) {
+        let home = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .home
+            .clone();
+        let mut map = self
+            .persisted_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(terminal_id.to_owned(), meta);
+        let _ = write_json_atomic(&home.join("terminal-metadata.json"), &*map);
+    }
+
+    fn remove_persisted_terminal_meta(&self, terminal_id: &str) {
+        let home = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .home
+            .clone();
+        let mut map = self
+            .persisted_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.remove(terminal_id).is_some() {
+            let _ = write_json_atomic(&home.join("terminal-metadata.json"), &*map);
+        }
     }
 
     fn build_daemon_info(&self, meta: &ManagedTerminalMeta) -> DaemonTerminalInfo {
@@ -1868,20 +2115,38 @@ impl TerminalService {
     }
 }
 
+fn load_persisted_terminal_meta(home: &Path) -> BTreeMap<String, PersistedTerminalMeta> {
+    read_file_with_retry(&home.join("terminal-metadata.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 fn resolve_worker_executable(explicit: Option<&Path>) -> PathBuf {
+    let env_exe = std::env::var_os("LYREL_TERMINAL_WORKER_EXE")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    resolve_worker_executable_with(explicit, env_exe.as_deref(), current_exe.as_deref())
+}
+
+fn resolve_worker_executable_with(
+    explicit: Option<&Path>,
+    env_exe: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> PathBuf {
     if let Some(p) = explicit
         && p.exists()
     {
         return p.to_path_buf();
     }
-    if let Ok(raw) = std::env::var("LYREL_TERMINAL_WORKER_EXE") {
-        let p = PathBuf::from(raw);
-        if p.exists() {
-            return p;
-        }
+    if let Some(p) = env_exe
+        && p.exists()
+    {
+        return p.to_path_buf();
     }
     let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
-    if let Ok(current) = std::env::current_exe() {
+    if let Some(current) = current_exe {
         let mut search_dirs = Vec::new();
         if let Some(parent) = current.parent() {
             search_dirs.push(parent.to_path_buf());
@@ -1894,6 +2159,7 @@ fn resolve_worker_executable(explicit: Option<&Path>) -> PathBuf {
         for name in [
             format!("lyrel-terminal-worker{exe_suffix}"),
             format!("lyrel-daemon{exe_suffix}"),
+            format!("lyrel{exe_suffix}"),
         ] {
             for dir in &search_dirs {
                 let candidate = dir.join(&name);
@@ -1902,7 +2168,7 @@ fn resolve_worker_executable(explicit: Option<&Path>) -> PathBuf {
                 }
             }
         }
-        return current;
+        return current.to_path_buf();
     }
     PathBuf::from(format!("lyrel-terminal-worker{exe_suffix}"))
 }
@@ -1979,6 +2245,86 @@ fn normalize_verbatim_cwd(path: &str) -> String {
     path.to_owned()
 }
 
+fn normalize_cwd_for_match(path: &str) -> String {
+    let stripped = normalize_verbatim_cwd(path);
+    #[cfg(windows)]
+    {
+        let mut slash_norm = stripped.replace('/', r"\");
+        while slash_norm.len() > 3 && slash_norm.ends_with('\\') {
+            slash_norm.pop();
+        }
+        slash_norm
+    }
+    #[cfg(not(windows))]
+    {
+        let mut norm = stripped;
+        while norm.len() > 1 && norm.ends_with('/') {
+            norm.pop();
+        }
+        norm
+    }
+}
+
+fn cwd_matches(actual: &str, normalized_filter: &str) -> bool {
+    let normalized_actual = normalize_cwd_for_match(actual);
+    #[cfg(windows)]
+    {
+        normalized_actual.eq_ignore_ascii_case(normalized_filter)
+    }
+    #[cfg(not(windows))]
+    {
+        normalized_actual == normalized_filter
+    }
+}
+
+fn terminal_cwd_matches_or_is_under(actual: &str, target_cwd: &Path) -> bool {
+    let norm_actual = normalize_cwd_for_match(actual);
+    let canon_actual = std::fs::canonicalize(actual)
+        .ok()
+        .map(|p| normalize_cwd_for_match(&p.to_string_lossy()));
+    let mut target_forms = vec![normalize_cwd_for_match(&target_cwd.to_string_lossy())];
+    if let Ok(canon_target) = std::fs::canonicalize(target_cwd) {
+        let cf = normalize_cwd_for_match(&canon_target.to_string_lossy());
+        if !target_forms.contains(&cf) {
+            target_forms.push(cf);
+        }
+    }
+
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let actual_forms: Vec<&str> = std::iter::once(norm_actual.as_str())
+        .chain(canon_actual.as_deref())
+        .collect();
+
+    for a in actual_forms {
+        for t in &target_forms {
+            let matches_exact = if cfg!(windows) {
+                a.eq_ignore_ascii_case(t)
+            } else {
+                a == t
+            };
+            if matches_exact {
+                return true;
+            }
+            let prefix = if t.ends_with(sep) {
+                t.clone()
+            } else {
+                format!("{t}{sep}")
+            };
+            let matches_child = if cfg!(windows) {
+                a.len() > prefix.len()
+                    && a.get(..prefix.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+            } else {
+                a.starts_with(&prefix)
+            };
+            if matches_child {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn slice_lines(text: &str, start: Option<i64>, end: Option<i64>) -> String {
     if start.is_none() && end.is_none() {
         return text.to_owned();
@@ -1998,4 +2344,109 @@ fn slice_lines(text: &str, start: Option<i64>, end: Option<i64>) -> String {
         return String::new();
     }
     lines[s..e].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_worker_executable_falls_back_to_lyrel_current_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+        let lyrel_exe = tmp.path().join(format!("lyrel{exe_suffix}"));
+        std::fs::write(&lyrel_exe, b"stub").unwrap();
+
+        let resolved = resolve_worker_executable_with(None, None, Some(&lyrel_exe));
+        assert_eq!(resolved, lyrel_exe);
+
+        // When dedicated `lyrel-terminal-worker` sits beside `lyrel`, prefer it.
+        let worker_exe = tmp
+            .path()
+            .join(format!("lyrel-terminal-worker{exe_suffix}"));
+        std::fs::write(&worker_exe, b"stub").unwrap();
+        let resolved2 = resolve_worker_executable_with(None, None, Some(&lyrel_exe));
+        assert_eq!(resolved2, worker_exe);
+
+        // Explicit / env override outrank siblings.
+        let env_exe = tmp.path().join(format!("custom-worker{exe_suffix}"));
+        std::fs::write(&env_exe, b"stub").unwrap();
+        let resolved3 = resolve_worker_executable_with(None, Some(&env_exe), Some(&lyrel_exe));
+        assert_eq!(resolved3, env_exe);
+    }
+
+    #[test]
+    fn persisted_terminal_metadata_restores_workspace_id_across_reinit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc1 = TerminalService::initialize(TerminalServiceConfig::new(tmp.path().to_path_buf()));
+        svc1.save_persisted_terminal_meta(
+            "term_keep_1",
+            PersistedTerminalMeta {
+                workspace_id: Some("ws_alpha".to_owned()),
+                agent_id: Some("agent_1".to_owned()),
+                profile_id: Some("pwsh".to_owned()),
+            },
+        );
+        drop(svc1);
+
+        let svc2 = TerminalService::initialize(TerminalServiceConfig::new(tmp.path().to_path_buf()));
+        let loaded = svc2
+            .persisted_meta
+            .lock()
+            .unwrap()
+            .get("term_keep_1")
+            .cloned()
+            .expect("persisted metadata loaded on reinit");
+        assert_eq!(loaded.workspace_id.as_deref(), Some("ws_alpha"));
+        assert_eq!(loaded.agent_id.as_deref(), Some("agent_1"));
+        assert_eq!(loaded.profile_id.as_deref(), Some("pwsh"));
+
+        svc2.remove_persisted_terminal_meta("term_keep_1");
+        assert!(!svc2.persisted_meta.lock().unwrap().contains_key("term_keep_1"));
+    }
+
+    #[test]
+    fn cwd_matches_handles_slashes_and_verbatim_prefixes() {
+        let filter = normalize_cwd_for_match(r"\\?\C:/Users/Test/Repo/");
+        #[cfg(windows)]
+        assert!(cwd_matches(r"c:\users\test\repo", &filter));
+        #[cfg(not(windows))]
+        assert!(cwd_matches(r"\\?\C:/Users/Test/Repo", &filter));
+    }
+
+    #[test]
+    fn terminal_cwd_matches_or_is_under_handles_subdirectories_and_non_siblings() {
+        let base = Path::new(r"C:\Users\Test\worktrees\wt_1");
+        #[cfg(windows)]
+        {
+            assert!(terminal_cwd_matches_or_is_under(
+                r"\\?\c:/users/test/worktrees/wt_1/",
+                base
+            ));
+            assert!(terminal_cwd_matches_or_is_under(
+                r"c:\users\test\worktrees\wt_1\src\app",
+                base
+            ));
+            assert!(!terminal_cwd_matches_or_is_under(
+                r"C:\Users\Test\worktrees\wt_10",
+                base
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            let unix_base = Path::new("/tmp/worktrees/wt_1");
+            assert!(terminal_cwd_matches_or_is_under(
+                "/tmp/worktrees/wt_1/",
+                unix_base
+            ));
+            assert!(terminal_cwd_matches_or_is_under(
+                "/tmp/worktrees/wt_1/src/app",
+                unix_base
+            ));
+            assert!(!terminal_cwd_matches_or_is_under(
+                "/tmp/worktrees/wt_10",
+                unix_base
+            ));
+        }
+    }
 }

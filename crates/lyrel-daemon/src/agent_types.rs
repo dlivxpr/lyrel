@@ -794,32 +794,144 @@ pub fn resolve_binary_on_path(binary: &str) -> Option<PathBuf> {
     }
     let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]
-    let exts: Vec<String> = {
-        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-        raw.split(';')
+    let pathext_var = std::env::var_os("PATHEXT")
+        .unwrap_or_else(|| std::ffi::OsString::from(".COM;.EXE;.BAT;.CMD"));
+    #[cfg(not(windows))]
+    let pathext_var = std::ffi::OsString::new();
+
+    let index = get_or_build_path_index(&path_var, &pathext_var);
+    index.resolve(trimmed)
+}
+
+const PATH_LOOKUP_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct PathLookupIndex {
+    built_at: std::time::Instant,
+    path_var: std::ffi::OsString,
+    pathext_var: std::ffi::OsString,
+    #[cfg(windows)]
+    exts: Vec<String>,
+    #[cfg(windows)]
+    dirs: Vec<std::collections::HashMap<String, PathBuf>>,
+    #[cfg(not(windows))]
+    dirs: Vec<std::collections::HashMap<std::ffi::OsString, PathBuf>>,
+}
+
+impl PathLookupIndex {
+    fn build(path_var: std::ffi::OsString, pathext_var: std::ffi::OsString) -> Self {
+        #[cfg(windows)]
+        let exts: Vec<String> = pathext_var
+            .to_string_lossy()
+            .split(';')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase())
-            .collect()
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(trimmed);
-        if candidate.is_file() {
-            return Some(candidate);
+            .collect();
+
+        let mut seen_dirs = std::collections::HashSet::new();
+        let mut dirs = Vec::new();
+        for dir in std::env::split_paths(&path_var) {
+            if !seen_dirs.insert(dir.clone()) {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries = std::collections::HashMap::new();
+            for entry in rd.flatten() {
+                // `file_type()` uses `WIN32_FIND_DATA` on Windows without an extra `CreateFileW`.
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    continue;
+                }
+                #[cfg(windows)]
+                {
+                    let key = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    entries.entry(key).or_insert_with(|| entry.path());
+                }
+                #[cfg(not(windows))]
+                {
+                    entries.entry(entry.file_name()).or_insert_with(|| entry.path());
+                }
+            }
+            if !entries.is_empty() {
+                dirs.push(entries);
+            }
         }
+
+        Self {
+            built_at: std::time::Instant::now(),
+            path_var,
+            pathext_var,
+            #[cfg(windows)]
+            exts,
+            dirs,
+        }
+    }
+
+    fn resolve(&self, trimmed: &str) -> Option<PathBuf> {
         #[cfg(windows)]
         {
-            if candidate.extension().is_none() {
-                for ext in &exts {
-                    let with_ext = dir.join(format!("{trimmed}{ext}"));
-                    if with_ext.is_file() {
-                        return Some(with_ext);
+            let lower = trimmed.to_ascii_lowercase();
+            let has_ext = Path::new(trimmed).extension().is_some();
+            for entries in &self.dirs {
+                if let Some(p) = entries.get(&lower)
+                    && p.is_file()
+                {
+                    return Some(p.clone());
+                }
+                if !has_ext {
+                    for ext in &self.exts {
+                        let key = format!("{lower}{ext}");
+                        if let Some(p) = entries.get(&key)
+                            && p.is_file()
+                        {
+                            return Some(p.clone());
+                        }
                     }
                 }
             }
+            None
+        }
+        #[cfg(not(windows))]
+        {
+            let key = std::ffi::OsStr::new(trimmed);
+            for entries in &self.dirs {
+                if let Some(p) = entries.get(key)
+                    && p.is_file()
+                {
+                    return Some(p.clone());
+                }
+            }
+            None
         }
     }
-    None
+}
+
+fn get_or_build_path_index(
+    path_var: &std::ffi::OsStr,
+    pathext_var: &std::ffi::OsStr,
+) -> Arc<PathLookupIndex> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Arc<PathLookupIndex>>>> =
+        std::sync::OnceLock::new();
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if let Some(existing) = guard.as_ref()
+        && existing.path_var.as_os_str() == path_var
+        && existing.pathext_var.as_os_str() == pathext_var
+        && now.saturating_duration_since(existing.built_at) < PATH_LOOKUP_CACHE_TTL
+    {
+        return Arc::clone(existing);
+    }
+    let fresh = Arc::new(PathLookupIndex::build(
+        path_var.to_os_string(),
+        pathext_var.to_os_string(),
+    ));
+    *guard = Some(Arc::clone(&fresh));
+    fresh
 }
 
 /// Internal HTTP MCP endpoint descriptor injected only for providers that do NOT declare native

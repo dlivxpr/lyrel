@@ -249,6 +249,90 @@ pub struct FsFileWriteInputDto {
     pub expected_revision: Option<String>,
 }
 
+/// Outcome returned by `HostApi.subscribeDirectoryWatch`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct DirectorySubscribeResultDto {
+    /// Server-assigned (or legacy-echoed) subscription identifier.
+    pub subscription_id: String,
+    /// Watched workspace or repository root directory.
+    pub cwd: String,
+    /// Normalized POSIX relative subdirectory path (`""` for root).
+    pub path: String,
+}
+
+/// Safe bounded local file payload returned by `HostApi.readLocalFileBytes`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct LocalFileReadDto {
+    /// File basename.
+    pub name: String,
+    /// Detected MIME type.
+    pub mime_type: String,
+    /// Exact byte length of the file.
+    pub size: u64,
+    /// Base64-encoded file bytes.
+    pub bytes_base64: String,
+}
+
+/// Real-time `checkout_status_update` event forwarded by `HostRuntime.onCheckoutStatusUpdate`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct CheckoutStatusUpdateEventDto {
+    /// Host identifier that emitted the event.
+    pub host_id: String,
+    /// Workspace identifier whose checkout status changed.
+    pub workspace_id: String,
+    /// Working directory path.
+    pub cwd: String,
+    /// Monotonic git runtime revision counter.
+    pub revision: u64,
+}
+
+/// Real-time `lyrel.fs.directory.update` event forwarded by `HostRuntime.onDirectoryUpdate`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct DirectoryWatchUpdateEventDto {
+    /// Host identifier that emitted the event.
+    pub host_id: String,
+    /// Active subscription identifier.
+    pub subscription_id: String,
+    /// Watched root directory.
+    pub cwd: String,
+    /// Normalized POSIX relative subdirectory path (`""` for root).
+    pub path: String,
+    /// Debounced POSIX-normalized relative paths that changed.
+    pub changed_paths: Vec<String>,
+}
+
+/// Real-time `agent_attention_required` event forwarded by `HostRuntime.onAgentAttentionRequired`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct AgentAttentionEventDto {
+    /// Host identifier that emitted the event.
+    pub host_id: String,
+    /// Agent identifier requiring attention.
+    pub agent_id: String,
+    /// Optional owning workspace identifier.
+    pub workspace_id: Option<String>,
+    /// Attention reason (`"finished"`, `"permission_request"`, `"error"`, etc.).
+    pub reason: String,
+    /// Optional notification title.
+    pub title: Option<String>,
+    /// Optional notification body.
+    pub body: Option<String>,
+}
+
+/// Real-time `terminal_attention_required` event forwarded by `HostRuntime.onTerminalAttentionRequired`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct TerminalAttentionEventDto {
+    /// Host identifier that emitted the event.
+    pub host_id: String,
+    /// Terminal identifier requiring attention.
+    pub terminal_id: String,
+    /// Optional owning workspace identifier.
+    pub workspace_id: Option<String>,
+    /// Attention reason (`"needs_input"`, `"finished"`, etc.).
+    pub reason: String,
+    /// Optional terminal title.
+    pub title: Option<String>,
+}
+
 /// Input options for `HostApi.createWorktreeFromForgeCheckout`.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct CreateWorktreeFromForgeInputDto {
@@ -538,6 +622,302 @@ pub fn parse_checkout_diff_snapshot(resp: &Value) -> DiffSnapshotDto {
     }
 }
 
+/// Parses `lyrel.fs.directory.subscribe.response`.
+pub fn parse_directory_subscribe_result(resp: &Value) -> DirectorySubscribeResultDto {
+    let p = payload_of(resp);
+    DirectorySubscribeResultDto {
+        subscription_id: req_str(p, "subscriptionId"),
+        cwd: req_str(p, "cwd"),
+        path: req_str(p, "path"),
+    }
+}
+
+/// Parses `checkout_status_update` notification payload.
+pub fn parse_checkout_status_update_event(
+    host_id: &str,
+    payload: &Value,
+) -> Option<CheckoutStatusUpdateEventDto> {
+    let p = payload_of(payload);
+    let workspace_id = opt_str(p, "workspaceId").unwrap_or_default();
+    let cwd = opt_str(p, "cwd").unwrap_or_default();
+    if workspace_id.is_empty() && cwd.is_empty() {
+        return None;
+    }
+    Some(CheckoutStatusUpdateEventDto {
+        host_id: host_id.to_owned(),
+        workspace_id,
+        cwd,
+        revision: p.get("revision").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
+/// Parses `lyrel.fs.directory.update` notification payload.
+pub fn parse_directory_watch_update_event(
+    host_id: &str,
+    payload: &Value,
+) -> Option<DirectoryWatchUpdateEventDto> {
+    let p = payload_of(payload);
+    let subscription_id = opt_str(p, "subscriptionId")?;
+    Some(DirectoryWatchUpdateEventDto {
+        host_id: host_id.to_owned(),
+        subscription_id,
+        cwd: req_str(p, "cwd"),
+        path: req_str(p, "path"),
+        changed_paths: opt_str_vec(p, "changedPaths"),
+    })
+}
+
+/// Parses `agent_attention_required` notification payload.
+pub fn parse_agent_attention_event(
+    host_id: &str,
+    payload: &Value,
+) -> Option<AgentAttentionEventDto> {
+    let p = payload_of(payload);
+    let agent_id = opt_str(p, "agentId")?;
+    Some(AgentAttentionEventDto {
+        host_id: host_id.to_owned(),
+        agent_id,
+        workspace_id: opt_str(p, "workspaceId"),
+        reason: opt_str(p, "reason").unwrap_or_else(|| "attention".to_owned()),
+        title: opt_str(p, "title"),
+        body: opt_str(p, "body"),
+    })
+}
+
+/// Parses `terminal_attention_required` notification payload.
+pub fn parse_terminal_attention_event(
+    host_id: &str,
+    payload: &Value,
+) -> Option<TerminalAttentionEventDto> {
+    let p = payload_of(payload);
+    let terminal_id = opt_str(p, "terminalId")?;
+    let activity = p.get("activity");
+    let workspace_id = opt_str(p, "workspaceId")
+        .or_else(|| activity.and_then(|a| opt_str(a, "workspaceId")));
+    let title = opt_str(p, "title").or_else(|| activity.and_then(|a| opt_str(a, "title")));
+    Some(TerminalAttentionEventDto {
+        host_id: host_id.to_owned(),
+        terminal_id,
+        workspace_id,
+        reason: opt_str(p, "reason").unwrap_or_else(|| "needs_input".to_owned()),
+        title,
+    })
+}
+
+/// Maximum bytes read by `read_local_file_bytes` (`20 MiB`).
+pub const MAX_LOCAL_FILE_READ_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Decodes a `file://` URI or returns a trimmed local filesystem path string.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn parse_local_uri_or_path(raw: &str) -> Result<String, String> {
+    use crate::error::{CODE_INVALID_ARGUMENT, coded_error};
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(coded_error(
+            CODE_INVALID_ARGUMENT,
+            "uri_or_path must not be empty",
+            false,
+        ));
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("file://")
+        .or_else(|| trimmed.strip_prefix("FILE://"))
+    else {
+        return Ok(trimmed.to_owned());
+    };
+
+    let decoded = percent_decode_utf8(rest).map_err(|msg| {
+        coded_error(CODE_INVALID_ARGUMENT, format!("invalid file URI: {msg}"), false)
+    })?;
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(after_localhost) = decoded
+            .strip_prefix("localhost/")
+            .or_else(|| decoded.strip_prefix("LOCALHOST/"))
+        {
+            return Ok(normalize_windows_uri_path(after_localhost));
+        }
+        if let Some(after_slash) = decoded.strip_prefix('/') {
+            return Ok(normalize_windows_uri_path(after_slash));
+        }
+        if !decoded.is_empty() {
+            // UNC `file://server/share/file` -> `\\server\share\file`
+            return Ok(format!(r"\\{}", decoded.replace('/', r"\")));
+        }
+        Err(coded_error(
+            CODE_INVALID_ARGUMENT,
+            "invalid file URI path",
+            false,
+        ))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(after_localhost) = decoded.strip_prefix("localhost/") {
+            return Ok(format!("/{after_localhost}"));
+        }
+        if decoded.starts_with('/') {
+            return Ok(decoded);
+        }
+        Err(coded_error(
+            CODE_INVALID_ARGUMENT,
+            "file URI must have a local path",
+            false,
+        ))
+    }
+}
+
+#[cfg(all(
+    target_os = "windows",
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+))]
+fn normalize_windows_uri_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        path.replace('/', r"\")
+    } else {
+        format!("/{}", path).replace('/', r"\")
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn percent_decode_utf8(input: &str) -> Result<String, &'static str> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("incomplete percent-encoding");
+            }
+            let hi = hex_val(bytes[i + 1]).ok_or("invalid hex digit")?;
+            let lo = hex_val(bytes[i + 2]).ok_or("invalid hex digit")?;
+            let byte = (hi << 4) | lo;
+            if byte == 0 {
+                return Err("NUL byte in file URI");
+            }
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "non-UTF-8 percent-encoded file URI")
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn detect_local_mime_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
+        Some("pdf") => "application/pdf",
+        Some("md" | "markdown") => "text/markdown",
+        Some("txt" | "log") => "text/plain",
+        Some("json") => "application/json",
+        Some("rs") => "text/x-rust",
+        Some("ts") => "text/typescript",
+        Some("tsx") => "text/tsx",
+        Some("js" | "mjs" | "cjs") => "application/javascript",
+        Some("jsx") => "text/jsx",
+        Some("css") => "text/css",
+        Some("html" | "htm") => "text/html",
+        Some("yml" | "yaml") => "application/yaml",
+        Some("toml") => "application/toml",
+        Some("xml") => "application/xml",
+        Some("csv") => "text/csv",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Safely reads a local file (supporting `file://` URIs and Windows/POSIX paths) with a
+/// `20 MiB` size ceiling and `$LYREL_HOME` secret / traversal hard-rejection.
+pub fn read_local_file_bytes(uri_or_path: &str) -> Result<LocalFileReadDto, String> {
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    {
+        let _ = uri_or_path;
+        check_native_path_ops_supported("HostApi.readLocalFileBytes", false)?;
+        unreachable!()
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    {
+        use crate::error::{CODE_INVALID_ARGUMENT, coded_error};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let local_path = parse_local_uri_or_path(uri_or_path)?;
+        let validated = validate_local_file_read_path(&local_path)?;
+        let meta = std::fs::metadata(&validated).map_err(|err| {
+            coded_error(
+                CODE_INVALID_ARGUMENT,
+                format!("failed to stat local file: {err}"),
+                false,
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(coded_error(
+                CODE_INVALID_ARGUMENT,
+                "target path is not a regular file",
+                false,
+            ));
+        }
+        if meta.len() > MAX_LOCAL_FILE_READ_BYTES {
+            return Err(coded_error(
+                "file_too_large",
+                format!(
+                    "local file size {} bytes exceeds maximum {} bytes",
+                    meta.len(),
+                    MAX_LOCAL_FILE_READ_BYTES
+                ),
+                false,
+            ));
+        }
+        let bytes = std::fs::read(&validated).map_err(|err| {
+            coded_error(
+                CODE_INVALID_ARGUMENT,
+                format!("failed to read local file: {err}"),
+                false,
+            )
+        })?;
+        let name = validated
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "file".to_owned());
+        let mime_type = detect_local_mime_type(&validated).to_owned();
+        let size = bytes.len() as u64;
+        let bytes_base64 = STANDARD.encode(&bytes);
+        Ok(LocalFileReadDto {
+            name,
+            mime_type,
+            size,
+            bytes_base64,
+        })
+    }
+}
+
 /// Checks whether desktop native path actions (`openPath`, `revealPath`) are supported.
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android", test))]
 pub fn check_native_path_ops_supported(feature: &str, supported: bool) -> Result<(), String> {
@@ -603,6 +983,166 @@ fn strip_windows_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf
         std::path::PathBuf::from(rest)
     } else {
         path
+    }
+}
+
+/// Validates a local file path for `read_local_file_bytes`:
+/// - Strictly rejects `..` traversal, NUL bytes, keypair/credential filenames anywhere on disk
+/// - Strictly rejects any path (or symlink target) inside `$LYREL_HOME`, `~/.lyrel`, or `~/.paseo`
+///   (and `keys`/`auth`/`secrets` inside those daemon homes)
+/// - Allows ordinary project directories such as `src/auth/logo.png` outside `$LYREL_HOME`.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn validate_local_file_read_path(path: &str) -> Result<std::path::PathBuf, String> {
+    use crate::error::{CODE_INVALID_ARGUMENT, coded_error};
+
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(coded_error(
+            CODE_INVALID_ARGUMENT,
+            "path must not be empty",
+            false,
+        ));
+    }
+    validate_local_read_segments(trimmed)?;
+
+    let pb = std::path::PathBuf::from(trimmed);
+    if let Ok(link_target) = std::fs::read_link(&pb) {
+        let joined = if link_target.is_absolute() {
+            link_target
+        } else if let Some(parent) = pb.parent() {
+            parent.join(link_target)
+        } else {
+            link_target
+        };
+        validate_local_read_segments(&joined.to_string_lossy())?;
+        if is_inside_daemon_home(&joined) {
+            return Err(coded_error(
+                "path_forbidden",
+                "refusing symlink escape into daemon home directory",
+                false,
+            ));
+        }
+    }
+
+    let canon = match std::fs::canonicalize(&pb) {
+        Ok(resolved) => resolved,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(coded_error(
+                CODE_INVALID_ARGUMENT,
+                format!("path does not exist: {trimmed}"),
+                false,
+            ));
+        }
+        Err(err) => {
+            return Err(coded_error(
+                CODE_INVALID_ARGUMENT,
+                format!("failed to resolve path: {err}"),
+                false,
+            ));
+        }
+    };
+    validate_local_read_segments(&canon.to_string_lossy())?;
+    if is_inside_daemon_home(&canon) {
+        return Err(coded_error(
+            "path_forbidden",
+            "refusing forbidden daemon home path for local file read",
+            false,
+        ));
+    }
+    if !canon.exists() {
+        return Err(coded_error(
+            CODE_INVALID_ARGUMENT,
+            format!("path does not exist: {trimmed}"),
+            false,
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    let final_path = strip_windows_verbatim_prefix(canon);
+    #[cfg(not(target_os = "windows"))]
+    let final_path = canon;
+
+    Ok(final_path)
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn validate_local_read_segments(path_str: &str) -> Result<(), String> {
+    use crate::error::coded_error;
+
+    const BANNED_FILES: &[&str] = &[
+        "local-credential",
+        "daemon-keypair.json",
+        "hub-relationship",
+        "hub-credentials.json",
+        "hosts.json",
+        "terminal-worker",
+    ];
+
+    let normalized = path_str.replace('\\', "/");
+    for seg in normalized.split('/') {
+        if seg == ".." {
+            return Err(coded_error(
+                "path_forbidden",
+                "refusing forbidden path segment for local file read",
+                false,
+            ));
+        }
+        let lower = seg.to_ascii_lowercase();
+        let stripped = lower.trim_start_matches('.');
+        if stripped.starts_with("client-keypair.json")
+            || stripped.starts_with("daemon-keypair.json")
+            || BANNED_FILES.contains(&stripped)
+        {
+            return Err(coded_error(
+                "path_forbidden",
+                "refusing forbidden secret path for local file read",
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn is_inside_daemon_home(candidate: &std::path::Path) -> bool {
+    let mut homes: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(env_home) = std::env::var_os("LYREL_HOME").filter(|v| !v.is_empty()) {
+        homes.push(std::path::PathBuf::from(env_home));
+    }
+    if let Some(user_home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+    {
+        let h = std::path::PathBuf::from(user_home);
+        homes.push(h.join(".lyrel"));
+        homes.push(h.join(".paseo"));
+    }
+
+    let cand_norm = normalize_cmp_path(candidate);
+    for home in homes {
+        let resolved_home = std::fs::canonicalize(&home).unwrap_or(home);
+        let home_norm = normalize_cmp_path(&resolved_home);
+        if !home_norm.is_empty()
+            && (cand_norm == home_norm || cand_norm.starts_with(&format!("{home_norm}/")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn normalize_cmp_path(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let stripped = s
+        .strip_prefix("//?/")
+        .filter(|rest| !rest.starts_with("UNC/"))
+        .unwrap_or(&s)
+        .trim_end_matches('/');
+    if cfg!(windows) {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_owned()
     }
 }
 
@@ -825,6 +1365,94 @@ mod tests {
                 "expected path_forbidden for symlink escape, got {err}"
             );
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[test]
+    fn read_local_file_bytes_handles_paths_file_uris_limits_and_secrets() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let base = std::env::temp_dir().join(format!(
+            "lyrel_slice3_read_local_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("my folder");
+        std::fs::create_dir_all(&sub).expect("create test dir");
+
+        let file_path = sub.join("sample image.png");
+        let payload = b"\x89PNG\r\n\x1a\nhello";
+        std::fs::write(&file_path, payload).expect("write test file");
+
+        // 1. Direct path read.
+        let direct = read_local_file_bytes(&file_path.to_string_lossy()).expect("direct read");
+        assert_eq!(direct.name, "sample image.png");
+        assert_eq!(direct.mime_type, "image/png");
+        assert_eq!(direct.size, payload.len() as u64);
+        assert_eq!(STANDARD.decode(&direct.bytes_base64).unwrap(), payload);
+
+        // 2. file:// URI with percent-encoded space.
+        let slashed = file_path.to_string_lossy().replace('\\', "/");
+        let uri = if slashed.starts_with('/') {
+            format!("file://{slashed}").replace(' ', "%20")
+        } else {
+            format!("file:///{slashed}").replace(' ', "%20")
+        };
+        let from_uri = read_local_file_bytes(&uri).expect("uri read");
+        assert_eq!(from_uri, direct);
+
+        // 3. Rejects directory, traversal, and secret paths.
+        assert!(read_local_file_bytes(&sub.to_string_lossy()).is_err());
+        assert!(read_local_file_bytes("../secret.txt").is_err());
+        assert!(read_local_file_bytes("file:///tmp/client-keypair.json").is_err());
+
+        // 4. Allows workspace files under directories like `src/auth/logo.png` outside `$LYREL_HOME`,
+        //    while blocking files inside `$LYREL_HOME` (and `keys`/`auth`/`secrets` inside it).
+        let auth_dir = base.join("src").join("auth");
+        std::fs::create_dir_all(&auth_dir).expect("create src/auth");
+        let auth_logo = auth_dir.join("logo.png");
+        std::fs::write(&auth_logo, payload).expect("write src/auth/logo.png");
+        let auth_read =
+            read_local_file_bytes(&auth_logo.to_string_lossy()).expect("src/auth/logo.png allowed");
+        assert_eq!(auth_read.name, "logo.png");
+        assert_eq!(auth_read.mime_type, "image/png");
+
+        if let Some(existing_lyrel_home) = std::env::var_os("LYREL_HOME") {
+            let _ = existing_lyrel_home;
+        } else {
+            // Test `$LYREL_HOME`-style path blocking without mutating env globally if already set,
+            // or guard via explicit tempdir check when unset.
+            let fake_home = base.join("fake_lyrel_home");
+            let fake_keys = fake_home.join("keys");
+            std::fs::create_dir_all(&fake_keys).expect("create fake home keys");
+            let key_file = fake_keys.join("id_ed25519");
+            std::fs::write(&key_file, b"secret").expect("write key file");
+            let prev = std::env::var_os("LYREL_HOME");
+            unsafe {
+                std::env::set_var("LYREL_HOME", &fake_home);
+            }
+            let home_err = read_local_file_bytes(&key_file.to_string_lossy())
+                .expect_err("must reject reads inside $LYREL_HOME");
+            assert!(home_err.contains("path_forbidden"), "got {home_err}");
+            if let Some(v) = prev {
+                unsafe { std::env::set_var("LYREL_HOME", v) };
+            } else {
+                unsafe { std::env::remove_var("LYREL_HOME") };
+            }
+        }
+
+        // 5. Rejects oversized file (> 20 MiB).
+        let big_path = sub.join("too_big.bin");
+        {
+            let f = std::fs::File::create(&big_path).expect("create big file");
+            f.set_len(MAX_LOCAL_FILE_READ_BYTES + 1).expect("set_len");
+        }
+        let big_err =
+            read_local_file_bytes(&big_path.to_string_lossy()).expect_err("must reject big file");
+        assert!(big_err.contains("file_too_large"), "got {big_err}");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

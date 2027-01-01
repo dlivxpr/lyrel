@@ -326,6 +326,20 @@ export function isStaleWriteConflictError(err: unknown): boolean {
   return String(err ?? "").includes("stale_write_conflict");
 }
 
+/** Line ending convention preserved across loads and saves. */
+export type LineSeparator = "\r\n" | "\n";
+
+/** Detects whether text uses CRLF (`\r\n`) or LF (`\n`) line endings. */
+export function detectLineSeparator(content: string): LineSeparator {
+  return content.includes("\r\n") ? "\r\n" : "\n";
+}
+
+/** Normalizes line endings in `content` to match `lineSeparator`. */
+export function applyLineSeparator(content: string, lineSeparator: LineSeparator): string {
+  const lf = content.replace(/\r\n|\r/g, "\n");
+  return lineSeparator === "\r\n" ? lf.replace(/\n/g, "\r\n") : lf;
+}
+
 /** Checks whether an extension indicates an image that requires base64 binary reads. */
 export function isImageFilePath(filePath: string): boolean {
   return IMAGE_EXTS.has(fileExtension(filePath));

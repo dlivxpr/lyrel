@@ -18,6 +18,8 @@ export const COMMAND_IDS = {
   agentNewTab: "agent.newTab",
   diffNewTab: "diff.newTab",
   fileNewTab: "file.newTab",
+  editorSave: "editor.save",
+  workspaceMarkUnread: "workspace.markUnread",
   composerModel: "composer.model",
   composerThinking: "composer.thinking",
   composerMode: "composer.mode",

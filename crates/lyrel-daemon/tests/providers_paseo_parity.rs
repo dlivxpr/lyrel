@@ -319,21 +319,38 @@ async fn omp_paseo_parity_and_v19_wire_protocol() {
     let mut saw_usage = false;
     let mut saw_notify_notice = false;
     let mut saw_spurious_permission = false;
-    while let Ok(ev) = rx.try_recv() {
-        match ev {
-            AgentStreamEvent::UsageUpdated {
-                input_tokens: 12,
-                output_tokens: 8,
-            } => saw_usage = true,
-            AgentStreamEvent::TimelineItem { item, .. }
-                if item.get("type").and_then(Value::as_str) == Some("extension_ui_notice") =>
-            {
-                saw_notify_notice = true;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if saw_usage && saw_notify_notice {
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, AgentStreamEvent::PermissionRequested { .. }) {
+                    saw_spurious_permission = true;
+                }
             }
-            AgentStreamEvent::PermissionRequested { .. } => {
-                saw_spurious_permission = true;
-            }
-            _ => {}
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(ev)) => match ev {
+                AgentStreamEvent::UsageUpdated {
+                    input_tokens: 12,
+                    output_tokens: 8,
+                } => saw_usage = true,
+                AgentStreamEvent::TimelineItem { item, .. }
+                    if item.get("type").and_then(Value::as_str) == Some("extension_ui_notice") =>
+                {
+                    saw_notify_notice = true;
+                }
+                AgentStreamEvent::PermissionRequested { .. } => {
+                    saw_spurious_permission = true;
+                }
+                _ => {}
+            },
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
         }
     }
     assert!(saw_usage, "OMP usage event must be emitted");

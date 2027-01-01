@@ -1,11 +1,15 @@
 import { expect, test } from "nsh/test";
 import {
   attachmentIconContract,
+  buildSafeImageDataUrl,
   createForkChatHistoryAttachment,
+  decodeBase64ToBytes,
   DEFAULT_MAX_IMAGE_BYTES,
+  encodeBytesToBase64,
   foldLongPasteToAttachment,
   LONG_PASTE_FOLD_CHAR_THRESHOLD,
   LONG_PASTE_FOLD_LINE_THRESHOLD,
+  readLocalUriAttachment,
   registerAttachmentSourceExtension,
   resolveAttachmentSourceExtension,
   shouldFoldLongPaste,
@@ -139,4 +143,41 @@ test("serializable icon contract covers Slice 1 types and reserved Forge/Review/
   });
   expect(forgeContract.kind).toBe("forge");
   expect(forgeContract.iconName).toBe("external-link");
+});
+
+test("base64 helpers and readLocalUriAttachment decode Explorer paste.uris/drop files safely", async () => {
+  const sample = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+  const b64 = encodeBytesToBase64(sample);
+  expect(decodeBase64ToBytes(b64)).toEqual(sample);
+
+  expect(buildSafeImageDataUrl("image/png", b64)).toBe(`data:image/png;base64,${b64}`);
+  expect(buildSafeImageDataUrl("image/svg+xml", b64)).toBeUndefined();
+
+  const img = await readLocalUriAttachment(
+    {
+      readLocalFileBytes: async (uri) => {
+        expect(uri).toBe("file:///C:/Users/demo/shot.png");
+        return { name: "shot.png", mimeType: "image/png", size: sample.length, bytesBase64: b64 };
+      },
+    },
+    "file:///C:/Users/demo/shot.png",
+  );
+  expect(img.name).toBe("shot.png");
+  expect(img.mimeType).toBe("image/png");
+  expect(img.bytes).toEqual(sample);
+  expect(img.dataUrl).toBe(`data:image/png;base64,${b64}`);
+
+  const doc = await readLocalUriAttachment(
+    {
+      readLocalFileBytes: async () => ({
+        name: "notes.txt",
+        mimeType: "text/plain",
+        size: 3,
+        bytesBase64: encodeBytesToBase64(new Uint8Array([65, 66, 67])),
+      }),
+    },
+    "C:\\demo\\notes.txt",
+  );
+  expect(doc.name).toBe("notes.txt");
+  expect(doc.dataUrl).toBeUndefined();
 });

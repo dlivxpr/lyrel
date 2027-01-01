@@ -3017,4 +3017,22 @@ impl AuthorizationService {
             })
         }
     }
+
+    /// Evaluates authorization for a `lyrel.fs.directory.*` extension RPC.
+    pub fn check_lyrel_directory_watch_extension(
+        &self,
+        auth: &SessionAuthorization,
+        tag: &str,
+    ) -> Result<(), AuthorizationError> {
+        let requirement = PermissionRequirement::One(DaemonPermission::WorkspaceRead);
+        if auth.allows_requirement(requirement, &ResourceTarget::Global) {
+            Ok(())
+        } else {
+            Err(AuthorizationError {
+                code: "permission_denied",
+                operation: tag.to_owned(),
+                requirement,
+            })
+        }
+    }
 }

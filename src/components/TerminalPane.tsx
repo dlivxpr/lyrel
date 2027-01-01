@@ -1,6 +1,7 @@
 import {
   Clipboard,
   cleanup,
+  colorScheme,
   computed,
   effect,
   keymap,
@@ -12,6 +13,7 @@ import {
   View,
   type JSX,
 } from "nsh";
+import { isAvailable as desktopAvailable, Menu as DesktopMenu } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
   HostRuntime,
@@ -24,12 +26,14 @@ import { COMMAND_IDS, commandBus } from "../actions";
 import {
   Badge,
   Button,
+  ContextMenu,
   Empty,
   Icon,
   IconButton,
   Input,
   Menu,
   MenuItem,
+  MenuSeparator,
   motionDuration,
   motionReducedDuration,
   Select,
@@ -41,11 +45,16 @@ import { TerminalAccessoryBar } from "./TerminalAccessoryBar";
 import {
   AI_CLI_TERMINAL_PRESETS,
   applyStickyModifiers,
+  detectBracketedPasteMode,
   detectTerminalLinks,
+  encodeTerminalPaste,
+  extractFileDropPaths,
   findTerminalMatches,
   formatDroppedPaths,
   resolveShellKind,
+  selectSurvivingTerminals,
   stepFindIndex,
+  terminalFindShortcut,
   type TerminalFindMatch,
   type TerminalLink,
 } from "./terminal_utils";
@@ -67,6 +76,8 @@ export interface TerminalPaneProps {
   autoCreateArgs?: string[];
   /** Auto-create a terminal immediately if none is passed (defaults to `true`). */
   autoCreate?: boolean;
+  /** Reattach surviving PTYs for `workspaceId` on mount/reconnect before creating (defaults to `true`). */
+  reattachExisting?: boolean;
   /** Callback when a relative `path:line(:col)` link in terminal output is clicked. */
   onWorkspaceLinkJump?: (link: { path: string; line?: number; column?: number }) => void;
   /** Callback fired whenever a live terminal is created or attached (persists `terminalId` onto tabs). */
@@ -84,6 +95,8 @@ export interface TerminalPaneProps {
   onStreamEvent?: (event: TerminalStreamEventDto) => void;
   /** Optional hook reporting `clearInput()` calls after accessory bar dispatches. */
   onAccessoryClearInput?: () => void;
+  /** Optional hook reporting copy shortcut / menu invocation for verification. */
+  onCopyTriggered?: (event: { selectedText: string }) => void;
   /** Optional override for showing the mobile accessory bar (defaults to `!platform.desktop`). */
   forceMobileAccessory?: boolean;
   /** Optional split-pane callback invoked from the toolbar split action. */
@@ -104,10 +117,15 @@ export interface TerminalPaneProps {
 
 const focusedTerminalPanes = new Set<string>();
 const terminalPaneFindHandlers = new Map<string, () => void>();
+const terminalPaneNewTabHandlers = new Map<string, () => void>();
+const terminalPaneCopyHandlers = new Map<string, () => void>();
+const terminalPanePasteHandlers = new Map<string, () => void>();
 let nextTerminalPaneSeq = 0;
 let lastFocusedTerminalPaneId: string | null = null;
 let unregisterTerminalFindCommand: (() => void) | null = null;
-let unbindTerminalFindKeymap: (() => void) | null = null;
+let unregisterTerminalNewTabCommand: (() => void) | null = null;
+let unregisterTerminalClipboardShortcuts: (() => void) | null = null;
+let unbindTerminalCommandsKeymap: (() => void) | null = null;
 
 function extractDroppedPaths(value: unknown): string[] {
   if (typeof value === "string") {
@@ -159,6 +177,12 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const profiles = signal<TerminalProfileDto[]>([]);
   const selectedProfileId = signal<string | null>(props.initialProfileId ?? null);
   const activeTerminal = signal<TerminalInfoDto | null>(null);
+  const willResolveInitialTerminal = Boolean(
+    props.initialTerminalId ||
+      props.autoCreate !== false ||
+      (props.reattachExisting !== false && props.workspaceId),
+  );
+  const resolvingInitialTerminal = signal(willResolveInitialTerminal);
   const terminalTabs = signal<TerminalInfoDto[]>([]);
   const status = signal<"idle" | "creating" | "connecting" | "replaying" | "ready" | "error">("idle");
   const errorMessage = signal<string | null>(null);
@@ -177,13 +201,29 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const findQuery = signal("");
   const findMatches = signal<TerminalFindMatch[]>([]);
   const findActiveIndex = signal<number | null>(null);
+  const terminalMountEpoch = signal(0);
 
+  const MAX_RETAINED_OUTPUT_CHARS = 512 * 1024;
   let lastCols = 80;
   let lastRows = 24;
+  let lastDispatchedCols = 0;
+  let lastDispatchedRows = 0;
+  let lastCopyShortcutAt = 0;
+  let lastPasteShortcutAt = 0;
+  let hasInitialTerminalLayout = false;
+  let initialLayoutWaiters: Array<() => void> = [];
+  let initialLayoutTimer: ReturnType<typeof setTimeout> | null = null;
   let hasEverClaimed = false;
+  let hasWrittenOutput = false;
+  let pendingRestoreFocus = false;
   let isSubscribed = false;
+  let bracketedPaste = false;
+  let selectedText = "";
   let pendingWriteChunks: string[] = [];
+  let retainedOutputChunks: string[] = [];
+  let retainedOutputChars = 0;
   let linkRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let runtimeEventStop: (() => void) | null = null;
 
   const getApi = (): HostApi | null => {
     if (hostApi) return hostApi;
@@ -223,6 +263,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     findQuery.set("");
     findMatches.set([]);
     findActiveIndex.set(null);
+    setTerminalFocusGuard(true);
     termRef?.focus();
   };
 
@@ -234,9 +275,13 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       findOpen.set(true);
       setTerminalFocusGuard(false);
       findEscapeStop?.();
-      findEscapeStop = keymap.bind("escape", () => {
-        if (findOpen()) dismissFindBar();
-      });
+      findEscapeStop = keymap.bind(
+        "escape",
+        () => {
+          if (findOpen()) dismissFindBar();
+        },
+        { when: "always", overFocused: true },
+      );
     }
   };
 
@@ -246,8 +291,9 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       id: COMMAND_IDS.terminalFind,
       label: () => t("terminal.findToggle"),
       group: () => t("shell.commandCenter.groupWorkspace"),
-      shortcut: "mod+f",
+      shortcut: terminalFindShortcut(platform.os),
       when: "terminal && !overlay && !browser_guest",
+      keyOptions: { when: "always", overFocused: true },
       run: () => {
         const focusedIds = Array.from(focusedTerminalPanes);
         const preferred =
@@ -266,11 +312,37 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         }
       },
     });
-    unbindTerminalFindKeymap = commandBus.bindKeymap();
+    unbindTerminalCommandsKeymap = commandBus.bindKeymap();
   }
+
+  const resetRetainedOutput = () => {
+    retainedOutputChunks = [];
+    retainedOutputChars = 0;
+    hasWrittenOutput = false;
+  };
+
+  const recordRetainedOutput = (data: string) => {
+    if (!data) return;
+    hasWrittenOutput = true;
+    retainedOutputChunks.push(data);
+    retainedOutputChars += data.length;
+    while (retainedOutputChars > MAX_RETAINED_OUTPUT_CHARS && retainedOutputChunks.length > 1) {
+      const dropped = retainedOutputChunks.shift();
+      if (dropped) retainedOutputChars -= dropped.length;
+    }
+  };
+
+  const remountTerminalViewport = (restoreFocus: boolean) => {
+    if (disposed || !showTerminalViewport()) return;
+    if (restoreFocus) pendingRestoreFocus = true;
+    pendingWriteChunks = [...retainedOutputChunks];
+    termRef = null;
+    terminalMountEpoch.update((n) => n + 1);
+  };
 
   const writeToTerminal = (data: string) => {
     if (!data) return;
+    recordRetainedOutput(data);
     if (termRef) {
       termRef.write(data);
       scheduleLinksAndFindRefresh();
@@ -289,6 +361,34 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     scheduleLinksAndFindRefresh();
   };
 
+  const resolveInitialLayoutWaiters = () => {
+    hasInitialTerminalLayout = true;
+    if (initialLayoutTimer !== null) {
+      clearTimeout(initialLayoutTimer);
+      initialLayoutTimer = null;
+    }
+    if (initialLayoutWaiters.length === 0) return;
+    const waiters = initialLayoutWaiters;
+    initialLayoutWaiters = [];
+    for (const resolve of waiters) resolve();
+  };
+
+  const waitForInitialTerminalLayout = (): Promise<void> => {
+    if (hasInitialTerminalLayout || disposed) return Promise.resolve();
+    return new Promise((resolve) => {
+      initialLayoutWaiters.push(resolve);
+      // Only use the short fallback timer in mock fixture tests (`props.getApi`) where a headless
+      // layout pass may not run before attach; real runtime waits for non-zero `Terminal.onResize`
+      // so hidden DockArea tabs never subscribe at stale default 24x80 dimensions.
+      if (props.getApi && initialLayoutTimer === null) {
+        initialLayoutTimer = setTimeout(() => {
+          initialLayoutTimer = null;
+          resolveInitialLayoutWaiters();
+        }, 150);
+      }
+    });
+  };
+
   const sendResize = (rows: number, cols: number, intent: "claim" | "update") => {
     const term = activeTerminal();
     const api = getApi();
@@ -299,6 +399,8 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       sizeClaimed.set(true);
       hasEverClaimed = true;
     }
+    lastDispatchedRows = safeRows;
+    lastDispatchedCols = safeCols;
     props.onResizeDispatched?.({
       terminalId: term.terminalId,
       rows: safeRows,
@@ -329,6 +431,29 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     }
     sendResize(lastRows, lastCols, "claim");
     termRef?.focus();
+  };
+
+  const claimSizeOnInteraction = (focusTerminalView: boolean) => {
+    const wasFocused = focused();
+    setTerminalFocusGuard(true);
+    if (isSubscribed && (!hasEverClaimed || !sizeClaimed())) {
+      const term = activeTerminal();
+      const api = getApi();
+      if (term && api) {
+        void api.focusTerminal(term.terminalId).then(
+          () => {
+            if (!disposed) attentionReason.set(null);
+          },
+          () => {
+            // Focus clear is best-effort if terminal already exited.
+          },
+        );
+      }
+      sendResize(lastRows, lastCols, "claim");
+    }
+    if (focusTerminalView && !wasFocused) {
+      termRef?.focus();
+    }
   };
 
   const scheduleLinksAndFindRefresh = () => {
@@ -379,13 +504,45 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const handlePasteEscapedPaths = (paths: readonly string[]) => {
     const formatted = formatDroppedPaths(paths, activeShellKind());
     if (!formatted) return;
-    sendInputBytes(formatted);
+    sendInputBytes(encodeTerminalPaste(formatted, bracketedPaste));
   };
 
   const handleDrop = (evt: { value: unknown }) => {
     const paths = extractDroppedPaths(evt.value);
     if (paths.length > 0) {
       handlePasteEscapedPaths(paths);
+      termRef?.focus();
+    }
+  };
+
+  const handleFileDrop = (evt: {
+    uris?: readonly string[];
+    files?: readonly { name?: string }[];
+  }) => {
+    const paths = extractFileDropPaths(evt, platform.os === "windows");
+    if (paths.length > 0) {
+      handlePasteEscapedPaths(paths);
+      termRef?.focus();
+    }
+  };
+
+  const handleCopySelection = async () => {
+    props.onCopyTriggered?.({ selectedText });
+    if (selectedText) {
+      try {
+        await Clipboard.writeText(selectedText);
+        return;
+      } catch {
+        // Fall through to native desktop edit role copy.
+      }
+    }
+    if (desktopAvailable) {
+      try {
+        DesktopMenu.perform("copy");
+        return;
+      } catch {
+        // Ignore if focused view has no native selection.
+      }
     }
   };
 
@@ -393,7 +550,13 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     try {
       const text = await Clipboard.readText();
       if (text) {
-        sendInputBytes(text);
+        sendInputBytes(encodeTerminalPaste(text, bracketedPaste));
+        return;
+      }
+      const files = await Clipboard.readFiles().catch(() => [] as string[]);
+      const paths = extractFileDropPaths({ uris: files }, platform.os === "windows");
+      if (paths.length > 0) {
+        handlePasteEscapedPaths(paths);
       }
     } catch (err) {
       errorMessage.set(String(err));
@@ -404,7 +567,14 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     try {
       const text = await Clipboard.readText();
       const trimmed = text.trim();
-      if (!trimmed) return;
+      if (!trimmed) {
+        const files = await Clipboard.readFiles().catch(() => [] as string[]);
+        const filePaths = extractFileDropPaths({ uris: files }, platform.os === "windows");
+        if (filePaths.length > 0) {
+          handlePasteEscapedPaths(filePaths);
+        }
+        return;
+      }
       const lines = trimmed
         .split(/\r?\n/)
         .map((l) => l.trim())
@@ -415,6 +585,15 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     }
   };
 
+  const clearTerminalBuffer = () => {
+    pendingWriteChunks = [];
+    resetRetainedOutput();
+    termRef?.reset();
+    detectedLinks.set([]);
+    findMatches.set([]);
+    findActiveIndex.set(null);
+  };
+
   const handleStreamEvent = (ev: TerminalStreamEventDto) => {
     if (disposed) return;
     props.onStreamEvent?.(ev);
@@ -422,26 +601,40 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       case "replayBegin":
         replayLines.set(ev.retainedHistoryLines ?? 0);
         status.set("replaying");
+        bracketedPaste = false;
         pendingWriteChunks = [];
+        resetRetainedOutput();
         termRef?.reset();
         break;
       case "replayComplete":
         status.set("ready");
         if (ev.data) {
+          bracketedPaste = detectBracketedPasteMode(ev.data, bracketedPaste);
           writeToTerminal(ev.data);
+        }
+        if (
+          hasInitialTerminalLayout &&
+          ((typeof ev.rows === "number" && ev.rows !== lastRows) ||
+            (typeof ev.cols === "number" && ev.cols !== lastCols))
+        ) {
+          sendResize(lastRows, lastCols, hasEverClaimed || focused() ? "claim" : "update");
         }
         break;
       case "restore":
         status.set("ready");
+        bracketedPaste = false;
         pendingWriteChunks = [];
+        resetRetainedOutput();
         termRef?.reset();
         if (ev.data) {
+          bracketedPaste = detectBracketedPasteMode(ev.data, bracketedPaste);
           writeToTerminal(ev.data);
         }
         break;
       case "output":
         if (status() !== "ready") status.set("ready");
         if (ev.data) {
+          bracketedPaste = detectBracketedPasteMode(ev.data, bracketedPaste);
           writeToTerminal(ev.data);
         }
         break;
@@ -485,6 +678,8 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
 
     const seq = expectedSeq ?? ++attachSeq;
     const prevSubId = subscribedTerminalId;
+    const sameTerminal =
+      prevSubId === term.terminalId || activeTerminal()?.terminalId === term.terminalId;
     if (prevSubId && prevSubId !== term.terminalId) {
       subscribedTerminalId = null;
       void api.unsubscribeTerminal(prevSubId).catch(() => {});
@@ -492,16 +687,24 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
 
     isSubscribed = false;
     pendingWriteChunks = [];
+    resetRetainedOutput();
+    lastDispatchedCols = 0;
+    lastDispatchedRows = 0;
+    resolvingInitialTerminal.set(false);
     activeTerminal.set(term);
     exitedInfo.set(term.alive ? null : { code: term.exitCode ?? null });
     attentionReason.set(term.attentionReason ?? null);
     errorMessage.set(null);
     status.set("connecting");
-    hasEverClaimed = false;
-    sizeClaimed.set(false);
+    if (!sameTerminal) {
+      hasEverClaimed = false;
+      sizeClaimed.set(false);
+    }
     detectedLinks.set([]);
 
     try {
+      await waitForInitialTerminalLayout();
+      if (disposed || seq !== attachSeq) return;
       const sub = await api.subscribeTerminal(term.terminalId, 2000);
       if (disposed || seq !== attachSeq) {
         if (sub.terminal.terminalId !== subscribedTerminalId) {
@@ -522,8 +725,8 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       if (status() === "connecting") {
         status.set("ready");
       }
-      // Initial passive resize sync (`intent: "update"` — never steals ownership on mount).
-      sendResize(lastRows, lastCols, "update");
+      // Preserve `claim` if this pane already claimed ownership or holds focus; passive attach sends `update`.
+      sendResize(lastRows, lastCols, hasEverClaimed || focused() ? "claim" : "update");
     } catch (err) {
       if (seq === attachSeq) {
         isSubscribed = false;
@@ -540,11 +743,17 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     launchOverride?: { command?: string; args?: string[] },
   ) => {
     const api = getApi();
-    if (!api || disposed) return;
+    if (!api || disposed) {
+      resolvingInitialTerminal.set(false);
+      return;
+    }
     const seq = ++attachSeq;
+    resolvingInitialTerminal.set(false);
     status.set("creating");
     errorMessage.set(null);
     try {
+      await waitForInitialTerminalLayout();
+      if (disposed || seq !== attachSeq) return;
       const term = await api.createTerminal({
         cwd: props.cwd,
         workspaceId: props.workspaceId,
@@ -584,7 +793,9 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       status.set("idle");
       termRef?.reset();
       detectedLinks.set([]);
-      if (remaining.length > 0) {
+      if (props.showToolbar === false && (props.initialTerminalId || remaining.length === 0)) {
+        props.onClose?.();
+      } else if (remaining.length > 0) {
         await attachTerminal(remaining[remaining.length - 1]);
       }
     } catch (err) {
@@ -631,6 +842,30 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     }
   };
 
+  const recoverWorkspaceTerminals = async (api: HostApi): Promise<boolean> => {
+    if (disposed) return false;
+    try {
+      const list = await api.listTerminals(null, props.workspaceId ?? null);
+      if (disposed) return false;
+      const preferredId = activeTerminal()?.terminalId ?? props.initialTerminalId ?? null;
+      const { tabs, active } = selectSurvivingTerminals(list, preferredId);
+      if (tabs.length > 0 && active) {
+        terminalTabs.set(tabs);
+        if (isSubscribed && subscribedTerminalId === active.terminalId) {
+          resolvingInitialTerminal.set(false);
+          activeTerminal.set(active);
+          return true;
+        }
+        await attachTerminal(active);
+        return true;
+      }
+      return false;
+    } catch (err) {
+      if (!disposed) errorMessage.set(String(err));
+      return false;
+    }
+  };
+
   // Load Terminal profiles and attach/auto-create on mount.
   // Deferred via queueMicrotask so any getApi()/status signal updates never happen synchronously inside effect().
   let initialized = false;
@@ -640,7 +875,10 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     queueMicrotask(() => {
       if (disposed) return;
       const api = getApi();
-      if (!api) return;
+      if (!api) {
+        resolvingInitialTerminal.set(false);
+        return;
+      }
 
       void (async () => {
       // Guarantee the HostRuntime reactive pump is started on this engine thread
@@ -649,6 +887,26 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         await HostRuntime.hosts();
       } catch {
         // Non-fatal if already initialized.
+      }
+      if (!props.getApi && !runtimeEventStop) {
+        try {
+          const stop = await HostRuntime.onEvent((event) => {
+            if (disposed || event.hostId !== props.hostId) return;
+            if (event.kind === "connected" || event.kind === "subscriptionsRestored") {
+              const currentApi = getApi();
+              if (currentApi) {
+                void recoverWorkspaceTerminals(currentApi);
+              }
+            }
+          });
+          if (disposed) {
+            stop();
+          } else {
+            runtimeEventStop = stop;
+          }
+        } catch {
+          // Non-fatal in standalone/offline fixtures.
+        }
       }
       try {
         const list = await api.listTerminalProfiles();
@@ -676,30 +934,145 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
             match = all.find((item) => item.terminalId === props.initialTerminalId);
           }
           if (match) {
+            const { tabs } = selectSurvivingTerminals(scoped, match.terminalId);
+            if (tabs.length > 0) terminalTabs.set(tabs);
             await attachTerminal(match);
             return;
           }
           if (!disposed) {
+            resolvingInitialTerminal.set(false);
             status.set("error");
             errorMessage.set(`Terminal ${props.initialTerminalId} is no longer running.`);
           }
           return;
         } catch (err) {
-          if (!disposed) errorMessage.set(String(err));
+          if (!disposed) {
+            resolvingInitialTerminal.set(false);
+            errorMessage.set(String(err));
+          }
           return;
         }
       }
 
+      if (props.reattachExisting !== false && props.workspaceId) {
+        const recovered = await recoverWorkspaceTerminals(api);
+        if (recovered || disposed) return;
+      }
+
       if (props.autoCreate !== false) {
         await createAndAttachTerminal();
+        return;
+      }
+      if (!disposed) {
+        resolvingInitialTerminal.set(false);
       }
       })();
     });
   });
 
-  const stopCtrlJKeymap = keymap.bind("ctrl+j", () => {
-    if (disposed) return;
+  // Route `terminalNewTab` (`mod+j` on Windows/Linux, `ctrl+shift+`` on macOS) through `commandBus`.
+  // When AppShell is mounted it already owns `COMMAND_IDS.terminalNewTab`; register only as standalone fallback.
+  terminalPaneNewTabHandlers.set(paneId, () => {
     void createAndAttachTerminal(selectedProfileId());
+  });
+  const existingNewTabDef = commandBus.getCommand(COMMAND_IDS.terminalNewTab);
+  let stopFocusedNewTabBridge: (() => void) | null = null;
+  if (!existingNewTabDef && !unregisterTerminalNewTabCommand) {
+    unregisterTerminalNewTabCommand = commandBus.registerCommand({
+      id: COMMAND_IDS.terminalNewTab,
+      label: () => t("terminal.openTab"),
+      group: () => t("shell.commandCenter.groupWorkspace"),
+      shortcut: platform.os === "macos" ? "ctrl+shift+`" : "mod+j",
+      when: "!overlay && !browser_guest",
+      keyOptions: { when: "always", overFocused: true },
+      run: () => {
+        const focusedIds = Array.from(focusedTerminalPanes);
+        const preferred =
+          focusedIds[focusedIds.length - 1] ??
+          (lastFocusedTerminalPaneId && terminalPaneNewTabHandlers.has(lastFocusedTerminalPaneId)
+            ? lastFocusedTerminalPaneId
+            : undefined);
+        if (preferred) {
+          terminalPaneNewTabHandlers.get(preferred)?.();
+          return;
+        }
+        const allIds = Array.from(terminalPaneNewTabHandlers.keys());
+        const fallback = allIds[allIds.length - 1];
+        if (fallback) {
+          terminalPaneNewTabHandlers.get(fallback)?.();
+        }
+      },
+    });
+    if (!unbindTerminalCommandsKeymap) {
+      unbindTerminalCommandsKeymap = commandBus.bindKeymap();
+    }
+  } else if (existingNewTabDef && !existingNewTabDef.keyOptions?.overFocused) {
+    const boundShortcut = commandBus.effectiveShortcut(existingNewTabDef);
+    if (boundShortcut && !boundShortcut.includes(" ")) {
+      stopFocusedNewTabBridge = keymap.bind(
+        boundShortcut,
+        () => {
+          if (disposed || !focused() || findOpen()) return;
+          void commandBus.execute(COMMAND_IDS.terminalNewTab, "shortcut");
+        },
+        { when: "always", overFocused: true },
+      );
+    }
+  }
+
+  const triggerCopyFromShortcut = () => {
+    if (disposed || !focused() || findOpen() || commandBus.context().overlay) return;
+    const now = Date.now();
+    if (now - lastCopyShortcutAt < 50) return;
+    lastCopyShortcutAt = now;
+    void handleCopySelection();
+  };
+
+  const triggerPasteFromShortcut = () => {
+    if (disposed || !focused() || findOpen() || commandBus.context().overlay) return;
+    const now = Date.now();
+    if (now - lastPasteShortcutAt < 50) return;
+    lastPasteShortcutAt = now;
+    void handleClipboardPaste();
+  };
+
+  terminalPaneCopyHandlers.set(paneId, triggerCopyFromShortcut);
+  terminalPanePasteHandlers.set(paneId, triggerPasteFromShortcut);
+  if (!unregisterTerminalClipboardShortcuts) {
+    const dispatchFocused = (handlers: Map<string, () => void>) => {
+      if (focusedTerminalPanes.size === 0 || commandBus.context().overlay) return;
+      const focusedIds = Array.from(focusedTerminalPanes);
+      const preferred = focusedIds[focusedIds.length - 1];
+      if (preferred) {
+        handlers.get(preferred)?.();
+      }
+    };
+    const stopC = keymap.bind(
+      "ctrl+shift+c",
+      () => dispatchFocused(terminalPaneCopyHandlers),
+      { scope: "app", when: "always", overFocused: true },
+    );
+    const stopV = keymap.bind(
+      "ctrl+shift+v",
+      () => dispatchFocused(terminalPanePasteHandlers),
+      { scope: "app", when: "always", overFocused: true },
+    );
+    unregisterTerminalClipboardShortcuts = () => {
+      stopC();
+      stopV();
+    };
+  }
+
+  let lastObservedColorScheme = colorScheme();
+  effect(() => {
+    const scheme = colorScheme();
+    if (scheme === lastObservedColorScheme) return;
+    lastObservedColorScheme = scheme;
+    queueMicrotask(() => {
+      if (!disposed && hasWrittenOutput && showTerminalViewport()) {
+        remountTerminalViewport(focused());
+      }
+    });
   });
 
   cleanup(() => {
@@ -707,22 +1080,35 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     attachSeq += 1;
     isSubscribed = false;
     pendingWriteChunks = [];
-    stopCtrlJKeymap();
+    stopFocusedNewTabBridge?.();
+    stopFocusedNewTabBridge = null;
+    runtimeEventStop?.();
+    runtimeEventStop = null;
     findEscapeStop?.();
     findEscapeStop = null;
     findPrevStop?.();
     findPrevStop = null;
     setTerminalFocusGuard(false);
     terminalPaneFindHandlers.delete(paneId);
+    terminalPaneNewTabHandlers.delete(paneId);
+    terminalPaneCopyHandlers.delete(paneId);
+    terminalPanePasteHandlers.delete(paneId);
     if (lastFocusedTerminalPaneId === paneId) {
       lastFocusedTerminalPaneId = null;
     }
     if (terminalPaneFindHandlers.size === 0) {
-      unbindTerminalFindKeymap?.();
-      unbindTerminalFindKeymap = null;
+      unbindTerminalCommandsKeymap?.();
+      unbindTerminalCommandsKeymap = null;
       unregisterTerminalFindCommand?.();
       unregisterTerminalFindCommand = null;
+      unregisterTerminalNewTabCommand?.();
+      unregisterTerminalNewTabCommand = null;
     }
+    if (terminalPaneCopyHandlers.size === 0) {
+      unregisterTerminalClipboardShortcuts?.();
+      unregisterTerminalClipboardShortcuts = null;
+    }
+    resolveInitialLayoutWaiters();
     if (linkRefreshTimer !== null) {
       clearTimeout(linkRefreshTimer);
       linkRefreshTimer = null;
@@ -779,6 +1165,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const showTerminalViewport = computed(
     () =>
       Boolean(activeTerminal()) ||
+      resolvingInitialTerminal() ||
       status() === "creating" ||
       status() === "connecting",
   );
@@ -788,16 +1175,17 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       testID={props.testID ?? "terminal-pane"}
       canDrop={() => true}
       onDrop={handleDrop}
+      onFileDrop={handleFileDrop}
       class="min-h-0 flex-1 bg-background text-foreground"
     >
-      {/* Toolbar: hidden when `showToolbar === false` for Paseo's clean canvas directly under DockArea tabs */}
+      {/* Compact DockArea-friendly header/toolbar; hidden only when `showToolbar === false` */}
       {() =>
         props.showToolbar === false ? null : (
       <View
         testID="terminal-toolbar"
-        class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-2.5 py-1.5"
+        class="flex-row flex-wrap items-center justify-between gap-1.5 border-b border-border bg-card px-2 py-1"
       >
-        <View class="flex-row flex-wrap items-center gap-2">
+        <View class="flex-row flex-wrap items-center gap-1.5">
           <Icon name="terminal" size="sm" tone="muted-foreground" />
           <Select
             testID="terminal-profile-select"
@@ -806,7 +1194,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
             value={selectedProfileId()}
             placeholder={t("terminal.profileLabel")}
             accessibilityLabel={t("terminal.profileLabel")}
-            class="min-w-32"
+            class="min-w-28"
             onChange={({ value }) => {
               selectedProfileId.set(value);
             }}
@@ -940,6 +1328,100 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
             accessibilityLabel={t("terminal.findToggle")}
             onPress={toggleFindBar}
           />
+          <Menu
+            testID="terminal-actions-menu"
+            align="end"
+            reducedMotion={isReducedMotion()}
+            trigger={
+              <View
+                testID="terminal-actions-menu-btn"
+                role="button"
+                focusable
+                accessibilityLabel={t("workspaceHeader.moreActions")}
+                class="size-7 items-center justify-center rounded-md hover:bg-surface-hover"
+              >
+                <Icon name="more-horizontal" size="sm" tone="muted-foreground" />
+              </View>
+            }
+          >
+            <MenuItem
+              testID="terminal-toolbar-copy"
+              icon="copy"
+              reducedMotion={isReducedMotion()}
+              disabled={!activeTerminal()}
+              onSelect={() => void handleCopySelection()}
+            >
+              {t("terminal.accessory.copy")}
+            </MenuItem>
+            <MenuItem
+              testID="terminal-toolbar-paste"
+              icon="clipboard-paste"
+              reducedMotion={isReducedMotion()}
+              disabled={!activeTerminal()}
+              onSelect={() => void handleClipboardPaste()}
+            >
+              {t("terminal.accessory.paste")}
+            </MenuItem>
+            <MenuItem
+              testID="terminal-toolbar-paste-path"
+              icon="file"
+              reducedMotion={isReducedMotion()}
+              disabled={!activeTerminal()}
+              onSelect={() => void handlePastePathFromClipboard()}
+            >
+              {t("terminal.pastePathHint")}
+            </MenuItem>
+            <MenuSeparator />
+            <MenuItem
+              testID="terminal-toolbar-clear"
+              icon="rotate-ccw"
+              reducedMotion={isReducedMotion()}
+              disabled={!activeTerminal()}
+              onSelect={clearTerminalBuffer}
+            >
+              {t("terminal.clearBuffer")}
+            </MenuItem>
+            <MenuItem
+              testID="terminal-toolbar-find"
+              icon="search"
+              reducedMotion={isReducedMotion()}
+              onSelect={() => void commandBus.execute(COMMAND_IDS.terminalFind, "menu")}
+            >
+              {t("terminal.findToggle")}
+            </MenuItem>
+            {props.onSplitTerminal ? <MenuSeparator /> : null}
+            {props.onSplitTerminal ? (
+              <MenuItem
+                testID="terminal-toolbar-split-right"
+                icon="columns-2"
+                reducedMotion={isReducedMotion()}
+                onSelect={() => props.onSplitTerminal?.("right")}
+              >
+                {t("terminal.splitVertical")}
+              </MenuItem>
+            ) : null}
+            {props.onSplitTerminal ? (
+              <MenuItem
+                testID="terminal-toolbar-split-down"
+                icon="rows-2"
+                reducedMotion={isReducedMotion()}
+                onSelect={() => props.onSplitTerminal?.("down")}
+              >
+                {t("terminal.splitHorizontal")}
+              </MenuItem>
+            ) : null}
+            <MenuSeparator />
+            <MenuItem
+              testID="terminal-toolbar-kill"
+              icon="trash"
+              destructive
+              reducedMotion={isReducedMotion()}
+              disabled={!activeTerminal()}
+              onSelect={() => void killActiveTerminal()}
+            >
+              {t("terminal.killAction")}
+            </MenuItem>
+          </Menu>
           {() =>
             activeTerminal() ? (
               <IconButton
@@ -1008,78 +1490,9 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         );
       }}
 
-      {/* Terminal Find Bar (shared src/ui controls, reduced-motion aware) */}
-      {() =>
-        findOpen() ? (
-          <View
-            testID="terminal-find-bar"
-            class="flex-row items-center gap-2 border-b border-border bg-card px-3 py-1.5"
-            style={findBarStyle()}
-          >
-            <Icon name="search" size="sm" tone="muted-foreground" />
-            <Input
-              testID="terminal-find-input"
-              size="sm"
-              autoFocus
-              value={findQuery()}
-              placeholder={t("terminal.findPlaceholder")}
-              accessibilityLabel={t("terminal.findToggle")}
-              class="min-w-0 flex-1"
-              onChange={({ value }) => runFind(value)}
-              onSubmit={() => stepFind(1)}
-              onFocus={() => {
-                findPrevStop?.();
-                findPrevStop = keymap.bind(
-                  "shift+enter",
-                  () => {
-                    if (findOpen()) stepFind(-1);
-                  },
-                  { forFocus: true },
-                );
-              }}
-              onBlur={() => {
-                findPrevStop?.();
-                findPrevStop = null;
-              }}
-            />
-            <Text
-              testID="terminal-find-count"
-              class="min-w-12 text-center text-xs text-muted-foreground tabular-nums"
-            >
-              {findCountLabel()}
-            </Text>
-            <IconButton
-              testID="terminal-find-prev"
-              icon="chevron-up"
-              size="sm"
-              variant="ghost"
-              disabled={findMatches().length <= 0}
-              accessibilityLabel={t("terminal.findPrev")}
-              onPress={() => stepFind(-1)}
-            />
-            <IconButton
-              testID="terminal-find-next"
-              icon="chevron-down"
-              size="sm"
-              variant="ghost"
-              disabled={findMatches().length <= 0}
-              accessibilityLabel={t("terminal.findNext")}
-              onPress={() => stepFind(1)}
-            />
-            <IconButton
-              testID="terminal-find-close"
-              icon="x"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("terminal.findClose")}
-              onPress={dismissFindBar}
-            />
-          </View>
-        ) : null
-      }
-
-      {/* Multi-terminal tab switcher strip when multiple in-pane sessions exist */}
+      {/* Multi-terminal tab switcher strip when multiple in-pane sessions exist (hidden in Paseo clean canvas or DockArea per-terminal tabs) */}
       {() => {
+        if (props.showToolbar === false || props.initialTerminalId) return null;
         const tabs = terminalTabs();
         if (tabs.length <= 1) return null;
         const activeId = activeTerminal()?.terminalId ?? null;
@@ -1109,63 +1522,269 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         );
       }}
 
-      {/* Main Terminal Viewport */}
-      <View
-        testID="terminal-viewport-wrapper"
-        onFocusIn={() => setTerminalFocusGuard(true)}
-        onFocusOut={() => setTerminalFocusGuard(false)}
-        class="min-h-0 flex-1 bg-background p-2"
-      >
-        {() =>
-          showTerminalViewport() ? (
-              <Terminal
-                ref={(ref) => {
-                  termRef = ref;
-                  flushPendingWrites();
-                }}
-                testID="terminal-view"
-                class="min-h-0 flex-1"
-                scrollback={10_000}
-                cursorBlink={!isReducedMotion()}
-                accessibilityLabel={t("terminal.accessibilityLabel")}
-                onData={({ data }) => sendInputBytes(data)}
-                onResize={({ cols, rows }) => {
-                  lastCols = Math.max(1, cols);
-                  lastRows = Math.max(1, rows);
-                  // Passive resize ALWAYS sends `intent: "update"` so it never steals ownership.
-                  sendResize(lastRows, lastCols, "update");
-                }}
-                onTitleChange={({ title }) => {
-                  const clean = title.trim();
-                  if (!clean) return;
-                  const current = activeTerminal();
-                  if (current && clean !== current.title) {
-                    activeTerminal.set({ ...current, title: clean });
-                  }
-                  props.onTitleChange?.(clean);
-                }}
-              />
-            ) : (
-              <View class="flex-1 items-center justify-center">
-                <Empty
-                  icon="terminal"
-                  title={t("terminal.emptyTitle")}
-                  description={t("terminal.emptyDesc")}
-                  action={
-                    <Button
-                      testID="terminal-empty-create-btn"
-                      variant="primary"
-                      size={isDesktop() ? "sm" : "md"}
-                    onPress={() => void createAndAttachTerminal(selectedProfileId())}
+      {/* Main Terminal Viewport with Right-Click Context Menu */}
+      <ContextMenu
+        testID="terminal-context-menu"
+        class="min-h-0 flex-1"
+        reducedMotion={isReducedMotion()}
+        trigger={
+          <View
+            testID="terminal-viewport-wrapper"
+            selectable
+            captureKeys={["ctrl+shift+c", "ctrl+shift+v"]}
+            onFocusIn={() => {
+              if (!findOpen()) claimSizeOnInteraction(false);
+            }}
+            onFocusOut={() => setTerminalFocusGuard(false)}
+            onPressDown={() => {
+              if (!findOpen()) claimSizeOnInteraction(true);
+            }}
+            onKeyDown={(e) => {
+              if (disposed || !focused() || findOpen() || commandBus.context().overlay) return;
+              const m = e.modifiers;
+              if (!m.control || !m.shift || m.alt || m.platform) return;
+              const k = e.key.toLowerCase();
+              if (k === "c" || e.code === "KeyC") {
+                setTerminalFocusGuard(true);
+                triggerCopyFromShortcut();
+              } else if (k === "v" || e.code === "KeyV") {
+                setTerminalFocusGuard(true);
+                triggerPasteFromShortcut();
+              }
+            }}
+            onSelectionChange={({ text }) => {
+              selectedText = text;
+            }}
+            class="relative min-h-0 flex-1 bg-background p-2"
+          >
+            {() => {
+              if (!showTerminalViewport()) {
+                return (
+                  <View class="flex-1 items-center justify-center">
+                    <Empty
+                      icon="terminal"
+                      title={t("terminal.emptyTitle")}
+                      description={t("terminal.emptyDesc")}
+                      action={
+                        <Button
+                          testID="terminal-empty-create-btn"
+                          variant="primary"
+                          size={isDesktop() ? "sm" : "md"}
+                          onPress={() => void createAndAttachTerminal(selectedProfileId())}
+                        >
+                          {t("terminal.createAction")}
+                        </Button>
+                      }
+                    />
+                  </View>
+                );
+              }
+              const epoch = terminalMountEpoch();
+              const renderTerminalElement = () => (
+                <Terminal
+                  ref={(ref) => {
+                    termRef = ref;
+                    if (ref) {
+                      flushPendingWrites();
+                      if (pendingRestoreFocus) {
+                        pendingRestoreFocus = false;
+                        setTerminalFocusGuard(true);
+                        ref.focus();
+                      }
+                    }
+                  }}
+                  testID="terminal-view"
+                  class="min-h-0 flex-1"
+                  scrollback={10_000}
+                  cursorBlink={!isReducedMotion()}
+                  accessibilityLabel={t("terminal.accessibilityLabel")}
+                  onFocusIn={() => claimSizeOnInteraction(false)}
+                  onData={({ data }) => sendInputBytes(data)}
+                  onResize={({ cols, rows }) => {
+                    if (cols <= 0 || rows <= 0) return;
+                    const nextCols = Math.max(1, cols);
+                    const nextRows = Math.max(1, rows);
+                    lastCols = nextCols;
+                    lastRows = nextRows;
+                    if (!hasInitialTerminalLayout) {
+                      resolveInitialLayoutWaiters();
+                    }
+                    if (nextCols !== lastDispatchedCols || nextRows !== lastDispatchedRows) {
+                      sendResize(
+                        lastRows,
+                        lastCols,
+                        hasEverClaimed || focused() ? "claim" : "update",
+                      );
+                    }
+                  }}
+                  onTitleChange={({ title }) => {
+                    const clean = title.trim();
+                    if (!clean) return;
+                    const current = activeTerminal();
+                    if (current && clean !== current.title) {
+                      activeTerminal.set({ ...current, title: clean });
+                    }
+                    props.onTitleChange?.(clean);
+                  }}
+                />
+              );
+              return epoch % 2 === 0 ? (
+                renderTerminalElement()
+              ) : (
+                <View class="min-h-0 flex-1">{renderTerminalElement()}</View>
+              );
+            }}
+
+            {/* Floating Terminal Find Bar (top-right overlay inside terminal-viewport-wrapper) */}
+            {() =>
+              findOpen() ? (
+                <View
+                  testID="terminal-find-bar"
+                  class="absolute right-3 top-2 z-20 w-[340px] max-w-[90%] flex-row items-center gap-1.5 rounded-lg border border-border-accent bg-surface-1 p-1.5 shadow-sm"
+                  style={findBarStyle()}
+                >
+                  <Icon name="search" size="xs" tone="muted-foreground" />
+                  <Input
+                    testID="terminal-find-input"
+                    size="sm"
+                    autoFocus
+                    value={findQuery()}
+                    placeholder={t("terminal.findPlaceholder")}
+                    accessibilityLabel={t("terminal.findToggle")}
+                    class="min-w-0 flex-1"
+                    onChange={({ value }) => runFind(value)}
+                    onSubmit={() => stepFind(1)}
+                    onFocus={() => {
+                      findPrevStop?.();
+                      findPrevStop = keymap.bind(
+                        "shift+enter",
+                        () => {
+                          if (findOpen()) stepFind(-1);
+                        },
+                        { forFocus: true },
+                      );
+                    }}
+                    onBlur={() => {
+                      findPrevStop?.();
+                      findPrevStop = null;
+                    }}
+                  />
+                  <Text
+                    testID="terminal-find-count"
+                    class="min-w-10 shrink-0 text-center text-xs text-muted-foreground tabular-nums"
                   >
-                    {t("terminal.createAction")}
-                  </Button>
-                }
-              />
-            </View>
-          )
+                    {findCountLabel()}
+                  </Text>
+                  <IconButton
+                    testID="terminal-find-prev"
+                    icon="chevron-up"
+                    size="sm"
+                    variant="ghost"
+                    disabled={findMatches().length <= 0}
+                    accessibilityLabel={t("terminal.findPrev")}
+                    onPress={() => stepFind(-1)}
+                  />
+                  <IconButton
+                    testID="terminal-find-next"
+                    icon="chevron-down"
+                    size="sm"
+                    variant="ghost"
+                    disabled={findMatches().length <= 0}
+                    accessibilityLabel={t("terminal.findNext")}
+                    onPress={() => stepFind(1)}
+                  />
+                  <IconButton
+                    testID="terminal-find-close"
+                    icon="x"
+                    size="sm"
+                    variant="ghost"
+                    accessibilityLabel={t("terminal.findClose")}
+                    onPress={dismissFindBar}
+                  />
+                </View>
+              ) : null
+            }
+          </View>
         }
-      </View>
+      >
+        <MenuItem
+          testID="terminal-ctx-copy"
+          icon="copy"
+          reducedMotion={isReducedMotion()}
+          disabled={!activeTerminal()}
+          onSelect={() => void handleCopySelection()}
+        >
+          {t("terminal.accessory.copy")}
+        </MenuItem>
+        <MenuItem
+          testID="terminal-ctx-paste"
+          icon="clipboard-paste"
+          reducedMotion={isReducedMotion()}
+          disabled={!activeTerminal()}
+          onSelect={() => void handleClipboardPaste()}
+        >
+          {t("terminal.accessory.paste")}
+        </MenuItem>
+        <MenuItem
+          testID="terminal-ctx-paste-path"
+          icon="file"
+          reducedMotion={isReducedMotion()}
+          disabled={!activeTerminal()}
+          onSelect={() => void handlePastePathFromClipboard()}
+        >
+          {t("terminal.pastePathHint")}
+        </MenuItem>
+        <MenuSeparator />
+        <MenuItem
+          testID="terminal-ctx-clear"
+          icon="rotate-ccw"
+          reducedMotion={isReducedMotion()}
+          disabled={!activeTerminal()}
+          onSelect={clearTerminalBuffer}
+        >
+          {t("terminal.clearBuffer")}
+        </MenuItem>
+        <MenuItem
+          testID="terminal-ctx-find"
+          icon="search"
+          reducedMotion={isReducedMotion()}
+          onSelect={() => void commandBus.execute(COMMAND_IDS.terminalFind, "contextMenu")}
+        >
+          {t("terminal.findToggle")}
+        </MenuItem>
+        {props.onSplitTerminal ? <MenuSeparator /> : null}
+        {props.onSplitTerminal ? (
+          <MenuItem
+            testID="terminal-ctx-split-right"
+            icon="columns-2"
+            reducedMotion={isReducedMotion()}
+            onSelect={() => props.onSplitTerminal?.("right")}
+          >
+            {t("terminal.splitVertical")}
+          </MenuItem>
+        ) : null}
+        {props.onSplitTerminal ? (
+          <MenuItem
+            testID="terminal-ctx-split-down"
+            icon="rows-2"
+            reducedMotion={isReducedMotion()}
+            onSelect={() => props.onSplitTerminal?.("down")}
+          >
+            {t("terminal.splitHorizontal")}
+          </MenuItem>
+        ) : null}
+        <MenuSeparator />
+        <MenuItem
+          testID="terminal-ctx-kill"
+          icon="trash"
+          destructive
+          reducedMotion={isReducedMotion()}
+          disabled={!activeTerminal()}
+          onSelect={() => void killActiveTerminal()}
+        >
+          {t("terminal.killAction")}
+        </MenuItem>
+      </ContextMenu>
 
       {/* Detected clickable URLs & relative paths (`path:line(:col)`) */}
       {() => {

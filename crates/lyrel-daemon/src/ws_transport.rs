@@ -2,8 +2,9 @@
 //! per-connection FIFO `FrameTransport` (`0x31`) codec offload (`> 256 KiB` on `spawn_blocking`),
 //! Ed25519 challenge-response handshake, 5-step admission, and session RPC dispatch.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket};
@@ -67,6 +68,7 @@ use crate::connected_hosts::{
 };
 use crate::directory_suggestions::{SearchDirectoryEntriesOptions, search_directory_entries};
 use crate::directory_sync::BackgroundVisibility;
+use crate::directory_watch::try_handle_lyrel_directory_watch_extension;
 use crate::file_guard::{CODE_PATH_FORBIDDEN, DAEMON_STATE_ACCESS_MESSAGE};
 use crate::file_transfer::{FileTransferError, FileTransferSession};
 use crate::fs_service::handle_fs_message;
@@ -1389,6 +1391,24 @@ async fn finalize_admission(
                     sender.clone(),
                     token.cancel.clone(),
                 ));
+                drop(spawn_checkout_status_forwarder(
+                    Arc::clone(state),
+                    sender.clone(),
+                    token.cancel.clone(),
+                ));
+            }
+            if authz.allows_permission_for(
+                lyrel_protocol::envelope::DaemonPermission::WorkspaceRead,
+                &crate::authorization::ResourceTarget::Global,
+            ) || authz.allows_permission_for(
+                lyrel_protocol::envelope::DaemonPermission::HubExecute,
+                &crate::authorization::ResourceTarget::Global,
+            ) {
+                drop(spawn_workspace_update_forwarder(
+                    Arc::clone(state),
+                    sender.clone(),
+                    token.cancel.clone(),
+                ));
             }
             if authz.allows_permission_for(
                 lyrel_protocol::envelope::DaemonPermission::WorkspaceRead,
@@ -1527,6 +1547,33 @@ async fn handle_session_message(
             return;
         }
     };
+    if let Some(tag) = parsed_json.get("type").and_then(Value::as_str)
+        && matches!(
+            tag,
+            "lyrel.fs.directory.subscribe.request"
+                | "fs.file.subscribe.request"
+                | "diff.subscribe.request"
+                | "subscribe_checkout_diff_request"
+                | "create_terminal_request"
+        )
+    {
+        let req_ws_id = parsed_json.get("workspaceId").and_then(Value::as_str);
+        let req_cwd = parsed_json.get("cwd").and_then(Value::as_str);
+        if is_archiving_blocked(req_ws_id, req_cwd) {
+            let req_id = parsed_json
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            send_rpc_error(
+                sender,
+                req_id,
+                Some(tag),
+                "workspace_archiving",
+                "Workspace is being archived",
+            );
+            return;
+        }
+    }
     if try_handle_lyrel_heartbeat_extension(&parsed_json, authz, state, sender) {
         return;
     }
@@ -1562,6 +1609,17 @@ async fn handle_session_message(
         .get("subscriptionId")
         .and_then(|v| v.as_str())
         .map(ToOwned::to_owned);
+    if try_handle_lyrel_directory_watch_extension(
+        &parsed_json,
+        source_id,
+        ownership,
+        client_subscription_id.as_deref(),
+        authz,
+        state,
+        sender,
+    ) {
+        return;
+    }
 
     let decoded = match decode_session_inbound_raw(raw_msg) {
         Ok(msg) => msg,
@@ -3544,10 +3602,23 @@ fn handle_workspaces_message(
                 };
                 match res {
                     Ok(Ok(outcome)) => {
+                        let ws_cwd_path = std::path::Path::new(&outcome.workspace.cwd);
                         state.git_runtime_store.register_workspace(
                             &outcome.workspace.workspace_id,
-                            std::path::Path::new(&outcome.workspace.cwd),
+                            ws_cwd_path,
                         );
+                        state
+                            .checkout_worktree_watcher
+                            .register_workspace_async(&outcome.workspace.workspace_id, ws_cwd_path)
+                            .await;
+                        if let (Some(pid), Some(rr)) = (
+                            outcome.workspace.project_id.as_deref(),
+                            outcome.workspace.repo_root.as_deref(),
+                        ) {
+                            state
+                                .git_root_watcher
+                                .watch_project_root(pid, std::path::Path::new(rr));
+                        }
                         if is_new_worktree
                             && let Err(err) = state
                                 .plugins
@@ -3686,6 +3757,15 @@ fn handle_workspaces_message(
                 .and_then(Value::as_u64);
             match state.workspaces.list(include_bg, false) {
                 Ok(list) => {
+                    for ws in &list {
+                        let ws_path = std::path::Path::new(&ws.cwd);
+                        state
+                            .git_runtime_store
+                            .register_workspace(&ws.workspace_id, ws_path);
+                        state
+                            .checkout_worktree_watcher
+                            .register_workspace(&ws.workspace_id, ws_path);
+                    }
                     let snapshot: Vec<Value> =
                         list.into_iter().filter_map(workspace_sync_value).collect();
                     let synced = state
@@ -3772,6 +3852,8 @@ fn handle_workspaces_message(
                         return;
                     }
                 };
+                let _archiving_guard = ArchivingScopeGuard::enter(&state, &workspace_id);
+                cleanup_workspace_handles_before_archive(&state, &workspace_id).await;
                 let res = state
                     .plugins
                     .worktree_managers()
@@ -3793,6 +3875,7 @@ fn handle_workspaces_message(
                         {
                             archive.replace(val);
                         }
+                        publish_workspace_update(&state, &outcome.workspace);
                         state.plugins.hooks().emit_fire_and_forget(
                             PluginHookName::WorkspaceArchiveAfter,
                             json!({
@@ -3892,6 +3975,7 @@ fn handle_workspaces_message(
                         if let Ok(mut archive) = state.workspace_archive_sync.lock() {
                             archive.remove_with_update(&ws.workspace_id, None);
                         }
+                        publish_workspace_update(&state, &ws);
                         send_session_json(
                             &sender,
                             &WorkspacesOutbound::WorkspaceArchiveUndoResponse {
@@ -3973,6 +4057,7 @@ fn handle_workspaces_message(
                         if let Ok(mut archive) = state.workspace_archive_sync.lock() {
                             archive.remove_with_update(&ws.workspace_id, None);
                         }
+                        publish_workspace_update(&state, &ws);
                         send_session_json(
                             &sender,
                             &WorkspacesOutbound::WorkspaceRecoveryRestoreResponse {
@@ -4075,6 +4160,62 @@ fn handle_workspaces_message(
                     &err.to_string(),
                 ),
             }
+        }
+        WorkspacesInbound::WorkspaceMarkUnreadRequest(req) => {
+            match state.workspaces.set_unread(&req.workspace_id, true) {
+                Ok(ws) => {
+                    publish_workspace_update(state, &ws);
+                    send_session_json(
+                        sender,
+                        &WorkspacesOutbound::WorkspaceMarkUnreadResponse {
+                            payload: json!({ "requestId": req.request_id, "workspace": ws }),
+                        },
+                    );
+                }
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("workspace.mark_unread.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::WorkspaceClearAttentionRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let workspace_id = req.workspace_id;
+            tokio::spawn(async move {
+                match state.workspaces.set_unread(&workspace_id, false) {
+                    Ok(ws) => {
+                        if let Ok(terms) = state
+                            .terminals
+                            .list_terminals(None, Some(&workspace_id))
+                            .await
+                        {
+                            for term in terms {
+                                // `mark_terminal_read` clears `finished` ONLY and preserves `needs_input`.
+                                let _ = state.terminals.mark_terminal_read(&term.terminal_id);
+                            }
+                        }
+                        publish_workspace_update(&state, &ws);
+                        send_session_json(
+                            &sender,
+                            &WorkspacesOutbound::WorkspaceClearAttentionResponse {
+                                payload: json!({ "requestId": request_id, "workspace": ws }),
+                            },
+                        );
+                    }
+                    Err(err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("workspace.clear_attention.request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                }
+            });
         }
         WorkspacesInbound::WorkspaceLabelListRequest(req) => {
             let cursor_gen = req
@@ -4544,6 +4685,72 @@ fn spawn_script_status_forwarder(
     })
 }
 
+fn spawn_checkout_status_forwarder(
+    state: Arc<SharedDaemonState>,
+    sender: OutboundSender,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = state.subscribe_checkout_status();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                evt = rx.recv() => match evt {
+                    Ok(payload) => {
+                        send_session_json(
+                            &sender,
+                            &CheckoutForgeOutbound::CheckoutStatusUpdate { payload },
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    })
+}
+
+fn spawn_workspace_update_forwarder(
+    state: Arc<SharedDaemonState>,
+    sender: OutboundSender,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = state.subscribe_workspace_updates();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                evt = rx.recv() => match evt {
+                    Ok(payload) => {
+                        send_session_json(
+                            &sender,
+                            &WorkspacesOutbound::WorkspaceUpdate { payload },
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    })
+}
+
+fn publish_workspace_update(state: &SharedDaemonState, ws: &WorkspaceRecord) {
+    let visibility = if ws.background {
+        BackgroundVisibility::Include
+    } else {
+        BackgroundVisibility::Exclude
+    };
+    if let Some(val) = workspace_sync_value(ws.clone()) {
+        state
+            .directory_sync
+            .sequence_workspace_change(Some(val), &ws.workspace_id, visibility);
+    }
+    state.broadcast_workspace_update(ws);
+}
+
 fn parse_workspace_isolation(source: &Value) -> Result<WorkspaceIsolation, (&'static str, String)> {
     let isolation = source
         .get("isolation")
@@ -4999,10 +5206,23 @@ fn handle_checkout_forge_message(
                 };
                 match res {
                     Ok(Ok(outcome)) => {
+                        let ws_cwd_path = std::path::Path::new(&outcome.workspace.cwd);
                         state.git_runtime_store.register_workspace(
                             &outcome.workspace.workspace_id,
-                            std::path::Path::new(&outcome.workspace.cwd),
+                            ws_cwd_path,
                         );
+                        state
+                            .checkout_worktree_watcher
+                            .register_workspace_async(&outcome.workspace.workspace_id, ws_cwd_path)
+                            .await;
+                        if let (Some(pid), Some(rr)) = (
+                            outcome.workspace.project_id.as_deref(),
+                            outcome.workspace.repo_root.as_deref(),
+                        ) {
+                            state
+                                .git_root_watcher
+                                .watch_project_root(pid, std::path::Path::new(rr));
+                        }
                         if let Err(err) = state
                             .plugins
                             .hooks()
@@ -5111,6 +5331,8 @@ fn handle_checkout_forge_message(
                         return;
                     }
                 };
+                let _archiving_guard = ArchivingScopeGuard::enter(&state, &workspace_id);
+                cleanup_workspace_handles_before_archive(&state, &workspace_id).await;
                 let res = state
                     .plugins
                     .worktree_managers()
@@ -5132,6 +5354,7 @@ fn handle_checkout_forge_message(
                         {
                             archive.replace(val);
                         }
+                        publish_workspace_update(&state, &outcome.workspace);
                         state.plugins.hooks().emit_fire_and_forget(
                             PluginHookName::WorkspaceArchiveAfter,
                             json!({
@@ -5376,6 +5599,212 @@ fn workspace_sync_value(ws: WorkspaceRecord) -> Option<Value> {
     Some(val)
 }
 
+#[derive(Default)]
+struct ArchivingGuardRegistry {
+    workspace_counts: HashMap<String, usize>,
+    cwd_counts: HashMap<String, usize>,
+}
+
+fn archiving_guard_registry() -> &'static Mutex<ArchivingGuardRegistry> {
+    static REGISTRY: OnceLock<Mutex<ArchivingGuardRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(ArchivingGuardRegistry::default()))
+}
+
+fn normalize_archiving_cwd_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = if cfg!(windows) {
+        if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(local) = trimmed.strip_prefix(r"\\?\") {
+            local.to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        trimmed.to_owned()
+    };
+    let mut slashed = stripped.replace('\\', "/");
+    while slashed.len() > 1 && slashed.ends_with('/') {
+        if cfg!(windows) && slashed.len() == 3 && slashed.as_bytes()[1] == b':' {
+            break;
+        }
+        slashed.pop();
+    }
+    if cfg!(windows) {
+        slashed.to_ascii_lowercase()
+    } else {
+        slashed
+    }
+}
+
+fn collect_archiving_cwd_keys(raw: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let lex = normalize_archiving_cwd_key(raw);
+    if !lex.is_empty() {
+        keys.push(lex);
+    }
+    let raw_path = std::path::Path::new(raw);
+    if let Ok(canon) = std::fs::canonicalize(raw_path) {
+        let ck = normalize_archiving_cwd_key(&canon.to_string_lossy());
+        if !ck.is_empty() && !keys.contains(&ck) {
+            keys.push(ck);
+        }
+    }
+    keys
+}
+
+struct ArchivingScopeGuard {
+    workspace_id: String,
+    cwd_keys: Vec<String>,
+}
+
+impl ArchivingScopeGuard {
+    fn enter(state: &SharedDaemonState, workspace_id: &str) -> Self {
+        let cwd_keys = state
+            .workspaces
+            .get(workspace_id)
+            .ok()
+            .flatten()
+            .map(|ws| collect_archiving_cwd_keys(&ws.cwd))
+            .unwrap_or_default();
+        let mut reg = archiving_guard_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *reg.workspace_counts
+            .entry(workspace_id.to_owned())
+            .or_insert(0) += 1;
+        for key in &cwd_keys {
+            *reg.cwd_counts.entry(key.clone()).or_insert(0) += 1;
+        }
+        Self {
+            workspace_id: workspace_id.to_owned(),
+            cwd_keys,
+        }
+    }
+}
+
+impl Drop for ArchivingScopeGuard {
+    fn drop(&mut self) {
+        let mut reg = archiving_guard_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = reg.workspace_counts.get_mut(&self.workspace_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                reg.workspace_counts.remove(&self.workspace_id);
+            }
+        }
+        for key in &self.cwd_keys {
+            if let Some(count) = reg.cwd_counts.get_mut(key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    reg.cwd_counts.remove(key);
+                }
+            }
+        }
+    }
+}
+
+fn cwd_key_is_equal_or_under(candidate: &str, root: &str) -> bool {
+    if candidate == root {
+        return true;
+    }
+    if root == "/" {
+        return candidate.starts_with('/');
+    }
+    if root.ends_with('/') {
+        candidate.starts_with(root)
+    } else {
+        candidate.len() > root.len()
+            && candidate.starts_with(root)
+            && candidate.as_bytes().get(root.len()) == Some(&b'/')
+    }
+}
+
+fn is_archiving_blocked(workspace_id: Option<&str>, cwd: Option<&str>) -> bool {
+    let reg = archiving_guard_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(ws_id) = workspace_id
+        && reg.workspace_counts.contains_key(ws_id)
+    {
+        return true;
+    }
+    if let Some(raw_cwd) = cwd
+        && !reg.cwd_counts.is_empty()
+    {
+        let keys = collect_archiving_cwd_keys(raw_cwd);
+        for candidate in &keys {
+            for arch_key in reg.cwd_counts.keys() {
+                if cwd_key_is_equal_or_under(candidate, arch_key) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+async fn cleanup_workspace_handles_before_archive(state: &SharedDaemonState, workspace_id: &str) {
+    let target_ws = state.workspaces.get(workspace_id).ok().flatten();
+    let ws_cwd_buf = target_ws.as_ref().map(|ws| std::path::PathBuf::from(&ws.cwd));
+
+    // 1. Unregister from `git_runtime_store` FIRST so no debounced `git_root_watcher` or
+    //    `checkout_worktree_watcher` event re-attaches `ws_cwd` during teardown.
+    state
+        .git_runtime_store
+        .unregister_workspace_by_id(workspace_id);
+
+    // 2. Stop any running scripts/services bound to this workspace.
+    if let Ok(scripts) = state.workspace_scripts.list_scripts(workspace_id) {
+        for script in scripts {
+            let _ = state
+                .workspace_scripts
+                .stop_script(workspace_id, &script.name)
+                .await;
+        }
+    }
+
+    // 3. Kill all terminals owned by this workspace or running in/under `ws_cwd` and wait for
+    //    the worker to confirm child/ConPTY release.
+    let _ = state
+        .terminals
+        .kill_terminals_for_workspace(workspace_id, ws_cwd_buf.as_deref())
+        .await;
+
+    // 4. Detach all directory/diff/fs/checkout watchers and invoke `file_observer.unsubscribe_cwd`
+    //    as a final catch-all barrier so zero `ReadDirectoryChangesW` handles remain.
+    let _ = state
+        .checkout_worktree_watcher
+        .unwatch_workspace(workspace_id)
+        .await;
+    if let Some(ref ws_cwd) = ws_cwd_buf {
+        let _ = state.checkout_worktree_watcher.unwatch_cwd(ws_cwd).await;
+        state.directory_watch.detach_cwd(ws_cwd).await;
+        state.diff_service.unsubscribe_cwd(ws_cwd).await;
+        state.fs_subscriptions.unsubscribe_cwd(ws_cwd).await;
+        let _ = state.file_observer.unsubscribe_cwd(ws_cwd).await;
+    }
+
+    // 5. `notify::RecommendedWatcher::drop()` and ConPTY `ClosePseudoConsole` on Windows release
+    //    kernel directory handles asynchronously; yield briefly and sweep once more in case any
+    //    in-flight subscribe/create task raced into registration just before the archiving guard.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    if let Some(ref ws_cwd) = ws_cwd_buf {
+        let _ = state
+            .terminals
+            .kill_terminals_for_workspace(workspace_id, Some(ws_cwd))
+            .await;
+        state.directory_watch.detach_cwd(ws_cwd).await;
+        state.diff_service.unsubscribe_cwd(ws_cwd).await;
+        state.fs_subscriptions.unsubscribe_cwd(ws_cwd).await;
+        let _ = state.file_observer.unsubscribe_cwd(ws_cwd).await;
+    }
+}
+
 pub(crate) fn send_session_json_pub<T: serde::Serialize>(sender: &OutboundSender, msg: &T) {
     send_session_json(sender, msg);
 }
@@ -5425,4 +5854,340 @@ fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::{AccessService, ActiveSessionRegistry, DaemonKeyPair, NoopSignInPluginHook};
+    use crate::database::DaemonDatabase;
+    use crate::owned_subscriptions::SessionDelivery;
+    use crate::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
+    use lyrel_protocol::session::workspaces::WorkspaceIdRequest;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn workspace_mark_unread_and_clear_attention_emit_workspace_update_and_persist() {
+        let home = TempDir::new().expect("home");
+        let ws_dir = TempDir::new().expect("ws_dir");
+        let db = Arc::new(DaemonDatabase::open(&home.path().join("lyrel.db")).expect("open db"));
+        let kp = DaemonKeyPair::load_or_generate(home.path()).expect("kp");
+        let access = Arc::new(AccessService::new(
+            Arc::clone(&db),
+            home.path().to_path_buf(),
+            "srv_ws_unread_test".to_owned(),
+            kp,
+            Arc::new(PasswordAttemptLimiter::new(
+                PasswordAttemptLimiterConfig::default(),
+            )),
+            Arc::new(NoopSignInPluginHook),
+        ));
+        let state = Arc::new(
+            SharedDaemonState::initialize(
+                db,
+                access,
+                Arc::new(ActiveSessionRegistry::new()),
+                Arc::new(SessionDelivery::new()),
+                home.path().to_path_buf(),
+            )
+            .expect("init state"),
+        );
+
+        let ws = state
+            .workspaces
+            .create_directory_workspace(
+                None,
+                ws_dir.path(),
+                Some("Unread Test".to_owned()),
+                false,
+                false,
+            )
+            .expect("create ws");
+        assert!(!ws.unread);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sender = OutboundSender::new(tx, 1024 * 1024, CancellationToken::new());
+        let mut update_rx = state.subscribe_workspace_updates();
+
+        handle_workspaces_message(
+            WorkspacesInbound::WorkspaceMarkUnreadRequest(WorkspaceIdRequest {
+                workspace_id: ws.workspace_id.clone(),
+                request_id: "req_unread_1".to_owned(),
+            }),
+            &state,
+            &sender,
+        );
+
+        let upd = update_rx
+            .recv()
+            .await
+            .expect("workspace_update after mark_unread");
+        assert_eq!(upd["workspace"]["unread"], true);
+
+        let (msg, _) = rx.recv().await.expect("mark_unread response");
+        let WsMessage::Text(txt) = msg else {
+            panic!("expected text frame");
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(v["message"]["type"], "workspace.mark_unread.response");
+        assert_eq!(v["message"]["payload"]["workspace"]["unread"], true);
+        assert!(state.workspaces.get(&ws.workspace_id).unwrap().unwrap().unread);
+
+        handle_workspaces_message(
+            WorkspacesInbound::WorkspaceClearAttentionRequest(WorkspaceIdRequest {
+                workspace_id: ws.workspace_id.clone(),
+                request_id: "req_clear_1".to_owned(),
+            }),
+            &state,
+            &sender,
+        );
+
+        let upd2 = tokio::time::timeout(Duration::from_secs(2), update_rx.recv())
+            .await
+            .expect("timeout waiting workspace_update after clear_attention")
+            .expect("workspace_update after clear_attention");
+        assert_eq!(upd2["workspace"]["unread"], false);
+
+        let (msg2, _) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timeout waiting clear_attention response")
+            .expect("clear_attention response");
+        let WsMessage::Text(txt2) = msg2 else {
+            panic!("expected text frame");
+        };
+        let v2: Value = serde_json::from_str(&txt2).unwrap();
+        assert_eq!(v2["message"]["type"], "workspace.clear_attention.response");
+        assert_eq!(v2["message"]["payload"]["workspace"]["unread"], false);
+        assert!(!state.workspaces.get(&ws.workspace_id).unwrap().unwrap().unread);
+    }
+
+    #[tokio::test]
+    async fn archive_workspace_detaches_watchers_and_removes_worktree_cleanly() {
+        use std::process::Command;
+
+        let home = TempDir::new().expect("home");
+        let repo_dir = home.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("create repo");
+        std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write readme");
+        let init = Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&repo_dir)
+            .output()
+            .expect("git init");
+        if !init.status.success() {
+            let init2 = Command::new("git")
+                .args(["init"])
+                .current_dir(&repo_dir)
+                .output()
+                .expect("git init fallback");
+            assert!(init2.status.success());
+        }
+        let _ = Command::new("git")
+            .args(["config", "user.email", "test@lyrel.dev"])
+            .current_dir(&repo_dir)
+            .output();
+        let _ = Command::new("git")
+            .args(["config", "user.name", "Lyrel Test"])
+            .current_dir(&repo_dir)
+            .output();
+        let _ = Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&repo_dir)
+            .output();
+        let _ = Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(&repo_dir)
+            .output();
+
+        let db = Arc::new(DaemonDatabase::open(&home.path().join("lyrel.db")).expect("open db"));
+        let kp = DaemonKeyPair::load_or_generate(home.path()).expect("kp");
+        let access = Arc::new(AccessService::new(
+            Arc::clone(&db),
+            home.path().to_path_buf(),
+            "srv_ws_archive_test".to_owned(),
+            kp,
+            Arc::new(PasswordAttemptLimiter::new(
+                PasswordAttemptLimiterConfig::default(),
+            )),
+            Arc::new(NoopSignInPluginHook),
+        ));
+        let state = Arc::new(
+            SharedDaemonState::initialize(
+                db,
+                access,
+                Arc::new(ActiveSessionRegistry::new()),
+                Arc::new(SessionDelivery::new()),
+                home.path().to_path_buf(),
+            )
+            .expect("init state"),
+        );
+
+        let created = crate::worktrees::create_workspace(
+            state.file_guard.lyrel_home(),
+            &state.workspaces,
+            crate::worktrees::CreateWorkspaceOptions {
+                explicit_id: Some("ws_archive_watch_1".to_owned()),
+                project_id: Some("prj_0123456789abcdef".to_owned()),
+                isolation: crate::worktrees::WorkspaceIsolation::NewWorktree {
+                    repo_root: repo_dir.clone(),
+                    base_ref: "main".to_owned(),
+                    branch_action: crate::worktrees::BranchAction::BranchOff,
+                    branch_name: Some("feat/archive-watch".to_owned()),
+                },
+                title: Some("Archive Watch Test".to_owned()),
+                background: false,
+                internal: false,
+            },
+        )
+        .expect("create managed worktree");
+        let wt_cwd = std::path::PathBuf::from(&created.workspace.cwd);
+        assert!(wt_cwd.is_dir());
+
+        state
+            .checkout_worktree_watcher
+            .register_workspace_async(&created.workspace.workspace_id, &wt_cwd)
+            .await;
+        assert_eq!(state.checkout_worktree_watcher.watched_cwd_count(), 1);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sender = OutboundSender::new(tx, 1024 * 1024, CancellationToken::new());
+        let src_id = crate::owned_subscriptions::SourceId::new(1);
+        state
+            .delivery
+            .attach(
+                src_id,
+                lyrel_protocol::capabilities::SubscriptionOwnership::Modern,
+            )
+            .expect("attach delivery");
+        let ctx = state
+            .delivery
+            .request_context(src_id, Some("req_sub_1".to_owned()), None)
+            .expect("request context");
+        let handle = state
+            .delivery
+            .begin_subscription(
+                &ctx,
+                "directory-watch",
+                None,
+                None,
+                Arc::new(|| true),
+                Arc::new(|| {}),
+            )
+            .expect("register delivery");
+        state
+            .directory_watch
+            .register(
+                wt_cwd.clone(),
+                created.workspace.cwd.clone(),
+                String::new(),
+                handle,
+                sender.clone(),
+            )
+            .await
+            .expect("register directory_watch");
+        assert_eq!(state.directory_watch.active_subscription_count(), 1);
+
+        let mut update_rx = state.subscribe_workspace_updates();
+        handle_workspaces_message(
+            WorkspacesInbound::ArchiveWorkspaceRequest(
+                lyrel_protocol::session::workspaces::ArchiveWorkspaceRequest {
+                    workspace_id: created.workspace.workspace_id.clone(),
+                    force: Some(true),
+                    request_id: "req_arch_1".to_owned(),
+                },
+            ),
+            &state,
+            &sender,
+        );
+
+        let upd = tokio::time::timeout(Duration::from_secs(10), update_rx.recv())
+            .await
+            .expect("timeout waiting workspace_update after archive")
+            .expect("workspace_update after archive");
+        assert_eq!(
+            upd["workspace"]["workspaceId"],
+            created.workspace.workspace_id
+        );
+        assert!(upd["workspace"]["archivedAt"].is_string(), "{upd}");
+
+        let (msg, _) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("timeout waiting archive_workspace_response")
+            .expect("archive_workspace_response");
+        let WsMessage::Text(txt) = msg else {
+            panic!("expected text frame");
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(v["message"]["type"], "archive_workspace_response", "{v}");
+        assert_eq!(v["message"]["payload"]["directoryRemoved"], true, "{v}");
+        assert_eq!(v["message"]["payload"]["directoryLeftBehind"], false, "{v}");
+        assert_eq!(state.checkout_worktree_watcher.watched_cwd_count(), 0);
+        assert_eq!(state.directory_watch.active_subscription_count(), 0);
+        assert!(!wt_cwd.exists());
+    }
+
+    #[test]
+    fn archiving_scope_guard_blocks_workspace_and_subdirs_until_dropped() {
+        let home = TempDir::new().expect("home");
+        let ws_dir = TempDir::new().expect("ws_dir");
+        let other_dir = TempDir::new().expect("other_dir");
+        let db = Arc::new(DaemonDatabase::open(&home.path().join("lyrel.db")).expect("open db"));
+        let kp = DaemonKeyPair::load_or_generate(home.path()).expect("kp");
+        let access = Arc::new(AccessService::new(
+            Arc::clone(&db),
+            home.path().to_path_buf(),
+            "srv_ws_guard_test".to_owned(),
+            kp,
+            Arc::new(PasswordAttemptLimiter::new(
+                PasswordAttemptLimiterConfig::default(),
+            )),
+            Arc::new(NoopSignInPluginHook),
+        ));
+        let state = Arc::new(
+            SharedDaemonState::initialize(
+                db,
+                access,
+                Arc::new(ActiveSessionRegistry::new()),
+                Arc::new(SessionDelivery::new()),
+                home.path().to_path_buf(),
+            )
+            .expect("init state"),
+        );
+
+        let ws = state
+            .workspaces
+            .create_directory_workspace(
+                None,
+                ws_dir.path(),
+                Some("Guard Test".to_owned()),
+                false,
+                false,
+            )
+            .expect("create ws");
+        let sub_dir = ws_dir.path().join("src");
+        std::fs::create_dir_all(&sub_dir).expect("mkdir src");
+
+        {
+            let _guard = ArchivingScopeGuard::enter(&state, &ws.workspace_id);
+            assert!(is_archiving_blocked(Some(&ws.workspace_id), None));
+            assert!(is_archiving_blocked(
+                None,
+                Some(&ws_dir.path().to_string_lossy())
+            ));
+            assert!(is_archiving_blocked(
+                None,
+                Some(&sub_dir.to_string_lossy())
+            ));
+            assert!(!is_archiving_blocked(
+                Some("ws_other"),
+                Some(&other_dir.path().to_string_lossy())
+            ));
+        }
+
+        assert!(!is_archiving_blocked(Some(&ws.workspace_id), None));
+        assert!(!is_archiving_blocked(
+            None,
+            Some(&ws_dir.path().to_string_lossy())
+        ));
+    }
 }

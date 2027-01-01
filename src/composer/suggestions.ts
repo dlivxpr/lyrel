@@ -128,6 +128,14 @@ export function mergeSlashCommands(
   });
 }
 
+function normalizeSuggestionPath(rawPath: string): string {
+  return rawPath
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/^\/+/, "");
+}
+
 /**
  * Safely parses `directory_suggestions_response` from `HostApi.directorySuggestions`.
  */
@@ -145,9 +153,11 @@ export function parseDirectorySuggestionsResponse(raw: unknown): DirectorySugges
     if (!entry || typeof entry !== "object") continue;
     const obj = entry as Record<string, unknown>;
     if (typeof obj.path !== "string" || !obj.path) continue;
+    const path = normalizeSuggestionPath(obj.path);
+    if (!path) continue;
     const kind = obj.kind === "directory" ? "directory" : obj.kind === "file" ? "file" : null;
     if (!kind) continue;
-    out.push({ path: obj.path, kind });
+    out.push({ path, kind });
   }
   return out;
 }

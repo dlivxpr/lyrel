@@ -271,8 +271,10 @@ test("Desktop windows 1280x800 E2E: Explorer Files tree keyboard nav, filter, pr
     await app.waitUntil(() => !app.shows("id:fixture-explorer-file-row-guide.txt"));
     expect(TestGitFixture.pathExists(`${ctx.cwd}${s}guide.txt`)).toBe(false);
 
-    // Upload dialog streams via HostApi.fileUpload.
-    await app.press("id:fixture-explorer-upload-btn");
+    // Upload dialog streams via HostApi.fileUpload (accessed via context menu, matching Paseo toolbar).
+    await app.rightClick("id:fixture-explorer-file-row-README.md");
+    await app.waitFor("id:fixture-explorer-ctx-upload");
+    await app.press("id:fixture-explorer-ctx-upload");
     await app.waitFor("id:explorer-upload-dialog");
     await app.type("id:explorer-upload-name-input", "uploaded.txt");
     await app.type("id:explorer-upload-content-input", "hello explorer upload");
@@ -407,6 +409,160 @@ test("Mobile iOS (390x844) & Android (412x915) E2E: Explorer opens files as tran
       await app.press("id:mobile-sheet-close-sheet-file-README_md");
       await app.waitUntil(() => app.texts("id:fixture-sheet-tabs")[0] === "sheetTabs:0");
     }
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("Desktop windows 1280x800 E2E: Live directory watch auto-refreshes visible expanded dirs and Add-to-chat injects @path", async () => {
+  const ctx = await setupIsolatedDaemonAndTwoWorkspaces("live_watch");
+  const s = sep();
+  try {
+    const app = await open("./ExplorerFixture.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      storage: {
+        [FIXTURE_STORAGE_KEY]: JSON.stringify({
+          hostId: ctx.hostId,
+          serverId: ctx.serverId,
+          cwd: ctx.cwd,
+          wsA: ctx.wsA,
+          wsB: ctx.wsB,
+          mode: "desktop",
+          defaultTab: "files",
+        }),
+      },
+    });
+
+    await app.waitFor("id:fixture-explorer");
+    await app.waitFor("id:fixture-explorer-file-row-src");
+
+    // Expand `src` so it becomes a visible expanded directory.
+    await app.press("id:fixture-explorer-file-row-src");
+    await app.keyboard.press("arrowRight");
+    await app.waitFor("id:fixture-explorer-file-row-src/alpha.ts");
+
+    // Externally create a file in root AND inside expanded `src/` WITHOUT clicking Refresh!
+    TestGitFixture.writeFile(`${ctx.cwd}${s}live-created.txt`, "live watch\n");
+    TestGitFixture.writeFile(`${ctx.cwd}${s}src${s}gamma.ts`, "export const gamma = 3;\n");
+
+    await app.waitFor("id:fixture-explorer-file-row-live-created.txt", { timeout: 10_000 });
+    await app.waitFor("id:fixture-explorer-file-row-src/gamma.ts", { timeout: 10_000 });
+
+    // Externally delete via daemon RPC (simulating another client/agent deleting on disk) without clicking Refresh!
+    await ctx.api.fsEntryDelete(ctx.cwd, "src/gamma.ts");
+    await app.waitUntil(() => !app.shows("id:fixture-explorer-file-row-src/gamma.ts"), {
+      timeout: 10_000,
+    });
+
+    // ContextMenu: "Add to chat" injects `@path`.
+    await app.rightClick("id:fixture-explorer-file-row-src/alpha.ts");
+    await app.waitFor("id:fixture-explorer-ctx-add-to-chat");
+    await app.press("id:fixture-explorer-ctx-add-to-chat");
+    await app.waitUntil(
+      () => app.texts("id:fixture-added-to-chat")[0] === "chat:@src/alpha.ts",
+      { timeout: 10_000 },
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("Desktop windows 1280x800 E2E: Closing a jumped-to Editor tab keeps it closed and EditorPanel focus never mutates or resurrects commandBus commands", async () => {
+  const ctx = await setupIsolatedDaemonAndTwoWorkspaces("editor_jump_close");
+  try {
+    const app = await open("./ExplorerFixture.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      storage: {
+        [FIXTURE_STORAGE_KEY]: JSON.stringify({
+          hostId: ctx.hostId,
+          serverId: ctx.serverId,
+          cwd: ctx.cwd,
+          wsA: ctx.wsA,
+          wsB: ctx.wsB,
+          mode: "desktop",
+          defaultTab: "files",
+          showEditor: true,
+        }),
+      },
+    });
+
+    await app.waitFor("id:fixture-jump-readme-btn");
+    await app.waitFor("id:editor-panel");
+
+    // Register mock WorkspaceScreen commands BEFORE focusing EditorPanel.
+    await app.press("id:fixture-register-mock-cmds-btn");
+    await app.waitUntil(() => app.texts("id:fixture-cmd-summary")[0] === "cmds:save:mock|find:mock");
+
+    // Trigger EditorJumpTarget -> tab opens -> close tab -> verify it stays closed & clears jump target.
+    await app.press("id:fixture-jump-readme-btn");
+    await app.waitFor("id:editor-tab-README.md", { timeout: 10_000 });
+    await app.waitUntil(() => app.texts("id:fixture-jump-target")[0] === "jump:README.md");
+
+    await app.press("id:editor-tab-close-README.md");
+    await app.waitUntil(() => !app.shows("id:editor-tab-README.md"));
+    await app.wait(250);
+    expect(app.shows("id:editor-tab-README.md")).toBe(false);
+    expect(app.texts("id:fixture-jump-target")[0]).toBe("jump:none");
+
+    // Focusing EditorPanel must NOT swap/overwrite commandBus registrations, and mod+s in
+    // a focused dirty Editor must save directly to disk and clear the dirty `●` dot.
+    await app.press("id:fixture-jump-readme-btn");
+    await app.waitFor("id:editor-tab-README.md", { timeout: 10_000 });
+    await app.press("id:editor-md-source-btn");
+    await app.waitFor("id:editor-code-view");
+    await app.type("id:editor-code-view", "// ctrl-s-saved\n");
+    await app.waitFor("id:editor-tab-dirty-README.md", { timeout: 5_000 });
+    await app.keyboard.press("mod+s");
+    await app.waitUntil(() => !app.shows("id:editor-tab-dirty-README.md"), { timeout: 10_000 });
+    const savedRes = (await ctx.api.fileExplorerRead(ctx.cwd, "README.md", false, 4096, null)) as {
+      content?: string;
+    };
+    expect(savedRes.content ?? "").toContain("ctrl-s-saved");
+
+    // Previewing a file from Explorer shows the preview banner; pinning it in EditorPanel clears the banner automatically,
+    // and EditorPanel's consolidated toolbar renders active-path + save-btn cleanly on one row without duplicated breadcrumb.
+    await app.waitFor("id:fixture-explorer-file-row-src");
+    await app.press("id:fixture-explorer-file-row-src");
+    await app.keyboard.press("arrowRight");
+    await app.waitFor("id:fixture-explorer-file-row-src/alpha.ts");
+    await app.press("id:fixture-explorer-file-row-src/alpha.ts");
+    await app.waitFor("id:fixture-explorer-notice");
+    expect(app.texts("id:fixture-explorer-notice")[0]).toContain("Previewing src/alpha.ts");
+    await app.waitFor("id:editor-tab-src/alpha.ts");
+    expect(app.layout("id:editor-breadcrumb-dir")).toBeNull();
+    // Minimal Paseo toolbar: size/lines + cursor + `...` menu on one row; Save button hidden when clean.
+    const sizeBox = app.layout("id:editor-file-size");
+    const moreBox = app.layout("id:editor-more-menu");
+    expect(sizeBox).not.toBeNull();
+    expect(moreBox).not.toBeNull();
+    expect(Math.abs(sizeBox!.y - moreBox!.y)).toBeLessThanOrEqual(8);
+    expect(app.shows("id:editor-save-btn")).toBe(false);
+
+    // Double-press the previewed Editor tab to pin it -> Explorer preview banner auto-clears!
+    await app.press("id:editor-tab-src/alpha.ts");
+    await app.press("id:editor-tab-src/alpha.ts");
+    await app.waitUntil(() => !app.shows("id:fixture-explorer-notice"), { timeout: 5_000 });
+
+    await app.press("id:editor-more-menu");
+    await app.waitFor("id:editor-find-toggle");
+    await app.press("id:editor-find-toggle");
+    await app.press("id:fixture-refresh-cmds-btn");
+    expect(app.texts("id:fixture-cmd-summary")[0]).toBe("cmds:save:mock|find:mock");
+
+    // Unregistering mock WorkspaceScreen commands while EditorPanel is open/focused and then unmounting EditorPanel
+    // must NOT resurrect the disposed command registrations.
+    await app.press("id:editor-find-close-btn");
+    await app.press("id:fixture-unregister-mock-cmds-btn");
+    await app.waitUntil(() => app.texts("id:fixture-cmd-summary")[0] === "cmds:save:none|find:none");
+
+    await app.press("id:fixture-toggle-editor-btn");
+    await app.waitUntil(() => !app.shows("id:editor-panel"));
+    await app.press("id:fixture-refresh-cmds-btn");
+    expect(app.texts("id:fixture-cmd-summary")[0]).toBe("cmds:save:none|find:none");
   } finally {
     await ctx.cleanup();
   }

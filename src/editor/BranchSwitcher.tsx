@@ -1,8 +1,10 @@
-import { cleanup, reduceMotion, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, effect, reduceMotion, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { HostRuntime } from "lyrel-native";
+import { subscribeCheckoutChanges } from "../components/directory_state";
 import {
   addComposerAttachment,
+  normalizeSurfaceCwd,
   setGitStatus,
   type ComposerDraftAttachment,
 } from "../store";
@@ -11,6 +13,7 @@ import {
   Button,
   Checkbox,
   Icon,
+  IconButton,
   Input,
   Select,
   Separator,
@@ -28,6 +31,7 @@ import {
 } from "./file_routing";
 import {
   EMPTY_CHECKOUT_STATUS,
+  normalizeGitRelPath,
   parseBranchSuggestions,
   parseCheckoutCommitResult,
   parseCheckoutStatus,
@@ -78,6 +82,8 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
   let disposed = false;
   let refreshSeq = 0;
   let validationSeq = 0;
+  let validationTimer: ReturnType<typeof setTimeout> | null = null;
+  let pushRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   const status = signal<CheckoutStatusSummary>(EMPTY_CHECKOUT_STATUS);
   const branches = signal<readonly string[]>([]);
@@ -138,6 +144,9 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
       const branchSummary = parseBranchSuggestions(branchRes);
       branches.set(branchSummary.branches);
       stashes.set(parseStashList(stashRaw));
+      if (newBranchName().trim()) {
+        validateNewBranch(newBranchName());
+      }
       props.onGitChanged?.(nextStatus);
     } catch (err) {
       if (disposed || seq !== refreshSeq) return;
@@ -156,7 +165,11 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
     }
   };
 
-  const validateNewBranch = async (rawName: string): Promise<void> => {
+  const validateNewBranch = (rawName: string): void => {
+    if (validationTimer) {
+      clearTimeout(validationTimer);
+      validationTimer = null;
+    }
     const trimmed = rawName.trim();
     const seq = ++validationSeq;
     if (!trimmed) {
@@ -165,31 +178,46 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
       branchValidationMessage.set(null);
       return;
     }
-    branchValidating.set(true);
-    const api = HostRuntime.getApi(props.hostId);
-    try {
-      const res = await api.validateBranch(props.cwd, trimmed);
-      if (disposed || seq !== validationSeq) return;
-      branchValid.set(res.valid);
-      branchValidationMessage.set(
-        res.valid
-          ? t("editorPanel.branchSwitcher.validBranch")
-          : t("editorPanel.branchSwitcher.invalidBranch", {
-              reason: trimmed,
-            }),
-      );
-    } catch (err) {
-      if (disposed || seq !== validationSeq) return;
+    if (branches().includes(trimmed) || status().branch === trimmed) {
+      branchValidating.set(false);
       branchValid.set(false);
       branchValidationMessage.set(
-        t("editorPanel.branchSwitcher.invalidBranch", { reason: String(err) }),
+        t("newWorkspace.baseRefCheckedOutWarning", { ref: trimmed }),
       );
-    } finally {
-      if (seq === validationSeq && !disposed) {
-        branchValidating.set(false);
-      }
-      api.dispose();
+      return;
     }
+    branchValidating.set(true);
+    validationTimer = setTimeout(() => {
+      validationTimer = null;
+      if (disposed || seq !== validationSeq) return;
+      const api = HostRuntime.getApi(props.hostId);
+      void api
+        .validateBranch(props.cwd, trimmed)
+        .then((res) => {
+          if (disposed || seq !== validationSeq) return;
+          branchValid.set(res.valid);
+          branchValidationMessage.set(
+            res.valid
+              ? t("editorPanel.branchSwitcher.validBranch")
+              : t("editorPanel.branchSwitcher.invalidBranch", {
+                  reason: trimmed,
+                }),
+          );
+        })
+        .catch((err) => {
+          if (disposed || seq !== validationSeq) return;
+          branchValid.set(false);
+          branchValidationMessage.set(
+            t("editorPanel.branchSwitcher.invalidBranch", { reason: String(err) }),
+          );
+        })
+        .finally(() => {
+          if (seq === validationSeq && !disposed) {
+            branchValidating.set(false);
+          }
+          api.dispose();
+        });
+    }, 150);
   };
 
   const switchBranch = async (branchName: string): Promise<void> => {
@@ -493,21 +521,22 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
   };
 
   const resolveConflictFileWithAgent = async (relPath: string): Promise<void> => {
+    const norm = normalizeGitRelPath(relPath);
     const api = HostRuntime.getApi(props.hostId);
     try {
-      const read = await api.fileExplorerRead(props.cwd, relPath, false, 1024 * 1024, null);
+      const read = await api.fileExplorerRead(props.cwd, norm, false, 1024 * 1024, null);
       const blocks = findMergeConflicts(read.content ?? "");
-      const att = buildMergeConflictAttachment(relPath, blocks);
+      const att = buildMergeConflictAttachment(norm, blocks);
       addComposerAttachment(props.workspaceId, att);
       showFeedback(
-        t("editorPanel.branchSwitcher.fileConflictInjected", { path: relPath }),
+        t("editorPanel.branchSwitcher.fileConflictInjected", { path: norm }),
       );
       props.onConflictInjected?.(att);
     } catch {
-      const att = buildMergeConflictAttachment(relPath, []);
+      const att = buildMergeConflictAttachment(norm, []);
       addComposerAttachment(props.workspaceId, att);
       showFeedback(
-        t("editorPanel.branchSwitcher.fileConflictInjected", { path: relPath }),
+        t("editorPanel.branchSwitcher.fileConflictInjected", { path: norm }),
       );
       props.onConflictInjected?.(att);
     } finally {
@@ -515,10 +544,47 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
     }
   };
 
-  void refreshAll(false);
+  effect(() => {
+    const _h = props.hostId;
+    const _c = props.cwd;
+    const _w = props.workspaceId;
+    if (!_h || !_c) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void refreshAll(false);
+    });
+    const stopCheckoutSub = subscribeCheckoutChanges((evt) => {
+      if (disposed || cancelled) return;
+      if (evt.hostId !== _h) return;
+      const matchesWs = Boolean(evt.workspaceId && evt.workspaceId === _w);
+      const matchesCwd = Boolean(
+        evt.cwd && normalizeSurfaceCwd(evt.cwd) === normalizeSurfaceCwd(_c),
+      );
+      if (!matchesWs && !matchesCwd) return;
+      if (pushRefreshTimer) clearTimeout(pushRefreshTimer);
+      pushRefreshTimer = setTimeout(() => {
+        pushRefreshTimer = null;
+        if (!disposed && !cancelled) void refreshAll(false);
+      }, 40);
+    });
+    return () => {
+      cancelled = true;
+      stopCheckoutSub();
+    };
+  });
 
   cleanup(() => {
     disposed = true;
+    refreshSeq += 1;
+    validationSeq += 1;
+    if (validationTimer) {
+      clearTimeout(validationTimer);
+      validationTimer = null;
+    }
+    if (pushRefreshTimer) {
+      clearTimeout(pushRefreshTimer);
+      pushRefreshTimer = null;
+    }
   });
 
   const branchLabel = (): string => {
@@ -667,6 +733,18 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
                 pendingActionId={pendingSplitActionId()}
                 disabled={Boolean(busyOp()) || loading()}
                 baseRef={status().defaultBranch}
+                hostId={props.hostId}
+                workspaceId={props.workspaceId}
+                cwd={props.cwd}
+                onError={(err, action) =>
+                  showFeedback(
+                    t("editorPanel.branchSwitcher.gitOpErrorPrefix", {
+                      op: action.id,
+                      error: String(err),
+                    }),
+                    true,
+                  )
+                }
                 reducedMotion={reduced()}
               />
             )}
@@ -679,24 +757,46 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
             <View
               testID="branch-feedback"
               role={feedbackIsError() ? "alert" : undefined}
-              class={`flex-row items-center gap-2 rounded-(--radius) border px-3 py-2 ${
+              class={`flex-row items-center justify-between gap-2 rounded-(--radius) border px-3 py-2 ${
                 feedbackIsError()
                   ? "border-destructive bg-destructive/10"
                   : "border-border bg-info/10"
               }`}
             >
-              <Icon
-                name={feedbackIsError() ? "alert-circle" : "info"}
-                size="sm"
-                tone={feedbackIsError() ? "destructive" : "info"}
-              />
-              <Text
-                class={`text-xs ${
-                  feedbackIsError() ? "text-destructive" : "text-foreground"
-                }`}
-              >
-                {feedback()}
-              </Text>
+              <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                <Icon
+                  name={feedbackIsError() ? "alert-circle" : "info"}
+                  size="sm"
+                  tone={feedbackIsError() ? "destructive" : "info"}
+                />
+                <Text
+                  class={`min-w-0 flex-1 text-xs ${
+                    feedbackIsError() ? "text-destructive" : "text-foreground"
+                  }`}
+                >
+                  {feedback()}
+                </Text>
+              </View>
+              <View class="shrink-0 flex-row items-center gap-1">
+                {feedbackIsError() ? (
+                  <Button
+                    testID="branch-feedback-retry-btn"
+                    size="sm"
+                    variant="ghost"
+                    onPress={() => void refreshAll(true)}
+                  >
+                    {t("explorer.retry")}
+                  </Button>
+                ) : null}
+                <IconButton
+                  testID="branch-feedback-dismiss-btn"
+                  icon="x"
+                  size="sm"
+                  variant="ghost"
+                  accessibilityLabel={t("ui.dismiss")}
+                  onPress={() => feedback.set(null)}
+                />
+              </View>
             </View>
           ) : null
         }
@@ -729,7 +829,7 @@ export function BranchSwitcher(props: BranchSwitcherProps): JSX.Element {
                         size="sm"
                         variant="outline"
                         reducedMotion={reduced()}
-                        onPress={() => props.onOpenFile?.(filePath)}
+                        onPress={() => props.onOpenFile?.(normalizeGitRelPath(filePath))}
                       >
                         {t("editorPanel.branchSwitcher.openFileButton")}
                       </Button>

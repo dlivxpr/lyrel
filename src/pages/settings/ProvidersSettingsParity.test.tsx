@@ -148,10 +148,16 @@ test("Settings → Providers full parity on macOS (1440x800): hides mock/mock-sl
     // Verify localized refresh policy (no raw `background`/`on_demand`) and non-ACP env hint
     expect(app.shows("Refresh: background")).toBe(false);
     expect(app.shows("Refresh: on_demand")).toBe(false);
+    await app.waitFor("id:provider-preferences-section", WAIT_OPTS);
+    await app.waitFor("KEY=VALUE pairs passed to the provider process", WAIT_OPTS);
     expect(app.shows("KEY=VALUE pairs passed to the provider process")).toBe(true);
     expect(app.shows("KEY=VALUE pairs passed to the ACP process")).toBe(false);
 
     if (piSnap && piSnap.models.some((m) => m.thinkingOptions.length > 0)) {
+      await app.waitUntil(
+        () => app.texts().some((txt) => txt.includes("thinking levels")),
+        WAIT_OPTS,
+      );
       expect(app.texts().some((txt) => txt.includes("thinking levels"))).toBe(true);
     }
 
@@ -302,6 +308,10 @@ test("Settings → Providers full parity on macOS (1440x800): hides mock/mock-sl
       "custom-acp-test updated args",
     );
 
+    await app.waitUntil(
+      () => app.enabled("id:provider-instance-delete-custom-acp-test"),
+      WAIT_OPTS,
+    );
     app.onDialog(() => "Delete");
     await app.press("id:provider-instance-delete-custom-acp-test");
     await app.waitUntil(() => !app.shows("id:provider-row-custom-acp-test"), WAIT_OPTS);

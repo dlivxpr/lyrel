@@ -16,6 +16,9 @@ pub const PROFILE_BASH: &str = "bash";
 pub const PROFILE_ZSH: &str = "zsh";
 pub const PROFILE_FISH: &str = "fish";
 pub const PROFILE_POWERSHELL: &str = "powershell";
+pub const PROFILE_PWSH: &str = "pwsh";
+pub const PROFILE_CMD: &str = "cmd";
+pub const PROFILE_GIT_BASH: &str = "git-bash";
 
 /// Persistent terminal configuration stored under `$LYREL_HOME/terminal-config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,55 +110,248 @@ impl TerminalProfileError {
     }
 }
 
-/// Built-in cross-platform **Terminal profiles** covering bash, zsh, fish, and PowerShell.
+/// Built-in cross-platform **Terminal profiles** with Windows shell auto-detection
+/// (`pwsh.exe`, `powershell.exe`, `cmd.exe`, Git Bash) in fallback priority order.
 pub fn builtin_terminal_profiles() -> Vec<TerminalProfile> {
-    let ps_cmd = if cfg!(windows) {
-        "powershell.exe"
-    } else {
-        "pwsh"
+    builtin_terminal_profiles_with(
+        cfg!(windows),
+        |key| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()),
+        |path| path.is_file(),
+    )
+}
+
+/// Auto-detects built-in terminal profiles using injected environment and file-existence probes.
+pub fn builtin_terminal_profiles_with(
+    is_windows: bool,
+    get_env: impl Fn(&str) -> Option<String>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Vec<TerminalProfile> {
+    if !is_windows {
+        return vec![
+            TerminalProfile {
+                id: PROFILE_BASH.to_owned(),
+                label: "Bash".to_owned(),
+                command: "bash".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: None,
+                shell: Some(PROFILE_BASH.to_owned()),
+                builtin: true,
+            },
+            TerminalProfile {
+                id: PROFILE_ZSH.to_owned(),
+                label: "Zsh".to_owned(),
+                command: "zsh".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: None,
+                shell: Some(PROFILE_ZSH.to_owned()),
+                builtin: true,
+            },
+            TerminalProfile {
+                id: PROFILE_FISH.to_owned(),
+                label: "Fish".to_owned(),
+                command: "fish".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: None,
+                shell: Some(PROFILE_FISH.to_owned()),
+                builtin: true,
+            },
+            TerminalProfile {
+                id: PROFILE_POWERSHELL.to_owned(),
+                label: "PowerShell".to_owned(),
+                command: "pwsh".to_owned(),
+                args: vec!["-NoLogo".to_owned()],
+                env: BTreeMap::new(),
+                cwd: None,
+                shell: Some(PROFILE_POWERSHELL.to_owned()),
+                builtin: true,
+            },
+        ];
+    }
+
+    let path_entries: Vec<PathBuf> = get_env("PATH")
+        .or_else(|| get_env("Path"))
+        .map(|raw| {
+            raw.split(';')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| PathBuf::from(s.trim()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let find_on_path = |exe: &str| -> Option<String> {
+        for dir in &path_entries {
+            let candidate = dir.join(exe);
+            if is_file(&candidate) {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+        None
     };
-    vec![
-        TerminalProfile {
-            id: PROFILE_BASH.to_owned(),
-            label: "Bash".to_owned(),
-            command: "bash".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: None,
-            shell: Some(PROFILE_BASH.to_owned()),
-            builtin: true,
-        },
-        TerminalProfile {
-            id: PROFILE_ZSH.to_owned(),
-            label: "Zsh".to_owned(),
-            command: "zsh".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: None,
-            shell: Some(PROFILE_ZSH.to_owned()),
-            builtin: true,
-        },
-        TerminalProfile {
-            id: PROFILE_FISH.to_owned(),
-            label: "Fish".to_owned(),
-            command: "fish".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: None,
-            shell: Some(PROFILE_FISH.to_owned()),
-            builtin: true,
-        },
-        TerminalProfile {
-            id: PROFILE_POWERSHELL.to_owned(),
-            label: "PowerShell".to_owned(),
-            command: ps_cmd.to_owned(),
+
+    let first_existing = |candidates: &[Option<PathBuf>]| -> Option<String> {
+        for cand in candidates.iter().flatten() {
+            if is_file(cand) {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+        None
+    };
+
+    let program_files = get_env("ProgramFiles").filter(|s| !s.trim().is_empty());
+    let program_files_x86 = get_env("ProgramFiles(x86)").filter(|s| !s.trim().is_empty());
+    let local_app_data = get_env("LocalAppData").filter(|s| !s.trim().is_empty());
+    let system_root = get_env("SystemRoot")
+        .or_else(|| get_env("WINDIR"))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_owned());
+
+    let mut profiles = Vec::new();
+
+    // 1. PowerShell 7+ (`pwsh.exe`)
+    let pwsh_cmd = find_on_path("pwsh.exe").or_else(|| {
+        first_existing(&[
+            program_files
+                .as_deref()
+                .map(|pf| PathBuf::from(pf).join("PowerShell").join("7").join("pwsh.exe")),
+            program_files_x86
+                .as_deref()
+                .map(|pf| PathBuf::from(pf).join("PowerShell").join("7").join("pwsh.exe")),
+            local_app_data.as_deref().map(|lad| {
+                PathBuf::from(lad)
+                    .join("Microsoft")
+                    .join("WindowsApps")
+                    .join("pwsh.exe")
+            }),
+        ])
+    });
+    if let Some(cmd) = pwsh_cmd {
+        profiles.push(TerminalProfile {
+            id: PROFILE_PWSH.to_owned(),
+            label: "PowerShell 7".to_owned(),
+            command: cmd,
             args: vec!["-NoLogo".to_owned()],
             env: BTreeMap::new(),
             cwd: None,
             shell: Some(PROFILE_POWERSHELL.to_owned()),
             builtin: true,
-        },
-    ]
+        });
+    }
+
+    // 2. Windows PowerShell (`powershell.exe`)
+    let win_ps_cmd = first_existing(&[Some(
+        PathBuf::from(&system_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe"),
+    )])
+    .or_else(|| find_on_path("powershell.exe"))
+    .unwrap_or_else(|| "powershell.exe".to_owned());
+    profiles.push(TerminalProfile {
+        id: PROFILE_POWERSHELL.to_owned(),
+        label: "Windows PowerShell".to_owned(),
+        command: win_ps_cmd,
+        args: vec!["-NoLogo".to_owned()],
+        env: BTreeMap::new(),
+        cwd: None,
+        shell: Some(PROFILE_POWERSHELL.to_owned()),
+        builtin: true,
+    });
+
+    // 3. Command Prompt (`cmd.exe`)
+    let comspec = get_env("COMSPEC")
+        .or_else(|| get_env("ComSpec"))
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let cmd_exe = first_existing(&[
+        comspec,
+        Some(PathBuf::from(&system_root).join("System32").join("cmd.exe")),
+    ])
+    .or_else(|| find_on_path("cmd.exe"))
+    .unwrap_or_else(|| "cmd.exe".to_owned());
+    profiles.push(TerminalProfile {
+        id: PROFILE_CMD.to_owned(),
+        label: "Command Prompt".to_owned(),
+        command: cmd_exe,
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        cwd: None,
+        shell: Some(PROFILE_CMD.to_owned()),
+        builtin: true,
+    });
+
+    // 4. Git Bash (`bash.exe` under Git for Windows, avoiding WSL `System32\bash.exe`)
+    let git_bash_from_git = find_on_path("git.exe").and_then(|git_path| {
+        let p = PathBuf::from(git_path);
+        let root = p.parent()?.parent()?;
+        let bash = root.join("bin").join("bash.exe");
+        is_file(&bash).then(|| bash.to_string_lossy().into_owned())
+    });
+    let git_bash_cmd = first_existing(&[
+        program_files
+            .as_deref()
+            .map(|pf| PathBuf::from(pf).join("Git").join("bin").join("bash.exe")),
+        program_files_x86
+            .as_deref()
+            .map(|pf| PathBuf::from(pf).join("Git").join("bin").join("bash.exe")),
+        local_app_data.as_deref().map(|lad| {
+            PathBuf::from(lad)
+                .join("Programs")
+                .join("Git")
+                .join("bin")
+                .join("bash.exe")
+        }),
+    ])
+    .or(git_bash_from_git);
+    if let Some(ref cmd) = git_bash_cmd {
+        profiles.push(TerminalProfile {
+            id: PROFILE_GIT_BASH.to_owned(),
+            label: "Git Bash".to_owned(),
+            command: cmd.clone(),
+            args: vec!["--login".to_owned(), "-i".to_owned()],
+            env: BTreeMap::new(),
+            cwd: None,
+            shell: Some(PROFILE_BASH.to_owned()),
+            builtin: true,
+        });
+    }
+
+    // Preserve cross-platform POSIX profile IDs (`bash`, `zsh`, `fish`) for schema parity.
+    profiles.push(TerminalProfile {
+        id: PROFILE_BASH.to_owned(),
+        label: "Bash".to_owned(),
+        command: git_bash_cmd.unwrap_or_else(|| "bash".to_owned()),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        cwd: None,
+        shell: Some(PROFILE_BASH.to_owned()),
+        builtin: true,
+    });
+    profiles.push(TerminalProfile {
+        id: PROFILE_ZSH.to_owned(),
+        label: "Zsh".to_owned(),
+        command: "zsh".to_owned(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        cwd: None,
+        shell: Some(PROFILE_ZSH.to_owned()),
+        builtin: true,
+    });
+    profiles.push(TerminalProfile {
+        id: PROFILE_FISH.to_owned(),
+        label: "Fish".to_owned(),
+        command: "fish".to_owned(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        cwd: None,
+        shell: Some(PROFILE_FISH.to_owned()),
+        builtin: true,
+    });
+
+    profiles
 }
 
 /// Validates a [`TerminalProfile`] before persisting or launching it.
@@ -244,17 +440,26 @@ impl TerminalProfileStore {
         }
     }
 
-    /// Returns all effective profiles (built-ins overridden by custom definitions with the same ID).
+    /// Returns all effective profiles (built-ins in platform priority order overridden by
+    /// custom definitions with the same ID, followed by additional custom profiles).
     pub fn list(&self) -> Vec<TerminalProfile> {
         let custom = self.custom.lock().unwrap_or_else(|e| e.into_inner());
-        let mut by_id = BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
         for builtin in builtin_terminal_profiles() {
-            by_id.insert(builtin.id.clone(), builtin);
+            seen.insert(builtin.id.clone());
+            if let Some(overridden) = custom.get(&builtin.id) {
+                out.push(overridden.clone());
+            } else {
+                out.push(builtin);
+            }
         }
         for (id, prof) in custom.iter() {
-            by_id.insert(id.clone(), prof.clone());
+            if !seen.contains(id) {
+                out.push(prof.clone());
+            }
         }
-        by_id.into_values().collect()
+        out
     }
 
     /// Looks up a single profile by ID.
@@ -381,6 +586,7 @@ impl TerminalProfileStore {
 #[cfg(test)]
 mod j07_tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn explicit_command_does_not_inherit_profile_args() {
@@ -401,5 +607,71 @@ mod j07_tests {
             "expected no leaked profile args, got {:?}",
             resolved.args
         );
+    }
+
+    #[test]
+    fn windows_shell_autodetect_orders_pwsh_powershell_cmd_and_git_bash() {
+        let existing: BTreeSet<String> = [
+            r"C:\Program Files\PowerShell\7\pwsh.exe".to_owned(),
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_owned(),
+            r"C:\Windows\System32\cmd.exe".to_owned(),
+            r"C:\Program Files\Git\bin\bash.exe".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+
+        let profiles = builtin_terminal_profiles_with(
+            true,
+            |k| match k {
+                "ProgramFiles" => Some(r"C:\Program Files".to_owned()),
+                "SystemRoot" => Some(r"C:\Windows".to_owned()),
+                "COMSPEC" => Some(r"C:\Windows\System32\cmd.exe".to_owned()),
+                _ => None,
+            },
+            |p| existing.contains(&p.to_string_lossy().into_owned()),
+        );
+
+        let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "pwsh",
+                "powershell",
+                "cmd",
+                "git-bash",
+                "bash",
+                "zsh",
+                "fish"
+            ]
+        );
+        assert_eq!(
+            profiles[0].command,
+            r"C:\Program Files\PowerShell\7\pwsh.exe"
+        );
+        assert_eq!(profiles[0].shell.as_deref(), Some("powershell"));
+        assert_eq!(profiles[2].shell.as_deref(), Some("cmd"));
+        assert_eq!(
+            profiles[3].command,
+            r"C:\Program Files\Git\bin\bash.exe"
+        );
+        assert_eq!(profiles[3].args, vec!["--login", "-i"]);
+        assert_eq!(profiles[3].shell.as_deref(), Some("bash"));
+    }
+
+    #[test]
+    fn windows_shell_autodetect_falls_back_gracefully_when_pwsh_and_git_bash_absent() {
+        let profiles = builtin_terminal_profiles_with(
+            true,
+            |k| match k {
+                "SystemRoot" => Some(r"C:\Windows".to_owned()),
+                _ => None,
+            },
+            |_| false,
+        );
+
+        let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["powershell", "cmd", "bash", "zsh", "fish"]);
+        assert_eq!(profiles[0].command, "powershell.exe");
+        assert_eq!(profiles[1].command, "cmd.exe");
     }
 }

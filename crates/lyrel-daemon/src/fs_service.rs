@@ -168,7 +168,14 @@ fn resolve_cwd(cwd: &str, guard: &DaemonStateGuard) -> Result<PathBuf, FsOpError
     if cwd.trim().is_empty() || cwd.contains('\0') {
         return Err(FsOpError::new("invalid_path", "cwd must be non-empty"));
     }
-    let raw = Path::new(cwd);
+    let normalized_cwd = if cfg!(windows) {
+        cwd.strip_prefix(r"\\?\")
+            .filter(|s| !s.starts_with("UNC\\"))
+            .unwrap_or(cwd)
+    } else {
+        cwd
+    };
+    let raw = Path::new(normalized_cwd);
     if raw.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(FsOpError::forbidden("cwd must not contain '..' traversal"));
     }
@@ -454,6 +461,47 @@ impl FsFileSubscriptionManager {
     pub async fn release_barrier(&self, root_hint: Option<ObserverSubscriptionId>) {
         if let Some(obs_id) = root_hint {
             let _lifecycle = self.lifecycle_lock.lock().await;
+            let _ = self.observer.unsubscribe(&obs_id).await;
+        }
+    }
+
+    /// Cancels and awaits teardown of all file subscriptions & watchers rooted at or inside `cwd`.
+    pub async fn unsubscribe_cwd(&self, cwd: &Path) {
+        let resolved = fs::canonicalize(cwd)
+            .map(|p| resolve_best_effort(&p))
+            .unwrap_or_else(|_| resolve_best_effort(cwd));
+        let target_key = crate::git_root_watcher::lexical_project_root_key(&resolved);
+        let raw_key = crate::git_root_watcher::lexical_project_root_key(cwd);
+        let matches_target = |root: &Path| {
+            let rk = crate::git_root_watcher::lexical_project_root_key(root);
+            [&target_key, &raw_key].into_iter().any(|tk| {
+                !tk.is_empty() && (rk == *tk || rk.starts_with(&format!("{tk}/")))
+            })
+        };
+
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let obs_ids: Vec<ObserverSubscriptionId> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let matching_roots: Vec<PathBuf> = guard
+                .roots
+                .keys()
+                .filter(|r| matches_target(r))
+                .cloned()
+                .collect();
+            let mut obs_ids = Vec::new();
+            for root in matching_roots {
+                if let Some(rw) = guard.roots.remove(&root) {
+                    for sid in rw.subscribers {
+                        if let Some(sub) = guard.by_sub_id.remove(&sid) {
+                            sub.active.store(false, Ordering::Release);
+                        }
+                    }
+                    obs_ids.push(rw.observer_id);
+                }
+            }
+            obs_ids
+        };
+        for obs_id in obs_ids {
             let _ = self.observer.unsubscribe(&obs_id).await;
         }
     }
@@ -1608,7 +1656,7 @@ async fn handle_download_token(
                     message: DAEMON_STATE_ACCESS_MESSAGE.to_owned(),
                 });
             }
-            p.to_path_buf()
+            resolve_best_effort(p)
         } else {
             let root = resolve_cwd(&req.cwd, &guard).map_err(|e| FileTransferError::Forbidden {
                 code: e.code,
@@ -1709,4 +1757,125 @@ fn handle_file_upload_request(
             }),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn resolve_cwd_strips_windows_verbatim_and_enforces_traversal_guard() {
+        let home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        let guard = DaemonStateGuard::new(home.path().to_path_buf());
+
+        let resolved = resolve_cwd(&ws.path().to_string_lossy(), &guard).unwrap();
+        assert!(resolved.is_dir());
+        #[cfg(windows)]
+        {
+            let text = resolved.to_string_lossy();
+            assert!(
+                !text.starts_with(r"\\?\"),
+                "expected verbatim prefix stripped, got {text}"
+            );
+            let verbatim = format!(r"\\?\{}", resolved.display());
+            let from_verbatim = resolve_cwd(&verbatim, &guard).unwrap();
+            assert_eq!(from_verbatim, resolved);
+        }
+
+        let trav = format!("{}{}..{}outside", ws.path().display(), std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR);
+        let err = resolve_cwd(&trav, &guard).unwrap_err();
+        assert_eq!(err.code, CODE_PATH_FORBIDDEN);
+
+        let home_err = resolve_cwd(&home.path().to_string_lossy(), &guard).unwrap_err();
+        assert_eq!(home_err.code, CODE_PATH_FORBIDDEN);
+    }
+
+    #[test]
+    fn resolve_relative_normalizes_dot_slash_and_rejects_traversal_or_backslash() {
+        let home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join("src")).unwrap();
+        fs::write(ws.path().join("src/app.ts"), "export const a = 1;\n").unwrap();
+        let guard = DaemonStateGuard::new(home.path().to_path_buf());
+        let root = resolve_cwd(&ws.path().to_string_lossy(), &guard).unwrap();
+
+        let (_, norm) =
+            resolve_relative_inside_cwd(&root, "./src/./app.ts", &guard, false, true).unwrap();
+        assert_eq!(norm, "src/app.ts");
+
+        for bad in [
+            "../secret.txt",
+            "src\\app.ts",
+            "src/../../etc/passwd",
+            "bad\0.txt",
+            "client-keypair.json",
+            "C:/Windows/System32",
+        ] {
+            let err = resolve_relative_inside_cwd(&root, bad, &guard, false, true).unwrap_err();
+            assert_eq!(err.code, CODE_PATH_FORBIDDEN, "expected forbidden for {bad}");
+        }
+    }
+
+    #[test]
+    fn explorer_read_and_write_preserve_crlf_and_detect_stale_revision() {
+        let home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        let file = ws.path().join("win.ts");
+        fs::write(&file, "const a = 1;\r\nconst b = 2;\r\n").unwrap();
+        let guard = DaemonStateGuard::new(home.path().to_path_buf());
+        let cwd = ws.path().to_string_lossy().into_owned();
+
+        let read_val = execute_file_explorer(
+            FileExplorerRequest {
+                request_id: "r1".to_owned(),
+                cwd: cwd.clone(),
+                path: Some("win.ts".to_owned()),
+                mode: "file".to_owned(),
+                accept_binary: Some(false),
+                max_bytes: None,
+                if_revision: None,
+            },
+            &guard,
+        )
+        .unwrap();
+        assert_eq!(read_val["content"], "const a = 1;\r\nconst b = 2;\r\n");
+        let rev = read_val["revision"].as_str().unwrap().to_owned();
+        let modified_at = read_val["modifiedAt"].as_str().unwrap().to_owned();
+
+        let write_val = execute_file_write(
+            FileWriteRequest {
+                request_id: "w1".to_owned(),
+                cwd: cwd.clone(),
+                path: "win.ts".to_owned(),
+                content: "const a = 1;\r\nconst b = 3;\r\n".to_owned(),
+                content_encoding: Some("utf-8".to_owned()),
+                expected_modified_at: modified_at.clone(),
+                expected_revision: Some(rev.clone()),
+            },
+            &guard,
+        )
+        .unwrap();
+        assert_ne!(write_val["revision"], rev);
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            b"const a = 1;\r\nconst b = 3;\r\n"
+        );
+
+        let stale_err = execute_file_write(
+            FileWriteRequest {
+                request_id: "w2".to_owned(),
+                cwd,
+                path: "win.ts".to_owned(),
+                content: "overwrite".to_owned(),
+                content_encoding: Some("utf-8".to_owned()),
+                expected_modified_at: modified_at,
+                expected_revision: Some(rev),
+            },
+            &guard,
+        )
+        .unwrap_err();
+        assert_eq!(stale_err.code, CODE_STALE_WRITE_CONFLICT);
+    }
 }

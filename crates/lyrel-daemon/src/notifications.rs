@@ -1168,6 +1168,21 @@ impl NotificationService {
             AgentManagerEvent::PermissionRequested { agent_id, request } => {
                 let record = state.agents.get_agent(&agent_id).ok().flatten();
                 let workspace_id = record.and_then(|r| r.workspace_id);
+                let title = request
+                    .title
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Approval required".to_owned());
+                let body = request
+                    .description
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        let tool = request.tool_name.trim();
+                        if tool.is_empty() {
+                            Some("Waiting for permission approval.".to_owned())
+                        } else {
+                            Some(format!("Tool: {tool}"))
+                        }
+                    });
                 Some(NotificationEvent {
                     kind: NotificationEventKind::AgentPermission,
                     target: NotificationTarget::Agent {
@@ -1178,10 +1193,8 @@ impl NotificationService {
                     agent_id: Some(agent_id),
                     terminal_id: None,
                     plugin_id: None,
-                    title: request
-                        .title
-                        .unwrap_or_else(|| "Approval required".to_owned()),
-                    body: request.description,
+                    title,
+                    body,
                     finished_timestamp: None,
                     push_eligible: true,
                     reason: Some("permission_request".to_owned()),
@@ -1191,13 +1204,22 @@ impl NotificationService {
             }
             AgentManagerEvent::AgentUpdated { agent } => {
                 let reason = agent.attention_required.as_deref()?;
-                let (kind, finished_timestamp) = if reason == "finished" {
-                    (
+                let (kind, finished_timestamp, default_body) = match reason {
+                    "finished" => (
                         NotificationEventKind::AgentFinished,
                         Some(agent.updated_at.clone()),
-                    )
-                } else {
-                    (NotificationEventKind::AgentAttention, None)
+                        "Agent finished its turn.",
+                    ),
+                    "permission_request" | "needs_input" => (
+                        NotificationEventKind::AgentPermission,
+                        None,
+                        "Waiting for permission approval.",
+                    ),
+                    _ => (
+                        NotificationEventKind::AgentAttention,
+                        None,
+                        "Agent encountered an error.",
+                    ),
                 };
                 Some(NotificationEvent {
                     kind,
@@ -1212,8 +1234,9 @@ impl NotificationService {
                     title: agent
                         .title
                         .clone()
+                        .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| kind.redacted_title().to_owned()),
-                    body: None,
+                    body: Some(default_body.to_owned()),
                     finished_timestamp,
                     push_eligible: true,
                     reason: Some(reason.to_owned()),
@@ -1330,11 +1353,18 @@ fn send_in_app_notification(sender: &OutboundSender, event: &NotificationEvent) 
             );
         }
         NotificationEventKind::TerminalAttention => {
-            let payload = json!({
+            let mut payload = json!({
                 "terminalId": event.terminal_id,
                 "reason": event.reason.as_deref().unwrap_or("needs_input"),
+                "title": event.title,
                 "activity": event.terminal_activity.clone().unwrap_or(Value::Null),
             });
+            if let Some(ref wid) = event.workspace_id {
+                payload["workspaceId"] = Value::String(wid.clone());
+            }
+            if let Some(ref body) = event.body {
+                payload["body"] = Value::String(body.clone());
+            }
             send_session_json_pub(
                 sender,
                 &TerminalsOutbound::TerminalAttentionRequired { payload },
@@ -1866,5 +1896,133 @@ mod tests {
         let (r4, m4) = svc.prepare_dispatch(&evt, now + 3000);
         assert!(r4.deduplicated_finished);
         assert!(m4.is_empty());
+    }
+
+    #[test]
+    fn in_app_attention_payloads_include_workspace_id_title_and_body_for_agent_and_terminal() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Arc::new(DaemonConfigStore::open(dir.path()));
+        let svc = NotificationService::new(
+            dir.path().to_path_buf(),
+            "srv-1".to_owned(),
+            cfg,
+            ProxyConfig::default(),
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = OutboundSender::new(tx, 1024 * 1024, CancellationToken::new());
+        svc.attach_client(
+            SourceId::new(20),
+            "s20".to_owned(),
+            "owner".to_owned(),
+            sender,
+            true,
+        );
+        let now = now_epoch_ms();
+        let now_iso = DateTime::from_timestamp_millis(now)
+            .unwrap()
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+
+        svc.record_heartbeat(
+            SourceId::new(20),
+            &ClientHeartbeat {
+                device_type: "desktop".to_owned(),
+                focused_agent_id: None,
+                focused_terminal_id: None,
+                last_activity_at: now_iso,
+                app_visible: false,
+                app_visibility_changed_at: None,
+            },
+            now,
+        )
+        .unwrap();
+
+        let agent_events = [
+            (
+                NotificationEventKind::AgentPermission,
+                "permission_request",
+                "Run shell command",
+                "Tool: bash",
+            ),
+            (
+                NotificationEventKind::AgentFinished,
+                "finished",
+                "Build agent",
+                "Agent finished its turn.",
+            ),
+            (
+                NotificationEventKind::AgentAttention,
+                "error",
+                "Test agent",
+                "Agent encountered an error.",
+            ),
+        ];
+
+        for (idx, (kind, reason, title, body)) in agent_events.into_iter().enumerate() {
+            let evt = NotificationEvent {
+                kind,
+                target: NotificationTarget::Agent {
+                    agent_id: format!("ag-{idx}"),
+                },
+                server_id: "srv-1".to_owned(),
+                workspace_id: Some("ws-42".to_owned()),
+                agent_id: Some(format!("ag-{idx}")),
+                terminal_id: None,
+                plugin_id: None,
+                title: title.to_owned(),
+                body: Some(body.to_owned()),
+                finished_timestamp: None,
+                push_eligible: true,
+                reason: Some(reason.to_owned()),
+                plugin_payload: None,
+                terminal_activity: None,
+            };
+            let (res, _) = svc.prepare_dispatch(&evt, now + idx as i64);
+            assert!(res.sent_in_app);
+            let (msg, _) = rx.try_recv().expect("agent_attention_required frame");
+            let axum::extract::ws::Message::Text(txt) = msg else {
+                panic!("expected text frame, got {msg:?}");
+            };
+            let frame: Value = serde_json::from_str(&txt).unwrap();
+            assert_eq!(frame["type"], "session");
+            assert_eq!(frame["message"]["type"], "agent_attention_required");
+            assert_eq!(frame["message"]["payload"]["workspaceId"], "ws-42");
+            assert_eq!(frame["message"]["payload"]["reason"], reason);
+            assert_eq!(frame["message"]["payload"]["title"], title);
+            assert_eq!(frame["message"]["payload"]["body"], body);
+        }
+
+        let term_evt = NotificationEvent {
+            kind: NotificationEventKind::TerminalAttention,
+            target: NotificationTarget::Terminal {
+                terminal_id: "term-7".to_owned(),
+            },
+            server_id: "srv-1".to_owned(),
+            workspace_id: Some("ws-42".to_owned()),
+            agent_id: None,
+            terminal_id: Some("term-7".to_owned()),
+            plugin_id: None,
+            title: "PowerShell".to_owned(),
+            body: Some("Terminal needs input.".to_owned()),
+            finished_timestamp: None,
+            push_eligible: true,
+            reason: Some("needs_input".to_owned()),
+            plugin_payload: None,
+            terminal_activity: Some(json!({ "terminalId": "term-7", "workspaceId": "ws-42" })),
+        };
+        let (term_res, _) = svc.prepare_dispatch(&term_evt, now + 10);
+        assert!(term_res.sent_in_app);
+        let (term_msg, _) = rx.try_recv().expect("terminal_attention_required frame");
+        let axum::extract::ws::Message::Text(term_txt) = term_msg else {
+            panic!("expected text frame, got {term_msg:?}");
+        };
+        let term_frame: Value = serde_json::from_str(&term_txt).unwrap();
+        assert_eq!(term_frame["type"], "session");
+        assert_eq!(term_frame["message"]["type"], "terminal_attention_required");
+        assert_eq!(term_frame["message"]["payload"]["terminalId"], "term-7");
+        assert_eq!(term_frame["message"]["payload"]["workspaceId"], "ws-42");
+        assert_eq!(term_frame["message"]["payload"]["reason"], "needs_input");
+        assert_eq!(term_frame["message"]["payload"]["title"], "PowerShell");
+        assert_eq!(term_frame["message"]["payload"]["body"], "Terminal needs input.");
     }
 }

@@ -17,8 +17,10 @@ import {
   type ComposerDraftAttachment,
   type ReviewDraftComment,
 } from "../store/code_workflow_store";
+import { detectLanguageFromPath, normalizeDiffPath } from "./diff_projection";
 
 export const REVIEW_ATTACHMENT_KIND = "review_annotation" as const;
+export const DEFAULT_DRAFT_COMPOSER_ID = "draft" as const;
 
 let extensionRegistered = false;
 
@@ -63,7 +65,198 @@ function utf8ByteLength(text: string): number {
 }
 
 function normalizePath(path: string): string {
-  return path.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  return normalizeDiffPath(path);
+}
+
+function chooseCodeFence(text: string): string {
+  let maxRun = 2;
+  let cur = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === "`") {
+      cur += 1;
+      if (cur > maxRun) maxRun = cur;
+    } else {
+      cur = 0;
+    }
+  }
+  return "`".repeat(maxRun + 1);
+}
+
+/**
+ * Resolves the target Composer key inside `workspaceId`, falling back to a draft
+ * target (`draftComposerId` or `"draft"`) before the first Agent session exists.
+ */
+export function resolveReviewComposerTarget(
+  agentOrDraftId?: string | null,
+  draftComposerId?: string | null,
+): string {
+  const explicit = agentOrDraftId?.trim();
+  if (explicit) return explicit;
+  const draft = draftComposerId?.trim();
+  if (draft) return draft;
+  return DEFAULT_DRAFT_COMPOSER_ID;
+}
+
+export interface DiffSelectionSnippetInput {
+  readonly filePath: string;
+  readonly side?: "old" | "new";
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly text: string;
+  readonly language?: string | null;
+}
+
+/** Formats selected diff lines into a fenced Markdown code context snippet for the Composer. */
+export function formatDiffSelectionSnippet(
+  input: DiffSelectionSnippetInput,
+): string {
+  const filePath = normalizePath(input.filePath) || "diff";
+  const start = Math.max(1, Math.min(input.startLine, input.endLine));
+  const end = Math.max(start, Math.max(input.startLine, input.endLine));
+  const lineRange = start === end ? `L${start}` : `L${start}-${end}`;
+  const sideLabel = input.side ? ` (${input.side} ${lineRange})` : ` (${lineRange})`;
+  const lang = input.language ?? detectLanguageFromPath(filePath) ?? "";
+  const body = input.text.replace(/\r\n/g, "\n").replace(/\n+$/, "");
+  const fence = chooseCodeFence(body);
+
+  return [`### \`${filePath}\`${sideLabel}`, `${fence}${lang}`, body, fence].join("\n");
+}
+
+export interface FileDiffHandoffInput {
+  readonly filePath: string;
+  readonly patch: string;
+  readonly change?: string;
+  readonly additions?: number;
+  readonly deletions?: number;
+}
+
+/** Formats an entire file's unified diff into a fenced Markdown diff block for the Composer. */
+export function formatFileDiffHandoff(input: FileDiffHandoffInput): string {
+  const filePath = normalizePath(input.filePath) || "diff";
+  const statParts: string[] = [];
+  if (input.change) statParts.push(input.change);
+  if (
+    typeof input.additions === "number" ||
+    typeof input.deletions === "number"
+  ) {
+    statParts.push(`+${input.additions ?? 0} / -${input.deletions ?? 0}`);
+  }
+  const suffix = statParts.length > 0 ? ` (${statParts.join(", ")})` : "";
+  const body = input.patch.replace(/\r\n/g, "\n").trimEnd();
+  const fence = chooseCodeFence(body);
+
+  return [`### Diff: \`${filePath}\`${suffix}`, `${fence}diff`, body, fence].join("\n");
+}
+
+export interface DiffComposerHandoff {
+  readonly kind: "review_comments" | "diff_selection" | "file_diff";
+  readonly workspaceId: string;
+  readonly targetId: string;
+  readonly isDraftTarget: boolean;
+  readonly markdown: string;
+  readonly filePath?: string;
+  readonly side?: "old" | "new";
+  readonly startLine?: number;
+  readonly endLine?: number;
+  readonly attachment: ComposerAttachment;
+  readonly draftAttachment: ComposerDraftAttachment;
+}
+
+export interface PackageDiffSnippetOptions {
+  readonly workspaceId: string;
+  readonly agentOrDraftId?: string | null;
+  readonly draftComposerId?: string | null;
+  readonly kind: "diff_selection" | "file_diff";
+  readonly filePath: string;
+  readonly side?: "old" | "new";
+  readonly startLine?: number;
+  readonly endLine?: number;
+  readonly markdown: string;
+  readonly label?: string;
+}
+
+/**
+ * Packages a selected diff snippet or whole-file diff as a `text_snippet` attachment
+ * into `code_workflow_store` and `draftStore`, supporting `draft` targets when no
+ * active agent exists yet.
+ */
+export function packageDiffSnippetToComposer(
+  options: PackageDiffSnippetOptions,
+): DiffComposerHandoff {
+  const filePath = normalizePath(options.filePath) || "diff";
+  const targetId = resolveReviewComposerTarget(
+    options.agentOrDraftId,
+    options.draftComposerId,
+  );
+  const isDraftTarget = !options.agentOrDraftId?.trim();
+  const lineSuffix =
+    typeof options.startLine === "number"
+      ? typeof options.endLine === "number" && options.endLine !== options.startLine
+        ? `:L${options.startLine}-${options.endLine}`
+        : `:L${options.startLine}`
+      : "";
+  const label =
+    options.label ??
+    (options.kind === "file_diff" ? `Diff: ${filePath}` : `${filePath}${lineSuffix}`);
+  const digest = stableDigest(
+    `${options.workspaceId}:${options.kind}:${filePath}:${lineSuffix}:${options.markdown}`,
+  );
+  const id = `diff_snip_${options.workspaceId}_${digest}`;
+  const metadata = {
+    workspaceId: options.workspaceId,
+    handoffKind: options.kind,
+    filePath,
+    side: options.side,
+    startLine: options.startLine,
+    endLine: options.endLine,
+    targetId,
+    isDraftTarget,
+  };
+
+  const attachment: ComposerAttachment = {
+    id,
+    kind: "text_snippet",
+    label,
+    mimeType: "text/markdown",
+    sizeBytes: utf8ByteLength(options.markdown),
+    status: "ready",
+    content: options.markdown,
+    metadata,
+  };
+
+  const draftAttachment: ComposerDraftAttachment = {
+    id,
+    kind: "text_snippet",
+    label,
+    payload: {
+      markdown: options.markdown,
+      ...metadata,
+    },
+  };
+
+  addComposerAttachment(options.workspaceId, draftAttachment);
+
+  const key = makeDraftKey(options.workspaceId, targetId);
+  const current = draftStore.getDraft(key).attachments;
+  const next = current.some((a) => a.id === attachment.id)
+    ? current
+    : [...current, attachment];
+  draftStore.setAttachments(key, next);
+  void draftStore.persistToStorage();
+
+  return {
+    kind: options.kind,
+    workspaceId: options.workspaceId,
+    targetId,
+    isDraftTarget,
+    markdown: options.markdown,
+    filePath,
+    side: options.side,
+    startLine: options.startLine,
+    endLine: options.endLine,
+    attachment,
+    draftAttachment,
+  };
 }
 
 function sortReviewComments(

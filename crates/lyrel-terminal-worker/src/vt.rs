@@ -389,11 +389,29 @@ impl AlacrittyVtEngine {
             }
         }
 
-        // Emit visible viewport rows.
-        for row_idx in 0..screen_lines {
+        // Compute last viewport row to emit so trailing blank lines below content/cursor
+        // do not push visible content into scrollback when replaying into a shorter client VT.
+        let cursor_row =
+            (grid.cursor.point.line.0.max(0) as usize).min(screen_lines.saturating_sub(1));
+        let last_screen_row = if is_alt || screen_lines == 0 {
+            screen_lines.saturating_sub(1)
+        } else {
+            let mut highest_non_default = 0usize;
+            for row_idx in 0..screen_lines {
+                let row = &grid[Line(row_idx as i32)];
+                let limit = row.len().min(cols);
+                if (0..limit).any(|col| !is_default_blank_cell(&row[Column(col)])) {
+                    highest_non_default = row_idx;
+                }
+            }
+            highest_non_default.max(cursor_row)
+        };
+
+        // Emit visible viewport rows up through `last_screen_row`.
+        for row_idx in 0..=last_screen_row {
             let row = &grid[Line(row_idx as i32)];
             let wrapped = serialize_row(row, cols, &mut sgr, &mut active_hyperlink, &mut out);
-            if row_idx + 1 < screen_lines && !wrapped {
+            if row_idx < last_screen_row && !wrapped {
                 sgr.emit_reset_if_needed(&mut out);
                 close_hyperlink_if_needed(&mut active_hyperlink, &mut out);
                 out.extend_from_slice(b"\r\n");
@@ -405,11 +423,13 @@ impl AlacrittyVtEngine {
         sgr.emit_reset_if_needed(&mut out);
 
         // Restore scroll region (DECSTBM homes cursor, so always emit before cursor position).
+        let mut emitted_scroll_region = false;
         if let Some((top, bottom)) = self.tracker.scroll_region() {
             let clamped_bottom = bottom.min(screen_lines).max(1);
             let clamped_top = top.min(clamped_bottom);
             if !(clamped_top == 1 && clamped_bottom == screen_lines) {
                 out.extend_from_slice(format!("\x1b[{clamped_top};{clamped_bottom}r").as_bytes());
+                emitted_scroll_region = true;
             }
         }
 
@@ -480,6 +500,19 @@ impl AlacrittyVtEngine {
             let rel_row = cursor.line.0.max(0) as usize;
             let row_1 = rel_row.saturating_sub(origin_top) + 1;
             out.extend_from_slice(format!("\x1b[{row_1};{col_1}H").as_bytes());
+        } else if !is_alt
+            && !emitted_scroll_region
+            && retained_history_lines > 0
+            && last_screen_row + 1 < screen_lines
+        {
+            // When history preceded a truncated screen (fewer than `screen_lines` rows emitted),
+            // position relative to `last_screen_row` so a taller/shorter client does not jump
+            // the cursor back into scrollback lines.
+            let rows_up = last_screen_row.saturating_sub(cursor_row);
+            if rows_up > 0 {
+                out.extend_from_slice(format!("\x1b[{rows_up}A").as_bytes());
+            }
+            out.extend_from_slice(format!("\x1b[{col_1}G").as_bytes());
         } else {
             let row_1 = (cursor.line.0.max(0) as usize + 1).min(screen_lines);
             out.extend_from_slice(format!("\x1b[{row_1};{col_1}H").as_bytes());
@@ -977,5 +1010,63 @@ mod tests {
         }
         assert_eq!(vt.history_lines(), DEFAULT_MAX_HISTORY_LINES);
         assert!(vt.history_bytes() <= DEFAULT_MAX_HISTORY_BYTES);
+    }
+
+    #[test]
+    fn replay_36_row_vt_with_7_content_lines_into_24_row_vt_keeps_all_lines_visible() {
+        let mut src = AlacrittyVtEngine::new(VtConfig::new(80, 36));
+        src.feed(
+            b"Microsoft Windows\r\n\
+              (c) Microsoft\r\n\
+              \r\n\
+              C:\\repo> echo FINAL_SURVIVE_MARKER\r\n\
+              FINAL_SURVIVE_MARKER\r\n\
+              \r\n\
+              C:\\repo> ",
+        );
+        assert_eq!(src.history_lines(), 0);
+        assert_eq!(src.cursor_position(), (6, 9));
+
+        let snapshot = src.serialize_replay(ReplayOptions::default());
+        assert_eq!(snapshot.rows, 36);
+
+        let mut dst = AlacrittyVtEngine::new(VtConfig::new(80, 24));
+        let outcome = dst.feed(&snapshot.payload);
+        assert!(!outcome.reset_occurred);
+        assert_eq!(
+            dst.history_lines(),
+            0,
+            "trailing blank lines must not push visible lines into scrollback"
+        );
+        let vp = dst.viewport_text();
+        assert_eq!(vp[0], "Microsoft Windows");
+        assert_eq!(vp[1], "(c) Microsoft");
+        assert_eq!(vp[3], "C:\\repo> echo FINAL_SURVIVE_MARKER");
+        assert_eq!(vp[4], "FINAL_SURVIVE_MARKER");
+        assert_eq!(vp[6], "C:\\repo>");
+        assert_eq!(dst.cursor_position(), (6, 9));
+    }
+
+    #[test]
+    fn replay_36_row_vt_with_history_and_7_content_lines_preserves_cursor_row() {
+        let mut src = AlacrittyVtEngine::with_conpty_policy(VtConfig::new(80, 24), true);
+        for i in 0..4 {
+            src.feed(format!("HIST-{i}\r\n").as_bytes());
+        }
+        src.feed(b"\x1b[2J\x1b[H");
+        // Grow from 24 to 36 rows so ConPTY pins history while screen has only 7 content rows.
+        src.resize(80, 36);
+        src.feed(
+            b"LINE-1\r\nLINE-2\r\nLINE-3\r\nLINE-4\r\nLINE-5\r\nLINE-6\r\nPROMPT> ",
+        );
+        assert_eq!(src.cursor_position(), (6, 8));
+
+        let snapshot = src.serialize_replay(ReplayOptions::default());
+        let mut dst = AlacrittyVtEngine::new(VtConfig::new(80, 24));
+        let outcome = dst.feed(&snapshot.payload);
+        assert!(!outcome.reset_occurred);
+        let vp = dst.viewport_text();
+        let prompt_row = vp.iter().position(|line| line == "PROMPT>").expect("PROMPT> visible");
+        assert_eq!(dst.cursor_position(), (prompt_row, 8));
     }
 }

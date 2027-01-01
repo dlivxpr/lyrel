@@ -1,12 +1,16 @@
 import { effect, mount, signal, Storage, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
+import { COMMAND_IDS, commandBus } from "../actions";
 import { MobileSheetStack } from "../components/MobileSheetStack";
+import { EditorPanel, requestActiveEditorSave } from "../editor/EditorPanel";
 import {
+  getEditorJumpTarget,
   getExplorerTreeState,
   getWorkspaceTabs,
   listPersistentDockPanelIds,
   mobileSheetTabCount,
   pushMobileSheetTab,
+  setEditorJumpTarget,
 } from "../store";
 import { Button } from "../ui";
 import { ExplorerSidebar, type ExplorerTabMode } from "./ExplorerSidebar";
@@ -21,6 +25,7 @@ interface FixtureConfig {
   wsB: string;
   mode?: "desktop" | "mobile";
   defaultTab?: ExplorerTabMode;
+  showEditor?: boolean;
 }
 
 export default function ExplorerFixture(): JSX.Element {
@@ -30,13 +35,32 @@ export default function ExplorerFixture(): JSX.Element {
   const lastDownloadUrl = signal("");
   const lastResolveConflicts = signal("");
   const lastOpened = signal("");
+  const lastAddedToChat = signal("");
+  const editorVisible = signal(false);
+  const jumpNonce = signal(0);
+  const cmdSummary = signal("");
+  let unregMockSave: (() => void) | null = null;
+  let unregMockFind: (() => void) | null = null;
+  let mockSaveDef: unknown = null;
+  let mockFindDef: unknown = null;
+
+  const refreshCmdSummary = () => {
+    const curSave = commandBus.getCommand(COMMAND_IDS.editorSave);
+    const curFind = commandBus.getCommand(COMMAND_IDS.paneFind);
+    const saveState = curSave ? (curSave === mockSaveDef ? "mock" : "other") : "none";
+    const findState = curFind ? (curFind === mockFindDef ? "mock" : "other") : "none";
+    cmdSummary.set(`save:${saveState}|find:${findState}`);
+  };
 
   effect(() => {
     void (async () => {
       const raw = await Storage.getItem(EXPLORER_FIXTURE_KEY);
       if (!raw) return;
       try {
-        cfg.set(JSON.parse(raw) as FixtureConfig);
+        const parsed = JSON.parse(raw) as FixtureConfig;
+        cfg.set(parsed);
+        editorVisible.set(Boolean(parsed.showEditor));
+        refreshCmdSummary();
       } catch {
         // invalid fixture config
       }
@@ -90,12 +114,103 @@ export default function ExplorerFixture(): JSX.Element {
         <Text testID="fixture-last-opened" class="text-xs text-muted-foreground">
           {`opened:${lastOpened()}`}
         </Text>
+        <Text testID="fixture-added-to-chat" class="text-xs text-muted-foreground">
+          {`chat:${lastAddedToChat()}`}
+        </Text>
         <Text testID="fixture-sheet-tabs" class="text-xs text-muted-foreground">
           {`sheetTabs:${mobileSheetTabCount()}`}
         </Text>
         <Text testID="fixture-persistent-tabs" class="text-xs text-muted-foreground">
           {`persistentTabs:${listPersistentDockPanelIds().length}`}
         </Text>
+        <Text testID="fixture-jump-target" class="text-xs text-muted-foreground">
+          {`jump:${getEditorJumpTarget(currentWsId())?.path ?? "none"}`}
+        </Text>
+        <Text testID="fixture-cmd-summary" class="text-xs text-muted-foreground">
+          {`cmds:${cmdSummary()}`}
+        </Text>
+        {() =>
+          cfg()?.showEditor ? (
+            <View class="flex-row items-center gap-1">
+              <Button
+                testID="fixture-jump-readme-btn"
+                size="sm"
+                variant="outline"
+                onPress={() => {
+                  const next = jumpNonce() + 1;
+                  jumpNonce.set(next);
+                  setEditorJumpTarget(currentWsId(), {
+                    path: "README.md",
+                    line: 1,
+                    column: 3,
+                    preview: false,
+                    nonce: next,
+                  });
+                }}
+              >
+                Jump README
+              </Button>
+              <Button
+                testID="fixture-register-mock-cmds-btn"
+                size="sm"
+                variant="outline"
+                onPress={() => {
+                  unregMockSave?.();
+                  unregMockFind?.();
+                  unregMockSave = commandBus.registerCommand({
+                    id: COMMAND_IDS.editorSave,
+                    label: () => "Mock Save",
+                    shortcut: "mod+s",
+                    run: () => {
+                      void requestActiveEditorSave();
+                    },
+                  });
+                  unregMockFind = commandBus.registerCommand({
+                    id: COMMAND_IDS.paneFind,
+                    label: () => "Mock Find",
+                    shortcut: "mod+f",
+                    run: () => undefined,
+                  });
+                  mockSaveDef = commandBus.getCommand(COMMAND_IDS.editorSave) ?? null;
+                  mockFindDef = commandBus.getCommand(COMMAND_IDS.paneFind) ?? null;
+                  refreshCmdSummary();
+                }}
+              >
+                Mock Cmds
+              </Button>
+              <Button
+                testID="fixture-unregister-mock-cmds-btn"
+                size="sm"
+                variant="outline"
+                onPress={() => {
+                  unregMockSave?.();
+                  unregMockSave = null;
+                  unregMockFind?.();
+                  unregMockFind = null;
+                  refreshCmdSummary();
+                }}
+              >
+                Unregister Cmds
+              </Button>
+              <Button
+                testID="fixture-refresh-cmds-btn"
+                size="sm"
+                variant="outline"
+                onPress={refreshCmdSummary}
+              >
+                Refresh Cmds
+              </Button>
+              <Button
+                testID="fixture-toggle-editor-btn"
+                size="sm"
+                variant="outline"
+                onPress={() => editorVisible.update((v) => !v)}
+              >
+                Toggle Editor
+              </Button>
+            </View>
+          ) : null
+        }
       </View>
 
       <View class="flex-row flex-wrap gap-3">
@@ -113,57 +228,75 @@ export default function ExplorerFixture(): JSX.Element {
         </Text>
       </View>
 
-      <View class="min-h-0 flex-1 overflow-hidden rounded-(--radius) border border-border">
+      <View class="min-h-0 flex-1 flex-row gap-2">
+        <View class="min-h-0 flex-1 overflow-hidden rounded-(--radius) border border-border">
+          {() => {
+            const c = cfg();
+            if (!c) return null;
+            const isMobile = c.mode === "mobile";
+            return (
+              <ExplorerSidebar
+                testID="fixture-explorer"
+                hostId={c.hostId}
+                serverId={c.serverId}
+                workspaceId={currentWsId()}
+                cwd={c.cwd}
+                mode={c.mode ?? "desktop"}
+                defaultTab={c.defaultTab ?? "files"}
+                onPopOutSidePane={
+                  isMobile ? undefined : () => popOutCount.update((n) => n + 1)
+                }
+                onRequestResolveConflicts={(files) =>
+                  lastResolveConflicts.set(files.join(","))
+                }
+                onDownloadReady={({ token }) => lastDownloadUrl.set(token.url)}
+                onAddToChat={({ path }) => lastAddedToChat.set(`@${path}`)}
+                onOpenFile={({ path, pinned }) => {
+                  lastOpened.set(`file:${path}:${pinned ? "pin" : "preview"}`);
+                  if (isMobile) {
+                    const name = path.split("/").pop() ?? path;
+                    pushMobileSheetTab({
+                      id: `sheet-file-${path.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
+                      target: {
+                        kind: "filePreview",
+                        path,
+                        title: t("explorer.mobile.sheetFileTitle", { name }),
+                      },
+                    });
+                  }
+                }}
+                onOpenDiff={({ path, section, pinned }) => {
+                  lastOpened.set(`diff:${section}:${path}:${pinned ? "pin" : "preview"}`);
+                  if (isMobile) {
+                    const name = path.split("/").pop() ?? path;
+                    pushMobileSheetTab({
+                      id: `sheet-diff-${section}-${path.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
+                      target: {
+                        kind: "filePreview",
+                        path,
+                        title: t("explorer.mobile.sheetDiffTitle", { name }),
+                        snippet: section,
+                      },
+                    });
+                  }
+                }}
+              />
+            );
+          }}
+        </View>
         {() => {
           const c = cfg();
-          if (!c) return null;
-          const isMobile = c.mode === "mobile";
+          if (!c || !c.showEditor || !editorVisible()) return null;
           return (
-            <ExplorerSidebar
-              testID="fixture-explorer"
-              hostId={c.hostId}
-              serverId={c.serverId}
-              workspaceId={currentWsId()}
-              cwd={c.cwd}
-              mode={c.mode ?? "desktop"}
-              defaultTab={c.defaultTab ?? "files"}
-              onPopOutSidePane={
-                isMobile ? undefined : () => popOutCount.update((n) => n + 1)
-              }
-              onRequestResolveConflicts={(files) =>
-                lastResolveConflicts.set(files.join(","))
-              }
-              onDownloadReady={({ token }) => lastDownloadUrl.set(token.url)}
-              onOpenFile={({ path, pinned }) => {
-                lastOpened.set(`file:${path}:${pinned ? "pin" : "preview"}`);
-                if (isMobile) {
-                  const name = path.split("/").pop() ?? path;
-                  pushMobileSheetTab({
-                    id: `sheet-file-${path.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
-                    target: {
-                      kind: "filePreview",
-                      path,
-                      title: t("explorer.mobile.sheetFileTitle", { name }),
-                    },
-                  });
-                }
-              }}
-              onOpenDiff={({ path, section, pinned }) => {
-                lastOpened.set(`diff:${section}:${path}:${pinned ? "pin" : "preview"}`);
-                if (isMobile) {
-                  const name = path.split("/").pop() ?? path;
-                  pushMobileSheetTab({
-                    id: `sheet-diff-${section}-${path.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
-                    target: {
-                      kind: "filePreview",
-                      path,
-                      title: t("explorer.mobile.sheetDiffTitle", { name }),
-                      snippet: section,
-                    },
-                  });
-                }
-              }}
-            />
+            <View class="min-h-0 flex-1 overflow-hidden rounded-(--radius) border border-border">
+              <EditorPanel
+                hostId={c.hostId}
+                serverId={c.serverId}
+                workspaceId={currentWsId()}
+                cwd={c.cwd}
+                hideTabBar={false}
+              />
+            </View>
           );
         }}
       </View>

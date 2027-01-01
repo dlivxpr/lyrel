@@ -7,10 +7,14 @@ import {
   closeWorkspaceTab,
   countReviewDraftsByFile,
   directoryKey,
+  getActiveDiffCompareKey,
   getChangeRequestState,
   getComposerDraft,
   getDiffCompareOverride,
+  getDiffFocusTarget,
   getDirectoryListing,
+  getEditorDirtyPaths,
+  getEditorJumpTarget,
   getExplorerTreeState,
   getFilePreview,
   getGitDiff,
@@ -22,11 +26,15 @@ import {
   removeComposerAttachment,
   removeReviewDraft,
   resetCodeWorkflowStore,
+  setActiveDiffScope,
   setChangeRequestStatus,
   setChangeRequestTimeline,
   setComposerDraftText,
   setDiffCompareOverride,
+  setDiffFocusTarget,
   setDirectoryListing,
+  setEditorDirty,
+  setEditorJumpTarget,
   setExplorerExpanded,
   setExplorerFilterQuery,
   setExplorerSelectedPath,
@@ -221,5 +229,62 @@ describe("code_workflow_store dual-keying isolation", () => {
     expect(getWorkspaceTabs(WS_A).length).toBe(0);
     // Directory-backed truth MUST survive workspace-owned state cleanup.
     expect(getGitStatus(SERVER, CWD_NORM)?.branch).toBe("feat/s3");
+  });
+
+  test("isolates DiffFocusTarget, diff scopes, EditorJumpTarget, and dirty paths per workspace", () => {
+    expect(getActiveDiffCompareKey(WS_A)).toBe("default");
+    setActiveDiffScope(WS_A, "uncommitted");
+    expect(getActiveDiffCompareKey(WS_A)).toBe("unstaged");
+    expect(getActiveDiffCompareKey(WS_B)).toBe("default");
+    setActiveDiffScope(WS_A, "committed");
+    expect(getActiveDiffCompareKey(WS_A)).toBe("staged");
+    setActiveDiffScope(WS_A, "all");
+    expect(getActiveDiffCompareKey(WS_A)).toBe("default");
+
+    setDiffFocusTarget(WS_A, {
+      path: "./src\\App.tsx",
+      section: "unstaged",
+      hunkId: "hunk_1",
+      line: 42,
+      nonce: 1,
+    });
+    expect(getDiffFocusTarget(WS_A)).toEqual({
+      path: "src/App.tsx",
+      section: "unstaged",
+      hunkId: "hunk_1",
+      line: 42,
+      nonce: 1,
+    });
+    expect(getDiffFocusTarget(WS_B)).toBe(null);
+
+    setEditorJumpTarget(WS_A, {
+      path: "src\\store\\code_workflow_store.ts",
+      line: 10,
+      column: 4,
+      preview: true,
+      nonce: 2,
+    });
+    expect(getEditorJumpTarget(WS_A)).toEqual({
+      path: "src/store/code_workflow_store.ts",
+      line: 10,
+      column: 4,
+      preview: true,
+      nonce: 2,
+    });
+    expect(getEditorJumpTarget(WS_B)).toBe(null);
+
+    setEditorDirty(WS_A, "src\\b.ts", true);
+    setEditorDirty(WS_A, "./src/a.ts", true);
+    setEditorDirty(WS_A, "src/a.ts", true);
+    expect(getEditorDirtyPaths(WS_A)).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(getEditorDirtyPaths(WS_B)).toEqual([]);
+    setEditorDirty(WS_A, "src/a.ts", false);
+    expect(getEditorDirtyPaths(WS_A)).toEqual(["src/b.ts"]);
+
+    clearWorkspaceOwnedState(WS_A);
+    expect(getDiffFocusTarget(WS_A)).toBe(null);
+    expect(getEditorJumpTarget(WS_A)).toBe(null);
+    expect(getEditorDirtyPaths(WS_A)).toEqual([]);
+    expect(getActiveDiffCompareKey(WS_A)).toBe("default");
   });
 });

@@ -6,7 +6,7 @@ import { listPluginCommands } from "../plugins";
 import { normalizeShortcutOverride, resetShortcutOverrides, setShortcutOverride, shortcutConflicts, shortcutOverride, shortcutStrokes } from "../store/shortcuts_store";
 import { AdaptiveModalSheet, Button, Input, ShortcutInput } from "../ui";
 import { Shortcut } from "../ui/data";
-import { shortcutsDialogWindow } from "./command_center_state";
+import { closeKeyboardShortcuts, shortcutsDialogWindow, takeOverlayFocusRestore } from "./command_center_state";
 
 const GIT_ACTIONS = [
   "gitFetch", "gitPull", "gitPullRebase", "gitPush", "gitForcePush", "gitSync", "gitCommit",
@@ -39,7 +39,7 @@ export function shortcutRows(query: string): ShortcutRow[] {
     if (gitIds.has(def.id) || (!def.shortcut && !plugins.has(def.id))) continue;
     const area = def.id.split(".", 1)[0];
     const group = plugins.has(def.id) ? 5 : area === "workspace" || def.id === COMMAND_IDS.commandCenterArchived || def.id === COMMAND_IDS.commandCenterFiles ? 1
-      : ["tab", "terminal", "browser", "file", "diff", "dock", "agent"].includes(area) ? 3
+      : ["tab", "terminal", "browser", "file", "editor", "diff", "dock", "agent"].includes(area) ? 3
       : area === "sidebar" || area === "shell" ? 4 : 0;
     rows.push({ id: def.id, label: def.label(), group: groups[group], binding: commandBus.effectiveShortcut(def), defaultBinding: def.shortcut, editable: def.shortcut !== "escape" });
   }
@@ -235,7 +235,7 @@ export function KeyboardShortcutsDialog(): JSX.Element {
   const close = () => {
     if (open()) {
       query.set("");
-      shortcutsDialogWindow.set(null);
+      closeKeyboardShortcuts(true);
     }
   };
   effect(() => {
@@ -243,7 +243,16 @@ export function KeyboardShortcutsDialog(): JSX.Element {
     let active = true;
     let remove: (() => void) | undefined;
     queueMicrotask(() => {
-      if (active) remove = commandBus.pushOverlay({ id: "keyboard-shortcuts", dismiss: close });
+      if (active) {
+        remove = commandBus.pushOverlay({
+          id: "keyboard-shortcuts",
+          dismiss: close,
+          restoreFocus: () => {
+            const restore = takeOverlayFocusRestore();
+            if (restore) queueMicrotask(restore);
+          },
+        });
+      }
     });
     return () => {
       active = false;

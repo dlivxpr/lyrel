@@ -12,6 +12,7 @@ pub mod authentication;
 pub mod browser_automation;
 pub mod checkout_forge;
 pub mod daemon;
+pub mod directory_watch;
 pub mod fs;
 pub mod hosts_hub;
 pub mod legacy_slash;

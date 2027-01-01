@@ -96,6 +96,10 @@ pub fn apply_worktree_include(
     target_root: &Path,
     is_untrusted: bool,
 ) -> Result<WorktreeIncludeReport, WorktreeIncludeError> {
+    let source_root_clean = crate::worktrees::strip_verbatim_prefix(source_root);
+    let target_root_clean = crate::worktrees::strip_verbatim_prefix(target_root);
+    let source_root = source_root_clean.as_path();
+    let target_root = target_root_clean.as_path();
     let mut report = WorktreeIncludeReport::default();
 
     if is_untrusted || is_worktree_untrusted(source_root) {
@@ -287,9 +291,15 @@ struct IncludePattern {
 }
 
 fn parse_patterns(raw: &str) -> Vec<IncludePattern> {
+    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let mut out = Vec::new();
     for line in raw.lines() {
-        let trimmed = line.trim_end_matches('\r').trim();
+        let trimmed = line
+            .trim_start_matches('\u{FEFF}')
+            .trim_end_matches('\r')
+            .trim()
+            .replace('\\', "/");
+        let trimmed = trimmed.as_str();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -746,4 +756,111 @@ fn copy_file_regular_no_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
     }
     let _ = writer.set_permissions(meta.permissions());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git_cli::{GitRunOptions, run_git_checked};
+    use tempfile::TempDir;
+
+    fn init_repo(dir: &Path) {
+        run_git_checked(["init", "-b", "main"], GitRunOptions { cwd: Some(dir), ..Default::default() })
+            .expect("git init");
+        run_git_checked(["config", "user.name", "Test"], GitRunOptions { cwd: Some(dir), ..Default::default() })
+            .expect("user.name");
+        run_git_checked(["config", "user.email", "t@local"], GitRunOptions { cwd: Some(dir), ..Default::default() })
+            .expect("user.email");
+        fs::write(dir.join(".gitignore"), ".env\nlocal/\n").expect("gitignore");
+        fs::write(dir.join("README.md"), "# test\n").expect("readme");
+        run_git_checked(["add", "."], GitRunOptions { cwd: Some(dir), ..Default::default() })
+            .expect("add");
+        run_git_checked(["commit", "-m", "init"], GitRunOptions { cwd: Some(dir), ..Default::default() })
+            .expect("commit");
+    }
+
+    #[test]
+    fn worktreeinclude_handles_windows_paths_and_reports_copied_and_skipped() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+
+        fs::write(
+            repo.join(".worktreeinclude"),
+            ".env\nlocal\\**\\*.json\nREADME.md\nunignored.txt\n",
+        )
+        .expect("write manifest");
+        fs::write(repo.join(".env"), "TOKEN=abc\n").expect("write .env");
+        fs::write(repo.join("unignored.txt"), "not ignored\n").expect("write unignored");
+        fs::create_dir_all(repo.join("local/nested")).expect("mkdir local");
+        fs::write(repo.join("local/nested/dev.json"), "{}").expect("write dev.json");
+
+        run_git_checked(
+            ["worktree", "add", "-b", "feat/inc-win", &wt.to_string_lossy(), "main"],
+            GitRunOptions { cwd: Some(&repo), ..Default::default() },
+        )
+        .expect("worktree add");
+
+        #[cfg(windows)]
+        let (src_arg, dst_arg) = (
+            fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone()),
+            fs::canonicalize(&wt).unwrap_or_else(|_| wt.clone()),
+        );
+        #[cfg(not(windows))]
+        let (src_arg, dst_arg) = (repo.clone(), wt.clone());
+
+        let report = apply_worktree_include(&src_arg, &dst_arg, false).expect("apply include");
+        assert!(!report.manifest_missing);
+        assert!(!report.skipped_untrusted);
+        assert!(report.copied.iter().any(|c| c.relative_path == ".env" && c.size > 0));
+        assert!(report.copied.iter().any(|c| c.relative_path == "local/nested/dev.json"));
+        assert!(report.skipped.iter().any(|s| s == "unignored.txt"));
+        assert!(
+            report
+                .rejected
+                .iter()
+                .any(|r| r.relative_path == "README.md" && r.reason == "path_is_tracked")
+        );
+        assert_eq!(fs::read_to_string(wt.join(".env")).unwrap(), "TOKEN=abc\n");
+        assert_eq!(fs::read_to_string(wt.join("local/nested/dev.json")).unwrap(), "{}");
+        assert!(!wt.join("unignored.txt").exists());
+    }
+
+    #[test]
+    fn worktreeinclude_strips_utf8_bom_on_first_pattern() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        init_repo(&repo);
+
+        fs::write(repo.join(".gitignore"), ".env.local\n").expect("gitignore");
+        run_git_checked(["add", ".gitignore"], GitRunOptions { cwd: Some(&repo), ..Default::default() })
+            .expect("add");
+        run_git_checked(["commit", "-m", "ignore env local"], GitRunOptions { cwd: Some(&repo), ..Default::default() })
+            .expect("commit");
+
+        // Write UTF-8 BOM (EF BB BF) before `.env.local`.
+        fs::write(
+            repo.join(".worktreeinclude"),
+            b"\xEF\xBB\xBF.env.local\n",
+        )
+        .expect("write bom manifest");
+        fs::write(repo.join(".env.local"), "PORT=9999\n").expect("write .env.local");
+
+        run_git_checked(
+            ["worktree", "add", "-b", "feat/inc-bom", &wt.to_string_lossy(), "main"],
+            GitRunOptions { cwd: Some(&repo), ..Default::default() },
+        )
+        .expect("worktree add");
+
+        let report = apply_worktree_include(&repo, &wt, false).expect("apply include");
+        assert!(
+            report.copied.iter().any(|c| c.relative_path == ".env.local"),
+            "expected .env.local to be copied despite UTF-8 BOM; report={report:?}"
+        );
+        assert_eq!(fs::read_to_string(wt.join(".env.local")).unwrap(), "PORT=9999\n");
+    }
 }

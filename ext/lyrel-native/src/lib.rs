@@ -94,10 +94,12 @@ pub use slice2_dto::{
     WorktreeBranchAction, WorktreeDirtyReportDto,
 };
 pub use slice3_dto::{
-    CreateWorktreeFromForgeInputDto, DiffSubscribeInputDto, DiffSubscribeResultDto,
-    FileDownloadTokenDto, FileUploadResultDto, ForgeDefinitionDto, ForgeSignInRecipeDto,
-    FsEntryDto, FsFileReadResultDto, FsFileSubscribeResultDto, FsFileWriteInputDto,
-    FsFileWriteResultDto, FsListResultDto,
+    AgentAttentionEventDto, CheckoutStatusUpdateEventDto, CreateWorktreeFromForgeInputDto,
+    DiffSubscribeInputDto, DiffSubscribeResultDto, DirectorySubscribeResultDto,
+    DirectoryWatchUpdateEventDto, FileDownloadTokenDto, FileUploadResultDto, ForgeDefinitionDto,
+    ForgeSignInRecipeDto, FsEntryDto, FsFileReadResultDto, FsFileSubscribeResultDto,
+    FsFileWriteInputDto, FsFileWriteResultDto, FsListResultDto, LocalFileReadDto,
+    TerminalAttentionEventDto,
 };
 pub use slice4_dto::{
     AccessAccountDto, AccessAccountRevokeResultDto, AccessAccountUpdateInputDto,

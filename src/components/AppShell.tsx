@@ -2,6 +2,7 @@ import {
   cleanup,
   computed,
   effect,
+  lifecycle,
   locale,
   platform,
   signal,
@@ -22,8 +23,10 @@ import {
 import { SchedulesPage } from "../automation/schedules";
 import {
   AddProjectDialog,
+  focusActiveComposer,
   NewWorkspaceDialog,
 } from "../composer";
+import { requestActiveEditorSave } from "../editor/EditorPanel";
 import { PluginScreenHost, PluginsGalleryScreen } from "../plugins";
 import {
   consumePendingExternalAction,
@@ -78,18 +81,21 @@ import {
 import { hydrateUsagePrefs, UsageModal } from "../usage";
 import { DesktopRealtimeVoiceHost, voiceSessionStore } from "../voice";
 import { CommandCenter } from "./CommandCenter";
-import { openCommandCenter } from "./command_center_state";
+import { closeCommandCenter, openCommandCenter, registerOverlayFocusCapture } from "./command_center_state";
 import { KeyboardShortcutsDialog } from "./KeyboardShortcutsDialog";
 import { registerV23ShellShortcuts, type ShellShortcutActions } from "./shell_shortcuts";
 import { createWorkspaceSwitcher, WorkspaceSwitcherHud } from "./WorkspaceSwitcherHud";
 import { recordWorkspaceVisit, workspaceKey } from "../store/workspace_mru_store";
 import {
+  clearWorkspaceAttention,
   findWorkspaceByIds,
   hostsMirror,
+  markWorkspaceUnread,
   projectsMirror,
   refreshDirectoryMirror,
   selectedWorkspaceKey,
   setSelectedWorkspaceKey,
+  workspaceAttentionSignal,
   workspacesMirror,
   type DirectoryProjectView,
   type DirectoryWorkspaceView,
@@ -156,7 +162,13 @@ export function registerShellCommands(deps: {
       group: () => t("shell.commandCenter.groupNavigation"),
       shortcut: "mod+k",
       when: "!terminal && !browser_guest",
-      run: () => openCommandCenter(),
+      run: (_payload, source) => {
+        if (source === "shortcut" && commandCenterOpen()) {
+          closeCommandCenter(true);
+          return;
+        }
+        openCommandCenter();
+      },
     }),
   );
 
@@ -223,6 +235,7 @@ export function registerShellCommands(deps: {
       label: () => t("shell.sidebar.clearSelection"),
       group: () => t("shell.commandCenter.groupWorkspace"),
       shortcut: "escape",
+      when: GLOBAL_NON_OVERLAY_WHEN,
       disabled: () => selectedWorkspaceIds().length === 0,
       run: () => clearWorkspaceSelection(),
     }),
@@ -492,7 +505,27 @@ export function registerShellCommands(deps: {
     hasUndoArchive: () => shellShortcutTarget()?.hasUndoArchive() ?? false,
     undoArchive: async () => { await shellShortcutTarget()?.undoArchive(); },
     switcher: () => shellShortcutTarget()?.switcher() ?? null,
+    saveEditor: async () => { await requestActiveEditorSave(); },
+    markWorkspaceUnread: async (workspace) => {
+      await markWorkspaceUnread(workspace.hostId, workspace.workspaceId);
+    },
   }));
+  stops.push(
+    registerOverlayFocusCapture(() => {
+      const ctx = commandBus.context();
+      if (ctx.composer_focused || ctx.composer) {
+        return () => {
+          const activeComposer = activeWorkspaceActions()?.activeComposer();
+          if (activeComposer) {
+            activeComposer.focus();
+          } else {
+            focusActiveComposer();
+          }
+        };
+      }
+      return null;
+    }),
+  );
   stops.push(commandBus.bindKeymap());
 
   commandBus.setBlockedListener((_rec, when) => {
@@ -528,6 +561,96 @@ export function openDesktopRouteWindow(
     t("shell.actions.windowOpened", { route: formatRoutePath(route) }),
   );
   return true;
+}
+
+interface WorkspaceRouteSlotProps {
+  readonly targetWsKey: string;
+  readonly getSidebarOpen: () => boolean;
+  readonly getFocusMode: () => boolean;
+  readonly getActiveRoute: () => AppRoute;
+  readonly resolveActiveWorkspace: (route: AppRoute) => DirectoryWorkspaceView | null;
+  readonly getMatchedHint: () => {
+    workspaceKey: string;
+    agentId: string | null;
+    provider?: string;
+    model?: string;
+    thinking?: string;
+    tabKind?: "agent" | "terminal";
+  } | null;
+  readonly allocateMountToken: () => number;
+  readonly onDockRefChange: (
+    mountToken: number,
+    ref: DockAreaRef | null,
+    actions?: WorkspaceShortcutActions | null,
+  ) => void;
+  readonly onToggleSidebar: () => void;
+  readonly onNewWorkspace: (projectId: string | null) => void;
+  readonly onOpenInNewWindow: AppShellProps["onOpenWindowRoute"];
+  readonly onArchiveWorkspace: (ws: DirectoryWorkspaceView) => void;
+}
+
+function WorkspaceRouteSlot(props: WorkspaceRouteSlotProps): JSX.Element {
+  const mountToken = props.allocateMountToken();
+  let cachedWs = untracked(() => {
+    const initial = props.resolveActiveWorkspace(props.getActiveRoute());
+    return initial && `${initial.hostId}:${initial.workspaceId}` === props.targetWsKey
+      ? initial
+      : workspacesMirror().find(
+          (w) => `${w.hostId}:${w.workspaceId}` === props.targetWsKey,
+        ) ?? null;
+  });
+  const currentWs = (): DirectoryWorkspaceView => {
+    const routeWs = props.resolveActiveWorkspace(props.getActiveRoute());
+    if (routeWs && `${routeWs.hostId}:${routeWs.workspaceId}` === props.targetWsKey) {
+      cachedWs = routeWs;
+      return routeWs;
+    }
+    const fallback = workspacesMirror().find(
+      (w) => `${w.hostId}:${w.workspaceId}` === props.targetWsKey,
+    );
+    if (fallback) {
+      cachedWs = fallback;
+      return fallback;
+    }
+    return cachedWs!;
+  };
+  const matchedHint = () => {
+    const hint = props.getMatchedHint();
+    return hint && hint.workspaceKey === props.targetWsKey ? hint : null;
+  };
+  return (
+    <WorkspaceScreen
+      workspace={currentWs()}
+      sidebarOpen={props.getSidebarOpen()}
+      focusMode={props.getFocusMode()}
+      initialAgentId={(() => {
+        const r = props.getActiveRoute();
+        return r.kind === "agent"
+          ? r.agentId
+          : matchedHint()?.agentId ?? null;
+      })()}
+      initialProvider={matchedHint()?.provider}
+      initialModel={matchedHint()?.model}
+      initialThinking={matchedHint()?.thinking}
+      initialTabKind={(() => {
+        const r = props.getActiveRoute();
+        return r.kind === "terminal"
+          ? "terminal"
+          : matchedHint()?.tabKind;
+      })()}
+      initialTerminalId={(() => {
+        const r = props.getActiveRoute();
+        return r.kind === "terminal" ? r.terminalId : undefined;
+      })()}
+      onDockRefChange={(ref, actions) =>
+        props.onDockRefChange(mountToken, ref, actions)
+      }
+      onToggleSidebar={props.onToggleSidebar}
+      onNewWorkspace={() => props.onNewWorkspace(currentWs().projectId ?? null)}
+      onOpenInNewWindow={props.onOpenInNewWindow}
+      onArchiveWorkspace={props.onArchiveWorkspace}
+    />
+  );
 }
 
 /**
@@ -618,6 +741,10 @@ export function AppShell(props: AppShellProps): JSX.Element {
 
   const openWorkspace = (ws: DirectoryWorkspaceView) => {
     const route = { kind: "workspace", hostId: ws.hostId, workspaceId: ws.workspaceId } as const;
+    const att = workspaceAttentionSignal(ws.hostId, ws.workspaceId)();
+    if (ws.unread || ws.attentionReason || att.unread || att.attentionReason) {
+      void clearWorkspaceAttention(ws.hostId, ws.workspaceId).catch(() => {});
+    }
     if (props.windowRoute) {
       localRoute.set(route);
     } else {
@@ -630,15 +757,20 @@ export function AppShell(props: AppShellProps): JSX.Element {
   // Keep sidebar active workspace selection synchronized with route changes (deep links, history, cold start).
   effect(() => {
     const r = currentRoute();
+    const isWindowActive = lifecycle() === "active";
     if (
       (r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal") &&
       r.hostId &&
       r.workspaceId
     ) {
       const nextKey = workspaceKey({ hostId: r.hostId, workspaceId: r.workspaceId });
+      const activeWs = isWindowActive ? findWorkspaceByIds(r.hostId, r.workspaceId) : undefined;
       queueMicrotask(() => {
         recordWorkspaceVisit(nextKey);
         setSelectedWorkspaceKey(nextKey);
+        if (activeWs && (activeWs.unread || activeWs.attentionReason)) {
+          void clearWorkspaceAttention(activeWs.hostId, activeWs.workspaceId).catch(() => {});
+        }
       });
     }
   });
@@ -696,6 +828,21 @@ export function AppShell(props: AppShellProps): JSX.Element {
   };
 
   const handleArchiveWorkspace = async (ws: DirectoryWorkspaceView) => {
+    const targetKey = `${ws.hostId}:${ws.workspaceId}`;
+    const activeWs = resolveActiveWorkspace(activeRoute());
+    const viewingTarget =
+      (activeWs && `${activeWs.hostId}:${activeWs.workspaceId}` === targetKey) ||
+      selectedWorkspaceKey() === targetKey;
+    if (viewingTarget) {
+      setSelectedWorkspaceKey(null);
+      if (props.windowRoute) {
+        localRoute.set({ kind: "home" });
+      } else {
+        navigate({ kind: "home" });
+      }
+      // Allow WorkspaceScreen to unmount and release Windows file/watcher handles before archiving.
+      await new Promise((r) => setTimeout(r, 180));
+    }
     const res = await runSafeArchiveWorkspaceFlow({
       hostId: ws.hostId,
       workspaceId: ws.workspaceId,
@@ -708,11 +855,26 @@ export function AppShell(props: AppShellProps): JSX.Element {
       },
     });
     if (res.archived) {
-      if (selectedWorkspaceKey() === `${ws.hostId}:${ws.workspaceId}`) {
+      const stillActiveWs = resolveActiveWorkspace(activeRoute());
+      const stillViewingTarget =
+        (stillActiveWs && `${stillActiveWs.hostId}:${stillActiveWs.workspaceId}` === targetKey) ||
+        selectedWorkspaceKey() === targetKey;
+      if (stillViewingTarget) {
         setSelectedWorkspaceKey(null);
-        navigate({ kind: "home" });
+        if (props.windowRoute) {
+          localRoute.set({ kind: "home" });
+        } else {
+          navigate({ kind: "home" });
+        }
       }
-      void refreshDirectoryMirror();
+      if (lastUndoArchive()?.workspaceId !== ws.workspaceId) {
+        lastUndoArchive.set({
+          hostId: ws.hostId,
+          workspaceId: ws.workspaceId,
+          name: ws.title ?? ws.displayName,
+        });
+      }
+      await refreshDirectoryMirror();
     }
   };
 
@@ -728,7 +890,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
       setShellStatusBanner(
         t("shell.archive.undoSuccess", { name: pending.name }),
       );
-      void refreshDirectoryMirror();
+      await refreshDirectoryMirror();
     } catch (err) {
       setShellStatusBanner(String(err));
     } finally {
@@ -1050,60 +1212,16 @@ export function AppShell(props: AppShellProps): JSX.Element {
                     }
 
                     if (slotKey.startsWith("ws:")) {
-                      const targetWsKey = slotKey.slice(3);
-                      const mountToken = ++activeWorkspaceMountToken;
-                      let cachedWs = untracked(() => {
-                        const initial = resolveActiveWorkspace(activeRoute());
-                        return initial && `${initial.hostId}:${initial.workspaceId}` === targetWsKey
-                          ? initial
-                          : workspacesMirror().find(
-                              (w) => `${w.hostId}:${w.workspaceId}` === targetWsKey,
-                            ) ?? null;
-                      });
-                      const currentWs = (): DirectoryWorkspaceView => {
-                        const routeWs = resolveActiveWorkspace(activeRoute());
-                        if (routeWs && `${routeWs.hostId}:${routeWs.workspaceId}` === targetWsKey) {
-                          cachedWs = routeWs;
-                          return routeWs;
-                        }
-                        const fallback = workspacesMirror().find(
-                          (w) => `${w.hostId}:${w.workspaceId}` === targetWsKey,
-                        );
-                        if (fallback) {
-                          cachedWs = fallback;
-                          return fallback;
-                        }
-                        return cachedWs!;
-                      };
-                      const matchedHint = () => {
-                        const hint = launchedAgentHintSignal();
-                        return hint && hint.workspaceKey === targetWsKey ? hint : null;
-                      };
                       return (
-                        <WorkspaceScreen
-                          workspace={currentWs()}
-                          sidebarOpen={sidebarOpen()}
-                          focusMode={focusMode()}
-                          initialAgentId={(() => {
-                            const r = activeRoute();
-                            return r.kind === "agent"
-                              ? r.agentId
-                              : matchedHint()?.agentId ?? null;
-                          })()}
-                          initialProvider={matchedHint()?.provider}
-                          initialModel={matchedHint()?.model}
-                          initialThinking={matchedHint()?.thinking}
-                          initialTabKind={(() => {
-                            const r = activeRoute();
-                            return r.kind === "terminal"
-                              ? "terminal"
-                              : matchedHint()?.tabKind;
-                          })()}
-                          initialTerminalId={(() => {
-                            const r = activeRoute();
-                            return r.kind === "terminal" ? r.terminalId : undefined;
-                          })()}
-                          onDockRefChange={(ref, actions) => {
+                        <WorkspaceRouteSlot
+                          targetWsKey={slotKey.slice(3)}
+                          getSidebarOpen={() => sidebarOpen()}
+                          getFocusMode={() => focusMode()}
+                          getActiveRoute={() => activeRoute()}
+                          resolveActiveWorkspace={resolveActiveWorkspace}
+                          getMatchedHint={() => launchedAgentHintSignal()}
+                          allocateMountToken={() => ++activeWorkspaceMountToken}
+                          onDockRefChange={(mountToken, ref, actions) => {
                             if (ref === null && actions == null && mountToken !== activeWorkspaceMountToken) {
                               return;
                             }
@@ -1111,8 +1229,8 @@ export function AppShell(props: AppShellProps): JSX.Element {
                             workspaceActions.set(actions ?? null);
                           }}
                           onToggleSidebar={() => toggleSidebar()}
-                          onNewWorkspace={() =>
-                            handleNewWorkspaceFromSidebar(currentWs().projectId)
+                          onNewWorkspace={(projectId) =>
+                            handleNewWorkspaceFromSidebar(projectId)
                           }
                           onOpenInNewWindow={props.onOpenWindowRoute}
                           onArchiveWorkspace={(ws) =>
@@ -1316,7 +1434,8 @@ const shellAddProjectOpen = signal(false);
 const shellAddProjectInitialPath = signal<string | undefined>(undefined);
 const shellNewWorkspaceOpen = signal(false);
 const shellShortcutTargets = signal<ReadonlyMap<string, ShellShortcutActions>>(new Map());
-const shellShortcutTarget = () => shellShortcutTargets().get(activeWindowId());
+const shellShortcutTarget = () =>
+  shellShortcutTargets().get(activeWindowId()) ?? shellShortcutTargets().get("main");
 const activeWorkspaceActions = () => shellShortcutTarget()?.tabs() ?? null;
 
 export function getActiveDockRef(): DockAreaRef | null {

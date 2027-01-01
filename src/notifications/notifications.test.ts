@@ -6,6 +6,7 @@ import {
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   normalizeNotificationPreferences,
+  shouldDeliverAttentionNotification,
   toWirePushPreferences,
 } from "./preferences";
 import { createPushTokenSync, type PushBridgeAdapter } from "./push_sync";
@@ -796,6 +797,111 @@ test("onPress dispatches registered action handlers and falls back to deep-link 
     hostId: "host_1",
     agentId: "ag_27",
   });
+
+  service.stop();
+});
+
+test("handleAgentAttention & handleTerminalAttention enforce focus suppression, event toggles, and hidePreviews", async () => {
+  const shown: Array<{ id: string; title: string; body?: string | null }> = [];
+  const service = createNotificationService({
+    platform: { desktop: true, os: "windows" },
+    persistPreferences: false,
+    notifications: {
+      permission: async () => "granted",
+      requestPermission: async () => "granted",
+      show: async (opts) => {
+        shown.push({ id: opts.id, title: opts.title, body: opts.body });
+        return true;
+      },
+      close: async () => {},
+      closeAll: async () => {},
+      setBadge: async () => {},
+      onPress: () => () => {},
+    },
+  });
+  service.start();
+
+  // Suppressed while window is visible and focused on the same workspace/agent.
+  expect(
+    await service.handleAgentAttention(
+      {
+        hostId: "host_1",
+        agentId: "ag_1",
+        workspaceId: "ws_1",
+        reason: "permission_request",
+        title: "Approve bash",
+        body: "Run tests",
+      },
+      { appVisible: true, activeWorkspaceId: "ws_1", activeAgentId: "ag_1" },
+    ),
+  ).toBe(false);
+  expect(shown).toHaveLength(0);
+
+  // Delivered when window is unfocused (Windows desktop toast).
+  expect(
+    await service.handleAgentAttention(
+      {
+        hostId: "host_1",
+        agentId: "ag_1",
+        workspaceId: "ws_1",
+        reason: "permission_request",
+        title: "Approve bash",
+        body: "Run tests",
+      },
+      { appVisible: false, activeWorkspaceId: "ws_1", activeAgentId: "ag_1" },
+    ),
+  ).toBe(true);
+  expect(shown[0]).toEqual({
+    id: "agent:host_1:ag_1:ws_1",
+    title: "Approve bash",
+    body: "Run tests",
+  });
+
+  // Delivered when focused on a different workspace.
+  expect(
+    await service.handleTerminalAttention(
+      {
+        hostId: "host_1",
+        terminalId: "term_2",
+        workspaceId: "ws_2",
+        reason: "needs_input",
+        title: "PowerShell",
+      },
+      { appVisible: true, activeWorkspaceId: "ws_1", activeTerminalId: null },
+    ),
+  ).toBe(true);
+  expect(shown[1]).toEqual({
+    id: "terminal:host_1:term_2:ws_2",
+    title: "PowerShell",
+    body: "Terminal is waiting for input",
+  });
+
+  // Event-level preference toggle blocks disabled event kinds.
+  await service.updatePreferences({
+    events: {
+      ...DEFAULT_NOTIFICATION_PREFERENCES.events,
+      agentFinished: false,
+    },
+  });
+  expect(
+    shouldDeliverAttentionNotification(service.preferences(), {
+      kind: "agent",
+      reason: "finished",
+    }),
+  ).toBe(false);
+  expect(
+    await service.handleAgentAttention(
+      {
+        hostId: "host_1",
+        agentId: "ag_1",
+        workspaceId: "ws_1",
+        reason: "finished",
+        title: "Done",
+      },
+      { appVisible: false },
+    ),
+  ).toBe(false);
+  expect(shown).toHaveLength(2);
 
   service.stop();
 });

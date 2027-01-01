@@ -1,8 +1,11 @@
-import { reduceMotion, Text, View, type JSX } from "nsh";
+import { cleanup, effect, reduceMotion, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
+import { subscribeCheckoutChanges } from "../components/directory_state";
+import { normalizeSurfaceCwd } from "../store";
 import {
   Button,
   Icon,
+  IconButton,
   Menu,
   MenuItem,
   MenuSeparator,
@@ -26,6 +29,14 @@ export interface GitActionsSplitButtonProps {
   readonly disabled?: boolean;
   /** Optional label override for `merge-from-base` (`Update from <baseRef>`). */
   readonly baseRef?: string | null;
+  /** Optional hostId for auto-subscribing to `checkout_status_update`. */
+  readonly hostId?: string;
+  /** Optional workspaceId for filtering `checkout_status_update`. */
+  readonly workspaceId?: string;
+  /** Optional cwd for filtering `checkout_status_update`. */
+  readonly cwd?: string;
+  /** Fired when a matching `checkout_status_update` arrives or after an action completes. */
+  readonly onCheckoutStatusUpdate?: () => void;
   /** Optional reduced-motion override for tests and previews. */
   readonly reducedMotion?: boolean;
   /** Optional callback when an action throws or rejects. */
@@ -184,17 +195,66 @@ function getActionPresentation(
 export function GitActionsSplitButton(props: GitActionsSplitButtonProps): JSX.Element {
   const reduced = () => Boolean(props.reducedMotion ?? reduceMotion());
   const prefix = () => props.testID ?? "git-split-actions";
+  const localPendingId = signal<GitActionId | null>(null);
+  const localError = signal<string | null>(null);
+  let disposed = false;
+
+  cleanup(() => {
+    disposed = true;
+  });
+
+  effect(() => {
+    const hostId = props.hostId;
+    const workspaceId = props.workspaceId;
+    const cwd = props.cwd;
+    const onUpdate = props.onCheckoutStatusUpdate;
+    if (!hostId || !onUpdate || (!workspaceId && !cwd)) return;
+    const stop = subscribeCheckoutChanges((evt) => {
+      if (disposed || evt.hostId !== hostId) return;
+      const matchesWs = Boolean(workspaceId && evt.workspaceId === workspaceId);
+      const matchesCwd = Boolean(
+        cwd && evt.cwd && normalizeSurfaceCwd(evt.cwd) === normalizeSurfaceCwd(cwd),
+      );
+      if (matchesWs || matchesCwd) {
+        onUpdate();
+      }
+    });
+    return () => stop();
+  });
 
   const invokeAction = (action: GitAction): void => {
+    localError.set(null);
     try {
       const maybePromise = action.run();
-      if (maybePromise && typeof (maybePromise as Promise<void>).catch === "function") {
-        void (maybePromise as Promise<void>).catch((err) => {
-          props.onError?.(err, action);
-        });
+      if (maybePromise && typeof (maybePromise as Promise<void>).then === "function") {
+        localPendingId.set(action.id);
+        void (maybePromise as Promise<void>)
+          .then(() => {
+            if (!disposed) {
+              props.onCheckoutStatusUpdate?.();
+            }
+          })
+          .catch((err) => {
+            if (!disposed) {
+              if (props.onError) {
+                props.onError(err, action);
+              } else {
+                localError.set(String(err));
+              }
+            }
+          })
+          .finally(() => {
+            if (!disposed && localPendingId() === action.id) {
+              localPendingId.set(null);
+            }
+          });
       }
     } catch (err) {
-      props.onError?.(err, action);
+      if (props.onError) {
+        props.onError(err, action);
+      } else {
+        localError.set(String(err));
+      }
     }
   };
 
@@ -224,7 +284,7 @@ export function GitActionsSplitButton(props: GitActionsSplitButtonProps): JSX.El
   };
 
   return (
-    <View testID={prefix()} class="flex-row items-center">
+    <View testID={prefix()} class="flex-row items-center gap-1.5">
       {() => {
         const actions = props.actions;
         if (actions.length === 0) {
@@ -232,6 +292,7 @@ export function GitActionsSplitButton(props: GitActionsSplitButtonProps): JSX.El
         }
         const primary =
           props.primary !== undefined ? props.primary : selectGitPrimaryAction(actions);
+        const effectivePendingId = props.pendingActionId ?? localPendingId();
 
         if (!primary) {
           return (
@@ -258,7 +319,7 @@ export function GitActionsSplitButton(props: GitActionsSplitButtonProps): JSX.El
         }
 
         const meta = getActionPresentation(primary, props.baseRef);
-        const isPending = props.pendingActionId === primary.id;
+        const isPending = effectivePendingId === primary.id;
         return (
           <View class="h-8 flex-row items-center overflow-hidden rounded-md border border-border-accent bg-surface-1">
             <Button
@@ -307,6 +368,25 @@ export function GitActionsSplitButton(props: GitActionsSplitButtonProps): JSX.El
           </View>
         );
       }}
+      {() =>
+        localError() ? (
+          <View
+            testID={`${prefix()}-error`}
+            role="alert"
+            class="flex-row items-center gap-1 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1"
+          >
+            <Text class="max-w-48 truncate text-xs text-destructive">{localError()}</Text>
+            <IconButton
+              testID={`${prefix()}-error-dismiss`}
+              icon="x"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("ui.dismiss")}
+              onPress={() => localError.set(null)}
+            />
+          </View>
+        ) : null
+      }
     </View>
   );
 }

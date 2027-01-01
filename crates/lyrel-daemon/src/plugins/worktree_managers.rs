@@ -424,6 +424,7 @@ impl PluginWorktreeManagerRegistry {
             }),
             labels: None,
             pinned: false,
+            unread: false,
             background: req.background,
             internal: req.internal,
             created_at: now.clone(),

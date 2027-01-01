@@ -1,6 +1,6 @@
 import { signal } from "nsh";
 import { expect, test } from "nsh/test";
-import { CommandBus, evaluateWhen, formatShortcutLabel, OverlayStack } from "./index";
+import { COMMAND_IDS, CommandBus, evaluateWhen, formatShortcutLabel, OverlayStack } from "./index";
 
 test("evaluates context predicates for !overlay, !terminal, and !browser_guest", () => {
   expect(evaluateWhen("!overlay && !terminal && !browser_guest", {})).toBe(true);
@@ -128,4 +128,122 @@ test("CommandBus search aggregates registered commands and async providers clean
   const formatted = formatShortcutLabel("mod+shift+n");
   expect(typeof formatted).toBe("string");
   expect((formatted ?? "").length).toBeGreaterThan(0);
+});
+
+test("preserves existing command IDs and supports editorSave and workspaceMarkUnread", async () => {
+  expect(COMMAND_IDS.diffNewTab).toBe("diff.newTab");
+  expect(COMMAND_IDS.composerDictation).toBe("composer.dictation");
+  expect(COMMAND_IDS.terminalNewTab).toBe("terminal.newTab");
+  expect(COMMAND_IDS.editorSave).toBe("editor.save");
+  expect(COMMAND_IDS.workspaceMarkUnread).toBe("workspace.markUnread");
+
+  const bus = new CommandBus();
+  const invoked: string[] = [];
+  bus.registerCommand({
+    id: COMMAND_IDS.editorSave,
+    label: () => "Save file",
+    shortcut: "mod+s",
+    when: "!overlay && !terminal && !browser_guest",
+    run: (_payload, source) => {
+      invoked.push(`save:${source}`);
+    },
+  });
+  bus.registerCommand({
+    id: COMMAND_IDS.workspaceMarkUnread,
+    label: () => "Mark workspace unread",
+    when: "!overlay && !terminal && !browser_guest",
+    showInPalette: true,
+    run: (_payload, source) => {
+      invoked.push(`unread:${source}`);
+    },
+  });
+
+  expect(await bus.execute(COMMAND_IDS.editorSave, "shortcut")).toBe(true);
+  expect(await bus.execute(COMMAND_IDS.workspaceMarkUnread, "palette")).toBe(true);
+  expect(invoked).toEqual(["save:shortcut", "unread:palette"]);
+
+  bus.setContextFlag("terminal", true);
+  expect(await bus.execute(COMMAND_IDS.editorSave, "shortcut")).toBe(false);
+  bus.setContextFlag("terminal", false);
+
+  const items = await bus.search("unread");
+  expect(items.some((item) => item.id === COMMAND_IDS.workspaceMarkUnread)).toBe(true);
+  expect((formatShortcutLabel("mod+s") ?? "").length).toBeGreaterThan(0);
+  expect((formatShortcutLabel("mod+shift+g") ?? "").length).toBeGreaterThan(0);
+});
+
+test("keymap.bind failure on one shortcut does not abort binding subsequent shortcuts", async () => {
+  const bound: Array<{ stroke: string; handler: () => void }> = [];
+  const unbound: string[] = [];
+  const executed: string[] = [];
+  const bus = new CommandBus({
+    bind(stroke: string, handler: () => void) {
+      if (stroke === "ctrl+alt+t" || stroke === "cmd+alt+t") {
+        throw new Error(`Unsupported native keystroke: ${stroke}`);
+      }
+      bound.push({ stroke, handler });
+      return () => {
+        unbound.push(stroke);
+      };
+    },
+  });
+
+  bus.registerCommand({
+    id: COMMAND_IDS.commandCenterOpen,
+    label: () => "Command Center",
+    shortcut: "mod+k",
+    when: "!overlay && !terminal && !browser_guest",
+    run: () => {
+      executed.push("commandCenter.open");
+    },
+  });
+  bus.registerCommand({
+    id: COMMAND_IDS.themeToggle,
+    label: () => "Toggle Theme",
+    shortcut: "mod+alt+t",
+    when: "!overlay && !terminal && !browser_guest",
+    run: () => {
+      executed.push("appearance.toggleTheme");
+    },
+  });
+  bus.registerCommand({
+    id: COMMAND_IDS.commandCenterFiles,
+    label: () => "Go to File",
+    shortcut: "mod+p",
+    when: "!terminal && !browser_guest",
+    run: () => {
+      executed.push("commandCenter.files");
+    },
+  });
+  bus.registerCommand({
+    id: COMMAND_IDS.editorSave,
+    label: () => "Save File",
+    shortcut: "mod+s",
+    when: "!overlay && !terminal && !browser_guest",
+    run: () => {
+      executed.push("editor.save");
+    },
+  });
+
+  const stop = bus.bindKeymap();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const strokes = bound.map((b) => b.stroke);
+  expect(strokes.some((s) => s.endsWith("+k"))).toBe(true);
+  expect(strokes.some((s) => s.endsWith("+p"))).toBe(true);
+  expect(strokes.some((s) => s.endsWith("+s"))).toBe(true);
+  expect(strokes.some((s) => s.endsWith("+alt+t"))).toBe(false);
+
+  for (const entry of bound) {
+    entry.handler();
+  }
+  expect(executed).toEqual([
+    "commandCenter.open",
+    "commandCenter.files",
+    "editor.save",
+  ]);
+
+  stop();
+  expect(unbound.length).toBe(bound.length);
 });

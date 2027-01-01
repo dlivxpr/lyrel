@@ -1,5 +1,21 @@
 import { expect, open, test } from "nsh/test";
+import os from "os";
+import process from "process";
+import { DesktopDaemon, HostRuntime, TestGitFixture } from "lyrel-native";
 import { NOTIF_FIXTURE_MODE_KEY } from "./NotificationsFixture";
+
+function daemonBinaryPath(): string {
+  return os.platform() === "windows"
+    ? "target/debug/lyrel-daemon.exe"
+    : "target/debug/lyrel-daemon";
+}
+
+function isolatedTempHome(prefix: string): string {
+  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
+  const sep = os.platform() === "windows" ? "\\" : "/";
+  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  return `${base}${sep}${prefix}-${suffix}`;
+}
 
 function hasText(app: { texts(selector?: string | null): string[] }, needle: string): boolean {
   return app.texts().some((line) => line.includes(needle));
@@ -131,4 +147,145 @@ test("web degradation: denied browser permission shows recoverable notice withou
   await app.waitFor("id:notifications-settings-section");
   await app.waitFor("id:notifications-settings-section-web-degradation-notice");
   expect(app.shows("id:notifications-settings-section-tray-switch")).toBe(false);
+});
+
+test("windows desktop: Command Palette Ctrl+K, OS-accurate Ctrl+ keycaps, KeyboardShortcutsDialog, and Sidebar Mark as unread / clear attention", async () => {
+  const home = isolatedTempHome("lyrel-e2e-slice-e-shell");
+  const repo = TestGitFixture.createTempRepo();
+  TestGitFixture.writeFile(
+    `${repo.repoRoot}/packages/deep/nested/QuickOpenProbe.ts`,
+    "export const quickOpenProbe = true;\n",
+  );
+  const hostId = `slice_e_host_${Date.now()}`;
+  const daemon = await DesktopDaemon.startManaged({
+    home,
+    executable: daemonBinaryPath(),
+    listen: "127.0.0.1:0",
+    timeoutMs: 15_000,
+  });
+
+  try {
+    await HostRuntime.addHost({
+      hostId,
+      label: "Slice E Host",
+      url: `ws://${daemon.listen}/ws`,
+      transport: "directWs",
+    });
+    await HostRuntime.connect(hostId);
+    const api = HostRuntime.getApi(hostId);
+    let workspaceId: string;
+    try {
+      await api.setProviderPreferences({ provider: "opencode", enabled: false });
+      const projRes = (await api.addProject(repo.repoRoot)) as {
+        payload: { project: { projectId: string } };
+      };
+      const wsRes = (await api.createDirectoryWorkspace(
+        repo.repoRoot,
+        projRes.payload.project.projectId,
+        "Slice E Alpha",
+        "idem-slice-e-alpha",
+      )) as {
+        payload: { workspace: { workspaceId: string } };
+      };
+      workspaceId = wsRes.payload.workspace.workspaceId;
+    } finally {
+      api.dispose();
+    }
+
+    const app = await open("../../App.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      locale: "en-US",
+      storage: {
+        "lyrel.bootstrap.skipAutoDaemon": "1",
+        "lyrel.onboarding.state.v1": JSON.stringify({
+          status: "skipped",
+          currentStep: 0,
+          updatedAtMs: 0,
+        }),
+      },
+    });
+    try {
+      const rowId = `sidebar-ws-${hostId}-${workspaceId}`;
+      await app.waitFor(`id:${rowId}-trigger`);
+
+      // 1. Ctrl+K opens Command Center and renders Windows Ctrl+... labels (zero hardcoded ⌘).
+      await app.keyboard.press("mod+k");
+      await app.waitFor("id:command-center-command");
+      await app.press("id:command-center-tabs-actions");
+      await app.waitUntil(() => app.texts().some((line) => line.includes("Ctrl+")));
+      expect(app.texts().some((line) => line.includes("⌘"))).toBe(false);
+      await app.keyboard.press("escape");
+      await app.waitUntil(() => app.count("id:command-center-command") === 0);
+
+      // 2. Open KeyboardShortcutsDialog via Help menu and verify Windows Ctrl+... labels (zero hardcoded ⌘) and editor.save.
+      await app.press("label:Help & support");
+      await app.press("Keyboard shortcuts");
+      await app.waitFor("id:keyboard-shortcuts-search");
+      await app.waitUntil(() => app.texts().some((line) => line.includes("Ctrl+S")));
+      expect(app.texts().some((line) => line.includes("⌘"))).toBe(false);
+      await app.keyboard.press("escape");
+      await app.waitUntil(
+        () =>
+          app.count("id:keyboard-shortcuts-search") === 0 &&
+          !app.shows("id:keyboard-shortcuts-dialog"),
+      );
+      await app.wait(80);
+
+      // 3. Context menu "Mark as unread" displays unread dot in leading rail; opening workspace clears it.
+      await app.waitFor(`id:${rowId}-trigger`, { timeout: 8_000 });
+      await app.rightClick(`id:${rowId}-trigger`);
+      await app.waitFor(`id:${rowId}-mark-unread`, { timeout: 8_000 });
+      await app.press(`id:${rowId}-mark-unread`);
+      await app.waitFor(`id:${rowId}-status-unread`);
+      await app.waitUntil(() => !app.shows(`id:${rowId}-mark-unread`));
+      await app.wait(100);
+
+      await app.press(`id:${rowId}-trigger`);
+      await app.waitFor("id:workspace-header-bar");
+      await app.waitUntil(() => !app.shows(`id:${rowId}-status-unread`));
+
+      // 4. Ctrl+P Quick-Open queries searchQuickOpenFiles and finds deep repository files.
+      await app.keyboard.press("mod+p");
+      await app.waitFor("id:command-center-back");
+      await app.type("label:Search workspaces and actions...", "QuickOpenProbe");
+      await app.waitUntil(() =>
+        app.texts().join("").includes("packages/deep/nested/QuickOpenProbe.ts"),
+      );
+      await app.keyboard.press("escape");
+      await app.keyboard.press("escape");
+      await app.keyboard.press("escape");
+      await app.waitUntil(() => app.count("id:command-center-command") === 0);
+
+      // 5. Verify registerV23ShellShortcuts bindings (`Ctrl+T`, `Shift+/`) fire cleanly on Windows.
+      await app.keyboard.press("mod+t");
+      await app.waitFor("id:workspace-new-tab-menu-content");
+      await app.keyboard.press("escape");
+      await app.waitUntil(() => !app.shows("id:workspace-new-tab-menu-content"));
+
+      await app.keyboard.press("shift+/");
+      await app.waitFor("id:keyboard-shortcuts-search");
+      await app.keyboard.press("escape");
+      await app.waitUntil(() => app.count("id:keyboard-shortcuts-search") === 0);
+
+      // Let WorkspaceScreen's initial mount RPCs settle before navigating away to avoid HostApi-disposed panics.
+      await new Promise((r) => setTimeout(r, 800));
+      await app.keyboard.press("mod+n");
+      await app.waitFor("id:new-workspace-screen");
+    } finally {
+      app.dispose();
+    }
+  } finally {
+    try {
+      await HostRuntime.removeHost(hostId, true);
+    } finally {
+      DesktopDaemon.stop(home, false);
+      try {
+        TestGitFixture.removeTempDir(repo.repoRoot);
+      } catch {
+        // Best-effort temp repo cleanup.
+      }
+    }
+  }
 });

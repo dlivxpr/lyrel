@@ -5,6 +5,8 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -346,6 +348,31 @@ pub fn managed_workspaces_root(lyrel_home: &Path) -> PathBuf {
     lyrel_home.join("workspaces")
 }
 
+/// Strips the Windows `\\?\` extended-length/verbatim prefix while preserving UNC shares.
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(local) = raw.strip_prefix(r"\\?\") {
+                return PathBuf::from(local);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_worktree_path(path: &Path) -> PathBuf {
+    let stripped = strip_verbatim_prefix(path);
+    strip_verbatim_prefix(&resolve_best_effort(&stripped))
+}
+
+fn normalize_rel_slashes(raw: &str) -> String {
+    raw.replace('\\', "/").trim_start_matches("./").to_owned()
+}
+
 /// Checks whether `path` strictly equals `$LYREL_HOME/workspaces/<workspace_id>`.
 pub fn is_managed_directory_path(lyrel_home: &Path, workspace_id: &str, path: &Path) -> bool {
     if workspace_id.is_empty()
@@ -356,15 +383,15 @@ pub fn is_managed_directory_path(lyrel_home: &Path, workspace_id: &str, path: &P
     {
         return false;
     }
-    let expected = resolve_best_effort(&managed_workspaces_root(lyrel_home).join(workspace_id));
-    let actual = resolve_best_effort(path);
+    let expected = normalize_worktree_path(&managed_workspaces_root(lyrel_home).join(workspace_id));
+    let actual = normalize_worktree_path(path);
     normalize_path_key(&expected) == normalize_path_key(&actual)
 }
 
 /// Checks whether `path` is strictly inside `$LYREL_HOME/worktrees/`.
 pub fn is_inside_managed_worktrees_root(lyrel_home: &Path, path: &Path) -> bool {
-    let root = resolve_best_effort(&managed_worktrees_root(lyrel_home));
-    let target = resolve_best_effort(path);
+    let root = normalize_worktree_path(&managed_worktrees_root(lyrel_home));
+    let target = normalize_worktree_path(path);
     relative_inside_root(&root, &target).is_some_and(|rel| !rel.is_empty())
 }
 
@@ -405,12 +432,13 @@ pub fn verify_managed_worktree_ownership(
     lyrel_home: &Path,
     worktree_path: &Path,
 ) -> Option<WorktreeOwnershipMarker> {
-    if !is_inside_managed_worktrees_root(lyrel_home, worktree_path) {
+    let clean_wt = normalize_worktree_path(worktree_path);
+    if !is_inside_managed_worktrees_root(lyrel_home, &clean_wt) {
         return None;
     }
-    let marker = read_worktree_ownership_marker(worktree_path)?;
-    let actual_key = normalize_path_key(worktree_path);
-    let recorded_key = normalize_path_key(Path::new(&marker.worktree_path));
+    let marker = read_worktree_ownership_marker(&clean_wt)?;
+    let actual_key = normalize_path_key(&clean_wt);
+    let recorded_key = normalize_path_key(&strip_verbatim_prefix(Path::new(&marker.worktree_path)));
     if actual_key == recorded_key {
         Some(marker)
     } else {
@@ -420,7 +448,7 @@ pub fn verify_managed_worktree_ownership(
 
 /// Classifies a persisted workspace record into one of the 3 safe-archive [`WorkspaceBacking`] classes.
 pub fn classify_workspace_backing(lyrel_home: &Path, rec: &WorkspaceRecord) -> WorkspaceBacking {
-    let path = PathBuf::from(&rec.cwd);
+    let path = strip_verbatim_prefix(Path::new(&rec.cwd));
     if rec.backing == BACKING_MANAGED_DIRECTORY
         && is_managed_directory_path(lyrel_home, &rec.workspace_id, &path)
     {
@@ -433,7 +461,10 @@ pub fn classify_workspace_backing(lyrel_home: &Path, rec: &WorkspaceRecord) -> W
         let owned_marker = verify_managed_worktree_ownership(lyrel_home, &path).map(Box::new);
         return WorkspaceBacking::WorktreeBacking {
             path,
-            repo_root: rec.repo_root.as_ref().map(PathBuf::from),
+            repo_root: rec
+                .repo_root
+                .as_ref()
+                .map(|r| strip_verbatim_prefix(Path::new(r))),
             owned_marker,
         };
     }
@@ -442,14 +473,19 @@ pub fn classify_workspace_backing(lyrel_home: &Path, rec: &WorkspaceRecord) -> W
 
 /// Derives the persisted [`WorkspaceKind`] strictly from actual filesystem Git state.
 pub fn derive_workspace_kind(dir: &Path) -> (WorkspaceKind, Option<String>, Option<String>) {
-    if let Some(info) = inspect_git_directory(dir) {
+    let clean_dir = normalize_worktree_path(dir);
+    if let Some(info) = inspect_git_directory(&clean_dir) {
         if info.is_linked_worktree {
             let repo_root = info
                 .main_repo_root
-                .map(|p| p.to_string_lossy().into_owned());
+                .map(|p| normalize_worktree_path(&p).to_string_lossy().into_owned());
             (WorkspaceKind::Worktree, repo_root, info.branch)
         } else {
-            let repo_root = Some(info.top_level.to_string_lossy().into_owned());
+            let repo_root = Some(
+                normalize_worktree_path(&info.top_level)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
             (WorkspaceKind::LocalCheckout, repo_root, info.branch)
         }
     } else {
@@ -462,17 +498,19 @@ pub fn discover_worktrees(
     lyrel_home: &Path,
     repo_root: &Path,
 ) -> Result<Vec<DiscoveredWorktree>, WorktreeError> {
-    if !repo_root.is_dir() {
+    let clean_repo = normalize_worktree_path(repo_root);
+    if !clean_repo.is_dir() {
         return Err(WorktreeError::InvalidDirectory(
-            repo_root.display().to_string(),
+            clean_repo.display().to_string(),
         ));
     }
-    let entries = list_worktrees(repo_root)?;
+    let entries = list_worktrees(&clean_repo)?;
     let mut out = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
         let is_main = idx == 0;
+        let entry_path = normalize_worktree_path(&entry.path);
         let marker = if !is_main {
-            verify_managed_worktree_ownership(lyrel_home, &entry.path)
+            verify_managed_worktree_ownership(lyrel_home, &entry_path)
         } else {
             None
         };
@@ -482,7 +520,7 @@ pub fn discover_worktrees(
             None => (None, None),
         };
         out.push(DiscoveredWorktree {
-            path: entry.path.to_string_lossy().into_owned(),
+            path: entry_path.to_string_lossy().into_owned(),
             head: entry.head,
             branch: entry.branch,
             detached: entry.detached,
@@ -541,10 +579,13 @@ pub fn create_workspace(
 
     match isolation {
         WorkspaceIsolation::ProjectDirectory { cwd } => {
-            if !cwd.is_dir() {
-                return Err(WorktreeError::InvalidDirectory(cwd.display().to_string()));
+            let clean_cwd = strip_verbatim_prefix(&cwd);
+            if !clean_cwd.is_dir() {
+                return Err(WorktreeError::InvalidDirectory(
+                    clean_cwd.display().to_string(),
+                ));
             }
-            let resolved = resolve_best_effort(&cwd);
+            let resolved = normalize_worktree_path(&clean_cwd);
             let (kind, repo_root, branch) = derive_workspace_kind(&resolved);
             let backing = if is_managed_directory_path(lyrel_home, &workspace_id, &resolved) {
                 BACKING_MANAGED_DIRECTORY
@@ -570,6 +611,7 @@ pub fn create_workspace(
                 title: normalize_optional_text(title),
                 labels: None,
                 pinned: false,
+                unread: false,
                 background,
                 internal,
                 created_at: now.clone(),
@@ -594,12 +636,13 @@ pub fn create_workspace(
             worktree_path,
             repo_root: hint_repo_root,
         } => {
-            if !worktree_path.is_dir() {
+            let clean_wt = strip_verbatim_prefix(&worktree_path);
+            if !clean_wt.is_dir() {
                 return Err(WorktreeError::InvalidDirectory(
-                    worktree_path.display().to_string(),
+                    clean_wt.display().to_string(),
                 ));
             }
-            let resolved = resolve_best_effort(&worktree_path);
+            let resolved = normalize_worktree_path(&clean_wt);
             let Some(info) = inspect_git_directory(&resolved) else {
                 return Err(WorktreeError::NotAWorktree(resolved.display().to_string()));
             };
@@ -607,9 +650,9 @@ pub fn create_workspace(
                 return Err(WorktreeError::NotAWorktree(resolved.display().to_string()));
             }
             let repo_root = hint_repo_root
-                .map(|p| resolve_best_effort(&p))
+                .map(|p| normalize_worktree_path(&p))
                 .or(info.main_repo_root)
-                .map(|p| p.to_string_lossy().into_owned());
+                .map(|p| normalize_worktree_path(&p).to_string_lossy().into_owned());
             // External worktrees attached via `existing_worktree` are NEVER deleted by Lyrel.
             let backing = if verify_managed_worktree_ownership(lyrel_home, &resolved).is_some() {
                 BACKING_MANAGED_WORKTREE
@@ -629,6 +672,7 @@ pub fn create_workspace(
                 title: normalize_optional_text(title),
                 labels: None,
                 pinned: false,
+                unread: false,
                 background,
                 internal,
                 created_at: now.clone(),
@@ -655,12 +699,13 @@ pub fn create_workspace(
             branch_action,
             branch_name,
         } => {
-            if !repo_root.is_dir() {
+            let clean_repo = strip_verbatim_prefix(&repo_root);
+            if !clean_repo.is_dir() {
                 return Err(WorktreeError::InvalidDirectory(
-                    repo_root.display().to_string(),
+                    clean_repo.display().to_string(),
                 ));
             }
-            let resolved_repo = resolve_best_effort(&repo_root);
+            let resolved_repo = normalize_worktree_path(&clean_repo);
             let base = base_ref.trim();
             if base.is_empty() || base.starts_with('-') {
                 return Err(WorktreeError::InvalidBranch(if base.is_empty() {
@@ -674,7 +719,7 @@ pub fn create_workspace(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("default");
-            let wt_parent = managed_worktrees_root(lyrel_home).join(bucket);
+            let wt_parent = strip_verbatim_prefix(&managed_worktrees_root(lyrel_home)).join(bucket);
             fs::create_dir_all(&wt_parent).map_err(|e| WorktreeError::Storage(e.to_string()))?;
             let wt_path = wt_parent.join(&worktree_id);
 
@@ -725,7 +770,7 @@ pub fn create_workspace(
                 }
             };
 
-            let resolved_wt = resolve_best_effort(&wt_path);
+            let resolved_wt = normalize_worktree_path(&wt_path);
             let now = now_iso();
             let marker = WorktreeOwnershipMarker {
                 schema_version: 1,
@@ -789,6 +834,7 @@ pub fn create_workspace(
                 title: normalize_optional_text(title),
                 labels: None,
                 pinned: false,
+                unread: false,
                 background,
                 internal,
                 created_at: now.clone(),
@@ -890,7 +936,7 @@ pub fn inspect_worktree_dirty(worktree_path: &Path) -> Result<WorktreeDirtyRepor
     let mut all_untracked = Vec::new();
     for raw in untracked_out.stdout.split(|b| *b == 0) {
         if !raw.is_empty() {
-            all_untracked.push(String::from_utf8_lossy(raw).into_owned());
+            all_untracked.push(normalize_rel_slashes(&String::from_utf8_lossy(raw)));
         }
     }
     let untracked_total = all_untracked.len();
@@ -1099,7 +1145,7 @@ pub fn archive_workspace_safe(
             let mut left_behind = false;
             let mut left_behind_reason = None;
             if path.exists() {
-                match fs::remove_dir_all(&path) {
+                match remove_dir_all_with_windows_hardening(&path) {
                     Ok(()) => directory_removed = true,
                     Err(err) => {
                         left_behind = true;
@@ -1318,21 +1364,16 @@ pub fn archive_workspace_safe(
                     });
                 };
 
-                let remove_out = run_git(
-                    ["worktree", "remove", "--force", &path.to_string_lossy()],
-                    GitRunOptions {
-                        cwd: Some(repo),
-                        ..Default::default()
-                    },
-                )?;
-                if remove_out.success() {
-                    directory_removed = true;
-                } else {
-                    left_behind = true;
-                    left_behind_reason = Some(format!(
-                        "git_worktree_remove_failed:{}",
-                        remove_out.stderr_lossy().trim()
-                    ));
+                match remove_worktree_with_windows_hardening(repo, &path) {
+                    Ok(()) => directory_removed = true,
+                    Err(reason) => {
+                        eprintln!(
+                            "[worktrees] workspace={workspace_id} path={} left_behind_reason={reason}",
+                            path.display()
+                        );
+                        left_behind = true;
+                        left_behind_reason = Some(reason);
+                    }
                 }
             }
 
@@ -1572,11 +1613,11 @@ pub fn restore_workspace_recovery(
 /// Finds any linked worktrees strictly nested inside `worktree_path`.
 fn find_nested_linked_worktrees(worktree_path: &Path) -> Result<Vec<String>, WorktreeError> {
     let entries: Vec<GitWorktreeEntry> = list_worktrees(worktree_path)?;
-    let self_resolved = resolve_best_effort(worktree_path);
+    let self_resolved = normalize_worktree_path(worktree_path);
     let self_key = normalize_path_key(&self_resolved);
     let mut nested = Vec::new();
     for entry in entries.into_iter().skip(1) {
-        let entry_resolved = resolve_best_effort(&entry.path);
+        let entry_resolved = normalize_worktree_path(&entry.path);
         let entry_key = normalize_path_key(&entry_resolved);
         if entry_key != self_key
             && relative_inside_root(&self_resolved, &entry_resolved).is_some_and(|r| !r.is_empty())
@@ -1627,6 +1668,250 @@ fn normalize_optional_text(input: Option<String>) -> Option<String> {
     input.and_then(|s| {
         let t = s.trim().to_owned();
         if t.is_empty() { None } else { Some(t) }
+    })
+}
+
+fn make_path_writable(path: &Path, meta: &fs::Metadata) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_mode(perms.mode() | 0o200);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+    }
+}
+
+/// Clears read-only file/directory attributes inside `root` without following symlinks or
+/// Windows junctions, preventing `Access denied` failures during Windows `git worktree remove`.
+fn clear_readonly_attributes_recursive(root: &Path) {
+    let clean_root = strip_verbatim_prefix(root);
+    let Ok(meta) = fs::symlink_metadata(&clean_root) else {
+        return;
+    };
+    if crate::file_guard::is_symlink_or_reparse(&clean_root) {
+        return;
+    }
+    make_path_writable(&clean_root, &meta);
+    if !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&clean_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let child = strip_verbatim_prefix(&entry.path());
+        if crate::file_guard::is_symlink_or_reparse(&child) {
+            continue;
+        }
+        if let Ok(child_meta) = fs::symlink_metadata(&child) {
+            make_path_writable(&child, &child_meta);
+            if child_meta.is_dir() {
+                clear_readonly_attributes_recursive(&child);
+            }
+        }
+    }
+}
+
+fn is_partial_worktree_gone(clean_wt: &Path, err_msg: &str) -> bool {
+    err_msg.to_ascii_lowercase().contains("is not a working tree")
+        || !clean_wt.join(".git").exists()
+}
+
+fn is_windows_sharing_violation_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("os error 32")
+        || lower.contains("sharing violation")
+        || lower.contains("being used by another process")
+        || lower.contains("process cannot access")
+        || msg.contains("另一个程序正在使用此文件")
+        || msg.contains("进程无法访问")
+}
+
+fn is_windows_sharing_violation_io(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(32) || is_windows_sharing_violation_msg(&err.to_string())
+}
+
+fn try_remove_dir_or_empty(path: &Path) -> Result<(), std::io::Error> {
+    let clean = strip_verbatim_prefix(path);
+    if fs::symlink_metadata(&clean).is_err() && !clean.exists() {
+        return Ok(());
+    }
+    match fs::remove_dir_all(&clean) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if fs::symlink_metadata(&clean).is_err() && !clean.exists() {
+                return Ok(());
+            }
+            if clean.is_dir()
+                && let Ok(mut entries) = fs::read_dir(&clean)
+                && entries.next().is_none()
+            {
+                clear_readonly_attributes_recursive(&clean);
+                match fs::remove_dir(&clean) {
+                    Ok(()) => return Ok(()),
+                    Err(rm_err) => {
+                        if !clean.exists() {
+                            return Ok(());
+                        }
+                        return Err(rm_err);
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn remove_dir_all_with_windows_hardening(path: &Path) -> Result<(), std::io::Error> {
+    remove_dir_all_with_windows_hardening_and_prune(path, None)
+}
+
+fn remove_dir_all_with_windows_hardening_and_prune(
+    path: &Path,
+    prune_repo: Option<&Path>,
+) -> Result<(), std::io::Error> {
+    const RETRY_DELAYS_MS: [u64; 6] = [50, 150, 300, 500, 800, 1200];
+    let clean_path = strip_verbatim_prefix(path);
+    let clean_repo = prune_repo.map(strip_verbatim_prefix);
+    clear_readonly_attributes_recursive(&clean_path);
+    let mut last_err = match try_remove_dir_or_empty(&clean_path) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    for delay_ms in RETRY_DELAYS_MS {
+        if fs::symlink_metadata(&clean_path).is_err() && !clean_path.exists() {
+            return Ok(());
+        }
+        clear_readonly_attributes_recursive(&clean_path);
+        if let Some(ref repo) = clean_repo
+            && is_windows_sharing_violation_io(&last_err)
+        {
+            let _ = run_git(
+                ["worktree", "prune"],
+                GitRunOptions {
+                    cwd: Some(repo),
+                    ..Default::default()
+                },
+            );
+        }
+        thread::sleep(Duration::from_millis(delay_ms));
+        clear_readonly_attributes_recursive(&clean_path);
+        match try_remove_dir_or_empty(&clean_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+fn remove_worktree_with_windows_hardening(
+    repo: &Path,
+    worktree_path: &Path,
+) -> Result<(), String> {
+    const RETRY_DELAYS_MS: [u64; 6] = [50, 150, 300, 500, 800, 1200];
+    let clean_repo = strip_verbatim_prefix(repo);
+    let clean_wt = strip_verbatim_prefix(worktree_path);
+    let wt_str = clean_wt.to_string_lossy().into_owned();
+
+    let mut last_err = match run_git(
+        ["worktree", "remove", "--force", &wt_str],
+        GitRunOptions {
+            cwd: Some(&clean_repo),
+            ..Default::default()
+        },
+    ) {
+        Ok(out) if out.success() && !clean_wt.exists() => return Ok(()),
+        Ok(out) => out.stderr_lossy().trim().to_owned(),
+        Err(err) => err.to_string(),
+    };
+
+    if !is_partial_worktree_gone(&clean_wt, &last_err) {
+        for delay_ms in RETRY_DELAYS_MS {
+            if !clean_wt.exists() || is_partial_worktree_gone(&clean_wt, &last_err) {
+                break;
+            }
+            clear_readonly_attributes_recursive(&clean_wt);
+            if is_windows_sharing_violation_msg(&last_err) {
+                let _ = run_git(
+                    ["worktree", "prune"],
+                    GitRunOptions {
+                        cwd: Some(&clean_repo),
+                        ..Default::default()
+                    },
+                );
+            }
+            thread::sleep(Duration::from_millis(delay_ms));
+            match run_git(
+                ["worktree", "remove", "--force", &wt_str],
+                GitRunOptions {
+                    cwd: Some(&clean_repo),
+                    ..Default::default()
+                },
+            ) {
+                Ok(out) if out.success() && !clean_wt.exists() => return Ok(()),
+                Ok(out) => {
+                    let stderr = out.stderr_lossy().trim().to_owned();
+                    if !stderr.is_empty() {
+                        last_err = stderr;
+                    }
+                    if is_partial_worktree_gone(&clean_wt, &last_err) {
+                        break;
+                    }
+                }
+                Err(err) => last_err = err.to_string(),
+            }
+        }
+    }
+
+    if clean_wt.exists() {
+        let _ = run_git(
+            ["worktree", "prune"],
+            GitRunOptions {
+                cwd: Some(&clean_repo),
+                ..Default::default()
+            },
+        );
+        if let Err(fs_err) =
+            remove_dir_all_with_windows_hardening_and_prune(&clean_wt, Some(&clean_repo))
+        {
+            last_err = if last_err.is_empty() {
+                fs_err.to_string()
+            } else {
+                format!("{last_err}; fallback_remove_dir_all:{fs_err}")
+            };
+        }
+    }
+
+    if !clean_wt.exists() {
+        let _ = run_git(
+            ["worktree", "prune"],
+            GitRunOptions {
+                cwd: Some(&clean_repo),
+                ..Default::default()
+            },
+        );
+        return Ok(());
+    }
+
+    Err(if last_err.is_empty() {
+        "git_worktree_remove_failed:directory_remained".to_owned()
+    } else {
+        format!("git_worktree_remove_failed:{last_err}")
     })
 }
 
@@ -1753,6 +2038,7 @@ mod tests {
                 title: None,
                 labels: None,
                 pinned: false,
+                unread: false,
                 background: false,
                 internal: false,
                 created_at: now.clone(),
@@ -1845,5 +2131,282 @@ mod tests {
 
         let loaded = read_worktree_ownership_marker(&repo).expect("read legacy marker");
         assert_eq!(loaded.managed_by, "paseo");
+    }
+
+    #[test]
+    fn windows_path_normalization_strips_verbatim_and_normalizes_slashes() {
+        assert_eq!(normalize_rel_slashes(r".\src\git\policy.ts"), "src/git/policy.ts");
+        assert_eq!(normalize_rel_slashes(r"docs\guide.md"), "docs/guide.md");
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_verbatim_prefix(Path::new(r"\\?\C:\Users\dev\repo")),
+                PathBuf::from(r"C:\Users\dev\repo")
+            );
+            assert_eq!(
+                strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\repo")),
+                PathBuf::from(r"\\server\share\repo")
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_branch_name_is_rejected_before_creating_worktree() {
+        let tmp = TempDir::new().expect("temp dir");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).expect("home dir");
+        let repo = init_repo_with_hooks(tmp.path(), false);
+        let registry = open_test_registry(&home);
+
+        let err = create_workspace(
+            &home,
+            &registry,
+            CreateWorkspaceOptions {
+                explicit_id: None,
+                project_id: None,
+                isolation: WorkspaceIsolation::NewWorktree {
+                    repo_root: repo,
+                    base_ref: "main".to_owned(),
+                    branch_action: BranchAction::BranchOff,
+                    branch_name: Some("bad..branch name".to_owned()),
+                },
+                title: None,
+                background: false,
+                internal: false,
+            },
+        )
+        .expect_err("invalid branch name must fail");
+        assert_eq!(err.code(), "invalid_branch");
+    }
+
+    #[test]
+    fn readonly_files_in_managed_worktree_are_cleaned_on_archive_with_kept_ref_intact() {
+        let tmp = TempDir::new().expect("temp dir");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).expect("home dir");
+        let repo = init_repo_with_hooks(tmp.path(), false);
+        let registry = open_test_registry(&home);
+
+        let created = create_workspace(
+            &home,
+            &registry,
+            CreateWorkspaceOptions {
+                explicit_id: None,
+                project_id: None,
+                isolation: WorkspaceIsolation::NewWorktree {
+                    repo_root: repo.clone(),
+                    base_ref: "main".to_owned(),
+                    branch_action: BranchAction::BranchOff,
+                    branch_name: Some("feat/readonly-archive".to_owned()),
+                },
+                title: None,
+                background: false,
+                internal: false,
+            },
+        )
+        .expect("create managed worktree");
+
+        let wt_path = PathBuf::from(&created.workspace.cwd);
+        let ro_file = wt_path.join("locked-readonly.txt");
+        fs::write(&ro_file, "readonly content\n").expect("write ro file");
+        let mut perms = fs::metadata(&ro_file).expect("meta").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_file, perms).expect("set readonly");
+
+        let archived =
+            archive_workspace_safe(&home, &registry, &created.workspace.workspace_id, true)
+                .expect("force archive");
+        assert!(archived.directory_removed, "directory should be removed after clearing readonly");
+        assert!(!archived.directory_left_behind);
+        assert!(!wt_path.exists());
+        let kept = archived.kept_ref.expect("kept ref recorded");
+        assert!(kept.starts_with("refs/lyrel/kept-commits/"));
+        let sha = kept.trim_start_matches("refs/lyrel/kept-commits/");
+        assert!(commit_exists(&repo, sha));
+    }
+
+    #[test]
+    fn empty_leftover_worktree_dir_after_git_link_prune_is_removed_cleanly() {
+        let tmp = TempDir::new().expect("temp dir");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).expect("home dir");
+        let repo = init_repo_with_hooks(tmp.path(), false);
+        let registry = open_test_registry(&home);
+
+        let created = create_workspace(
+            &home,
+            &registry,
+            CreateWorkspaceOptions {
+                explicit_id: None,
+                project_id: None,
+                isolation: WorkspaceIsolation::NewWorktree {
+                    repo_root: repo.clone(),
+                    base_ref: "main".to_owned(),
+                    branch_action: BranchAction::BranchOff,
+                    branch_name: Some("feat/empty-leftover".to_owned()),
+                },
+                title: None,
+                background: false,
+                internal: false,
+            },
+        )
+        .expect("create managed worktree");
+
+        let wt_path = PathBuf::from(&created.workspace.cwd);
+        // Simulate partial Windows worktree removal where `.git/worktrees/<id>` was pruned
+        // or the `.git` pointer inside the worktree was already deleted, leaving an empty dir.
+        for entry in fs::read_dir(&wt_path).expect("read wt") {
+            let p = entry.expect("entry").path();
+            if p.is_dir() {
+                fs::remove_dir_all(&p).expect("rm subdir");
+            } else {
+                fs::remove_file(&p).expect("rm file");
+            }
+        }
+        assert!(wt_path.is_dir());
+
+        remove_worktree_with_windows_hardening(&repo, &wt_path)
+            .expect("fallback pruning + empty dir cleanup should succeed");
+        assert!(!wt_path.exists());
+    }
+
+    #[test]
+    fn partial_worktree_without_dot_git_breaks_loop_fast_prunes_and_cleans_dir() {
+        let tmp = TempDir::new().expect("temp dir");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).expect("home dir");
+        let repo = init_repo_with_hooks(tmp.path(), false);
+        let registry = open_test_registry(&home);
+
+        let created = create_workspace(
+            &home,
+            &registry,
+            CreateWorkspaceOptions {
+                explicit_id: None,
+                project_id: None,
+                isolation: WorkspaceIsolation::NewWorktree {
+                    repo_root: repo.clone(),
+                    base_ref: "main".to_owned(),
+                    branch_action: BranchAction::BranchOff,
+                    branch_name: Some("feat/partial-remove".to_owned()),
+                },
+                title: None,
+                background: false,
+                internal: false,
+            },
+        )
+        .expect("create managed worktree");
+
+        let wt_path = PathBuf::from(&created.workspace.cwd);
+        // Simulate partial Windows `git worktree remove` where `.git` pointer was deleted
+        // while subdirectories with readonly files and `.git/worktrees/<id>` still remain.
+        fs::remove_file(wt_path.join(".git")).expect("remove .git pointer");
+        let nested_dir = wt_path.join("nested").join("sub");
+        fs::create_dir_all(&nested_dir).expect("nested dir");
+        let nested_file = nested_dir.join("locked.txt");
+        fs::write(&nested_file, "leftover\n").expect("write nested file");
+        let mut perms = fs::metadata(&nested_file).expect("meta").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&nested_file, perms).expect("set readonly");
+
+        assert!(is_partial_worktree_gone(
+            &wt_path,
+            "fatal: 'C:/tmp/wt' is not a working tree"
+        ));
+
+        let started = std::time::Instant::now();
+        remove_worktree_with_windows_hardening(&repo, &wt_path)
+            .expect("fast fallback + prune should remove leftover directory cleanly");
+        let elapsed = started.elapsed();
+
+        assert!(!wt_path.exists());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected fast fallback without waiting 3.3s retry loop, took {elapsed:?}"
+        );
+
+        let list_out = run_git_checked(
+            ["worktree", "list", "--porcelain"],
+            GitRunOptions {
+                cwd: Some(&repo),
+                config_overrides: SAFE_INSPECT_CONFIG,
+                ..Default::default()
+            },
+        )
+        .expect("worktree list");
+        let normalized_wt = crate::git_cli::normalize_path_key(&wt_path).replace('\\', "/");
+        let listed = list_out.stdout_lossy().replace('\\', "/").to_ascii_lowercase();
+        assert!(
+            !listed.contains(&normalized_wt),
+            "stale worktree entry should be pruned: {listed}"
+        );
+    }
+
+    #[test]
+    fn empty_worktree_dir_with_transient_lock_is_removed_on_retry() {
+        let tmp = TempDir::new().expect("temp dir");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).expect("home dir");
+        let repo = init_repo_with_hooks(tmp.path(), false);
+        let registry = open_test_registry(&home);
+
+        let created = create_workspace(
+            &home,
+            &registry,
+            CreateWorkspaceOptions {
+                explicit_id: None,
+                project_id: None,
+                isolation: WorkspaceIsolation::NewWorktree {
+                    repo_root: repo.clone(),
+                    base_ref: "main".to_owned(),
+                    branch_action: BranchAction::BranchOff,
+                    branch_name: Some("feat/transient-empty-lock".to_owned()),
+                },
+                title: None,
+                background: false,
+                internal: false,
+            },
+        )
+        .expect("create managed worktree");
+
+        let wt_path = PathBuf::from(&created.workspace.cwd);
+        // Remove worktree contents so `wt_path` is an empty directory, and hold a transient lock
+        // on a file/dir inside or on the directory handle briefly before releasing it.
+        for entry in fs::read_dir(&wt_path).expect("read wt") {
+            let p = entry.expect("entry").path();
+            if p.is_dir() {
+                fs::remove_dir_all(&p).expect("rm subdir");
+            } else {
+                fs::remove_file(&p).expect("rm file");
+            }
+        }
+        let mut perms = fs::metadata(&wt_path).expect("meta").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&wt_path, perms).expect("set dir readonly");
+
+        #[cfg(windows)]
+        let holder = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let wt_clone = wt_path.clone();
+            let handle = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&wt_clone)
+                .expect("open directory handle without FILE_SHARE_DELETE");
+            Some(thread::spawn(move || {
+                thread::sleep(Duration::from_millis(180));
+                drop(handle);
+            }))
+        };
+        #[cfg(not(windows))]
+        let holder: Option<thread::JoinHandle<()>> = None;
+
+        remove_worktree_with_windows_hardening(&repo, &wt_path)
+            .expect("retry loop should remove empty directory once handle releases");
+        if let Some(h) = holder {
+            h.join().expect("join handle holder");
+        }
+        assert!(!wt_path.exists());
     }
 }

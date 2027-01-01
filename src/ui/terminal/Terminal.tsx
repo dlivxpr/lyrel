@@ -29,7 +29,6 @@ export interface TerminalProps extends Omit<BaseTerminalProps, "sendComposing"> 
 export function buildTerminalPalette(isDark: boolean = colorScheme() === "dark"): TerminalPalette {
   const foreground = token("foreground");
   const background = token("background");
-  const card = token("card");
   const mutedFg = token("muted-foreground");
   const primary = token("primary");
   const destructive = token("destructive");
@@ -47,7 +46,7 @@ export function buildTerminalPalette(isDark: boolean = colorScheme() === "dark")
   const ansi: string[] = isDark
     ? [
         // Normal 0..7: black, red, green, yellow, blue, magenta, cyan, white
-        card,
+        mutedFg,
         destructive,
         success,
         warning,
@@ -63,7 +62,7 @@ export function buildTerminalPalette(isDark: boolean = colorScheme() === "dark")
         modePlanning,
         chart4,
         chart1,
-        primary,
+        foreground,
       ]
     : [
         // Normal 0..7: black, red, green, yellow, blue, magenta, cyan, white
@@ -83,7 +82,7 @@ export function buildTerminalPalette(isDark: boolean = colorScheme() === "dark")
         modePlanning,
         chart4,
         chart1,
-        card,
+        mutedFg,
       ];
 
   return {
@@ -104,6 +103,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
   return (
     <BaseTerminal
       {...props}
+      scrollback={props.scrollback ?? 10_000}
       sendComposing={false}
       cursorBlink={effectiveCursorBlink()}
       palette={effectivePalette()}

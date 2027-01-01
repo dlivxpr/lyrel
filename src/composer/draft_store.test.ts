@@ -1,6 +1,10 @@
+import { Storage } from "nsh";
 import { expect, test } from "nsh/test";
 import {
   createDraftStore,
+  DRAFTS_STORAGE_KEY,
+  draftStore,
+  findLatestNonEmptyWorkspaceDraftKey,
   makeDraftKey,
 } from "./draft_store";
 
@@ -100,4 +104,115 @@ test("draft store serializes and hydrates metadata cleanly without losing idempo
   expect(restored.text).toBe("Persisted note");
   expect(restored.idempotencyKey).toBe(savedId);
   expect(restored.sendStatus).toBe("failed");
+});
+
+test("draft store emits hydration revision after Storage.getItem and protects dirty keys from overwrite", async () => {
+  const savedStore = createDraftStore();
+  const keySaved = makeDraftKey("ws_hydrate", "agent_saved");
+  const keyDirty = makeDraftKey("ws_hydrate", "agent_dirty");
+  const mentionDoc = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "Check " },
+          { type: "mention", attrs: { id: "src/app.tsx", label: "src/app.tsx" } },
+        ],
+      },
+    ],
+  };
+  savedStore.updateDraft(keySaved, { text: "Check @src/app.tsx", doc: mentionDoc });
+  savedStore.updateDraft(keyDirty, { text: "Old persisted text" });
+  await Storage.setItem(DRAFTS_STORAGE_KEY, savedStore.serialize());
+
+  const store = createDraftStore();
+  let notifiedCount = 0;
+  const stopHydrated = store.onHydrated(() => {
+    notifiedCount += 1;
+  });
+
+  // Simulate user typing into keyDirty before async Storage hydration settles.
+  store.updateDraft(keyDirty, { text: "Fresh user typing" });
+  expect(store.isHydrated()).toBe(false);
+  expect(store.hydrationRevision()).toBe(0);
+
+  await store.hydrateFromStorage();
+  expect(store.isHydrated()).toBe(true);
+  expect(store.hydrationRevision()).toBe(1);
+  expect(notifiedCount).toBe(1);
+
+  // Persisted mention doc restored; in-flight local edits preserved.
+  expect(store.getDraft(keySaved).text).toBe("Check @src/app.tsx");
+  expect(store.getDraft(keySaved).doc).toEqual(mentionDoc);
+  expect(store.getDraft(keyDirty).text).toBe("Fresh user typing");
+
+  stopHydrated();
+  await Storage.removeItem(DRAFTS_STORAGE_KEY);
+});
+
+test("setOptions before hydrateFromStorage preserves persisted text, attachments, and findLatestNonEmptyWorkspaceDraftKey", async () => {
+  const savedStore = createDraftStore();
+  const keyOld = makeDraftKey("ws_relaunch", "draft_old");
+  const keyLatest = makeDraftKey("ws_relaunch", "draft_latest");
+  const keyOtherWs = makeDraftKey("ws_other", "draft_1");
+
+  savedStore.updateDraft(keyOld, { text: "Older draft" });
+  // Ensure distinct updatedAt timestamps
+  await new Promise((r) => setTimeout(r, 10));
+  savedStore.updateDraft(keyLatest, { text: "Relaunch prompt" });
+  savedStore.setAttachments(keyLatest, [
+    {
+      id: "att_img",
+      kind: "image",
+      label: "shot.png",
+      mimeType: "image/png",
+      sizeBytes: 128,
+      status: "uploaded",
+      dataUrl: "data:image/png;base64,AAAA",
+      uploadId: "upl_123",
+      storedPath: ".lyrel/uploads/shot.png",
+      metadata: { width: 100 },
+    },
+    {
+      id: "att_interrupted",
+      kind: "file",
+      label: "part.bin",
+      sizeBytes: 64,
+      status: "uploading",
+    },
+  ]);
+  savedStore.updateDraft(keyOtherWs, { text: "Other workspace draft" });
+  await Storage.setItem(DRAFTS_STORAGE_KEY, savedStore.serialize());
+
+  draftStore.reset();
+  try {
+    // Simulate RichComposer applying default provider catalog options before Storage.getItem resolves.
+    draftStore.setOptions(keyLatest, {
+      provider: "mock",
+      model: "default",
+      mode: null,
+      thinking: null,
+      options: {},
+    });
+
+    await draftStore.hydrateFromStorage();
+
+    const restored = draftStore.getDraft(keyLatest);
+    expect(restored.text).toBe("Relaunch prompt");
+    expect(restored.options.provider).toBe("mock");
+    expect(restored.attachments.length).toBe(2);
+    expect(restored.attachments[0].uploadId).toBe("upl_123");
+    expect(restored.attachments[0].dataUrl).toBe("data:image/png;base64,AAAA");
+    expect(restored.attachments[0].metadata).toEqual({ width: 100 });
+    expect(restored.attachments[1].status).toBe("error");
+    expect(findLatestNonEmptyWorkspaceDraftKey("ws_relaunch")).toBe(keyLatest);
+    expect(findLatestNonEmptyWorkspaceDraftKey("ws_missing")).toBeNull();
+
+    draftStore.confirmSent(keyLatest);
+    expect(findLatestNonEmptyWorkspaceDraftKey("ws_relaunch")).toBe(keyOld);
+  } finally {
+    draftStore.reset();
+    await Storage.removeItem(DRAFTS_STORAGE_KEY);
+  }
 });

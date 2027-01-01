@@ -250,8 +250,11 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
         <View
           testID="composer-plus-menu-btn"
           role="button"
+          focusable={!props.disabled}
           accessibilityLabel={t("settingsProviders.moreComposerActions")}
-          class="size-7 items-center justify-center rounded-full hover:bg-surface-2"
+          class={`size-7 items-center justify-center rounded-full ${
+            props.disabled ? "opacity-50" : "hover:bg-surface-2"
+          }`}
         >
           <Icon name="plus" size="sm" tone="muted-foreground" />
         </View>
@@ -260,6 +263,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
       <MenuItem
         testID="composer-plus-add-photo"
         icon="image"
+        disabled={props.disabled || !(props.onAttachPhoto ?? props.onAttachFile)}
         onSelect={() => (props.onAttachPhoto ?? props.onAttachFile)?.()}
       >
         {t("composer.attachments.addImage")}
@@ -267,6 +271,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
       <MenuItem
         testID="composer-plus-add-issue-pr"
         icon="git-pull-request"
+        disabled={props.disabled}
         onSelect={() =>
           (props.onAttachIssueOrPr ??
             (() => props.onNotice?.(t("composer.attachments.addIssueOrPr"))))()
@@ -277,6 +282,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
       <MenuItem
         testID="composer-plus-attach-file"
         icon="paperclip"
+        disabled={props.disabled || !props.onAttachFile}
         onSelect={() => props.onAttachFile?.()}
       >
         {t("composer.attachments.addFile")}

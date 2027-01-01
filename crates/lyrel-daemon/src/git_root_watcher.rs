@@ -19,7 +19,15 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::file_guard::resolve_best_effort;
+use crate::file_observer::{
+    FileObservationPrecision, FileObserverEvent, FileObserverService, IgnoreRules, SubscribeOptions,
+    SubscriptionId as ObserverSubscriptionId,
+};
+use crate::http_server::SharedDaemonState;
 use crate::workspace_git_runtime::WorkspaceGitRuntimeStore;
+
+/// Debounce window coalescing rapid `.git` / worktree root changes before pushing `checkout_status_update`.
+pub const DEFAULT_CHECKOUT_STATUS_DEBOUNCE: Duration = Duration::from_millis(80);
 
 /// Initial polling fallback interval (`5s`).
 pub const INITIAL_POLL_BACKOFF: Duration = Duration::from_secs(5);
@@ -450,6 +458,498 @@ impl GitRootWatcherManager {
             return true;
         }
         false
+    }
+}
+
+/// Event emitted when a watched workspace working tree (`cwd`) has file edits/creates/deletes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeChangeEvent {
+    /// Lexical directory key for the workspace `cwd`.
+    pub root_key: String,
+    /// Workspace working directory path.
+    pub cwd: PathBuf,
+}
+
+#[derive(Default)]
+struct WorktreeWatchInner {
+    cwds: BTreeMap<String, CwdWatchEntry>,
+    workspace_to_cwd_key: BTreeMap<String, String>,
+}
+
+struct CwdWatchEntry {
+    cwd: PathBuf,
+    workspace_ids: BTreeSet<String>,
+    observer_id: Option<ObserverSubscriptionId>,
+    start_requested: bool,
+    cancel: CancellationToken,
+}
+
+/// Watches every active workspace's working tree (`cwd`) via [`FileObserverService`] so
+/// tracked file edits and untracked file creations push live `checkout_status_update` events.
+pub struct WorkspaceCheckoutWatcher {
+    observer: Arc<FileObserverService>,
+    shutdown: CancellationToken,
+    events: broadcast::Sender<WorktreeChangeEvent>,
+    inner: Arc<Mutex<WorktreeWatchInner>>,
+    lifecycle_lock: tokio::sync::Mutex<()>,
+}
+
+impl WorkspaceCheckoutWatcher {
+    /// Creates a new working-tree watcher backed by `observer`.
+    pub fn new(observer: Arc<FileObserverService>, shutdown: CancellationToken) -> Self {
+        let (events, _) = broadcast::channel(256);
+        Self {
+            observer,
+            shutdown,
+            events,
+            inner: Arc::new(Mutex::new(WorktreeWatchInner::default())),
+            lifecycle_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Subscribes to working-tree file change notifications.
+    pub fn subscribe(&self) -> broadcast::Receiver<WorktreeChangeEvent> {
+        self.events.subscribe()
+    }
+
+    /// Number of unique active workspace working trees currently watched.
+    pub fn watched_cwd_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cwds
+            .len()
+    }
+
+    /// Registers `workspace_id` -> `cwd` and ensures a working-tree watch is started when
+    /// running inside a Tokio runtime (deferred entries start on [`Self::ensure_started`]).
+    pub fn register_workspace(self: &Arc<Self>, workspace_id: &str, cwd: &Path) {
+        let resolved = resolve_best_effort(cwd);
+        let key = lexical_project_root_key(&resolved);
+        if key.is_empty() {
+            return;
+        }
+        let should_spawn = self.record_workspace_registration(workspace_id, &key, resolved);
+        if should_spawn && let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let this = Arc::clone(self);
+            rt.spawn(async move {
+                this.ensure_watch_for_key(&key).await;
+            });
+        }
+    }
+
+    /// Async registration that awaits `FileObserverService::subscribe` so the watch is live
+    /// immediately upon return.
+    pub async fn register_workspace_async(self: &Arc<Self>, workspace_id: &str, cwd: &Path) {
+        let resolved = resolve_best_effort(cwd);
+        let key = lexical_project_root_key(&resolved);
+        if key.is_empty() {
+            return;
+        }
+        let _ = self.record_workspace_registration(workspace_id, &key, resolved);
+        self.ensure_watch_for_key(&key).await;
+    }
+
+    fn record_workspace_registration(
+        &self,
+        workspace_id: &str,
+        key: &str,
+        resolved: PathBuf,
+    ) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev_key) = guard
+            .workspace_to_cwd_key
+            .insert(workspace_id.to_owned(), key.to_owned())
+            && prev_key != key
+            && let Some(prev_entry) = guard.cwds.get_mut(&prev_key)
+        {
+            prev_entry.workspace_ids.remove(workspace_id);
+        }
+        let entry = guard
+            .cwds
+            .entry(key.to_owned())
+            .or_insert_with(|| CwdWatchEntry {
+                cwd: resolved,
+                workspace_ids: BTreeSet::new(),
+                observer_id: None,
+                start_requested: false,
+                cancel: self.shutdown.child_token(),
+            });
+        entry.workspace_ids.insert(workspace_id.to_owned());
+        if entry.observer_id.is_none()
+            && !entry.start_requested
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            entry.start_requested = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts watches for any workspace `cwd`s registered prior to entering a Tokio runtime.
+    pub fn ensure_started(self: &Arc<Self>) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let keys: Vec<String> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = Vec::new();
+            for (key, entry) in &mut guard.cwds {
+                if !entry.workspace_ids.is_empty()
+                    && entry.observer_id.is_none()
+                    && !entry.start_requested
+                {
+                    entry.start_requested = true;
+                    pending.push(key.clone());
+                }
+            }
+            pending
+        };
+        for key in keys {
+            let this = Arc::clone(self);
+            rt.spawn(async move {
+                this.ensure_watch_for_key(&key).await;
+            });
+        }
+    }
+
+    async fn ensure_watch_for_key(&self, key: &str) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let maybe_setup = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.cwds.get(key).and_then(|entry| {
+                if entry.observer_id.is_some() || entry.workspace_ids.is_empty() {
+                    None
+                } else {
+                    Some((entry.cwd.clone(), entry.cancel.child_token()))
+                }
+            })
+        };
+        let Some((cwd, cancel)) = maybe_setup else {
+            return;
+        };
+
+        let events = self.events.clone();
+        let key_owned = key.to_owned();
+        let cwd_for_cb = cwd.clone();
+        let mut opts = SubscribeOptions::new(cwd);
+        opts.precision = FileObservationPrecision::Changes;
+        opts.ignore = worktree_watch_ignore_rules();
+        opts.cancel = cancel;
+        opts.max_attempts = Some(1);
+
+        let cb = Arc::new(move |ev: FileObserverEvent| {
+            let FileObserverEvent::Change { path, .. } = ev else {
+                return;
+            };
+            if is_ignored_worktree_checkout_path(&path) {
+                return;
+            }
+            let _ = events.send(WorktreeChangeEvent {
+                root_key: key_owned.clone(),
+                cwd: cwd_for_cb.clone(),
+            });
+        });
+
+        match self.observer.subscribe(opts, cb).await {
+            Ok(obs_id) => {
+                let mut should_unsub = false;
+                {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = guard.cwds.get_mut(key)
+                        && !entry.workspace_ids.is_empty()
+                    {
+                        entry.observer_id = Some(obs_id);
+                    } else {
+                        should_unsub = true;
+                    }
+                }
+                if should_unsub {
+                    let _ = self.observer.unsubscribe(&obs_id).await;
+                }
+            }
+            Err(_) => {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.cwds.get_mut(key) {
+                    entry.start_requested = false;
+                }
+            }
+        }
+    }
+
+    /// Detaches `workspace_id` and awaits teardown of its `FileObserverService` handle when
+    /// no remaining active workspace shares the same `cwd`.
+    pub async fn unwatch_workspace(&self, workspace_id: &str) -> bool {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let obs_to_stop = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(key) = guard.workspace_to_cwd_key.remove(workspace_id) else {
+                return false;
+            };
+            let mut obs_id = None;
+            let mut remove_entry = false;
+            if let Some(entry) = guard.cwds.get_mut(&key) {
+                entry.workspace_ids.remove(workspace_id);
+                if entry.workspace_ids.is_empty() {
+                    entry.cancel.cancel();
+                    obs_id = entry.observer_id.take();
+                    remove_entry = true;
+                }
+            }
+            if remove_entry {
+                guard.cwds.remove(&key);
+            }
+            obs_id
+        };
+        if let Some(obs_id) = obs_to_stop {
+            let _ = self.observer.unsubscribe(&obs_id).await;
+            return true;
+        }
+        false
+    }
+
+    /// Forcefully stops and awaits teardown of any working-tree watch rooted at or inside `cwd`.
+    pub async fn unwatch_cwd(&self, cwd: &Path) -> bool {
+        let resolved = fs::canonicalize(cwd)
+            .map(|p| resolve_best_effort(&p))
+            .unwrap_or_else(|_| resolve_best_effort(cwd));
+        let target_key = lexical_project_root_key(&resolved);
+        let raw_key = lexical_project_root_key(cwd);
+        let matches_key = |k: &str| {
+            [&target_key, &raw_key]
+                .into_iter()
+                .any(|tk| !tk.is_empty() && (k == tk || k.starts_with(&format!("{tk}/"))))
+        };
+
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let obs_ids: Vec<ObserverSubscriptionId> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let matching_keys: Vec<String> = guard
+                .cwds
+                .keys()
+                .filter(|k| matches_key(k))
+                .cloned()
+                .collect();
+            let mut obs_ids = Vec::new();
+            for key in matching_keys {
+                if let Some(mut entry) = guard.cwds.remove(&key) {
+                    for ws_id in entry.workspace_ids {
+                        guard.workspace_to_cwd_key.remove(&ws_id);
+                    }
+                    entry.cancel.cancel();
+                    if let Some(obs_id) = entry.observer_id.take() {
+                        obs_ids.push(obs_id);
+                    }
+                }
+            }
+            obs_ids
+        };
+        let removed = !obs_ids.is_empty();
+        for obs_id in obs_ids {
+            let _ = self.observer.unsubscribe(&obs_id).await;
+        }
+        removed
+    }
+}
+
+fn worktree_watch_ignore_rules() -> IgnoreRules {
+    IgnoreRules {
+        ignored_dir_names: vec![
+            "node_modules".to_owned(),
+            "target".to_owned(),
+            ".nsh".to_owned(),
+        ],
+        ignored_patterns: vec![
+            ".git/objects/**".to_owned(),
+            ".git/objects".to_owned(),
+            ".git/index.lock".to_owned(),
+            ".git/*.lock".to_owned(),
+            "node_modules/**".to_owned(),
+            "target/**".to_owned(),
+            ".nsh/**".to_owned(),
+        ],
+    }
+}
+
+fn is_ignored_worktree_checkout_path(raw_rel: &str) -> bool {
+    let norm = raw_rel.trim().replace('\\', "/");
+    let norm = norm.trim_matches('/');
+    if norm.is_empty() {
+        return true;
+    }
+    if norm == ".git/objects"
+        || norm.starts_with(".git/objects/")
+        || norm == ".git/index.lock"
+        || (norm.starts_with(".git/") && norm.ends_with(".lock"))
+        || norm.starts_with(".git/.lyrel-watch-canary-")
+    {
+        return true;
+    }
+    for seg in norm.split('/') {
+        if matches!(seg, "node_modules" | "target" | ".nsh") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Spawns a debounced background forwarder translating [`GitRootChangeEvent`]s (and
+/// [`WorktreeChangeEvent`]s from active workspace working trees) into `checkout_status_update`
+/// broadcasts on [`SharedDaemonState`].
+pub fn spawn_debounced_checkout_status_forwarder(
+    state: Arc<SharedDaemonState>,
+    debounce: Duration,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    enum PendingCheckoutSource {
+        Root(GitRootChangeEvent),
+        Cwd(WorktreeChangeEvent),
+    }
+
+    let mut root_rx = state.git_root_watcher.subscribe();
+    let mut cwd_rx = state.checkout_worktree_watcher.subscribe();
+    tokio::spawn(async move {
+        let mut pending: BTreeMap<String, (PendingCheckoutSource, tokio::time::Instant)> =
+            BTreeMap::new();
+        loop {
+            let next_flush = pending.values().map(|(_, at)| *at).min();
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                evt = root_rx.recv() => match evt {
+                    Ok(ev) => {
+                        let deadline = tokio::time::Instant::now() + debounce;
+                        let key = format!("root:{}", ev.root_key);
+                        pending.insert(key, (PendingCheckoutSource::Root(ev), deadline));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                evt = cwd_rx.recv() => match evt {
+                    Ok(ev) => {
+                        let deadline = tokio::time::Instant::now() + debounce;
+                        let key = format!("cwd:{}", ev.root_key);
+                        pending.insert(key, (PendingCheckoutSource::Cwd(ev), deadline));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                _ = async {
+                    match next_flush {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let now = tokio::time::Instant::now();
+                    let due_keys: Vec<String> = pending
+                        .iter()
+                        .filter_map(|(k, (_, at))| (*at <= now).then_some(k.clone()))
+                        .collect();
+                    for key in due_keys {
+                        if let Some((source, _)) = pending.remove(&key) {
+                            match source {
+                                PendingCheckoutSource::Root(ev) => {
+                                    dispatch_checkout_status_for_root(&state, &ev);
+                                }
+                                PendingCheckoutSource::Cwd(ev) => {
+                                    dispatch_checkout_status_for_cwd(&state, &ev.cwd);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Resolves active workspaces matching `cwd`, bumps their checkout revision, and broadcasts
+/// `checkout_status_update`.
+pub fn dispatch_checkout_status_for_cwd(state: &SharedDaemonState, cwd: &Path) {
+    let target_key = lexical_project_root_key(&resolve_best_effort(cwd));
+    state.git_runtime_store.mark_stale(cwd);
+    let mut targets: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    for (ws_id, resolved_cwd, rev) in state.git_runtime_store.bump_revision_for_cwd(cwd) {
+        targets.insert(ws_id, (resolved_cwd, rev));
+    }
+
+    if let Ok(active_ws) = state.workspaces.list(true, false) {
+        for ws in active_ws {
+            if targets.contains_key(&ws.workspace_id) {
+                continue;
+            }
+            let ws_path = Path::new(&ws.cwd);
+            let ws_key = lexical_project_root_key(&resolve_best_effort(ws_path));
+            if ws_key == target_key {
+                state.git_runtime_store.register_workspace(&ws.workspace_id, ws_path);
+                let bumped = state.git_runtime_store.bump_revision_for_cwd(ws_path);
+                if let Some((_, resolved_cwd, rev)) =
+                    bumped.into_iter().find(|(id, _, _)| id == &ws.workspace_id)
+                {
+                    targets.insert(ws.workspace_id, (resolved_cwd, rev));
+                }
+            }
+        }
+    }
+
+    let summary = serde_json::json!({
+        "stale": true,
+        "source": "worktree_file_event",
+    });
+    for (ws_id, (resolved_cwd, rev)) in targets {
+        state.broadcast_checkout_status_update(&ws_id, &resolved_cwd, rev, summary.clone());
+    }
+}
+
+/// Resolves active workspaces belonging to `ev.root_path` (either directly under `root_path`
+/// or linked worktrees referencing `root_path` as `repo_root`) and broadcasts
+/// `checkout_status_update` for each.
+pub fn dispatch_checkout_status_for_root(
+    state: &SharedDaemonState,
+    ev: &GitRootChangeEvent,
+) {
+    let mut targets: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    for (ws_id, cwd, rev) in state.git_runtime_store.bump_revision_under_root(&ev.root_path) {
+        targets.insert(ws_id, (cwd, rev));
+    }
+
+    if let Ok(active_ws) = state.workspaces.list(true, false) {
+        for ws in active_ws {
+            if targets.contains_key(&ws.workspace_id) {
+                continue;
+            }
+            let matches_repo = ws
+                .repo_root
+                .as_deref()
+                .is_some_and(|rr| lexical_project_root_key(Path::new(rr)) == ev.root_key);
+            let matches_cwd = lexical_project_root_key(Path::new(&ws.cwd)) == ev.root_key;
+            if matches_repo || matches_cwd {
+                let ws_path = Path::new(&ws.cwd);
+                let entries = state.git_runtime_store.bump_revision_for_cwd(ws_path);
+                if let Some((_, cwd, rev)) = entries.into_iter().find(|(id, _, _)| id == &ws.workspace_id) {
+                    targets.insert(ws.workspace_id, (cwd, rev));
+                } else {
+                    state.git_runtime_store.register_workspace(&ws.workspace_id, ws_path);
+                    let bumped = state.git_runtime_store.bump_revision_for_cwd(ws_path);
+                    if let Some((_, cwd, rev)) = bumped.into_iter().find(|(id, _, _)| id == &ws.workspace_id) {
+                        targets.insert(ws.workspace_id, (cwd, rev));
+                    }
+                }
+            }
+        }
+    }
+
+    let source_str = match ev.source {
+        GitChangeSource::NativeEvent => "native_event",
+        GitChangeSource::PollingFallback => "polling_fallback",
+    };
+    let summary = serde_json::json!({
+        "stale": true,
+        "source": source_str,
+    });
+    for (ws_id, (cwd, rev)) in targets {
+        state.broadcast_checkout_status_update(&ws_id, &cwd, rev, summary.clone());
     }
 }
 
@@ -1181,5 +1681,139 @@ mod platform_linux {
         if !emitted {
             on_event(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+    use crate::access::{AccessService, ActiveSessionRegistry, DaemonKeyPair, NoopSignInPluginHook};
+    use crate::database::DaemonDatabase;
+    use crate::owned_subscriptions::SessionDelivery;
+    use crate::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn worktree_file_edit_and_untracked_create_emit_checkout_status_update() {
+        let home = TempDir::new().expect("temp home");
+        let repo_dir = home.path().join("repo");
+        fs::create_dir_all(repo_dir.join("src")).expect("create repo src");
+        let readme = repo_dir.join("README.md");
+        fs::write(&readme, "initial\n").expect("write README");
+
+        let init = Command::new("git")
+            .args(["init"])
+            .current_dir(&repo_dir)
+            .output()
+            .expect("git init");
+        assert!(init.status.success(), "git init failed: {init:?}");
+        let _ = Command::new("git")
+            .args(["config", "user.email", "test@lyrel.dev"])
+            .current_dir(&repo_dir)
+            .output();
+        let _ = Command::new("git")
+            .args(["config", "user.name", "Lyrel Test"])
+            .current_dir(&repo_dir)
+            .output();
+        let _ = Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&repo_dir)
+            .output();
+        let _ = Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(&repo_dir)
+            .output();
+
+        let db = Arc::new(DaemonDatabase::open(&home.path().join("lyrel.db")).unwrap());
+        let keypair = DaemonKeyPair::load_or_generate(home.path()).unwrap();
+        let access = Arc::new(AccessService::new(
+            Arc::clone(&db),
+            home.path().to_path_buf(),
+            "srv_watch_test".to_owned(),
+            keypair,
+            Arc::new(PasswordAttemptLimiter::new(
+                PasswordAttemptLimiterConfig::default(),
+            )),
+            Arc::new(NoopSignInPluginHook),
+        ));
+        let state = Arc::new(
+            SharedDaemonState::initialize(
+                db,
+                access,
+                Arc::new(ActiveSessionRegistry::new()),
+                Arc::new(SessionDelivery::new()),
+                home.path().to_path_buf(),
+            )
+            .expect("init state"),
+        );
+
+        let ws = state
+            .workspaces
+            .create_directory_workspace_with_id(
+                Some("ws_worktree_live_1".to_owned()),
+                Some("prj_1".to_owned()),
+                &repo_dir,
+                Some("Live Worktree".to_owned()),
+                false,
+                false,
+            )
+            .expect("create workspace");
+        state
+            .git_runtime_store
+            .register_workspace(&ws.workspace_id, &repo_dir);
+        state
+            .checkout_worktree_watcher
+            .register_workspace_async(&ws.workspace_id, &repo_dir)
+            .await;
+
+        let shutdown = CancellationToken::new();
+        let fwd = spawn_debounced_checkout_status_forwarder(
+            Arc::clone(&state),
+            Duration::from_millis(25),
+            shutdown.clone(),
+        );
+        let mut rx = state.subscribe_checkout_status();
+
+        // 1. Create an untracked file in the worktree without touching `.git/`.
+        let untracked = repo_dir.join("src").join("new_untracked.rs");
+        fs::write(&untracked, "pub fn hello() {}\n").expect("write untracked file");
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let v = rx.recv().await.expect("recv checkout_status_update");
+                if v["workspaceId"] == "ws_worktree_live_1" && v["source"] == "worktree_file_event"
+                {
+                    break v;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for checkout_status_update on untracked file create");
+        let rev1 = ev1["revision"].as_u64().expect("revision");
+        assert!(rev1 >= 1);
+        assert_eq!(ev1["stale"], true);
+
+        // 2. Modify the tracked file in the worktree without touching `.git/`.
+        fs::write(&readme, "initial\nedited\n").expect("edit README");
+
+        let ev2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let v = rx.recv().await.expect("recv second checkout_status_update");
+                if v["workspaceId"] == "ws_worktree_live_1"
+                    && v["revision"].as_u64().unwrap_or(0) > rev1
+                {
+                    break v;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for checkout_status_update on tracked file edit");
+        assert!(ev2["revision"].as_u64().unwrap_or(0) > rev1);
+
+        assert!(state.checkout_worktree_watcher.unwatch_workspace(&ws.workspace_id).await);
+        shutdown.cancel();
+        let _ = fwd.await;
     }
 }

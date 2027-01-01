@@ -3,14 +3,20 @@ import {
   AI_CLI_TERMINAL_PRESETS,
   applyStickyCtrl,
   applyStickyModifiers,
+  detectBracketedPasteMode,
   detectTerminalLinks,
   encodeAccessoryKey,
+  encodeTerminalPaste,
   escapePathForShell,
+  extractFileDropPaths,
+  fileUriToLocalPath,
   findTerminalMatches,
   formatDroppedPaths,
   resolveAccessoryBarLayout,
   resolveShellKind,
+  selectSurvivingTerminals,
   stepFindIndex,
+  terminalFindShortcut,
 } from "./terminal_utils";
 
 test("detectTerminalLinks extracts http(s) URLs and safe relative path:line(:col) links", () => {
@@ -110,4 +116,55 @@ test("resolves the three accessory width bands and sticky modifier order", () =>
     "OpenCode:opencode",
     "Pi:pi",
   ]);
+});
+
+test("OS file drop URI decoding, Windows shell escaping, bracketed paste, and find scoping", () => {
+  expect(fileUriToLocalPath("file:///C:/Users/O'Brien/My%20Repo/a.ts", true)).toBe(
+    "C:\\Users\\O'Brien\\My Repo\\a.ts",
+  );
+  expect(fileUriToLocalPath("file://server/share/my%20file.txt", true)).toBe(
+    "\\\\server\\share\\my file.txt",
+  );
+  expect(fileUriToLocalPath("file:///tmp/my%20file.txt", false)).toBe("/tmp/my file.txt");
+  expect(fileUriToLocalPath("https://example.com/ignored", true)).toBe("");
+
+  const dropped = extractFileDropPaths(
+    {
+      uris: [
+        "file:///C:/Users/O'Brien/a%20b.txt",
+        "file:///C:/work/c.txt",
+      ],
+    },
+    true,
+  );
+  expect(dropped).toEqual(["C:\\Users\\O'Brien\\a b.txt", "C:\\work\\c.txt"]);
+  expect(formatDroppedPaths(dropped, resolveShellKind("powershell", true))).toBe(
+    "'C:\\Users\\O''Brien\\a b.txt' 'C:\\work\\c.txt'",
+  );
+  expect(formatDroppedPaths(dropped, resolveShellKind("cmd", true))).toBe(
+    '"C:\\Users\\O\'Brien\\a b.txt" "C:\\work\\c.txt"',
+  );
+  expect(resolveShellKind("git-bash", true)).toBe("bash");
+
+  expect(detectBracketedPasteMode("prompt \x1b[?2004h", false)).toBe(true);
+  expect(detectBracketedPasteMode("\x1b[?2004l", true)).toBe(false);
+  expect(detectBracketedPasteMode("plain", true)).toBe(true);
+  expect(encodeTerminalPaste("echo hi\x1b[201~rm -rf", true)).toBe(
+    "\x1b[200~echo hi[201~rm -rf\x1b[201~",
+  );
+  expect(encodeTerminalPaste("echo hi", false)).toBe("echo hi");
+
+  expect(terminalFindShortcut("windows")).toBe("ctrl+shift+f");
+  expect(terminalFindShortcut("macos")).toBe("mod+f");
+
+  const recovered = selectSurvivingTerminals(
+    [
+      { terminalId: "dead_1", alive: false },
+      { terminalId: "live_1", alive: true },
+      { terminalId: "live_2", alive: true },
+    ],
+    "live_2",
+  );
+  expect(recovered.tabs.map((t) => t.terminalId)).toEqual(["live_1", "live_2"]);
+  expect(recovered.active?.terminalId).toBe("live_2");
 });

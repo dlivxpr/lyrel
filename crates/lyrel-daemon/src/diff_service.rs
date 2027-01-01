@@ -72,6 +72,70 @@ impl Default for DiffServiceConfig {
     }
 }
 
+/// Strips Windows `\\?\` / `\\.\` / `\\?\UNC\` verbatim prefixes and converts `\` to `/`.
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    let slashed = raw.trim().replace('\\', "/");
+    if let Some(rest) = slashed.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = slashed.strip_prefix("//?/unc/") {
+        format!("//{rest}")
+    } else if let Some(rest) = slashed.strip_prefix("//?/") {
+        rest.to_owned()
+    } else if let Some(rest) = slashed.strip_prefix("//./") {
+        rest.to_owned()
+    } else {
+        slashed
+    }
+}
+
+/// Normalizes a working directory path into a deterministic key (stripping `\\?\` and
+/// normalizing `\` -> `/`).
+pub fn normalize_diff_cwd_key(cwd: &Path) -> String {
+    let resolved = crate::file_guard::resolve_best_effort(cwd);
+    let mut s = strip_windows_verbatim_prefix(&resolved.to_string_lossy());
+    while s.len() > 1 && s.ends_with('/') {
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            s.replace_range(0..1, &s[0..1].to_ascii_lowercase());
+        }
+        s
+    }
+}
+
+/// Normalizes a repo-relative path to POSIX `/` separators, stripping `\\?\`, `./`, and leading `/`.
+pub fn normalize_diff_rel_path(raw: &str) -> String {
+    let stripped = strip_windows_verbatim_prefix(raw);
+    let mut s = stripped.as_str();
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.to_owned()
+}
+
+/// Resolves the lowercase syntax extension from a path after normalizing Windows `\` and `\\?\`.
+pub fn syntax_extension_for_path(path: &str) -> String {
+    let norm = normalize_diff_rel_path(path);
+    let basename = norm.rsplit('/').next().unwrap_or(&norm);
+    match basename.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
 /// Canonical diff comparison specification used as the aggregation key across subscribers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompareSpec {
@@ -114,7 +178,7 @@ impl CompareSpec {
         file_guard: &DaemonStateGuard,
     ) -> Result<Self, CheckoutOpError> {
         let cwd = validate_checkout_cwd(&req.cwd, file_guard)?;
-        let cwd_key = crate::git_cli::normalize_path_key(&cwd);
+        let cwd_key = normalize_diff_cwd_key(&cwd);
         let base = req.base.trim().to_owned();
         let head = req.head.trim().to_owned();
         let mode = classify_range_mode(&base, &head);
@@ -149,7 +213,7 @@ impl CompareSpec {
         file_guard: &DaemonStateGuard,
     ) -> Result<Self, CheckoutOpError> {
         let cwd = validate_checkout_cwd(&req.cwd, file_guard)?;
-        let cwd_key = crate::git_cli::normalize_path_key(&cwd);
+        let cwd_key = normalize_diff_cwd_key(&cwd);
 
         let mut mode = "working_tree".to_owned();
         let mut base = "HEAD".to_owned();
@@ -750,6 +814,56 @@ impl DiffService {
             }
         }
         found
+    }
+
+    /// Cancels and awaits teardown of all diff subscriptions & watchers rooted at or inside `cwd`.
+    pub async fn unsubscribe_cwd(&self, cwd: &Path) {
+        let resolved = std::fs::canonicalize(cwd)
+            .map(|p| crate::file_guard::resolve_best_effort(&p))
+            .unwrap_or_else(|_| crate::file_guard::resolve_best_effort(cwd));
+        let target_key = crate::git_root_watcher::lexical_project_root_key(&resolved);
+        let raw_key = crate::git_root_watcher::lexical_project_root_key(cwd);
+        let matches_target = |group_cwd: &Path| {
+            let gk = crate::git_root_watcher::lexical_project_root_key(group_cwd);
+            [&target_key, &raw_key].into_iter().any(|tk| {
+                !tk.is_empty() && (gk == *tk || gk.starts_with(&format!("{tk}/")))
+            })
+        };
+
+        let (cancels, obs_ids) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let matching_keys: Vec<String> = guard
+                .groups
+                .iter()
+                .filter_map(|(k, g)| matches_target(&g.spec.cwd).then_some(k.clone()))
+                .collect();
+            let mut cancels = Vec::new();
+            let mut obs_ids = Vec::new();
+            for key in matching_keys {
+                if let Some(mut group) = guard.groups.remove(&key) {
+                    cancels.push(group.cancel.clone());
+                    let subs: Vec<(String, SourceId, u8)> = group
+                        .subscribers
+                        .drain()
+                        .map(|(sid, s)| (sid, s.source_id, s.slot))
+                        .collect();
+                    for (sid, src_id, slot) in subs {
+                        guard.sub_to_group.remove(&sid);
+                        Self::release_slot_locked(&mut guard, src_id, slot);
+                    }
+                    if let Some(obs_id) = group.observer_sub_id.take() {
+                        obs_ids.push(obs_id);
+                    }
+                }
+            }
+            (cancels, obs_ids)
+        };
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        for obs_id in obs_ids {
+            let _ = self.observer.unsubscribe(&obs_id).await;
+        }
     }
 
     /// Gracefully shuts down all active diff subscriptions and file watchers.
@@ -1405,12 +1519,12 @@ fn collect_git_diff_files(
         }
         let status = String::from_utf8_lossy(status_raw);
         let first_path = match parts.next() {
-            Some(p) if !p.is_empty() => String::from_utf8_lossy(p).replace('\\', "/"),
+            Some(p) if !p.is_empty() => normalize_diff_rel_path(&String::from_utf8_lossy(p)),
             _ => continue,
         };
         let (change, path, old_path) = if status.starts_with('R') {
             let new_path = match parts.next() {
-                Some(p) if !p.is_empty() => String::from_utf8_lossy(p).replace('\\', "/"),
+                Some(p) if !p.is_empty() => normalize_diff_rel_path(&String::from_utf8_lossy(p)),
                 _ => first_path.clone(),
             };
             (DiffChange::Renamed, new_path, Some(first_path))
@@ -1498,10 +1612,10 @@ fn parse_binary_paths_numstat_z(bytes: &[u8]) -> BTreeSet<String> {
             let _old = parts.next();
             parts
                 .next()
-                .map(|p| String::from_utf8_lossy(p).replace('\\', "/"))
+                .map(|p| normalize_diff_rel_path(&String::from_utf8_lossy(p)))
                 .unwrap_or_default()
         } else {
-            path_part.replace('\\', "/")
+            normalize_diff_rel_path(path_part)
         };
         if is_binary && !path.is_empty() {
             set.insert(path);
@@ -1529,8 +1643,8 @@ fn append_untracked_files(cwd: &Path, out: &mut Vec<RawFileDiff>, file_guard: &D
         if raw.is_empty() {
             continue;
         }
-        let rel = String::from_utf8_lossy(raw).replace('\\', "/");
-        if existing.contains(&rel) || file_guard.is_refused(cwd, Some(&rel), false) {
+        let rel = normalize_diff_rel_path(&String::from_utf8_lossy(raw));
+        if rel.is_empty() || existing.contains(&rel) || file_guard.is_refused(cwd, Some(&rel), false) {
             continue;
         }
         let full = cwd.join(&rel);
@@ -1582,11 +1696,7 @@ fn read_file_bounded(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
 
 /// Parses unified diff text into structured [`DiffStreamHunk`]s with optional UTF-16 syntax runs.
 pub fn parse_unified_diff_hunks(patch: &str, path: &str, highlight: bool) -> Vec<DiffStreamHunk> {
-    let ext = path
-        .rsplit('.')
-        .next()
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+    let ext = syntax_extension_for_path(path);
     let mut hunks: Vec<DiffStreamHunk> = Vec::new();
     let mut current: Option<DiffStreamHunk> = None;
 
@@ -1692,6 +1802,8 @@ pub fn highlight_line_utf16(line: &str, ext: &str) -> Vec<DiffRun> {
         ext,
         "rs" | "ts"
             | "tsx"
+            | "mts"
+            | "cts"
             | "js"
             | "jsx"
             | "mjs"
@@ -1905,7 +2017,7 @@ fn is_keyword_word(word: &str, ext: &str) -> bool {
                 | "dyn"
                 | "extern"
         ),
-        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => matches!(
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => matches!(
             word,
             "function"
                 | "const"
@@ -2369,4 +2481,109 @@ pub fn handle_checkout_diff_get(
             ),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lyrel_protocol::binary::diff::decode_diff_frame;
+
+    #[test]
+    fn windows_verbatim_and_backslash_paths_normalize_before_lookup() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\dev\repo\"),
+            "C:/Users/dev/repo/"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\repo"),
+            "//server/share/repo"
+        );
+        assert_eq!(
+            normalize_diff_rel_path(r".\src\components\App.tsx"),
+            "src/components/App.tsx"
+        );
+        assert_eq!(
+            normalize_diff_rel_path(r"\\?\src\lib.rs"),
+            "src/lib.rs"
+        );
+
+        assert_eq!(
+            syntax_extension_for_path(r"C:\repo.v1\src\App.TSX"),
+            "tsx"
+        );
+        assert_eq!(
+            syntax_extension_for_path(r"\\?\C:\repo.v1\packages.v2\README"),
+            ""
+        );
+        assert_eq!(
+            syntax_extension_for_path(r"crates\lyrel-daemon\src\diff_service.rs"),
+            "rs"
+        );
+    }
+
+    #[test]
+    fn windows_diff_paths_receive_full_utf16_syntax_highlighting_and_binary_frames() {
+        let patch = concat!(
+            "@@ -1,2 +1,3 @@\n",
+            " const base = 1;\n",
+            "-const msg = \"old\";\n",
+            "+const msg = \"🚀 你好\"; // ts comment\n",
+            "+export { msg };\n",
+        );
+        let hunks = parse_unified_diff_hunks(patch, r"\\?\src\components\App.tsx", true);
+        assert_eq!(hunks.len(), 1);
+        let hunk = &hunks[0];
+        assert_eq!(hunk.lines.len(), 5);
+
+        for line in &hunk.lines {
+            let runs = line.runs.as_ref().expect("highlight runs present");
+            let total_utf16: u64 = runs.iter().map(|r| r.length).sum();
+            assert_eq!(total_utf16, line.content.encode_utf16().count() as u64);
+            assert!(runs.iter().all(|r| r.length >= 1));
+        }
+
+        let added_line = &hunk.lines[3];
+        let added_runs = added_line.runs.as_ref().expect("added line runs");
+        assert!(added_runs.iter().any(|r| r.style == DiffHighlightStyle::Keyword));
+        assert!(added_runs.iter().any(|r| r.style == DiffHighlightStyle::String));
+        assert!(added_runs.iter().any(|r| r.style == DiffHighlightStyle::Comment));
+
+        // Verify 0x40..=0x42 binary framing preserves UTF-16 runs cleanly.
+        let mut bodies = BTreeMap::new();
+        bodies.insert(
+            "src/components/App.tsx".to_owned(),
+            DiffBody {
+                path: "src/components/App.tsx".to_owned(),
+                hunks: hunks.clone(),
+            },
+        );
+        let computed = ComputedDiffRevision {
+            revision: 1,
+            base_sha: "aaa".to_owned(),
+            head_sha: "WORKTREE".to_owned(),
+            merge_base_sha: String::new(),
+            entries: vec![DiffEntry {
+                path: "src/components/App.tsx".to_owned(),
+                old_path: None,
+                change: DiffChange::Modified,
+                content: DiffContentKind::Text,
+                additions: 2,
+                deletions: 1,
+                body: true,
+            }],
+            bodies,
+            omitted: Vec::new(),
+            diff_too_large: false,
+            changed_paths: BTreeSet::from(["src/components/App.tsx".to_owned()]),
+            error: None,
+            digest: "d1".to_owned(),
+            cache_hits: 0,
+            cache_misses: 1,
+        };
+        let frames = encode_revision_frames(1, 0, &computed, &DiffServiceConfig::default());
+        assert_eq!(frames.len(), 3);
+        assert!(matches!(decode_diff_frame(&frames[0]).unwrap(), DiffFrame::Begin(_)));
+        assert!(matches!(decode_diff_frame(&frames[1]).unwrap(), DiffFrame::Bodies(_)));
+        assert!(matches!(decode_diff_frame(&frames[2]).unwrap(), DiffFrame::End(_)));
+    }
 }

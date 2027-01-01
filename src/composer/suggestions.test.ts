@@ -30,12 +30,13 @@ test("mergeSlashCommands merges provider commands (e.g. /mock handled-command) w
   expect(clearOnly[0].id).toBe("client:clear");
 });
 
-test("parseDirectorySuggestionsResponse parses daemon entries safely", () => {
+test("parseDirectorySuggestionsResponse parses daemon entries safely and normalizes Windows separators", () => {
   const parsed = parseDirectorySuggestionsResponse({
     payload: {
       entries: [
-        { path: "src/composer/RichComposer.tsx", kind: "file" },
-        { path: "src/ui", kind: "directory" },
+        { path: "src\\composer\\RichComposer.tsx", kind: "file" },
+        { path: "./src/ui", kind: "directory" },
+        { path: "/README.md", kind: "file" },
         { bad: true },
       ],
     },
@@ -43,6 +44,7 @@ test("parseDirectorySuggestionsResponse parses daemon entries safely", () => {
   expect(parsed).toEqual([
     { path: "src/composer/RichComposer.tsx", kind: "file" },
     { path: "src/ui", kind: "directory" },
+    { path: "README.md", kind: "file" },
   ]);
   expect(parseDirectorySuggestionsResponse(null)).toEqual([]);
 });

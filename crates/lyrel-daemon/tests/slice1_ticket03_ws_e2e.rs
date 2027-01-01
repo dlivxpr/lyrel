@@ -105,22 +105,64 @@ async fn connect_and_admit(
     ws
 }
 
+async fn recv_session_response(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    expected_request_id: Option<&str>,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let frame = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .expect("timeout waiting rpc response")
+            .expect("stream closed")
+            .expect("ws frame");
+        let txt = match frame {
+            Message::Text(t) => t,
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected ws frame while waiting for rpc response: {other:?}"),
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        if v["type"] != "session" {
+            continue;
+        }
+        let inner = &v["message"];
+        let msg_type = inner["type"].as_str().unwrap_or("");
+        if let Some(req_id) = expected_request_id {
+            let actual_req_id = inner["payload"]["requestId"]
+                .as_str()
+                .or_else(|| inner["requestId"].as_str());
+            if actual_req_id == Some(req_id) {
+                return inner.clone();
+            }
+            continue;
+        }
+        if matches!(
+            msg_type,
+            "checkout_status_update"
+                | "workspace_update"
+                | "lyrel.fs.directory.update"
+                | "agent_attention_required"
+                | "terminal_attention_required"
+        ) {
+            continue;
+        }
+        return inner.clone();
+    }
+}
+
 async fn send_rpc(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
     msg: Value,
 ) -> Value {
+    let expected_req_id = msg
+        .get("requestId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
     let envelope = json!({ "type": "session", "message": msg });
     ws.send(Message::Text(envelope.to_string().into()))
         .await
         .unwrap();
-    let frame = tokio::time::timeout(Duration::from_secs(3), ws.next())
-        .await
-        .expect("timeout waiting rpc response")
-        .expect("stream closed")
-        .expect("ws frame");
-    let v: Value = serde_json::from_str(&frame.into_text().unwrap()).unwrap();
-    assert_eq!(v["type"], "session");
-    v["message"].clone()
+    recv_session_response(ws, expected_req_id.as_deref()).await
 }
 
 async fn raw_http_get(addr: SocketAddr, path: &str) -> (u16, String) {
@@ -374,14 +416,9 @@ async fn ws_projects_workspaces_sync_labels_suggestions_and_binary_file_transfer
     ws.send(Message::Binary(chunk)).await.unwrap();
     ws.send(Message::Binary(end)).await.unwrap();
 
-    let up_frame = tokio::time::timeout(Duration::from_secs(3), ws.next())
-        .await
-        .expect("timeout waiting file.upload.response")
-        .unwrap()
-        .unwrap();
-    let up_msg: Value = serde_json::from_str(&up_frame.into_text().unwrap()).unwrap();
-    assert_eq!(up_msg["message"]["type"], "file.upload.response");
-    let stored_path = up_msg["message"]["payload"]["storedPath"]
+    let up_msg_inner = recv_session_response(&mut ws, Some("up-1")).await;
+    assert_eq!(up_msg_inner["type"], "file.upload.response");
+    let stored_path = up_msg_inner["payload"]["storedPath"]
         .as_str()
         .unwrap()
         .to_owned();

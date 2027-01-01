@@ -55,6 +55,7 @@ import {
   Select,
   Separator,
   Spinner,
+  StatusRing,
   Submenu,
   Switch,
   Tooltip,
@@ -73,12 +74,15 @@ import {
   translatePlugin,
 } from "../plugins";
 import {
+  clearWorkspaceAttention,
   directoryLoading,
   hostsMirror,
+  markWorkspaceUnread,
   mergedLabelsMirror,
   projectsMirror,
   refreshDirectoryMirror,
   selectedWorkspaceKey,
+  workspaceAttentionSignal,
   workspacesMirror,
   type DirectoryProjectView,
   type DirectoryWorkspaceView,
@@ -90,6 +94,7 @@ import { WorktreeSetupCallout } from "./WorktreeSetupCallout";
 import {
   filterSidebarWorkspaces,
   projectSidebarWorkspaceDisplay,
+  resolveSidebarWorkspaceLeadingState,
   sidebarWorkspaceTitle,
   sortSidebarWorkspaces,
 } from "../store/sidebar_view_store";
@@ -430,13 +435,15 @@ function ProjectInitialTile(props: {
   );
 }
 
-/** Single-slot **Service** health indicator rendered on each Sidebar **Workspace** row. */
+/** Single-slot leading indicator rendered on each Sidebar **Workspace** row. */
 export function WorkspaceServiceSlot(props: {
   rowId: string;
   hostId: string;
   workspaceId: string;
   fallbackHealth: DirectoryWorkspaceView["serviceHealth"];
+  workspace?: DirectoryWorkspaceView;
 }): JSX.Element {
+  const attention = workspaceAttentionSignal(props.hostId, props.workspaceId);
   return (
     <>
       {() => {
@@ -453,20 +460,41 @@ export function WorkspaceServiceSlot(props: {
               : fallback === "warning"
                 ? "pending"
                 : fallback;
+        const att = attention();
+        const leadingState = props.workspace
+          ? resolveSidebarWorkspaceLeadingState(props.workspace, att)
+          : att.attentionReason === "permission_request"
+            ? "needs_input"
+            : att.attentionReason === "error"
+              ? "failed"
+              : att.unread || att.attentionReason === "finished"
+                ? "unread"
+                : "idle";
+
         const ariaLabel =
           effective === "unhealthy"
             ? t("scripts.sidebar.unhealthyAlert")
-            : effective === "pending"
-              ? t("scripts.sidebar.pendingStatus")
-              : effective === "healthy"
-                ? t("shell.sidebar.serviceHealthy")
-                : t("shell.sidebar.serviceIdle");
+            : leadingState === "needs_input"
+              ? t("sidebar.statusBucket.needsInput")
+              : leadingState === "failed"
+                ? t("sidebar.statusBucket.failed")
+                : leadingState === "running"
+                  ? t("sidebar.statusBucket.working")
+                  : leadingState === "waiting"
+                    ? t("sidebar.statusBucket.waiting")
+                    : leadingState === "unread"
+                      ? t("notifications.markUnread")
+                      : effective === "pending"
+                        ? t("scripts.sidebar.pendingStatus")
+                        : effective === "healthy"
+                          ? t("shell.sidebar.serviceHealthy")
+                          : t("shell.sidebar.serviceIdle");
 
         return (
           <View
             testID={`${props.rowId}-service-slot`}
             accessibilityLabel={ariaLabel}
-            class="size-3 shrink-0 items-center justify-center"
+            class="size-4 shrink-0 items-center justify-center"
           >
             {effective === "unhealthy" ? (
               <Icon
@@ -475,6 +503,44 @@ export function WorkspaceServiceSlot(props: {
                 size="sm"
                 tone="destructive"
                 accessibilityLabel={ariaLabel}
+              />
+            ) : leadingState === "needs_input" ? (
+              <Icon
+                testID={`${props.rowId}-status-needs-input`}
+                name="circle-alert"
+                size="sm"
+                tone="warning"
+                accessibilityLabel={ariaLabel}
+              />
+            ) : leadingState === "failed" ? (
+              <Icon
+                testID={`${props.rowId}-status-failed`}
+                name="circle-x"
+                size="sm"
+                tone="destructive"
+                accessibilityLabel={ariaLabel}
+              />
+            ) : leadingState === "running" ? (
+              <View
+                testID={`${props.rowId}-status-running`}
+                accessibilityLabel={ariaLabel}
+                class="items-center justify-center"
+              >
+                <StatusRing size="sm" />
+              </View>
+            ) : leadingState === "waiting" ? (
+              <Icon
+                testID={`${props.rowId}-status-waiting`}
+                name="clock"
+                size="sm"
+                tone="warning"
+                accessibilityLabel={ariaLabel}
+              />
+            ) : leadingState === "unread" ? (
+              <View
+                testID={`${props.rowId}-status-unread`}
+                accessibilityLabel={ariaLabel}
+                class="size-2 rounded-full bg-primary"
               />
             ) : (
               <View
@@ -757,6 +823,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
   };
 
   const renderWorkspaceMenuItems = (ws: DirectoryWorkspaceView, wsKey: string): JSX.Element => {
+    const rowId = `sidebar-ws-${ws.hostId}-${ws.workspaceId}`;
     const hostLabels = mergedLabelsMirror().filter((l) => l.hostId === ws.hostId);
     return (
       <>
@@ -807,6 +874,17 @@ export function Sidebar(props: SidebarProps): JSX.Element {
           }}
         >
           {ws.pinned ? t("shell.sidebar.unpin") : t("shell.sidebar.pin")}
+        </MenuItem>
+        <MenuItem
+          testID={`${rowId}-mark-unread`}
+          icon="circle-dot"
+          onSelect={() => {
+            void markWorkspaceUnread(ws.hostId, ws.workspaceId).catch((err) =>
+              setShellStatusBanner(String(err)),
+            );
+          }}
+        >
+          {t("notifications.markUnread")}
         </MenuItem>
         <MenuItem icon="square-check-big" onSelect={() => toggleWorkspaceSelection(wsKey)}>
           {t("shell.sidebar.selectWorkspaces")}
@@ -956,6 +1034,10 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                   toggleWorkspaceSelection(wsKey);
                   return;
                 }
+                const att = workspaceAttentionSignal(ws.hostId, ws.workspaceId)();
+                if (ws.unread || ws.attentionReason || att.unread || att.attentionReason) {
+                  void clearWorkspaceAttention(ws.hostId, ws.workspaceId).catch(() => {});
+                }
                 props.onOpenWorkspace(ws);
               }}
             >
@@ -976,21 +1058,68 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                       ) : null}
                     </View>
                   ) : outsideProjectGroup && ws.projectId ? (
-                    <ProjectInitialTile
-                      testID={`sidebar-row-project-icon-${wsKey}`}
-                      hostId={ws.hostId}
-                      projectId={ws.projectId}
-                      name={projectName ?? projectObj?.displayName ?? display.title}
-                    />
+                    <View class="relative size-4 items-center justify-center">
+                      <ProjectInitialTile
+                        testID={`sidebar-row-project-icon-${wsKey}`}
+                        hostId={ws.hostId}
+                        projectId={ws.projectId}
+                        name={projectName ?? projectObj?.displayName ?? display.title}
+                      />
+                      {() => {
+                        const state = resolveSidebarWorkspaceLeadingState(
+                          ws,
+                          workspaceAttentionSignal(ws.hostId, ws.workspaceId)(),
+                        );
+                        if (state === "idle") return null;
+                        const dotTone =
+                          state === "needs_input"
+                            ? "bg-status-dot-warning"
+                            : state === "failed"
+                              ? "bg-status-dot-danger"
+                              : state === "running"
+                                ? "bg-status-dot-running"
+                                : state === "waiting"
+                                  ? "bg-status-dot-warning"
+                                  : "bg-primary";
+                        return (
+                          <View
+                            testID={`${rowId}-status-${state}`}
+                            class={`absolute -right-0.5 -bottom-0.5 size-2 rounded-full border border-sidebar ${dotTone}`}
+                          />
+                        );
+                      }}
+                    </View>
                   ) : prefs.metaRows.services ? (
                     <WorkspaceServiceSlot
                       rowId={rowId}
                       hostId={ws.hostId}
                       workspaceId={ws.workspaceId}
                       fallbackHealth={ws.serviceHealth}
+                      workspace={ws}
                     />
                   ) : (
-                    <View class="size-1.5 rounded-full bg-muted-foreground/45" />
+                    () => {
+                      const state = resolveSidebarWorkspaceLeadingState(
+                        ws,
+                        workspaceAttentionSignal(ws.hostId, ws.workspaceId)(),
+                      );
+                      if (state === "needs_input") {
+                        return <Icon testID={`${rowId}-status-needs-input`} name="circle-alert" size="sm" tone="warning" />;
+                      }
+                      if (state === "failed") {
+                        return <Icon testID={`${rowId}-status-failed`} name="circle-x" size="sm" tone="destructive" />;
+                      }
+                      if (state === "running") {
+                        return <View testID={`${rowId}-status-running`}><StatusRing size="sm" /></View>;
+                      }
+                      if (state === "waiting") {
+                        return <Icon testID={`${rowId}-status-waiting`} name="clock" size="sm" tone="warning" />;
+                      }
+                      if (state === "unread") {
+                        return <View testID={`${rowId}-status-unread`} class="size-2 rounded-full bg-primary" />;
+                      }
+                      return <View class="size-1.5 rounded-full bg-muted-foreground/45" />;
+                    }
                   )}
                 </View>
 

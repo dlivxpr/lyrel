@@ -157,8 +157,132 @@ export function resolveShellKind(shell?: string | null, isWindows?: boolean): Te
   const normalized = (shell ?? "").trim().toLowerCase();
   if (normalized === "powershell" || normalized === "pwsh") return "powershell";
   if (normalized === "cmd" || normalized === "cmd.exe") return "cmd";
+  if (normalized === "git-bash" || normalized === "gitbash") return "bash";
   if (normalized === "bash" || normalized === "zsh" || normalized === "fish") return normalized;
   return isWindows ? "powershell" : "posix";
+}
+
+const WINDOWS_FILE_URI_DRIVE_RE = /^\/([A-Za-z]:\/.*)$/;
+
+/**
+ * Converts a `file://` URI (or raw path string) from OS `onFileDrop` / `Clipboard.readFiles()`
+ * into a local filesystem path suitable for shell escaping.
+ */
+export function fileUriToLocalPath(raw: string, isWindows = false): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return "";
+  if (!trimmed.toLowerCase().startsWith("file://")) {
+    return trimmed;
+  }
+
+  let withoutScheme = trimmed.slice("file://".length);
+  // Handle `file://localhost/...`
+  if (withoutScheme.toLowerCase().startsWith("localhost/")) {
+    withoutScheme = withoutScheme.slice("localhost".length);
+  }
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(withoutScheme);
+  } catch {
+    decoded = withoutScheme;
+  }
+
+  // UNC share (`file://server/share/file` -> `\\server\share\file`)
+  if (!decoded.startsWith("/")) {
+    return `\\\\${decoded.replace(/\//g, "\\")}`;
+  }
+
+  const driveMatch = WINDOWS_FILE_URI_DRIVE_RE.exec(decoded);
+  if (driveMatch) {
+    return driveMatch[1].replace(/\//g, "\\");
+  }
+
+  return isWindows ? decoded.replace(/\//g, "\\") : decoded;
+}
+
+/**
+ * Extracts local file paths from NSH `onFileDrop` event payloads (`uris` first, then `files`).
+ */
+export function extractFileDropPaths(
+  event: {
+    uris?: readonly string[] | null;
+    files?: readonly { name?: string | null; path?: string | null }[] | null;
+  },
+  isWindows = false,
+): string[] {
+  const paths: string[] = [];
+  if (Array.isArray(event.uris)) {
+    for (const uri of event.uris) {
+      if (typeof uri !== "string") continue;
+      const converted = fileUriToLocalPath(uri, isWindows);
+      if (converted) paths.push(converted);
+    }
+  }
+  if (paths.length === 0 && Array.isArray(event.files)) {
+    for (const item of event.files) {
+      if (!item) continue;
+      const candidate = typeof item.path === "string" && item.path.trim() ? item.path : item.name;
+      if (typeof candidate === "string" && candidate.trim()) {
+        paths.push(candidate.trim());
+      }
+    }
+  }
+  return paths;
+}
+
+const BRACKETED_PASTE_START = "\x1b[200~";
+const BRACKETED_PASTE_END = "\x1b[201~";
+
+/**
+ * Wraps pasted text in bracketed paste markers when the active shell/program enabled
+ * DECSET `?2004`, stripping any embedded end-marker to prevent paste breakout injection.
+ */
+export function encodeTerminalPaste(text: string, bracketedPaste: boolean): string {
+  if (!text || !bracketedPaste) return text;
+  const sanitized = text.split(BRACKETED_PASTE_END).join("[201~");
+  return `${BRACKETED_PASTE_START}${sanitized}${BRACKETED_PASTE_END}`;
+}
+
+/**
+ * Tracks DECSET `?2004h` / DECRST `?2004l` transitions across PTY output/replay chunks.
+ */
+export function detectBracketedPasteMode(chunk: string, current: boolean): boolean {
+  if (!chunk) return current;
+  const enableIdx = chunk.lastIndexOf("\x1b[?2004h");
+  const disableIdx = chunk.lastIndexOf("\x1b[?2004l");
+  if (enableIdx < 0 && disableIdx < 0) return current;
+  return enableIdx > disableIdx;
+}
+
+/**
+ * Returns the scoped Find shortcut for Terminal panes (`Cmd+F` on macOS,
+ * `Ctrl+Shift+F` on Windows/Linux so `Ctrl+F` stays free for readline/vim/nano).
+ */
+export function terminalFindShortcut(os: string): string {
+  return os === "macos" || os === "ios" ? "mod+f" : "ctrl+shift+f";
+}
+
+/**
+ * Selects the ordered surviving terminals and best active target on mount / reconnect recovery.
+ */
+export function selectSurvivingTerminals<T extends { terminalId: string; alive: boolean }>(
+  terminals: readonly T[],
+  preferredTerminalId?: string | null,
+): { tabs: T[]; active: T | null } {
+  if (terminals.length === 0) {
+    return { tabs: [], active: null };
+  }
+  const alive = terminals.filter((t) => t.alive);
+  const tabs = alive.length > 0 ? [...alive] : [...terminals];
+  const preferred = preferredTerminalId
+    ? tabs.find((t) => t.terminalId === preferredTerminalId) ?? null
+    : null;
+  return {
+    tabs,
+    active: preferred ?? tabs[0] ?? null,
+  };
 }
 
 /**

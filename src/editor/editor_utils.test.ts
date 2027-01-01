@@ -1,8 +1,10 @@
 import { expect, test } from "nsh/test";
 import {
+  applyLineSeparator,
   buildImageDataUri,
   buildMergeConflictAttachment,
   detectEditorLanguage,
+  detectLineSeparator,
   detectPreviewRoute,
   findMergeConflicts,
   formatByteSize,
@@ -10,6 +12,13 @@ import {
   isStaleWriteConflictError,
   joinAbsPath,
 } from "./file_routing";
+import {
+  getEditorDirtyPaths,
+  getEditorJumpTarget,
+  resetCodeWorkflowStore,
+  setEditorDirty,
+  setEditorJumpTarget,
+} from "../store";
 import {
   parseBranchSuggestions,
   parseCheckoutCommitResult,
@@ -179,4 +188,38 @@ test("git_utils parsers handle wrapped daemon responses safely", () => {
   expect(commit.commitSha).toBe("1234567");
   expect(commit.generatedMessage).toBe(true);
   expect(commit.message).toBe("chore: update notes.txt");
+});
+
+test("detectLineSeparator and applyLineSeparator preserve CRLF and LF line endings", () => {
+  expect(detectLineSeparator("a\r\nb\r\n")).toBe("\r\n");
+  expect(detectLineSeparator("a\nb\n")).toBe("\n");
+  expect(detectLineSeparator("single line")).toBe("\n");
+
+  expect(applyLineSeparator("line1\nline2\n", "\r\n")).toBe("line1\r\nline2\r\n");
+  expect(applyLineSeparator("line1\r\nline2\n", "\r\n")).toBe("line1\r\nline2\r\n");
+  expect(applyLineSeparator("line1\r\nline2\r\n", "\n")).toBe("line1\nline2\n");
+});
+
+test("EditorJumpTarget and setEditorDirty store contracts normalize Windows paths", () => {
+  resetCodeWorkflowStore();
+  setEditorJumpTarget("ws_1", {
+    path: ".\\src\\editor\\EditorPanel.tsx",
+    line: 42,
+    column: 7,
+    preview: true,
+    nonce: 1,
+  });
+  expect(getEditorJumpTarget("ws_1")).toEqual({
+    path: "src/editor/EditorPanel.tsx",
+    line: 42,
+    column: 7,
+    preview: true,
+    nonce: 1,
+  });
+
+  setEditorDirty("ws_1", "src\\editor\\EditorPanel.tsx", true);
+  expect(getEditorDirtyPaths("ws_1")).toEqual(["src/editor/EditorPanel.tsx"]);
+  setEditorDirty("ws_1", "src/editor/EditorPanel.tsx", false);
+  expect(getEditorDirtyPaths("ws_1")).toEqual([]);
+  resetCodeWorkflowStore();
 });

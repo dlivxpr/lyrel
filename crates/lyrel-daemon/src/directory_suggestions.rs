@@ -193,7 +193,7 @@ pub fn search_directory_entries(
     queue.push_back((root.clone(), String::new(), 0));
 
     let mut scanned = 0usize;
-    let mut matches: Vec<(u8, usize, DirectorySuggestionEntry)> = Vec::new();
+    let mut matches: Vec<(u8, usize, usize, DirectorySuggestionEntry)> = Vec::new();
 
     while let Some((dir_path, rel_dir, depth)) = queue.pop_front() {
         if Instant::now() >= deadline || scanned >= max_scanned {
@@ -258,15 +258,17 @@ pub fn search_directory_entries(
                 if query_lower.is_empty() {
                     matches.push((
                         0,
+                        0,
                         depth,
                         DirectorySuggestionEntry {
                             path: rel_path.clone(),
                             kind,
                         },
                     ));
-                } else if let Some(tier) = match_tier(&rel_path, &name, &query_lower) {
+                } else if let Some((tier, spread)) = match_rank(&rel_path, &name, &query_lower) {
                     matches.push((
                         tier,
+                        spread,
                         depth,
                         DirectorySuggestionEntry {
                             path: rel_path.clone(),
@@ -288,9 +290,14 @@ pub fn search_directory_entries(
     matches.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then(a.1.cmp(&b.1))
-            .then(a.2.path.cmp(&b.2.path))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.path.cmp(&b.3.path))
     });
-    matches.into_iter().take(limit).map(|(_, _, e)| e).collect()
+    matches
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, _, e)| e)
+        .collect()
 }
 
 fn try_exact_retrieval(
@@ -330,19 +337,42 @@ fn try_exact_retrieval(
     Some(DirectorySuggestionEntry { path: rel, kind })
 }
 
-fn match_tier(rel_path: &str, name: &str, query_lower: &str) -> Option<u8> {
+fn fuzzy_subsequence_spread(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let mut needle_chars = needle.chars();
+    let mut target = needle_chars.next()?;
+    let mut first_idx = None;
+    for (idx, ch) in haystack.chars().enumerate() {
+        if ch == target {
+            if first_idx.is_none() {
+                first_idx = Some(idx);
+            }
+            match needle_chars.next() {
+                Some(next) => target = next,
+                None => return Some(idx.saturating_sub(first_idx.unwrap_or(0))),
+            }
+        }
+    }
+    None
+}
+
+fn match_rank(rel_path: &str, name: &str, query_lower: &str) -> Option<(u8, usize)> {
     let name_lower = name.to_ascii_lowercase();
     let rel_lower = rel_path.to_ascii_lowercase();
     if name_lower == query_lower {
-        Some(0)
+        Some((0, 0))
     } else if name_lower.starts_with(query_lower) {
-        Some(1)
+        Some((1, 0))
     } else if name_lower.contains(query_lower) {
-        Some(2)
+        Some((2, name_lower.find(query_lower).unwrap_or(0)))
     } else if rel_lower.contains(query_lower) {
-        Some(3)
+        Some((3, rel_lower.find(query_lower).unwrap_or(0)))
+    } else if let Some(spread) = fuzzy_subsequence_spread(&name_lower, query_lower) {
+        Some((4, spread))
     } else {
-        None
+        fuzzy_subsequence_spread(&rel_lower, query_lower).map(|spread| (5, spread))
     }
 }
 
@@ -413,9 +443,8 @@ fn load_simple_gitignore_rules(root: &Path) -> Vec<String> {
     };
     content
         .lines()
-        .map(str::trim)
+        .map(|l| l.trim().replace('\\', "/"))
         .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
-        .map(ToOwned::to_owned)
         .collect()
 }
 
@@ -432,6 +461,33 @@ fn is_simple_gitignored(rel_path: &str, kind: SuggestionKind, rules: &[String]) 
             && kind != SuggestionKind::Directory
             && !rel_path.starts_with(&format!("{pat}/"))
         {
+            continue;
+        }
+        if let Some(ext_pat) = pat.strip_prefix("**/") {
+            if let Some(ext) = ext_pat.strip_prefix("*.") {
+                if file_name.ends_with(&format!(".{ext}")) {
+                    return true;
+                }
+            } else if rel_path == ext_pat
+                || rel_path.ends_with(&format!("/{ext_pat}"))
+                || file_name == ext_pat
+            {
+                return true;
+            }
+            continue;
+        }
+        if let Some(prefix) = pat.strip_suffix("/**") {
+            if rel_path == prefix || rel_path.starts_with(&format!("{prefix}/")) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(prefix) = pat.strip_suffix("/*") {
+            if let Some(rest) = rel_path.strip_prefix(&format!("{prefix}/"))
+                && !rest.contains('/')
+            {
+                return true;
+            }
             continue;
         }
         if rel_path == pat
@@ -474,5 +530,68 @@ mod tests {
             results.iter().any(|r| r.path == "src/index.ts"),
             "expected src/index.ts in results, got {results:?}"
         );
+    }
+
+    #[test]
+    fn fuzzy_recursive_walker_finds_deep_files_and_respects_gitignore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deep_dir = tmp.path().join("packages").join("app").join("src").join("editor");
+        let ignored_dir = tmp.path().join("generated").join("out");
+        std::fs::create_dir_all(&deep_dir).unwrap();
+        std::fs::create_dir_all(&ignored_dir).unwrap();
+        std::fs::write(deep_dir.join("EditorPanel.tsx"), "export {};\n").unwrap();
+        std::fs::write(deep_dir.join("debug.log"), "noise").unwrap();
+        std::fs::write(deep_dir.join("scratch.tmp"), "noise").unwrap();
+        std::fs::write(ignored_dir.join("bundle.js"), "ignored").unwrap();
+        std::fs::write(
+            tmp.path().join(".gitignore"),
+            "*.log\n**/*.tmp\ngenerated/**\n",
+        )
+        .unwrap();
+
+        let guard = DaemonStateGuard::new(tmp.path().join(".lyrel-state"));
+        let fuzzy = search_directory_entries(
+            &SearchDirectoryEntriesOptions {
+                root: tmp.path().to_path_buf(),
+                query: "edpnl".to_string(),
+                include_files: true,
+                include_directories: false,
+                respect_git_ignore: true,
+                ..Default::default()
+            },
+            &guard,
+        );
+        assert!(
+            fuzzy.iter().any(|r| r.path == "packages/app/src/editor/EditorPanel.tsx"),
+            "expected fuzzy match for deep EditorPanel.tsx, got {fuzzy:?}"
+        );
+
+        let all = search_directory_entries(
+            &SearchDirectoryEntriesOptions {
+                root: tmp.path().to_path_buf(),
+                query: String::new(),
+                include_files: true,
+                include_directories: true,
+                respect_git_ignore: true,
+                limit: Some(100),
+                ..Default::default()
+            },
+            &guard,
+        );
+        let paths: Vec<&str> = all.iter().map(|e| e.path.as_str()).collect();
+        assert!(!paths.iter().any(|p| p.ends_with(".log")), "paths={paths:?}");
+        assert!(!paths.iter().any(|p| p.ends_with(".tmp")), "paths={paths:?}");
+        assert!(!paths.iter().any(|p| p.contains("generated")), "paths={paths:?}");
+
+        // Traversal query rejected cleanly.
+        let trav = search_directory_entries(
+            &SearchDirectoryEntriesOptions {
+                root: tmp.path().to_path_buf(),
+                query: r"..\outside".to_string(),
+                ..Default::default()
+            },
+            &guard,
+        );
+        assert!(trav.is_empty());
     }
 }

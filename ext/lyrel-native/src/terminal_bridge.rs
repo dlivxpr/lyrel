@@ -951,4 +951,51 @@ mod tests {
         assert_eq!(done[0].kind, "replayComplete");
         assert_eq!(done[0].data.as_deref(), Some("hello world"));
     }
+
+    #[test]
+    fn rebinds_terminal_to_new_slot_after_reconnect_replay() {
+        let mut bridge = TerminalSlotBridge::new("host_1".to_owned());
+        bridge.register_slot(2, "term_reattach".to_owned());
+        assert_eq!(bridge.slot_for_terminal("term_reattach"), Some(2));
+
+        // Simulate reconnect assigning slot 7 to the surviving terminal ID.
+        bridge.register_slot(7, "term_reattach".to_owned());
+        assert_eq!(bridge.slot_for_terminal("term_reattach"), Some(7));
+
+        // Old slot frames are ignored; new slot frames replay cleanly.
+        assert!(
+            bridge
+                .ingest_binary_frame(TerminalStreamFrame {
+                    opcode: TerminalStreamOpcode::Output,
+                    slot: 2,
+                    payload: Bytes::from_static(b"stale"),
+                })
+                .is_empty()
+        );
+
+        let meta = encode_terminal_replay_metadata(&TerminalReplayMetadata {
+            rows: 24,
+            cols: 80,
+            retained_history_lines: 12,
+        })
+        .unwrap();
+        let begin = bridge.ingest_binary_frame(TerminalStreamFrame {
+            opcode: TerminalStreamOpcode::ReplayBegin,
+            slot: 7,
+            payload: meta,
+        });
+        assert_eq!(begin[0].kind, "replayBegin");
+        bridge.ingest_binary_frame(TerminalStreamFrame {
+            opcode: TerminalStreamOpcode::ReplayData,
+            slot: 7,
+            payload: Bytes::from_static(b"surviving scrollback\r\n"),
+        });
+        let end = bridge.ingest_binary_frame(TerminalStreamFrame {
+            opcode: TerminalStreamOpcode::ReplayEnd,
+            slot: 7,
+            payload: Bytes::new(),
+        });
+        assert_eq!(end[0].kind, "replayComplete");
+        assert_eq!(end[0].data.as_deref(), Some("surviving scrollback\r\n"));
+    }
 }

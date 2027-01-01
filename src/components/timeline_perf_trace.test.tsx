@@ -118,6 +118,7 @@ test("perf trace: cold-start baseline and mock bursty-stream (1,024 lines) incre
       width: 1280,
       height: 800,
       storage: {
+        "lyrel.bootstrap.skipAutoDaemon": "1",
         "lyrel.onboarding.state.v1": JSON.stringify({
           status: "skipped",
           currentStep: 0,
@@ -128,6 +129,8 @@ test("perf trace: cold-start baseline and mock bursty-stream (1,024 lines) incre
     await shellApp.waitFor("id:sidebar-toggle-btn");
     const shellColdStartMs = Date.now() - shellStartMs;
     console.log(`[perf] app_shell_cold_start_ms=${shellColdStartMs}`);
+    await shellApp.dispose();
+    await app.dispose();
 
     await HostRuntime.removeHost(hostId, true);
     api.dispose();

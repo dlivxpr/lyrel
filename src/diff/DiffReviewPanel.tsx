@@ -8,30 +8,38 @@
  * Composes strictly from `src/ui/` controls (zero direct `nsh/base` imports,
  * zero raw colors or palette classes). Component body runs once.
  */
-import { cleanup, effect, keymap, linkedSignal, platform, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, Clipboard, effect, keymap, linkedSignal, platform, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type { DiffEntryDto, DiffFileBodyDto, DiffSnapshotDto } from "lyrel-native";
 import {
   addReviewDraft,
   countReviewDraftsByFile,
+  getActiveDiffCompareKey,
+  getDiffCompareOverride,
+  getDiffFocusTarget,
+  getGitDiff,
   getReviewDrafts,
   removeReviewDraft,
+  setActiveDiffScope,
   updateReviewDraft,
   type ReviewDraftComment,
 } from "../store/code_workflow_store";
 import {
   Badge,
   Button,
+  ContextMenu,
   DiffView,
   Empty,
   FileIcon,
   Icon,
-  Input,
+  IconButton,
+  MenuItem,
+  MenuSeparator,
+  Popover,
   Select,
   Surface,
   Textarea,
-  Toggle,
-  ToggleGroup,
+  Tooltip,
   type DiffAnnotation,
   type DiffChange,
   type DiffDecoration,
@@ -59,7 +67,12 @@ import {
   normalizeDiffPath,
 } from "./diff_projection";
 import {
+  formatDiffSelectionSnippet,
+  formatFileDiffHandoff,
+  packageDiffSnippetToComposer,
   packageReviewDraftsToComposer,
+  resolveReviewComposerTarget,
+  type DiffComposerHandoff,
   type PackagedReviewBundle,
 } from "./review_handoff";
 
@@ -75,8 +88,14 @@ export interface LoadedDiffEntryResult {
 export interface DiffReviewPanelProps {
   /** Authoritative workspace owning inline review drafts & packaged composer attachments. */
   workspaceId: string;
+  /** Optional Daemon `serverId` used with `cwd` to read `code_workflow_store` snapshots by active compare key. */
+  serverId?: string;
+  /** Optional working directory used with `serverId` when `snapshot` is omitted. */
+  cwd?: string;
   /** Optional target agent/draft id inside `workspaceId` for syncing into `draftStore`. */
   agentOrDraftId?: string;
+  /** Optional fallback draft composer ID when `agentOrDraftId` is undefined (defaults to `"draft"`). */
+  draftComposerId?: string;
   /** Optional reassembled binary `diff` frame projection from `code_workflow_store`. */
   snapshot?: DiffSnapshotDto | null;
   /** Optional raw unified patch string when not consuming a `DiffSnapshotDto`. */
@@ -95,6 +114,10 @@ export interface DiffReviewPanelProps {
   reducedMotion?: boolean;
   /** Initial layout override (defaults to `"split"` on Desktop, `"unified"` on Mobile). */
   initialLayout?: DiffLayout;
+  /** Fired when user toggles compare scope (`all | uncommitted | committed`). */
+  onScopeChange?: (scope: "all" | "uncommitted" | "committed") => void;
+  /** Fired when user toggles diff layout (`split | unified`). */
+  onLayoutChange?: (layout: DiffLayout) => void;
   /** Fired when `oldValue`/`newValue` mutate via `revertHunk` or `acceptHunk`. */
   onChange?: (change: DiffChange) => void;
   /** Optional hook notified whenever the user clicks Revert on a hunk. */
@@ -108,10 +131,18 @@ export interface DiffReviewPanelProps {
   ) => Promise<LoadedDiffEntryResult | null>;
   /** Optional callback fired after packaging review drafts into the Composer. */
   onPackagedToComposer?: (bundle: PackagedReviewBundle) => void;
+  /** Unified callback fired when review comments, selected diff lines, or a whole file diff are handed to the Composer (including `draft` targets). */
+  onSendToComposer?: (handoff: DiffComposerHandoff) => Promise<void> | void;
   /** Optional available Agent targets for the review handoff selector. */
   reviewTargets?: readonly { value: string; title: string }[];
   /** Direct-send is opt-in; omitted means the panel reports that direct send is unsupported. */
   onDirectSendReview?: (bundle: PackagedReviewBundle) => Promise<void> | void;
+  /** Hides duplicate scope selector/stats and file chips row when embedded beside the Changes side pane. */
+  hideScopeControls?: boolean;
+  /** Optional refresh callback wired to the Paseo diff toolbar Refresh icon. */
+  onRefresh?: () => void;
+  /** Optional refreshing state for disabling/spinning the toolbar Refresh icon. */
+  refreshing?: boolean;
   /** Optional stable test identifier. */
   testID?: string;
   /** Optional layout classes. */
@@ -123,6 +154,15 @@ interface PendingAddDraft {
   readonly side: DiffSide;
   readonly lineNumber: number;
   readonly annotationLine: number;
+}
+
+interface ResolvedLineSelection {
+  readonly range: DiffLineRange;
+  readonly filePath: string;
+  readonly side: DiffSide;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly text: string;
 }
 
 let reviewDraftSeq = 1;
@@ -154,17 +194,47 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
   const expandAll = signal(false);
   const ignoreWhitespace = signal(false);
   const softWrap = signal(false);
-  const reviewTarget = signal(props.agentOrDraftId?.trim() ?? "");
+  const reviewTarget = linkedSignal(() => props.agentOrDraftId?.trim() ?? "");
+
+  const resolvedSnapshot = (): DiffSnapshotDto | null => {
+    if (props.snapshot !== undefined) {
+      return props.snapshot;
+    }
+    if (props.serverId && props.cwd) {
+      const cmpKey = getActiveDiffCompareKey(props.workspaceId);
+      return (
+        getGitDiff(props.serverId, props.cwd, cmpKey) ??
+        getGitDiff(props.serverId, props.cwd)
+      );
+    }
+    return null;
+  };
+
+  const activeScope = (): "all" | "uncommitted" | "committed" => {
+    const override = getDiffCompareOverride(props.workspaceId);
+    if (override?.mode === "unstaged") return "uncommitted";
+    if (override?.mode === "staged") return "committed";
+    return "all";
+  };
+
   const revisionKey = () => {
-    const snap = props.snapshot;
+    const snap = resolvedSnapshot();
     return snap ? `${snap.revision}:${snap.headSha}:${snap.baseSha}` : "none";
   };
   const selectedFilePath = signal<string | null>(null);
+  const focusedFilePath = linkedSignal<string | null>(() => {
+    void props.workspaceId;
+    return null;
+  });
+  const collapsedFilesByWs = signal<Record<string, readonly string[]>>({});
+  const diffRefReady = signal(0);
+
   effect(() => {
-    const snap = props.snapshot;
+    const snap = resolvedSnapshot();
     const current = selectedFilePath();
     if (!current || !snap) return;
-    const stillPresent = snap.files.some((f) => f.path === current);
+    const normCur = normalizeDiffPath(current);
+    const stillPresent = snap.files.some((f) => normalizeDiffPath(f.path) === normCur);
     if (!stillPresent) {
       queueMicrotask(() => {
         if (selectedFilePath() === current) {
@@ -180,6 +250,10 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
   const viewportHeight = signal(0);
   const activeHunkIndex = signal<number | null>(null);
   const selectedLine = linkedSignal<DiffLine | null>(() => {
+    void props.workspaceId;
+    return null;
+  });
+  const lineSelection = linkedSignal<ResolvedLineSelection | null>(() => {
     void props.workspaceId;
     return null;
   });
@@ -221,6 +295,10 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
     void props.workspaceId;
     return null;
   });
+  const feedbackMenuOpen = linkedSignal(() => {
+    void props.workspaceId;
+    return false;
+  });
 
   // Manual on-demand fallback loading state (stale-response guarded).
   const loadedBodies = linkedSignal<Record<string, DiffFileBodyDto>>(() => {
@@ -243,15 +321,45 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
     void revisionKey();
     return {};
   });
+  const sendingFileToChat = linkedSignal(() => {
+    void props.workspaceId;
+    return false;
+  });
 
   let diffRef: DiffViewRef | undefined;
   let loadSeq = 0;
+  let sendFileSeq = 0;
+  let selectionSeq = 0;
+  let collapseSyncSeq = 0;
+  let lastConsumedFocusKey: string | null = null;
   let disposed = false;
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  const inFlightLoads = new Map<string, Promise<LoadedDiffEntryResult | null>>();
   let stopInlineReviewKeys: (() => void) | null = null;
+  let stopPanelNavKeys: (() => void) | null = null;
+
+  const showTransientNotice = (msg: string, durationMs = 2500) => {
+    if (noticeTimer !== null) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    noticeMessage.set(msg);
+    noticeTimer = setTimeout(() => {
+      noticeTimer = null;
+      if (!disposed && noticeMessage() === msg) {
+        noticeMessage.set(null);
+      }
+    }, durationMs);
+  };
 
   const clearInlineReviewKeys = () => {
     stopInlineReviewKeys?.();
     stopInlineReviewKeys = null;
+  };
+
+  const clearPanelNavKeys = () => {
+    stopPanelNavKeys?.();
+    stopPanelNavKeys = null;
   };
 
   const bindInlineReviewKeys = (onSave: () => void, onCancel: () => void) => {
@@ -268,16 +376,44 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
   effect(() => {
     void revisionKey();
     loadSeq += 1;
+    inFlightLoads.clear();
   });
 
   cleanup(() => {
     disposed = true;
     loadSeq += 1;
+    sendFileSeq += 1;
+    selectionSeq += 1;
+    collapseSyncSeq += 1;
+    if (noticeTimer !== null) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    inFlightLoads.clear();
     clearInlineReviewKeys();
+    clearPanelNavKeys();
   });
 
   const isTwoTextMode = (): boolean =>
-    (localOld() !== null || localNew() !== null) && !props.snapshot;
+    (localOld() !== null || localNew() !== null) && !resolvedSnapshot();
+
+  const collapsedFilesForWs = (): readonly string[] =>
+    collapsedFilesByWs()[props.workspaceId] ?? [];
+
+  const setFileCollapsedState = (filePath: string, collapsed: boolean) => {
+    const norm = normalizeDiffPath(filePath);
+    if (!norm) return;
+    const prevList = collapsedFilesByWs()[props.workspaceId] ?? [];
+    const has = prevList.includes(norm);
+    if (collapsed === has) return;
+    const nextList = collapsed
+      ? [...prevList, norm]
+      : prevList.filter((p) => p !== norm);
+    collapsedFilesByWs.update((prev) => ({
+      ...prev,
+      [props.workspaceId]: nextList,
+    }));
+  };
 
   const activeLoadedPathsSet = (): Set<string> => {
     const set = new Set<string>();
@@ -293,8 +429,10 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
   const resolveActiveFilePath = (): string => {
     const chosen = selectedFilePath();
     if (chosen) return normalizeDiffPath(chosen);
+    const focused = focusedFilePath();
+    if (focused) return normalizeDiffPath(focused);
     if (props.filePath) return normalizeDiffPath(props.filePath);
-    const snap = props.snapshot;
+    const snap = resolvedSnapshot();
     if (snap && snap.entries.length > 0) {
       return normalizeDiffPath(snap.entries[0].path);
     }
@@ -303,7 +441,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
 
   const computedPatch = (): string | null => {
     if (isTwoTextMode()) return null;
-    const snap = props.snapshot;
+    const snap = resolvedSnapshot();
     if (snap) {
       const selected = selectedFilePath();
       const extraBodies = loadedBodies();
@@ -332,7 +470,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
 
   const computedDecorations = (): DiffDecoration[] => {
     if (isTwoTextMode()) return [];
-    const snap = props.snapshot;
+    const snap = resolvedSnapshot();
     if (!snap) return [];
     const selected = selectedFilePath();
     const extraBodies = loadedBodies();
@@ -358,7 +496,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
     entry: DiffEntryDto;
     reason: DiffFallbackReason;
   }> => {
-    const snap = props.snapshot;
+    const snap = resolvedSnapshot();
     if (!snap) return [];
     const loadedSet = activeLoadedPathsSet();
     const selected = selectedFilePath();
@@ -384,7 +522,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
   const visibleDrafts = (): readonly ReviewDraftComment[] => {
     const all = workspaceDrafts();
     const selected = selectedFilePath();
-    const snap = props.snapshot;
+    const snap = resolvedSnapshot();
     if (selected) {
       const normSel = normalizeDiffPath(selected);
       return all.filter((d) => normalizeDiffPath(d.filePath) === normSel);
@@ -433,7 +571,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
         const info = await diffRef.lineInfo(range.side, range.end);
         if (info) {
           resolvedLineNumber = info.number;
-          if (typeof info.file === "number" && props.snapshot) {
+          if (typeof info.file === "number" && resolvedSnapshot()) {
             const files = await diffRef.files();
             const match = files.find((f) => f.index === info.file);
             if (match) {
@@ -484,12 +622,11 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
     pendingAdd.set(null);
     addBody.set("");
     addError.set(null);
-    noticeMessage.set(
-      t("diffReview.commentAddedNotice", {
-        path: pending.filePath,
-        line: pending.lineNumber,
-      }),
-    );
+    if (noticeTimer !== null) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    noticeMessage.set(null);
   };
 
   const startEditComment = (draft: ReviewDraftComment) => {
@@ -511,7 +648,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
     editingDraftId.set(null);
     editBody.set("");
     editError.set(null);
-    noticeMessage.set(t("diffReview.commentUpdatedNotice"));
+    showTransientNotice(t("diffReview.commentUpdatedNotice"));
   };
 
   const deleteComment = (draftId: string) => {
@@ -521,52 +658,516 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
       editBody.set("");
       editError.set(null);
     }
-    noticeMessage.set(t("diffReview.commentDeletedNotice"));
+    if (getReviewDrafts(props.workspaceId).length === 0) {
+      feedbackMenuOpen.set(false);
+    }
+    showTransientNotice(t("diffReview.commentDeletedNotice"));
   };
 
-  const packageReviewBundle = (): PackagedReviewBundle | null => {
+  const packageReviewBundle = (targetOverride?: string): {
+    bundle: PackagedReviewBundle;
+    targetId: string;
+    isDraftTarget: boolean;
+  } | null => {
     const count = getReviewDrafts(props.workspaceId).length;
     if (count === 0) return null;
-    const target = reviewTarget().trim();
-    if (!target) {
-      noticeMessage.set(t("diffReview.noTargetComposerNotice"));
-      return null;
-    }
+    const explicitTarget = (targetOverride ?? reviewTarget()).trim();
+    const targetId = resolveReviewComposerTarget(explicitTarget, props.draftComposerId);
     const bundle = packageReviewDraftsToComposer({
       workspaceId: props.workspaceId,
-      agentOrDraftId: target,
+      agentOrDraftId: targetId,
       label: t("diffReview.packageAttachmentLabel", { count }),
     });
-    return bundle;
+    if (!bundle) return null;
+    return {
+      bundle,
+      targetId,
+      isDraftTarget: !explicitTarget,
+    };
   };
 
   const handlePackageToComposer = () => {
-    const bundle = packageReviewBundle();
-    if (!bundle) return;
-    const count = bundle.commentCount;
-    noticeMessage.set(
+    const packed = packageReviewBundle();
+    if (!packed) return;
+    const { bundle, targetId, isDraftTarget } = packed;
+    showTransientNotice(
       t("diffReview.packagedNotice", {
         count: bundle.commentCount,
         files: bundle.fileCount,
       }),
     );
     props.onPackagedToComposer?.(bundle);
+    void props.onSendToComposer?.({
+      kind: "review_comments",
+      workspaceId: props.workspaceId,
+      targetId,
+      isDraftTarget,
+      markdown: bundle.markdown,
+      attachment: bundle.attachment,
+      draftAttachment: bundle.draftAttachment,
+    });
   };
 
-  const handleDirectSend = async () => {
+  const handleDirectSend = async (targetOverride?: string) => {
     if (!props.onDirectSendReview) {
-      noticeMessage.set(t("diffReview.directSendUnavailable"));
+      showTransientNotice(t("diffReview.directSendUnavailable"));
       return;
     }
-    const bundle = packageReviewBundle();
-    if (!bundle) return;
+    const packed = packageReviewBundle(targetOverride);
+    if (!packed) return;
+    const { bundle } = packed;
     try {
       await props.onDirectSendReview(bundle);
-      noticeMessage.set(t("diffReview.directSentNotice", { count: bundle.commentCount }));
+      showTransientNotice(t("diffReview.directSentNotice", { count: bundle.commentCount }));
     } catch (err) {
-      noticeMessage.set(t("diffReview.directSendError", { error: String(err) }));
+      showTransientNotice(t("diffReview.directSendError", { error: String(err) }));
     }
   };
+
+  const extractFallbackSelectedText = (
+    filePath: string,
+    side: DiffSide,
+    startLine: number,
+    endLine: number,
+  ): string => {
+    const snap = resolvedSnapshot();
+    if (snap) {
+      const norm = normalizeDiffPath(filePath);
+      const body =
+        loadedBodies()[norm] ??
+        snap.files.find((f) => normalizeDiffPath(f.path) === norm);
+      if (body) {
+        const matched: string[] = [];
+        for (const hunk of body.hunks) {
+          let oldLn = Math.max(1, hunk.oldStart);
+          let newLn = Math.max(1, hunk.newStart);
+          for (const ln of hunk.lines) {
+            if (ln.kind === "header") continue;
+            if (ln.kind === "context") {
+              const cur = side === "old" ? oldLn : newLn;
+              if (cur >= startLine && cur <= endLine) matched.push(ln.content);
+              oldLn += 1;
+              newLn += 1;
+            } else if (ln.kind === "remove") {
+              if (side === "old" && oldLn >= startLine && oldLn <= endLine) {
+                matched.push(ln.content);
+              }
+              oldLn += 1;
+            } else if (ln.kind === "add") {
+              if (side === "new" && newLn >= startLine && newLn <= endLine) {
+                matched.push(ln.content);
+              }
+              newLn += 1;
+            }
+          }
+        }
+        if (matched.length > 0) return matched.join("\n");
+      }
+    }
+    const source = side === "old" ? localOld() : localNew();
+    if (typeof source === "string" && source.length > 0) {
+      const allLines = source.split(/\r\n|\r|\n/);
+      return allLines
+        .slice(Math.max(0, startLine - 1), Math.max(startLine, endLine))
+        .join("\n");
+    }
+    return "";
+  };
+
+  const handleLineSelectionChange = async (range: DiffLineRange | null) => {
+    if (!range) {
+      selectionSeq += 1;
+      lineSelection.set(null);
+      return;
+    }
+    const seq = ++selectionSeq;
+    const wsId = props.workspaceId;
+    const ref = diffRef;
+    let resolvedFile = resolveActiveFilePath();
+    let startLine = range.start + 1;
+    let endLine = Math.max(startLine, range.end + 1);
+    let text = "";
+
+    if (ref) {
+      try {
+        const [startInfo, endInfo, rawSelected, files] = await Promise.all([
+          ref.lineInfo(range.side, range.start),
+          ref.lineInfo(range.side, range.end),
+          ref.selectedText(),
+          resolvedSnapshot() ? ref.files() : Promise.resolve([] as DiffFile[]),
+        ]);
+        if (disposed || seq !== selectionSeq || props.workspaceId !== wsId) {
+          return;
+        }
+        if (startInfo) {
+          startLine = startInfo.number;
+          if (typeof startInfo.file === "number") {
+            const match = files.find((f) => f.index === startInfo.file);
+            if (match) {
+              resolvedFile = normalizeDiffPath(match.path);
+            }
+          }
+        }
+        if (endInfo) {
+          endLine = Math.max(startLine, endInfo.number);
+        }
+        text = rawSelected;
+      } catch {
+        // Fallback to range-derived coordinates.
+      }
+    }
+
+    if (disposed || seq !== selectionSeq || props.workspaceId !== wsId) {
+      return;
+    }
+    if (!text) {
+      text = extractFallbackSelectedText(
+        resolvedFile,
+        range.side,
+        startLine,
+        endLine,
+      );
+    }
+
+    lineSelection.set({
+      range,
+      filePath: resolvedFile,
+      side: range.side,
+      startLine,
+      endLine,
+      text,
+    });
+  };
+
+  const clearLineSelection = () => {
+    selectionSeq += 1;
+    lineSelection.set(null);
+    diffRef?.setSelectedLines(null);
+  };
+
+  const handleAddSelectionToChat = () => {
+    const sel = lineSelection();
+    if (!sel) return;
+    const markdown = formatDiffSelectionSnippet({
+      filePath: sel.filePath,
+      side: sel.side,
+      startLine: sel.startLine,
+      endLine: sel.endLine,
+      text: sel.text,
+      language: detectLanguageFromPath(sel.filePath),
+    });
+    const handoff = packageDiffSnippetToComposer({
+      workspaceId: props.workspaceId,
+      agentOrDraftId: reviewTarget().trim() || undefined,
+      draftComposerId: props.draftComposerId,
+      kind: "diff_selection",
+      filePath: sel.filePath,
+      side: sel.side,
+      startLine: sel.startLine,
+      endLine: sel.endLine,
+      markdown,
+    });
+    clearLineSelection();
+    showTransientNotice(
+      t("diffReview.packagedNotice", {
+        count: 1,
+        files: 1,
+      }),
+    );
+    void props.onSendToComposer?.(handoff);
+  };
+
+  const handleAddSelectionComment = () => {
+    const sel = lineSelection();
+    if (!sel) return;
+    openAddDraftForLine(
+      sel.filePath,
+      sel.side,
+      sel.endLine,
+      sel.range.end,
+    );
+  };
+
+  const resolveEntryPatchFromState = (
+    snap: DiffSnapshotDto | null,
+    norm: string,
+    entry?: DiffEntryDto,
+  ): string => {
+    if (snap) {
+      const targetEntry =
+        entry ?? snap.entries.find((e) => normalizeDiffPath(e.path) === norm);
+      const body =
+        loadedBodies()[norm] ??
+        snap.files.find((f) => normalizeDiffPath(f.path) === norm);
+      if (loadedPatches()[norm]) {
+        return loadedPatches()[norm];
+      }
+      if (body && body.hunks.length > 0) {
+        const effectiveEntry: DiffEntryDto = targetEntry ?? {
+          path: body.path,
+          oldPath: null,
+          change: "modified",
+          content: "text",
+          additions: 0,
+          deletions: 0,
+          body: true,
+        };
+        return diffFileBodyToUnifiedPatch(effectiveEntry, body);
+      }
+      return "";
+    }
+    if (typeof props.patch === "string") {
+      return props.patch;
+    }
+    if (isTwoTextMode()) {
+      return [
+        `--- a/${norm}`,
+        `+++ b/${norm}`,
+        ...(localOld() ?? "").split(/\r\n|\r|\n/).map((l) => `-${l}`),
+        ...(localNew() ?? "").split(/\r\n|\r|\n/).map((l) => `+${l}`),
+      ].join("\n");
+    }
+    return "";
+  };
+
+  const handleSendFileDiffToChat = async (filePathOverride?: string) => {
+    if (sendingFileToChat()) return;
+    const filePath = filePathOverride ?? resolveActiveFilePath();
+    const norm = normalizeDiffPath(filePath);
+    const snap = resolvedSnapshot();
+    const entry = snap?.entries.find((e) => normalizeDiffPath(e.path) === norm);
+    let change: string | undefined = entry?.change;
+    let additions: number | undefined = entry?.additions;
+    let deletions: number | undefined = entry?.deletions;
+    let patchText = resolveEntryPatchFromState(snap, norm, entry);
+
+    if (!patchText && snap && entry) {
+      const classified = classifyDiffEntry(snap, entry, activeLoadedPathsSet());
+      const reason: DiffFallbackReason =
+        classified === "renderable" ? "omitted" : classified;
+      if (reason === "binary") {
+        noticeMessage.set(t("diffReview.fallbackBinaryUnavailable"));
+        return;
+      }
+      if (!props.onLoadEntryOnDemand) {
+        noticeMessage.set(t("diffReview.fallbackNoLoader"));
+        return;
+      }
+
+      const seq = ++sendFileSeq;
+      const wsId = props.workspaceId;
+      sendingFileToChat.set(true);
+      try {
+        const result = await loadEntryOnDemandWithResult(entry, reason);
+        if (disposed || seq !== sendFileSeq || props.workspaceId !== wsId) {
+          return;
+        }
+        if (typeof result?.patch === "string" && result.patch.length > 0) {
+          patchText = result.patch;
+        } else if (result?.body && result.body.hunks.length > 0) {
+          patchText = diffFileBodyToUnifiedPatch(entry, result.body);
+        } else if (
+          result &&
+          (result.oldValue !== undefined || result.newValue !== undefined)
+        ) {
+          patchText = [
+            `--- a/${norm}`,
+            `+++ b/${norm}`,
+            ...(result.oldValue ?? "").split(/\r\n|\r|\n/).map((l) => `-${l}`),
+            ...(result.newValue ?? "").split(/\r\n|\r|\n/).map((l) => `+${l}`),
+          ].join("\n");
+        }
+        if (!patchText) {
+          const latestSnap = resolvedSnapshot();
+          const latestEntry =
+            latestSnap?.entries.find((e) => normalizeDiffPath(e.path) === norm) ??
+            entry;
+          change = latestEntry.change;
+          additions = latestEntry.additions;
+          deletions = latestEntry.deletions;
+          patchText = resolveEntryPatchFromState(latestSnap, norm, latestEntry);
+        }
+        if (!patchText) {
+          noticeMessage.set(
+            loadErrors()[norm] ??
+              result?.message ??
+              loadNotices()[norm] ??
+              t("diffReview.emptyDesc"),
+          );
+          return;
+        }
+      } catch (err) {
+        if (!disposed && seq === sendFileSeq && props.workspaceId === wsId) {
+          noticeMessage.set(
+            t("diffReview.fallbackLoadError", { error: String(err) }),
+          );
+        }
+        return;
+      } finally {
+        if (!disposed && seq === sendFileSeq) {
+          sendingFileToChat.set(false);
+        }
+      }
+    }
+
+    if (!patchText) {
+      noticeMessage.set(t("diffReview.emptyDesc"));
+      return;
+    }
+
+    const markdown = formatFileDiffHandoff({
+      filePath: norm,
+      patch: patchText,
+      change,
+      additions,
+      deletions,
+    });
+    const handoff = packageDiffSnippetToComposer({
+      workspaceId: props.workspaceId,
+      agentOrDraftId: reviewTarget().trim() || undefined,
+      draftComposerId: props.draftComposerId,
+      kind: "file_diff",
+      filePath: norm,
+      markdown,
+    });
+    showTransientNotice(
+      t("diffReview.packagedNotice", {
+        count: 1,
+        files: 1,
+      }),
+    );
+    void props.onSendToComposer?.(handoff);
+  };
+
+  // Preserve per-file collapse state across layout switches and snapshot updates.
+  effect(() => {
+    const _ready = diffRefReady();
+    const _layout = layout();
+    const _patch = computedPatch();
+    const collapsedList = collapsedFilesForWs();
+    if (!diffRef || isTwoTextMode() || collapsedList.length === 0) return;
+    const seq = ++collapseSyncSeq;
+    const ref = diffRef;
+    const wsId = props.workspaceId;
+    queueMicrotask(() => {
+      if (disposed || seq !== collapseSyncSeq || props.workspaceId !== wsId) return;
+      void ref
+        .files()
+        .then((files) => {
+          if (disposed || seq !== collapseSyncSeq || props.workspaceId !== wsId) return;
+          for (const f of files) {
+            const norm = normalizeDiffPath(f.path);
+            if (collapsedList.includes(norm) && !f.collapsed) {
+              ref.collapseFile(f.path);
+            }
+          }
+        })
+        .catch(() => {});
+    });
+  });
+
+  // Consume DiffFocusTarget (from ChangesSidePane / Explorer) whenever `nonce` advances.
+  effect(() => {
+    const wsId = props.workspaceId;
+    const target = getDiffFocusTarget(wsId);
+    const _ready = diffRefReady();
+    const snap = resolvedSnapshot();
+    const patchStr = computedPatch();
+    const twoText = isTwoTextMode();
+
+    if (!target) return;
+    const targetPath = normalizeDiffPath(target.path);
+    const focusKey = `${wsId}:${target.nonce}:${targetPath}:${target.line ?? ""}`;
+    if (focusKey === lastConsumedFocusKey) return;
+
+    const curScope = activeScope();
+    if (
+      (target.section === "staged" && curScope === "uncommitted") ||
+      ((target.section === "unstaged" || target.section === "untracked") &&
+        curScope === "committed")
+    ) {
+      queueMicrotask(() => {
+        if (!disposed && props.workspaceId === wsId) {
+          setActiveDiffScope(wsId, "all");
+          props.onScopeChange?.("all");
+        }
+      });
+      return;
+    }
+
+    const entryExists = snap
+      ? snap.entries.some((e) => normalizeDiffPath(e.path) === targetPath)
+      : twoText || Boolean(patchStr && patchStr.includes(targetPath));
+    if (!entryExists) return;
+
+    const currentSel = selectedFilePath();
+    if (currentSel !== null && normalizeDiffPath(currentSel) !== targetPath) {
+      queueMicrotask(() => {
+        if (!disposed && props.workspaceId === wsId) {
+          selectedFilePath.set(null);
+        }
+      });
+      return;
+    }
+
+    const ref = diffRef;
+    const fallbackOnly = snap
+      ? visibleFallbackEntries().some(
+          ({ entry }) => normalizeDiffPath(entry.path) === targetPath,
+        ) && !snap.files.some((f) => normalizeDiffPath(f.path) === targetPath)
+      : false;
+
+    if (fallbackOnly) {
+      lastConsumedFocusKey = focusKey;
+      queueMicrotask(() => {
+        if (!disposed && props.workspaceId === wsId) {
+          focusedFilePath.set(targetPath);
+          setFileCollapsedState(targetPath, false);
+        }
+      });
+      return;
+    }
+
+    if (!ref) return;
+
+    lastConsumedFocusKey = focusKey;
+    queueMicrotask(() => {
+      if (disposed || props.workspaceId !== wsId) return;
+      focusedFilePath.set(targetPath);
+      setFileCollapsedState(targetPath, false);
+
+      if (twoText) {
+        if (typeof target.line === "number" && target.line > 0) {
+          ref.revealLine("new", Math.max(0, target.line - 1), {
+            vertical: "center",
+          });
+        }
+        return;
+      }
+
+      void ref
+        .files()
+        .then((files) => {
+          if (disposed || props.workspaceId !== wsId) return;
+          const match =
+            files.find((f) => normalizeDiffPath(f.path) === targetPath) ??
+            (files.length === 1 ? files[0] : undefined);
+          if (!match) return;
+          if (match.collapsed) {
+            ref.expandFile(match.path);
+          }
+          if (typeof target.line === "number" && target.line > 0) {
+            ref.revealLine("new", Math.max(0, target.line - 1), {
+              path: match.path,
+              vertical: "center",
+            });
+          } else {
+            ref.scrollToFile(match.path);
+          }
+        })
+        .catch(() => {});
+    });
+  });
 
   const handleRevertHunk = (hunk: DiffHunk) => {
     hunkDecisions.update((prev) => ({ ...prev, [String(hunk.index)]: "reverted" }));
@@ -580,12 +1181,17 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
     props.onAcceptHunk?.(hunk, resolveActiveFilePath());
   };
 
-  const handleLoadEntryOnDemand = async (
+  const loadEntryOnDemandWithResult = (
     entry: DiffEntryDto,
     reason: DiffFallbackReason,
-  ) => {
+  ): Promise<LoadedDiffEntryResult | null> => {
     const norm = normalizeDiffPath(entry.path);
-    if (loadingPaths()[norm]) return;
+    const targetWorkspace = props.workspaceId;
+    const flightKey = `${targetWorkspace}:${revisionKey()}:${norm}`;
+    const existing = inFlightLoads.get(flightKey);
+    if (existing) {
+      return existing;
+    }
     if (!props.onLoadEntryOnDemand) {
       loadNotices.update((prev) => ({
         ...prev,
@@ -594,11 +1200,10 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
             ? t("diffReview.fallbackBinaryUnavailable")
             : t("diffReview.fallbackNoLoader"),
       }));
-      return;
+      return Promise.resolve(null);
     }
 
-    const seq = ++loadSeq;
-    const targetWorkspace = props.workspaceId;
+    const seq = loadSeq;
     loadingPaths.update((prev) => ({ ...prev, [norm]: true }));
     loadErrors.update((prev) => {
       const next = { ...prev };
@@ -611,52 +1216,67 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
       return next;
     });
 
-    try {
-      const result = await props.onLoadEntryOnDemand(entry, reason);
-      if (disposed || seq !== loadSeq || props.workspaceId !== targetWorkspace) {
-        return;
+    const promise = (async (): Promise<LoadedDiffEntryResult | null> => {
+      try {
+        const result = await props.onLoadEntryOnDemand!(entry, reason);
+        if (disposed || seq !== loadSeq || props.workspaceId !== targetWorkspace) {
+          return null;
+        }
+        if (!result) {
+          loadNotices.update((prev) => ({
+            ...prev,
+            [norm]:
+              reason === "binary"
+                ? t("diffReview.fallbackBinaryUnavailable")
+                : t("diffReview.fallbackNoLoader"),
+          }));
+          return null;
+        }
+        if (result.body) {
+          loadedBodies.update((prev) => ({ ...prev, [norm]: result.body! }));
+          noticeMessage.set(t("diffReview.fallbackLoadedNotice", { path: entry.path }));
+        } else if (typeof result.patch === "string" && result.patch.length > 0) {
+          loadedPatches.update((prev) => ({ ...prev, [norm]: result.patch! }));
+          noticeMessage.set(t("diffReview.fallbackLoadedNotice", { path: entry.path }));
+        } else if (result.message) {
+          loadNotices.update((prev) => ({ ...prev, [norm]: result.message! }));
+        } else {
+          loadNotices.update((prev) => ({
+            ...prev,
+            [norm]:
+              reason === "binary"
+                ? t("diffReview.fallbackBinaryUnavailable")
+                : t("diffReview.fallbackNoLoader"),
+          }));
+        }
+        return result;
+      } catch (err) {
+        if (disposed || seq !== loadSeq || props.workspaceId !== targetWorkspace) {
+          return null;
+        }
+        loadErrors.update((prev) => ({ ...prev, [norm]: String(err) }));
+        return null;
+      } finally {
+        inFlightLoads.delete(flightKey);
+        if (!disposed && seq === loadSeq) {
+          loadingPaths.update((prev) => {
+            const next = { ...prev };
+            delete next[norm];
+            return next;
+          });
+        }
       }
-      if (!result) {
-        loadNotices.update((prev) => ({
-          ...prev,
-          [norm]:
-            reason === "binary"
-              ? t("diffReview.fallbackBinaryUnavailable")
-              : t("diffReview.fallbackNoLoader"),
-        }));
-        return;
-      }
-      if (result.body) {
-        loadedBodies.update((prev) => ({ ...prev, [norm]: result.body! }));
-        noticeMessage.set(t("diffReview.fallbackLoadedNotice", { path: entry.path }));
-      } else if (typeof result.patch === "string" && result.patch.length > 0) {
-        loadedPatches.update((prev) => ({ ...prev, [norm]: result.patch! }));
-        noticeMessage.set(t("diffReview.fallbackLoadedNotice", { path: entry.path }));
-      } else if (result.message) {
-        loadNotices.update((prev) => ({ ...prev, [norm]: result.message! }));
-      } else {
-        loadNotices.update((prev) => ({
-          ...prev,
-          [norm]:
-            reason === "binary"
-              ? t("diffReview.fallbackBinaryUnavailable")
-              : t("diffReview.fallbackNoLoader"),
-        }));
-      }
-    } catch (err) {
-      if (disposed || seq !== loadSeq || props.workspaceId !== targetWorkspace) {
-        return;
-      }
-      loadErrors.update((prev) => ({ ...prev, [norm]: String(err) }));
-    } finally {
-      if (!disposed && seq === loadSeq) {
-        loadingPaths.update((prev) => {
-          const next = { ...prev };
-          delete next[norm];
-          return next;
-        });
-      }
-    }
+    })();
+
+    inFlightLoads.set(flightKey, promise);
+    return promise;
+  };
+
+  const handleLoadEntryOnDemand = async (
+    entry: DiffEntryDto,
+    reason: DiffFallbackReason,
+  ) => {
+    await loadEntryOnDemandWithResult(entry, reason);
   };
 
   const handleToggleExpandAll = () => {
@@ -685,121 +1305,100 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
         testID={`review-annotation-${safeId}`}
         variant="card"
         bordered
-        class="my-1 gap-1.5 rounded-lg border-border-accent bg-surface-2 px-3 py-2"
+        class="my-1 rounded-md border-border/70 bg-card/80 px-2.5 py-1.5"
       >
         {() => {
           const current = draft();
           if (!current) return null;
 
-          return (
-            <View class="gap-1.5">
-              <View class="flex-row flex-wrap items-center justify-between gap-2">
-                <View class="flex-row items-center gap-1.5">
-                  <Badge variant="info" size="sm">
-                    {t("diffReview.draftBadge")}
-                  </Badge>
-                  <Text class="font-mono text-xs text-muted-foreground tabular-nums">
-                    {t("diffReview.commentLocation", {
-                      side: current.side,
-                      line: current.lineNumber,
-                    })}
-                  </Text>
-                </View>
-
-                {isEditing() ? null : (
-                  <View class="flex-row items-center gap-1">
-                    <Button
-                      testID={`review-edit-${safeId}`}
-                      variant="ghost"
-                      size={controlSize()}
-                      reducedMotion={props.reducedMotion}
-                      onPress={() => startEditComment(current)}
-                    >
-                      <View class="flex-row items-center gap-1">
-                        <Icon name="pencil" size="xs" tone="muted-foreground" />
-                        <Text class="text-xs font-medium text-foreground">
-                          {t("diffReview.editComment")}
-                        </Text>
-                      </View>
-                    </Button>
-                    <Button
-                      testID={`review-delete-${safeId}`}
-                      variant="ghost"
-                      size={controlSize()}
-                      reducedMotion={props.reducedMotion}
-                      accessibilityLabel={`${t("diffReview.deleteComment")} ${current.filePath}:${current.lineNumber}`}
-                      onPress={() => deleteComment(current.id)}
-                    >
-                      <View class="flex-row items-center gap-1">
-                        <Icon name="trash" size="xs" tone="destructive" />
-                        <Text class="text-xs font-medium text-destructive">
-                          {t("diffReview.deleteComment")}
-                        </Text>
-                      </View>
-                    </Button>
-                  </View>
-                )}
-              </View>
-
-              {isEditing() ? (
-                <View class="gap-1.5">
-                  <Textarea
-                    testID={`review-edit-input-${safeId}`}
-                    value={editBody()}
-                    rows={2}
-                    placeholder={t("diffReview.commentPlaceholder")}
-                    accessibilityLabel={t("diffReview.commentPlaceholder")}
-                    invalid={Boolean(editError())}
+          if (isEditing()) {
+            return (
+              <View class="gap-1.5">
+                <Textarea
+                  testID={`review-edit-input-${safeId}`}
+                  value={editBody()}
+                  rows={2}
+                  placeholder={t("diffReview.commentPlaceholder")}
+                  accessibilityLabel={t("diffReview.commentPlaceholder")}
+                  invalid={Boolean(editError())}
+                  reducedMotion={props.reducedMotion}
+                  onFocus={() =>
+                    bindInlineReviewKeys(saveEditedComment, () => {
+                      editingDraftId.set(null);
+                      editBody.set("");
+                      editError.set(null);
+                    })
+                  }
+                  onBlur={clearInlineReviewKeys}
+                  onChange={({ value }) => {
+                    editBody.set(value);
+                    if (editError()) editError.set(null);
+                  }}
+                />
+                {editError() ? (
+                  <Text class="text-xs text-destructive">{editError()}</Text>
+                ) : null}
+                <View class="flex-row justify-end gap-1.5">
+                  <Button
+                    testID={`review-edit-cancel-${safeId}`}
+                    variant="ghost"
+                    size={controlSize()}
                     reducedMotion={props.reducedMotion}
-                    onFocus={() =>
-                      bindInlineReviewKeys(saveEditedComment, () => {
-                        editingDraftId.set(null);
-                        editBody.set("");
-                        editError.set(null);
-                      })
-                    }
-                    onBlur={clearInlineReviewKeys}
-                    onChange={({ value }) => {
-                      editBody.set(value);
-                      if (editError()) editError.set(null);
+                    onPress={() => {
+                      editingDraftId.set(null);
+                      editBody.set("");
+                      editError.set(null);
                     }}
-                  />
-                  {editError() ? (
-                    <Text class="text-xs text-destructive">{editError()}</Text>
-                  ) : null}
-                  <View class="flex-row justify-end gap-1.5">
-                    <Button
-                      testID={`review-edit-cancel-${safeId}`}
-                      variant="ghost"
-                      size={controlSize()}
-                      reducedMotion={props.reducedMotion}
-                      onPress={() => {
-                        editingDraftId.set(null);
-                        editBody.set("");
-                        editError.set(null);
-                      }}
-                    >
-                      {t("diffReview.cancelComment")}
-                    </Button>
-                    <Button
-                      testID={`review-edit-save-${safeId}`}
-                      variant="primary"
-                      size={controlSize()}
-                      reducedMotion={props.reducedMotion}
-                      onPress={saveEditedComment}
-                    >
-                      {t("diffReview.saveComment")}
-                    </Button>
-                  </View>
+                  >
+                    {t("diffReview.cancelComment")}
+                  </Button>
+                  <Button
+                    testID={`review-edit-save-${safeId}`}
+                    variant="primary"
+                    size={controlSize()}
+                    reducedMotion={props.reducedMotion}
+                    onPress={saveEditedComment}
+                  >
+                    {t("diffReview.saveComment")}
+                  </Button>
                 </View>
-              ) : (
+              </View>
+            );
+          }
+
+          return (
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="min-w-0 flex-1 flex-row items-baseline gap-1.5">
                 <Text
                   testID={`review-body-${safeId}`}
-                  class="text-xs text-foreground"
+                  class="min-w-0 shrink text-xs text-foreground"
                 >
                   {current.body}
                 </Text>
-              )}
+                <Text class="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                  {`L${current.lineNumber}`}
+                </Text>
+              </View>
+              <View class="shrink-0 flex-row items-center gap-0.5">
+                <IconButton
+                  testID={`diff-comment-edit-${safeId}`}
+                  icon="pencil"
+                  variant="ghost"
+                  size={controlSize()}
+                  reducedMotion={props.reducedMotion}
+                  accessibilityLabel={t("review.comment.edit")}
+                  onPress={() => startEditComment(current)}
+                />
+                <IconButton
+                  testID={`diff-comment-delete-${safeId}`}
+                  icon="trash"
+                  variant="ghost"
+                  size={controlSize()}
+                  reducedMotion={props.reducedMotion}
+                  accessibilityLabel={`${t("diffReview.deleteComment")} ${current.filePath}:${current.lineNumber}`}
+                  onPress={() => deleteComment(current.id)}
+                />
+              </View>
             </View>
           );
         }}
@@ -807,14 +1406,69 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
     );
   };
 
+  const bindPanelNavKeys = () => {
+    clearPanelNavKeys();
+    const stopNext = keymap.bind(
+      "alt+down",
+      () => {
+        if (pendingAdd() || editingDraftId()) return;
+        void handleStepHunk("next");
+      },
+      { forFocus: true },
+    );
+    const stopPrev = keymap.bind(
+      "alt+up",
+      () => {
+        if (pendingAdd() || editingDraftId()) return;
+        void handleStepHunk("prev");
+      },
+      { forFocus: true },
+    );
+    const stopF7 = keymap.bind(
+      "f7",
+      () => {
+        if (pendingAdd() || editingDraftId()) return;
+        void handleStepHunk("next");
+      },
+      { forFocus: true },
+    );
+    const stopShiftF7 = keymap.bind(
+      "shift+f7",
+      () => {
+        if (pendingAdd() || editingDraftId()) return;
+        void handleStepHunk("prev");
+      },
+      { forFocus: true },
+    );
+    const stopEsc = keymap.bind(
+      "escape",
+      () => {
+        if (pendingAdd() || editingDraftId()) return;
+        if (lineSelection()) {
+          clearLineSelection();
+        }
+      },
+      { forFocus: true },
+    );
+    stopPanelNavKeys = () => {
+      stopNext();
+      stopPrev();
+      stopF7();
+      stopShiftF7();
+      stopEsc();
+    };
+  };
+
   return (
     <View
       testID={props.testID ?? "diff-review-panel"}
       role="region"
       accessibilityLabel={t("diffReview.accessibilityLabel")}
-      class={`min-w-0 flex-1 gap-2 bg-background p-3 ${props.class ?? ""}`}
+      onFocusIn={bindPanelNavKeys}
+      onFocusOut={clearPanelNavKeys}
+      class={`min-w-0 flex-1 gap-0 bg-background ${props.class ?? ""}`}
     >
-      {/* Toolbar: hidden when empty (matches Paseo clean side-pane empty state), shown whenever diffs exist */}
+      {/* Toolbar: Paseo minimal right-aligned 5-icon bar (scope shown only when standalone) */}
       {() => {
         const twoText = isTwoTextMode();
         const patchStr = computedPatch();
@@ -823,207 +1477,180 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
         if (!hasRenderableDiff && fallbacks.length === 0) return null;
 
         return (
-          <View class="w-full min-w-0 flex-col gap-2 rounded-(--radius) border border-border bg-card px-2.5 py-2">
-            <View class="w-full min-w-0 flex-row flex-wrap items-center gap-1.5">
-              <Text role="header" class="text-sm font-semibold text-foreground">
-                {t("diffReview.title")}
-              </Text>
-
-              <ToggleGroup
-                testID="diff-layout-toggle"
-                value={layout()}
-                size={controlSize()}
-                onChange={({ value }) => {
-                  if (value === "split" || value === "unified") {
-                    layout.set(value);
-                  }
-                }}
-              >
-                <Toggle
-                  testID="diff-layout-split"
-                  value="split"
-                  reducedMotion={props.reducedMotion}
-                >
-                  <View class="flex-row items-center gap-1">
-                    <Icon name="columns-2" size="xs" tone="foreground" />
-                    <Text class="text-xs font-medium text-foreground">
-                      {t("diffReview.layoutSplit")}
-                    </Text>
-                  </View>
-                </Toggle>
-                <Toggle
-                  testID="diff-layout-unified"
-                  value="unified"
-                  reducedMotion={props.reducedMotion}
-                >
-                  {t("diffReview.layoutUnified")}
-                </Toggle>
-              </ToggleGroup>
-              <Button
-                testID="diff-ignore-whitespace-toggle"
-                variant={ignoreWhitespace() ? "secondary" : "outline"}
-                size={controlSize()}
-                selected={ignoreWhitespace()}
-                reducedMotion={props.reducedMotion}
-                onPress={() => ignoreWhitespace.update((value) => !value)}
-              >
-                <View class="flex-row items-center gap-1">
-                  <Icon
-                    name="pilcrow"
-                    size="xs"
-                    tone={ignoreWhitespace() ? "foreground" : "muted-foreground"}
+          <View class="w-full min-w-0 flex-row flex-nowrap items-center justify-between gap-2 border-b border-border px-3 py-1">
+            {!props.hideScopeControls ? (
+              <View class="min-w-0 flex-1 flex-row flex-nowrap items-center gap-2 overflow-hidden">
+                {!isTwoTextMode() && (resolvedSnapshot() || (props.serverId && props.cwd)) ? (
+                  <Select
+                    testID="diff-scope-select"
+                    variant="ghost"
+                    size={controlSize()}
+                    value={activeScope()}
+                    items={[
+                      { value: "all", title: t("diff.allChanges") },
+                      { value: "uncommitted", title: t("diff.uncommitted") },
+                      { value: "committed", title: t("diff.committed") },
+                    ]}
+                    accessibilityLabel={t("diff.allChanges")}
+                    class="min-w-24 max-w-36 shrink-0"
+                    onChange={({ value }) => {
+                      if (
+                        value === "all" ||
+                        value === "uncommitted" ||
+                        value === "committed"
+                      ) {
+                        setActiveDiffScope(props.workspaceId, value);
+                        props.onScopeChange?.(value);
+                      }
+                    }}
                   />
-                  <Text class="text-xs font-medium text-foreground">
-                    {t("diffReview.ignoreWhitespace")}
-                  </Text>
-                </View>
-              </Button>
-              <Button
-                testID="diff-soft-wrap-toggle"
-                variant={softWrap() ? "secondary" : "outline"}
-                size={controlSize()}
-                selected={softWrap()}
-                reducedMotion={props.reducedMotion}
-                onPress={() => softWrap.update((value) => !value)}
-              >
-                <View class="flex-row items-center gap-1">
-                  <Icon
-                    name="text-wrap"
-                    size="xs"
-                    tone={softWrap() ? "foreground" : "muted-foreground"}
-                  />
-                  <Text class="text-xs font-medium text-foreground">
-                    {t("diffReview.softWrap")}
-                  </Text>
-                </View>
-              </Button>
+                ) : null}
 
-              <Button
-                testID="diff-expand-toggle"
-                variant={expandAll() ? "secondary" : "outline"}
-                size={controlSize()}
-                selected={expandAll()}
-                reducedMotion={props.reducedMotion}
-                class="min-w-28"
-                onPress={handleToggleExpandAll}
-              >
-                {() => (
-                  <View class="flex-row items-center justify-center gap-1">
-                    <Icon
-                      name={expandAll() ? "list-chevrons-down-up" : "list-chevrons-up-down"}
-                      size="xs"
-                      tone={expandAll() ? "foreground" : "muted-foreground"}
-                    />
-                    <Text class="text-xs font-medium text-foreground">
-                      {expandAll() ? t("diffReview.collapseAll") : t("diffReview.expandAll")}
-                    </Text>
-                  </View>
-                )}
-              </Button>
-
-              <Button
-                testID="diff-hunk-prev"
-                variant="ghost"
-                size={controlSize()}
-                reducedMotion={props.reducedMotion}
-                accessibilityLabel={t("diffReview.prevHunk")}
-                onPress={() => void handleStepHunk("prev")}
-              >
-                <Icon name="chevron-up" size="sm" tone="foreground" />
-              </Button>
-
-              <Button
-                testID="diff-hunk-next"
-                variant="ghost"
-                size={controlSize()}
-                reducedMotion={props.reducedMotion}
-                accessibilityLabel={t("diffReview.nextHunk")}
-                onPress={() => void handleStepHunk("next")}
-              >
-                <Icon name="chevron-down" size="sm" tone="foreground" />
-              </Button>
-            </View>
-
-            <View class="w-full min-w-0 flex-row flex-wrap items-center gap-1.5">
-              <View class="flex-row items-center gap-1.5">
                 {() => {
-                  const snap = props.snapshot;
+                  const snap = resolvedSnapshot();
                   const counts = snap
                     ? computeSnapshotTotals(snap, activeLoadedPathsSet())
                     : { added: stats().added, deleted: stats().deleted, files: 1 };
                   return (
-                    <Text
+                    <View
                       testID="diff-stats-summary"
-                      class="font-mono text-xs text-muted-foreground tabular-nums"
+                      class="min-w-0 shrink flex-row items-center gap-1 overflow-hidden"
                     >
-                      {t("diffReview.statsSummary", {
-                        added: counts.added,
-                        deleted: counts.deleted,
-                        files: counts.files,
-                      })}
-                    </Text>
+                      <Text class="font-mono text-xs text-diff-add-foreground tabular-nums">
+                        {`+${counts.added}`}
+                      </Text>
+                      <Text class="font-mono text-xs text-diff-remove-foreground tabular-nums">
+                        {`−${counts.deleted}`}
+                      </Text>
+                    </View>
                   );
                 }}
               </View>
+            ) : (
+              <View class="flex-1" />
+            )}
 
-              <Button
-                testID="diff-add-comment-btn"
-                variant="secondary"
-                size={controlSize()}
-                reducedMotion={props.reducedMotion}
-                onPress={handleToolbarAddComment}
+            <View class="shrink-0 flex-row flex-nowrap items-center gap-0.5">
+              {props.onRefresh ? (
+                <View tooltip={<Tooltip placement="bottom">{t("workspace.git.diff.refresh")}</Tooltip>}>
+                  <IconButton
+                    testID="diff-refresh-btn"
+                    icon="rotate-cw"
+                    variant="ghost"
+                    size={controlSize()}
+                    disabled={Boolean(props.refreshing)}
+                    reducedMotion={props.reducedMotion}
+                    accessibilityLabel={t("workspace.git.diff.refresh")}
+                    onPress={() => props.onRefresh?.()}
+                  />
+                </View>
+              ) : null}
+
+              <View
+                tooltip={
+                  <Tooltip placement="bottom">
+                    {() => (expandAll() ? t("diffReview.collapseAll") : t("diffReview.expandAll"))}
+                  </Tooltip>
+                }
               >
-                {t("diffReview.addCommentButton")}
-              </Button>
-
-              {props.reviewTargets && props.reviewTargets.length > 0 ? (
-                <Select
-                  testID="diff-review-target-select"
+                <IconButton
+                  testID="diff-expand-toggle"
+                  icon={expandAll() ? "list-chevrons-down-up" : "list-chevrons-up-down"}
+                  variant="ghost"
                   size={controlSize()}
-                  value={reviewTarget()}
-                  items={[...props.reviewTargets]}
-                  accessibilityLabel={t("diffReview.targetAgentLabel")}
-                  class="min-w-28 max-w-44"
-                  onChange={({ value }) => {
-                    if (value) reviewTarget.set(value);
+                  selected={expandAll()}
+                  reducedMotion={props.reducedMotion}
+                  accessibilityLabel={expandAll() ? t("diffReview.collapseAll") : t("diffReview.expandAll")}
+                  onPress={handleToggleExpandAll}
+                />
+              </View>
+
+              <View
+                tooltip={
+                  <Tooltip placement="bottom">
+                    {() =>
+                      layout() === "split"
+                        ? t("diffReview.layoutUnified")
+                        : t("diffReview.layoutSplit")
+                    }
+                  </Tooltip>
+                }
+              >
+                <IconButton
+                  testID="diff-layout-toggle"
+                  icon="columns-2"
+                  variant={layout() === "split" ? "secondary" : "ghost"}
+                  size={controlSize()}
+                  selected={layout() === "split"}
+                  reducedMotion={props.reducedMotion}
+                  accessibilityLabel={
+                    layout() === "split"
+                      ? t("diffReview.layoutUnified")
+                      : t("diffReview.layoutSplit")
+                  }
+                  onPress={() => {
+                    const next: DiffLayout = layout() === "split" ? "unified" : "split";
+                    layout.set(next);
+                    props.onLayoutChange?.(next);
                   }}
                 />
-              ) : (
-                <Input
-                  testID="diff-review-target-input"
+              </View>
+
+              <View tooltip={<Tooltip placement="bottom">{t("diffReview.ignoreWhitespace")}</Tooltip>}>
+                <IconButton
+                  testID="diff-ignore-whitespace-toggle"
+                  icon="pilcrow"
+                  variant={ignoreWhitespace() ? "secondary" : "ghost"}
                   size={controlSize()}
-                  value={reviewTarget()}
-                  placeholder={t("diffReview.targetAgentPlaceholder")}
-                  accessibilityLabel={t("diffReview.targetAgentLabel")}
-                  class="min-w-24 max-w-40"
-                  onChange={({ value }) => reviewTarget.set(value)}
+                  selected={ignoreWhitespace()}
+                  reducedMotion={props.reducedMotion}
+                  accessibilityLabel={t("diffReview.ignoreWhitespace")}
+                  onPress={() => ignoreWhitespace.update((value) => !value)}
                 />
-              )}
-              <Button
-                testID="diff-package-composer-btn"
-                variant="primary"
-                size={controlSize()}
-                disabled={workspaceDrafts().length === 0}
-                reducedMotion={props.reducedMotion}
-                onPress={handlePackageToComposer}
-              >
-                {() => {
-                  const count = workspaceDrafts().length;
-                  return count > 0
-                    ? t("diffReview.injectDraft", { count })
-                    : t("diffReview.injectDraftEmpty");
-                }}
-              </Button>
-              <Button
-                testID="diff-direct-send-btn"
-                variant="secondary"
-                size={controlSize()}
-                disabled={workspaceDrafts().length === 0}
-                reducedMotion={props.reducedMotion}
-                onPress={() => void handleDirectSend()}
-              >
-                {() => t("diffReview.directSend", { count: workspaceDrafts().length })}
-              </Button>
+              </View>
+
+              <View tooltip={<Tooltip placement="bottom">{t("diffReview.softWrap")}</Tooltip>}>
+                <IconButton
+                  testID="diff-soft-wrap-toggle"
+                  icon="text-wrap"
+                  variant={softWrap() ? "secondary" : "ghost"}
+                  size={controlSize()}
+                  selected={softWrap()}
+                  reducedMotion={props.reducedMotion}
+                  accessibilityLabel={t("diffReview.softWrap")}
+                  onPress={() => softWrap.update((value) => !value)}
+                />
+              </View>
+
+              {!props.hideScopeControls ? (
+                <>
+                  <View tooltip={<Tooltip placement="bottom">{t("diffReview.addCommentButton")}</Tooltip>}>
+                    <IconButton
+                      testID="diff-add-comment-btn"
+                      icon="message-square-plus"
+                      variant="ghost"
+                      size={controlSize()}
+                      reducedMotion={props.reducedMotion}
+                      accessibilityLabel={t("diffReview.addCommentButton")}
+                      onPress={handleToolbarAddComment}
+                    />
+                  </View>
+
+                  <View tooltip={<Tooltip placement="bottom">{t("workspace.fileActions.addToChat")}</Tooltip>}>
+                    <IconButton
+                      testID="diff-send-file-to-chat"
+                      icon="send"
+                      variant="ghost"
+                      size={controlSize()}
+                      loading={sendingFileToChat()}
+                      disabled={sendingFileToChat()}
+                      reducedMotion={props.reducedMotion}
+                      accessibilityLabel={t("workspace.fileActions.addToChat")}
+                      onPress={() => void handleSendFileDiffToChat()}
+                    />
+                  </View>
+                </>
+              ) : null}
             </View>
           </View>
         );
@@ -1031,17 +1658,18 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
 
       {/* Per-workspace status / error / diffTooLarge summary banners */}
       {() => {
-        const snap = props.snapshot;
+        const snap = resolvedSnapshot();
         const notice = noticeMessage();
         const line = selectedLine();
+        const focusedWithoutChips = !snap || snap.entries.length === 0 ? focusedFilePath() : null;
         const totals = snap ? computeSnapshotTotals(snap, activeLoadedPathsSet()) : null;
         const deferredCount = totals ? totals.omittedCount + totals.tooLargeCount : 0;
 
-        if (!snap?.errorMessage && deferredCount === 0 && !notice && !line) {
+        if (!snap?.errorMessage && deferredCount === 0 && !notice && !line && !focusedWithoutChips) {
           return null;
         }
         return (
-          <View class="gap-1">
+          <View class="gap-1 px-3 pt-1.5">
             {snap?.errorMessage ? (
               <Surface
                 testID="diff-error-banner"
@@ -1070,11 +1698,15 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
               </Surface>
             ) : null}
 
-            {notice || line ? (
-              <View class="flex-row flex-wrap items-center justify-between gap-2 px-1">
+            {notice || line || focusedWithoutChips ? (
+              <View class="flex-row flex-wrap items-center justify-between gap-2 px-0.5">
                 {notice ? (
                   <Text testID="diff-review-notice" class="text-xs text-muted-foreground">
                     {notice}
+                  </Text>
+                ) : focusedWithoutChips ? (
+                  <Text testID="diff-focused-file" class="font-mono text-xs text-primary">
+                    {focusedWithoutChips}
                   </Text>
                 ) : (
                   <View />
@@ -1096,23 +1728,26 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
         );
       }}
 
-      {/* File selector strip with per-file Review draft counts & fallback badges */}
+      {/* File selector strip with per-file Review draft counts & fallback badges (hidden when embedded beside Changes tree) */}
       {() => {
-        const snap = props.snapshot;
+        if (props.hideScopeControls) return null;
+        const snap = resolvedSnapshot();
         if (!snap || snap.entries.length === 0) return null;
         const counts = draftCountsByFile();
         const loadedSet = activeLoadedPathsSet();
         const activeSel = selectedFilePath();
+        const focused = focusedFilePath();
 
         return (
           <View
             testID="diff-file-strip"
             role="group"
             accessibilityLabel={t("diffReview.fileListLabel")}
-            class="min-w-0 flex-row flex-wrap items-center gap-1.5 pb-0.5"
+            class="min-w-0 flex-row flex-wrap items-center gap-1 border-b border-border/60 px-3 py-1"
           >
-            <Button
-              testID="diff-file-all"
+            {snap.entries.length > 1 ? (
+              <Button
+                testID="diff-file-all"
                 variant={activeSel === null ? "secondary" : "ghost"}
                 selected={activeSel === null}
                 size={controlSize()}
@@ -1121,51 +1756,76 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
               >
                 {t("diffReview.allFiles")}
               </Button>
+            ) : null}
 
-              {snap.entries.map((entry) => {
-                const norm = normalizeDiffPath(entry.path);
-                const key = safeTestKey(norm);
-                const fileDraftCount = counts[norm] ?? 0;
-                const displayState = classifyDiffEntry(snap, entry, loadedSet);
-                const isSelected = activeSel !== null && normalizeDiffPath(activeSel) === norm;
+            {snap.entries.map((entry) => {
+              const norm = normalizeDiffPath(entry.path);
+              const key = safeTestKey(norm);
+              const fileDraftCount = counts[norm] ?? 0;
+              const displayState = classifyDiffEntry(snap, entry, loadedSet);
+              const isSelected = activeSel !== null && normalizeDiffPath(activeSel) === norm;
+              const isFocused = focused !== null && normalizeDiffPath(focused) === norm;
+              const isChipActive = isSelected || isFocused;
 
-                return (
-                  <Button
-                    testID={`diff-file-chip-${key}`}
-                    variant={isSelected ? "secondary" : "outline"}
-                    selected={isSelected}
-                    size={controlSize()}
-                    reducedMotion={props.reducedMotion}
-                    onPress={() => selectedFilePath.set(norm)}
-                  >
-                    <View class="flex-row items-center gap-1.5">
-                      <FileIcon fileName={entry.path} size="sm" />
-                      <Text class="font-mono text-xs text-foreground">{entry.path}</Text>
-                      {displayState !== "renderable" ? (
-                        <Badge
-                          variant={displayState === "too_large" ? "warning" : "outline"}
-                          size="sm"
-                        >
-                          {displayState === "binary"
-                            ? t("diffReview.fallbackBinaryBadge")
-                            : displayState === "too_large"
-                              ? t("diffReview.fallbackTooLargeBadge")
-                              : t("diffReview.fallbackOmittedBadge")}
-                        </Badge>
-                      ) : null}
-                      {fileDraftCount > 0 ? (
-                        <Badge
+              return (
+                <Button
+                  testID={`diff-file-chip-${key}`}
+                  variant={isChipActive ? "primary" : "ghost"}
+                  selected={isChipActive}
+                  size={controlSize()}
+                  reducedMotion={props.reducedMotion}
+                  onPress={() => {
+                    if (snap.entries.length > 1) {
+                      selectedFilePath.set(isSelected ? null : norm);
+                    } else {
+                      selectedFilePath.set(norm);
+                    }
+                  }}
+                >
+                  <View class="flex-row items-center gap-1.5">
+                    <FileIcon fileName={entry.path} size="sm" />
+                    <Text
+                      testID={isFocused ? "diff-focused-file" : undefined}
+                      class={`font-mono text-xs ${
+                        isChipActive
+                          ? "font-medium text-brand-accent-foreground"
+                          : "text-foreground"
+                      }`}
+                    >
+                      {entry.path}
+                    </Text>
+                    {displayState !== "renderable" ? (
+                      <Badge
+                        variant={displayState === "too_large" ? "warning" : "outline"}
+                        size="sm"
+                      >
+                        {displayState === "binary"
+                          ? t("diffReview.fallbackBinaryBadge")
+                          : displayState === "too_large"
+                            ? t("diffReview.fallbackTooLargeBadge")
+                            : t("diffReview.fallbackOmittedBadge")}
+                      </Badge>
+                    ) : null}
+                    {fileDraftCount > 0 ? (
+                      <View
+                        class={`rounded-full px-1.5 py-0.5 ${
+                          isChipActive ? "bg-brand-accent-foreground/20" : "bg-primary/15"
+                        }`}
+                      >
+                        <Text
                           testID={`diff-file-draft-count-${key}`}
-                          variant="info"
-                          size="sm"
+                          class={`font-mono text-[10px] font-semibold tabular-nums ${
+                            isChipActive ? "text-brand-accent-foreground" : "text-primary"
+                          }`}
                         >
                           {String(fileDraftCount)}
-                        </Badge>
-                      ) : null}
-                    </View>
-                  </Button>
-                );
-              })}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                </Button>
+              );
+            })}
           </View>
         );
       }}
@@ -1342,7 +2002,15 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
           <View class="relative min-h-60 flex-1 flex-row gap-2">
             <DiffView
               ref={(r) => {
+                const changed = diffRef !== r;
                 diffRef = r;
+                if (r && changed) {
+                  queueMicrotask(() => {
+                    if (!disposed && diffRef === r) {
+                      diffRefReady.update((n) => n + 1);
+                    }
+                  });
+                }
               }}
               testID="diff-review-view"
               oldValue={twoText ? localOld() : undefined}
@@ -1374,6 +2042,10 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                 viewportHeight.set(size.height);
               }}
               onLineNumberPress={({ line }) => selectedLine.set(line)}
+              onLineSelectionChange={({ range }) => void handleLineSelectionChange(range)}
+              onFileToggle={({ file }) => {
+                setFileCollapsedState(file.path, file.collapsed);
+              }}
               renderAnnotation={renderAnnotationCard}
               renderAddAnnotation={(range) => (
                 <Button
@@ -1397,56 +2069,122 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                   variant="ghost"
                   size="sm"
                   reducedMotion={props.reducedMotion}
-                  class="w-full justify-start"
-                  onPress={() => diffRef?.expand(sep.gap, "all")}
+                  class="w-full justify-start rounded-none border-y border-border/50 bg-muted/35 px-3 py-1 hover:bg-muted/60"
+                  onPress={() => {
+                    if (sep.lines > 0) {
+                      diffRef?.expand(sep.gap, "all");
+                    }
+                  }}
                 >
-                  <Text class="text-xs text-muted-foreground">
-                    {sep.lines > 0
-                      ? t("diffReview.hunkSeparatorLabel", { count: sep.lines })
-                      : sep.header || t("diffReview.hunkSeparatorHeader")}
-                  </Text>
+                  <View class="flex-row items-center gap-1.5">
+                    <Icon name="list-chevrons-up-down" size="xs" tone="muted-foreground" />
+                    <Text class="font-mono text-xs text-muted-foreground">
+                      {sep.lines > 0
+                        ? t("diffReview.hunkSeparatorLabel", { count: sep.lines })
+                        : sep.header || t("diffReview.hunkSeparatorHeader")}
+                    </Text>
+                  </View>
                 </Button>
               )}
               renderFileHeader={(file: DiffFile) => {
                 const norm = normalizeDiffPath(file.path);
                 const key = safeTestKey(norm);
+                const slashIdx = norm.lastIndexOf("/");
+                const fileName = slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm;
+                const dirName = slashIdx >= 0 ? norm.slice(0, slashIdx) : "";
+                const snapEntry = resolvedSnapshot()?.entries.find(
+                  (e) => normalizeDiffPath(e.path) === norm,
+                );
+                const changeKind = snapEntry?.change?.toLowerCase() ?? "modified";
+                const statusGlyph =
+                  changeKind === "added" || changeKind === "add" || changeKind === "untracked"
+                    ? { g: "+", cls: "text-diff-add-foreground border-diff-add-foreground/50 bg-diff-add-foreground/10" }
+                    : changeKind === "deleted" || changeKind === "delete"
+                      ? { g: "−", cls: "text-diff-remove-foreground border-diff-remove-foreground/50 bg-diff-remove-foreground/10" }
+                      : { g: "M", cls: "text-warning border-warning/50 bg-warning/10" };
                 const fileDrafts = draftCountsByFile()[norm] ?? 0;
+                const isFocused = focusedFilePath() === norm;
+                const isCollapsed = () => collapsedFilesForWs().includes(norm);
                 return (
-                  <Button
-                    testID={`diff-file-header-${key}`}
-                    variant="ghost"
-                    size={controlSize()}
-                    reducedMotion={props.reducedMotion}
-                    accessibilityLabel={t("diffReview.fileToggleLabel", {
-                      path: file.path,
-                    })}
-                    class="w-full justify-between"
-                    onPress={() => diffRef?.toggleFile(file.path)}
+                  <ContextMenu
+                    class="w-full"
+                    trigger={
+                      <View
+                        testID={`diff-file-header-${key}`}
+                        role="button"
+                        accessibilityLabel={t("diffReview.fileToggleLabel", {
+                          path: file.path,
+                        })}
+                        accessibilityState={{ expanded: !isCollapsed() }}
+                        class={`w-full flex-row items-center justify-between gap-2 border-b border-border/60 px-3 py-1.5 hover:bg-accent/40 ${isFocused ? "bg-primary/10" : "bg-surface-1/60"}`}
+                        onPress={() => diffRef?.toggleFile(file.path)}
+                      >
+                        <View class="min-w-0 flex-1 flex-row items-center justify-between gap-2">
+                          <View class="min-w-0 flex-1 flex-row items-center gap-1.5 overflow-hidden">
+                            <FileIcon fileName={fileName} size="sm" />
+                            <Text
+                              testID={
+                                isFocused && props.hideScopeControls
+                                  ? "diff-focused-file"
+                                  : undefined
+                              }
+                              class="shrink-0 text-xs font-semibold text-foreground"
+                            >
+                              {fileName}
+                            </Text>
+                            {dirName ? (
+                              <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                                {dirName}
+                              </Text>
+                            ) : null}
+                          </View>
+                          <View class="shrink-0 flex-row items-center gap-2">
+                            {fileDrafts > 0 ? (
+                              <Badge variant="info" size="sm">
+                                {t("diffReview.fileDraftCount", { count: fileDrafts })}
+                              </Badge>
+                            ) : null}
+                            <View class="flex-row items-center gap-1">
+                              <Text class="font-mono text-xs text-diff-add-foreground tabular-nums">
+                                {`+${file.added}`}
+                              </Text>
+                              <Text class="font-mono text-xs text-diff-remove-foreground tabular-nums">
+                                {`−${file.deleted}`}
+                              </Text>
+                            </View>
+                            <View
+                              class={`size-3.5 items-center justify-center rounded-sm border ${statusGlyph.cls}`}
+                            >
+                              <Text class={`font-mono text-[9px] font-semibold leading-none ${statusGlyph.cls.split(" ")[0]}`}>
+                                {statusGlyph.g}
+                              </Text>
+                            </View>
+                          </View>
+                        </View>
+                      </View>
+                    }
                   >
-                    <View class="flex-1 flex-row items-center justify-between gap-2">
-                      <View class="flex-row items-center gap-1.5">
-                        <Icon
-                          name={file.collapsed ? "chevron-right" : "chevron-down"}
-                          size="sm"
-                          tone="muted-foreground"
-                        />
-                        <FileIcon fileName={file.path} size="sm" />
-                        <Text class="font-mono text-xs font-medium text-foreground">
-                          {file.path}
-                        </Text>
-                      </View>
-                      <View class="flex-row items-center gap-2">
-                        <Text class="font-mono text-xs text-muted-foreground tabular-nums">
-                          {`+${file.added} / −${file.deleted}`}
-                        </Text>
-                        {fileDrafts > 0 ? (
-                          <Badge variant="info" size="sm">
-                            {t("diffReview.fileDraftCount", { count: fileDrafts })}
-                          </Badge>
-                        ) : null}
-                      </View>
-                    </View>
-                  </Button>
+                    <MenuItem
+                      testID={`diff-send-file-to-chat-${key}`}
+                      icon="send"
+                      onSelect={() => void handleSendFileDiffToChat(norm)}
+                    >
+                      {t("workspace.fileActions.addToChat")}
+                    </MenuItem>
+                    <MenuItem
+                      icon="copy"
+                      onSelect={() => void Clipboard.writeText(norm).catch(() => {})}
+                    >
+                      {t("workspace.fileActions.copyRelativePath")}
+                    </MenuItem>
+                    <MenuSeparator />
+                    <MenuItem
+                      icon={isCollapsed() ? "chevron-down" : "chevron-right"}
+                      onSelect={() => diffRef?.toggleFile(file.path)}
+                    >
+                      {isCollapsed() ? t("diffReview.expandAll") : t("diffReview.collapseAll")}
+                    </MenuItem>
+                  </ContextMenu>
                 );
               }}
               class="min-h-60 flex-1"
@@ -1466,37 +2204,141 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
               }}
             />
 
-            {/* Floating Paseo-style bottom-center handoff pill when review drafts exist */}
+            {/* Floating selection action bar ("Add to chat" / "Add review comment") + Paseo bottom feedback pill */}
             {() => {
+              const sel = lineSelection();
               const draftsCount = workspaceDrafts().length;
-              if (draftsCount === 0) return null;
-              const targetReady = Boolean(reviewTarget().trim());
+              if (!sel && draftsCount === 0) return null;
+              const rangeLabel =
+                sel && sel.startLine === sel.endLine
+                  ? `L${sel.startLine}`
+                  : sel
+                    ? `L${sel.startLine}-${sel.endLine}`
+                    : "";
+
               return (
-                <View class="pointer-events-none absolute bottom-4 left-0 right-12 items-center">
-                  <View class="pointer-events-auto">
-                    <Button
-                      testID="diff-floating-feedback-pill"
-                      variant="primary"
-                      size={controlSize()}
-                      disabled={!targetReady && !props.onDirectSendReview}
-                      reducedMotion={props.reducedMotion}
-                      class="rounded-full shadow-md"
-                      onPress={() => {
-                        if (props.onDirectSendReview && targetReady) {
-                          void handleDirectSend();
-                        } else {
-                          handlePackageToComposer();
-                        }
-                      }}
+                <View class="pointer-events-none absolute bottom-4 left-0 right-12 items-center gap-2">
+                  {sel ? (
+                    <Surface
+                      testID="diff-selection-action-bar"
+                      variant="card"
+                      bordered
+                      class="pointer-events-auto flex-row flex-wrap items-center gap-1.5 rounded-full border-border-accent bg-popover px-3 py-1.5 shadow-md"
                     >
-                      <View class="flex-row items-center gap-1.5">
-                        <Icon name="send" size="xs" tone="primary-foreground" />
-                        <Text class="text-xs font-medium text-primary-foreground">
-                          {t("review.feedback.send", { count: draftsCount })}
-                        </Text>
-                      </View>
-                    </Button>
-                  </View>
+                      <Text class="font-mono text-xs text-muted-foreground tabular-nums">
+                        {`${sel.filePath}:${rangeLabel}`}
+                      </Text>
+                      <Button
+                        testID="diff-selection-add-to-chat"
+                        variant="primary"
+                        size={controlSize()}
+                        reducedMotion={props.reducedMotion}
+                        onPress={handleAddSelectionToChat}
+                      >
+                        <View class="flex-row items-center gap-1">
+                          <Icon name="send" size="xs" tone="primary-foreground" />
+                          <Text class="text-xs font-medium text-primary-foreground">
+                            {t("workspace.fileActions.addToChat")}
+                          </Text>
+                        </View>
+                      </Button>
+                      <Button
+                        testID="diff-selection-add-comment"
+                        variant="secondary"
+                        size={controlSize()}
+                        reducedMotion={props.reducedMotion}
+                        onPress={handleAddSelectionComment}
+                      >
+                        {t("review.comment.add")}
+                      </Button>
+                      <Button
+                        testID="diff-selection-clear"
+                        variant="ghost"
+                        size={controlSize()}
+                        reducedMotion={props.reducedMotion}
+                        accessibilityLabel={t("diffReview.cancelComment")}
+                        onPress={clearLineSelection}
+                      >
+                        <Icon name="x" size="xs" tone="muted-foreground" />
+                      </Button>
+                    </Surface>
+                  ) : null}
+
+                  {draftsCount > 0 ? (
+                    <View class="pointer-events-auto">
+                      <Popover
+                        testID="diff-feedback-menu"
+                        open={feedbackMenuOpen()}
+                        placement="top"
+                        align="center"
+                        reducedMotion={props.reducedMotion}
+                        onOpenChange={({ open }) => feedbackMenuOpen.set(open)}
+                        trigger={
+                          <Button
+                            testID="diff-floating-feedback-pill"
+                            variant="primary"
+                            size={controlSize()}
+                            reducedMotion={props.reducedMotion}
+                            class="rounded-full shadow-md"
+                          >
+                            <View class="flex-row items-center gap-1.5">
+                              <Icon name="send" size="xs" tone="primary-foreground" />
+                              <Text class="text-xs font-medium text-primary-foreground">
+                                {t("review.feedback.send", { count: draftsCount })}
+                              </Text>
+                            </View>
+                          </Button>
+                        }
+                      >
+                        <View class="min-w-48 gap-0.5 py-0.5">
+                          {(props.reviewTargets ?? []).map((target) => (
+                            <Button
+                              testID={`diff-send-target-${safeTestKey(target.value)}`}
+                              variant="ghost"
+                              size={controlSize()}
+                              reducedMotion={props.reducedMotion}
+                              class="w-full justify-start px-2"
+                              onPress={() => {
+                                feedbackMenuOpen.set(false);
+                                reviewTarget.set(target.value);
+                                if (props.onDirectSendReview) {
+                                  void handleDirectSend(target.value);
+                                } else {
+                                  handlePackageToComposer();
+                                }
+                              }}
+                            >
+                              <View class="flex-row items-center gap-2">
+                                <Icon name="message-square" size="xs" tone="muted-foreground" />
+                                <Text class="truncate text-xs text-foreground">{target.title}</Text>
+                              </View>
+                            </Button>
+                          ))}
+                          {props.reviewTargets && props.reviewTargets.length > 0 ? (
+                            <View class="my-0.5 h-px bg-border" />
+                          ) : null}
+                          <Button
+                            testID="diff-package-composer-btn"
+                            variant="ghost"
+                            size={controlSize()}
+                            reducedMotion={props.reducedMotion}
+                            class="w-full justify-start px-2"
+                            onPress={() => {
+                              feedbackMenuOpen.set(false);
+                              handlePackageToComposer();
+                            }}
+                          >
+                            <View class="flex-row items-center gap-2">
+                              <Icon name="square-pen" size="xs" tone="muted-foreground" />
+                              <Text class="text-xs text-foreground">
+                                {t("diffReview.injectDraft", { count: draftsCount })}
+                              </Text>
+                            </View>
+                          </Button>
+                        </View>
+                      </Popover>
+                    </View>
+                  ) : null}
                 </View>
               );
             }}

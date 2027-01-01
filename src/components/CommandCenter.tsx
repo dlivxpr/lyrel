@@ -1,4 +1,4 @@
-import { colorScheme, computed, effect, keymap, linkedSignal, List, locale, platform, signal, Text, View, windowSize, type JSX } from "nsh";
+import { colorScheme, effect, keymap, linkedSignal, List, platform, signal, Text, View, windowSize, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { currentWindow } from "nsh/desktop";
 import { HostRuntime, type ArchivedWorkspaceSummaryDto, type FsEntryDto, type HostApi } from "lyrel-native";
@@ -6,13 +6,23 @@ import { COMMAND_IDS, commandBus, formatShortcutLabel } from "../actions";
 import type { ComposerModelChoice } from "../composer/RichComposer";
 import { parseForgeStatus } from "../forge/registry";
 import { listPluginCommands } from "../plugins";
-import { commandCenterOpen, getChangeRequestState, setCommandCenterOpen, setShellStatusBanner, setThemePreset, themePreset } from "../store";
+import {
+  commandCenterOpen,
+  getChangeRequestState,
+  getEditorDirtyPaths,
+  getEditorJumpTarget,
+  getExplorerTreeState,
+  getWorkspaceTabs,
+  setShellStatusBanner,
+  setThemePreset,
+  themePreset,
+} from "../store";
 import { orderRecentWorkspaces, workspaceKey, workspaceVisits } from "../store/workspace_mru_store";
 import { Button, Command, deriveIdentityColorId, Dialog, Icon, IconButton, identityForeground, identityTint, Input, PASEO_THEME_OPTIONS, ProviderIcon, SegmentedControl, type CommandItem, type IconName } from "../ui";
 import { Shortcut } from "../ui/data";
 import { projectInitials } from "./ProjectEditSheet";
-import { COMMAND_CENTER_TABS, paletteRequest, type CommandCenterChild, type CommandCenterTab } from "./command_center_state";
-import { changeRequestQuery, fuzzyMatch } from "./command_center_search";
+import { COMMAND_CENTER_TABS, clearOverlayFocusRestore, closeCommandCenter, paletteRequest, takeOverlayFocusRestore, type CommandCenterChild, type CommandCenterTab } from "./command_center_state";
+import { changeRequestQuery, fuzzyMatch, searchQuickOpenFiles } from "./command_center_search";
 import { hostsMirror, projectsMirror, refreshDirectoryMirror, workspacesMirror, type DirectoryWorkspaceView } from "./directory_state";
 
 interface ArchiveRow {
@@ -34,6 +44,7 @@ interface PaletteItem extends CommandItem {
   projectTile?: { hostId: string; projectId: string; name: string } | null;
   themeAccent?: { canvas: string; accent: string };
   shortcutLabel?: string;
+  hasChildren?: boolean;
   keepOpen?: boolean;
   archive?: ArchiveRow;
   run?: () => void | Promise<void>;
@@ -54,25 +65,50 @@ function usingApi<T>(hostId: string, run: (api: HostApi) => Promise<T>): Promise
   })();
 }
 
-async function listSearchFiles(api: HostApi, cwd: string, path: string, recursive: boolean, active: () => boolean): Promise<FsEntryDto[]> {
-  const root = await api.fileExplorerList(cwd, path || undefined);
-  if (!recursive) return root.entries;
-  const queue = root.entries.filter((entry) => entry.kind === "directory");
-  const found = root.entries.slice(0, 1500);
-  for (let cursor = 0; active() && cursor < queue.length && cursor < 24 && found.length < 1500;) {
-    const batch = queue.slice(cursor, Math.min(cursor + 4, 24));
-    cursor += batch.length;
-    const results = await Promise.allSettled(batch.map((entry) => api.fileExplorerList(cwd, entry.path)));
-    for (const result of results) {
-      if (result.status !== "fulfilled") continue;
-      for (const entry of result.value.entries) {
-        if (found.length === 1500) break;
-        found.push(entry);
-        if (entry.kind === "directory" && queue.length < 24) queue.push(entry);
-      }
-    }
+const MAX_RECENT_QUICK_OPEN_FILES = 24;
+const MAX_RECENT_QUICK_OPEN_WORKSPACES = 64;
+const recentQuickOpenFilesByWs = new Map<string, string[]>();
+
+function recordRecentQuickOpenFile(workspaceId: string, filePath: string): void {
+  const prev = recentQuickOpenFilesByWs.get(workspaceId) ?? [];
+  const next = [filePath, ...prev.filter((p) => p !== filePath)].slice(
+    0,
+    MAX_RECENT_QUICK_OPEN_FILES,
+  );
+  if (recentQuickOpenFilesByWs.has(workspaceId)) {
+    recentQuickOpenFilesByWs.delete(workspaceId);
   }
-  return found;
+  recentQuickOpenFilesByWs.set(workspaceId, next);
+  while (recentQuickOpenFilesByWs.size > MAX_RECENT_QUICK_OPEN_WORKSPACES) {
+    const oldest = recentQuickOpenFilesByWs.keys().next().value;
+    if (oldest === undefined) break;
+    recentQuickOpenFilesByWs.delete(oldest);
+  }
+}
+
+function collectQuickOpenContextFiles(workspaceId: string): {
+  openTabs: string[];
+  mruFiles: string[];
+} {
+  const tabs = getWorkspaceTabs(workspaceId).filter(
+    (tab): tab is typeof tab & { path: string } =>
+      tab.kind === "file" && typeof tab.path === "string" && tab.path.length > 0,
+  );
+  const activeTabPaths = tabs.filter((t) => t.active).map((t) => t.path);
+  const inactiveTabPaths = tabs.filter((t) => !t.active).map((t) => t.path);
+  const openTabs = [...activeTabPaths, ...inactiveTabPaths];
+
+  const recent = recentQuickOpenFilesByWs.get(workspaceId) ?? [];
+  const jumpPath = getEditorJumpTarget(workspaceId)?.path;
+  const dirtyPaths = getEditorDirtyPaths(workspaceId);
+  const selectedPath = getExplorerTreeState(workspaceId).selectedPath;
+  const mruFiles = [
+    ...recent,
+    ...(jumpPath ? [jumpPath] : []),
+    ...dirtyPaths,
+    ...(selectedPath ? [selectedPath] : []),
+  ];
+  return { openTabs, mruFiles };
 }
 
 function MatchText(props: { label: string; query: string; detail?: boolean }): JSX.Element {
@@ -96,7 +132,6 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
   const open = () => commandCenterOpen() && paletteRequest().windowId === window.id;
   const resetOnRequest = <T,>(initial: T) => linkedSignal<T>(() => { paletteRequest(); return initial; });
   const query = resetOnRequest("");
-  const searching = computed(() => Boolean(query().trim()));
   const tab = linkedSignal(() => paletteRequest().tab);
   const child = linkedSignal(() => paletteRequest().child);
   const rootQuery = resetOnRequest("");
@@ -112,7 +147,7 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
   const restoring = signal<string | null>(null);
   const notice = resetOnRequest("");
 
-  const close = () => { if (open()) setCommandCenterOpen(false); };
+  const close = () => { if (open()) closeCommandCenter(true); };
   const back = () => {
     if (path()) {
       path.set(path().split("/").slice(0, -1).join("/"));
@@ -149,7 +184,15 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
     let stop: (() => void) | undefined;
     queueMicrotask(() => {
       if (!active) return;
-      const stopOverlay = commandBus.pushOverlay({ id: "command-center", dismiss: close, onEscape: escape });
+      const stopOverlay = commandBus.pushOverlay({
+        id: "command-center",
+        dismiss: close,
+        onEscape: escape,
+        restoreFocus: () => {
+          const restore = takeOverlayFocusRestore();
+          if (restore) queueMicrotask(restore);
+        },
+      });
       const cycle = (direction: number) => {
         if (child() || archiveDetail()) return;
         const index = COMMAND_CENTER_TABS.indexOf(tab());
@@ -209,21 +252,68 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
     if (!open() || child() !== "files") return;
     const ws = props.activeWorkspace?.();
     const directory = path();
-    // Only switch between browsing and searching; typing additional characters filters the same snapshot.
-    const recursive = searching();
+    const searchText = query().trim();
+    const recursive = Boolean(searchText);
     let active = true;
+    let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const runSearch = () => {
+      if (!active) return;
+      if (!ws) {
+        files.set([]);
+        fileError.set(false);
+        loadingFiles.set(false);
+        return;
+      }
+      const { openTabs, mruFiles } = collectQuickOpenContextFiles(ws.workspaceId);
+      void usingApi(ws.hostId, (api) =>
+        searchQuickOpenFiles({
+          api,
+          cwd: ws.cwd,
+          path: directory,
+          query: searchText,
+          recursive,
+          openTabs,
+          mruFiles,
+          limit: 60,
+          active: () => active,
+        }),
+      )
+        .then(
+          (rows) => {
+            if (active) {
+              files.set(rows);
+              fileError.set(false);
+            }
+          },
+          () => {
+            if (active) {
+              files.set([]);
+              fileError.set(true);
+            }
+          },
+        )
+        .finally(() => {
+          if (active) loadingFiles.set(false);
+        });
+    };
+
     queueMicrotask(() => {
       if (!active) return;
-      files.set([]);
+      if (!ws || !recursive) files.set([]);
       fileError.set(false);
       loadingFiles.set(Boolean(ws));
       if (!ws) return;
-      void usingApi(ws.hostId, (api) => listSearchFiles(api, ws.cwd, directory, recursive, () => active)).then(
-        (rows) => { if (active) files.set(rows); },
-        () => { if (active) { files.set([]); fileError.set(true); } },
-      ).finally(() => { if (active) loadingFiles.set(false); });
+      if (recursive) {
+        debounceTimer = setTimeout(runSearch, 90);
+      } else {
+        runSearch();
+      }
     });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+    };
   });
 
   const restore = async (archive: ArchiveRow) => {
@@ -263,7 +353,11 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
       id: `file:${file.path}`, label: file.name, detail: file.path, icon: file.kind === "directory" ? "folder" : "file",
       keepOpen: file.kind === "directory", run: () => {
         if (file.kind === "directory") { path.set(file.path); query.set(""); }
-        else props.onOpenFile?.(file.path);
+        else {
+          const activeWs = props.activeWorkspace?.();
+          if (activeWs) recordRecentQuickOpenFile(activeWs.workspaceId, file.path);
+          props.onOpenFile?.(file.path);
+        }
       },
     }));
     if (pane === "themes") return PASEO_THEME_OPTIONS.map((theme) => ({
@@ -318,7 +412,17 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
         if (!empty && !agent && !matches(name, row.workspace.branch, row.workspace.cwd, row.hostLabel)) continue;
         result.push({ id: `archive:${id}`, label: name, group, detail: [agent?.name, row.workspace.branch, row.hostLabel].filter(Boolean).join(" · "), icon: "archive", provider: agent?.provider, archive: row, keepOpen: true, run: () => { rootQuery.set(query()); query.set(""); archiveDetail.set(row); } });
       }
-      if (all && empty) result.push({ id: "archives:all", label: t("shortcutsV23.allArchives"), group, icon: "archive", keepOpen: true, run: () => selectTab("archived") });
+      if (all && empty) {
+        result.push({
+          id: "archives:all",
+          label: t("shortcutsV23.allArchives"),
+          group,
+          icon: "archive",
+          shortcutLabel: formatShortcutLabel("mod+y"),
+          keepOpen: true,
+          run: () => selectTab("archived"),
+        });
+      }
     }
     if (all || root === "actions") {
       commandBus.revision();
@@ -330,7 +434,16 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
         const id = view === "files" ? COMMAND_IDS.commandCenterFiles : view === "models" ? COMMAND_IDS.composerModel : undefined;
         const def = id ? commandBus.getCommand(id) : undefined;
         const scoped = view === "models" || view === "files";
-        (scoped ? workspaceActions : generalActions).push({ id: `child:${view}`, label, icon, shortcutLabel: def && formatShortcutLabel(commandBus.effectiveShortcut(def)), group: t(scoped ? "shortcutsV23.workspaceActions" : "shortcutsV23.actions"), keepOpen: true, run: () => enterChild(view) });
+        (scoped ? workspaceActions : generalActions).push({
+          id: `child:${view}`,
+          label,
+          icon,
+          hasChildren: view === "files",
+          shortcutLabel: def && formatShortcutLabel(commandBus.effectiveShortcut(def)),
+          group: t(scoped ? "shortcutsV23.workspaceActions" : "shortcutsV23.actions"),
+          keepOpen: true,
+          run: () => enterChild(view),
+        });
       }
       const pluginIds = new Set(pluginCommands.map((row) => row.canonicalId));
       for (const def of commandBus.listCommands()) {
@@ -346,11 +459,30 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
               ? "blocks"
               : def.id === COMMAND_IDS.navSchedules
                 ? "calendar-clock"
-                : "command",
+                : def.id === COMMAND_IDS.agentNewTab
+                  ? "square-pen"
+                  : def.id === COMMAND_IDS.workspacePin
+                    ? "pin"
+                    : "command",
           group: t(scoped ? "shortcutsV23.workspaceActions" : "shortcutsV23.actions"),
           shortcutLabel: formatShortcutLabel(commandBus.effectiveShortcut(def)),
           checked: def.checked?.(),
         });
+      }
+      if (empty) {
+        const wsPriority = (item: PaletteItem): number => {
+          if (item.id === COMMAND_IDS.agentNewTab) return 0;
+          if (item.id === "child:files") return 1;
+          if (item.id === "git.commit" || item.id.includes("commit")) return 2;
+          if (item.id === COMMAND_IDS.workspacePin) return 3;
+          return 10;
+        };
+        const genPriority = (item: PaletteItem): number => {
+          if (item.id === COMMAND_IDS.workspaceNew) return 0;
+          return 10;
+        };
+        workspaceActions.sort((a, b) => wsPriority(a) - wsPriority(b));
+        generalActions.sort((a, b) => genPriority(a) - genPriority(b));
       }
       result.push(...workspaceActions, ...generalActions);
     }
@@ -371,7 +503,10 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
   const status = () => notice() || (archiveErrors().length && !child() ? t("shortcutsV23.archiveLoadError", { hosts: archiveErrors().join(", ") }) : "");
   const run = (row: PaletteItem | undefined) => {
     if (!row || row.disabled) return;
-    if (!row.keepOpen) close();
+    if (!row.keepOpen) {
+      clearOverlayFocusRestore();
+      closeCommandCenter(false);
+    }
     if (row.run) void row.run();
     else void commandBus.execute(row.id, "palette");
   };
@@ -402,7 +537,10 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
         <Icon name={row.icon} size="sm" tone="muted-foreground" />
       ) : null}
       <View class="min-w-0 flex-1 gap-0.5">
-        <MatchText label={row.label} query={query()} />
+        <View class="min-w-0 flex-row items-center gap-1">
+          <MatchText label={row.label} query={query()} />
+          {row.hasChildren ? <Icon name="chevron-right" size="xs" tone="muted-foreground" /> : null}
+        </View>
         {row.detail ? <MatchText label={row.detail} query={query()} detail /> : null}
       </View>
       {row.checked ? <Icon name="check" size="sm" tone="primary" /> : null}
@@ -410,7 +548,20 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
     </View>
   );
   const restoreButton = (row: PaletteItem) => row.archive ? (
-    <IconButton testID={`restore-${row.id}`} icon="rotate-ccw" size="sm" variant="ghost" disabled={restoring() !== null} accessibilityLabel={t("shortcutsV23.restore", { name: row.label })} onPress={() => void restore(row.archive!)} />
+    <Button
+      testID={`restore-${row.id}`}
+      size="sm"
+      variant="outline"
+      disabled={restoring() !== null}
+      accessibilityLabel={t("shortcutsV23.restore", { name: row.label })}
+      class="shrink-0 px-2 py-0.5"
+      onPress={() => void restore(row.archive!)}
+    >
+      <View class="flex-row items-center gap-1">
+        <Icon name="rotate-ccw" size="xs" tone="muted-foreground" />
+        <Text class="text-xs text-foreground">{t("workspace.route.recovery.unarchiveAction")}</Text>
+      </View>
+    </Button>
   ) : null;
 
   return (
@@ -474,38 +625,19 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
             accessibilityLabel={t("shell.commandCenter.title")}
             class="min-h-0 flex-1 rounded-none border-0 bg-popover"
             searchBarClass="flex-wrap"
+            searchPrefix={<View />}
             searchSuffix={root() ? <View class="w-full pt-1">{tabs()}</View> : loading() ? <Icon name="loader" size="sm" tone="muted-foreground" /> : <View />}
             header={!root() ? header() : undefined}
             listClass="min-h-0 flex-1 max-h-full"
             empty={<Text class="px-3 py-6 text-center text-sm text-muted-foreground">{emptyLabel()}</Text>}
-            footer={(
+            footer={status() || loading() ? (
               <View class="gap-1 border-t border-border bg-popover px-3 py-2">
                 {status() ? <Text class="text-xs text-muted-foreground">{status()}</Text> : null}
-                <View class="flex-row flex-wrap items-center gap-3">
-                  {() => {
-                    if (loading()) {
-                      return <Text class="text-xs text-muted-foreground">{t("shell.commandCenter.loading")}</Text>;
-                    }
-                    const zh = locale().toLowerCase().startsWith("zh");
-                    return (
-                      <>
-                        <View class="flex-row items-center gap-1">
-                          <Shortcut chord="↑↓" />
-                          <Text class="text-xs text-muted-foreground">{zh ? "导航" : "Navigate"}</Text>
-                        </View>
-                        {root() ? (
-                          <View class="flex-row items-center gap-1">
-                            <Shortcut chord="Tab" />
-                            <Text class="text-xs text-muted-foreground">{zh ? "切换" : "Switch"}</Text>
-                          </View>
-                        ) : null}
-                        <Text class="text-xs text-muted-foreground">{t("shell.commandCenter.footer")}</Text>
-                      </>
-                    );
-                  }}
-                </View>
+                {loading() ? (
+                  <Text class="text-xs text-muted-foreground">{t("shell.commandCenter.loading")}</Text>
+                ) : null}
               </View>
-            )}
+            ) : undefined}
             renderItem={(entry) => {
               const row = byId.get(entry.id);
               return row ? <View class="min-w-0 flex-1 flex-row items-center gap-2">{rowContent(row)}{restoreButton(row)}</View> : null;

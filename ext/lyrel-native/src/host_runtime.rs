@@ -53,15 +53,20 @@ use crate::slice2_dto::{
     parse_update_outcome, parse_validate_branch,
 };
 use crate::slice3_dto::{
-    CreateWorktreeFromForgeInputDto, DiffSubscribeInputDto, DiffSubscribeResultDto,
-    FileDownloadTokenDto, FileUploadResultDto, ForgeDefinitionDto, FsFileReadResultDto,
-    FsFileSubscribeResultDto, FsFileWriteInputDto, FsFileWriteResultDto, FsListResultDto,
-    all_forge_definitions, open_native_path, parse_checkout_diff_snapshot, parse_download_token,
-    parse_fs_file_read, parse_fs_file_subscribe, parse_fs_file_write, parse_fs_list,
-    reveal_native_path,
+    AgentAttentionEventDto, CheckoutStatusUpdateEventDto, CreateWorktreeFromForgeInputDto,
+    DiffSubscribeInputDto, DiffSubscribeResultDto, DirectorySubscribeResultDto,
+    DirectoryWatchUpdateEventDto, FileDownloadTokenDto, FileUploadResultDto, ForgeDefinitionDto,
+    FsFileReadResultDto, FsFileSubscribeResultDto, FsFileWriteInputDto, FsFileWriteResultDto,
+    FsListResultDto, LocalFileReadDto, TerminalAttentionEventDto, all_forge_definitions,
+    open_native_path, parse_checkout_diff_snapshot, parse_directory_subscribe_result,
+    parse_download_token, parse_fs_file_read, parse_fs_file_subscribe, parse_fs_file_write,
+    parse_fs_list, read_local_file_bytes, reveal_native_path,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::slice3_dto::{parse_diff_subscribe_result, parse_file_upload_result};
+use crate::slice3_dto::{
+    parse_agent_attention_event, parse_checkout_status_update_event, parse_diff_subscribe_result,
+    parse_directory_watch_update_event, parse_file_upload_result, parse_terminal_attention_event,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::slice4_dto::build_pair_and_connect_result;
 use crate::slice4_dto::{
@@ -392,6 +397,10 @@ type PluginRpcClosedListenerEntry = (String, Callback<PluginRpcClosedDto>);
 type PluginNotificationListenerEntry = (String, Callback<PluginNotificationDto>);
 type AuthSourcesUpdateListenerEntry = (String, Callback<AuthenticationSourcesUpdateDto>);
 type AuthAttemptUpdateListenerEntry = (String, Callback<AuthenticationAttemptUpdateDto>);
+type CheckoutStatusUpdateListenerEntry = Callback<CheckoutStatusUpdateEventDto>;
+type DirectoryUpdateListenerEntry = Callback<DirectoryWatchUpdateEventDto>;
+type AgentAttentionListenerEntry = Callback<AgentAttentionEventDto>;
+type TerminalAttentionListenerEntry = Callback<TerminalAttentionEventDto>;
 
 thread_local! {
     static ENGINE_EVENT_LISTENERS: RefCell<HashMap<u64, Callback<RuntimeEventDto>>> =
@@ -421,6 +430,14 @@ thread_local! {
     static ENGINE_AUTH_SOURCES_LISTENERS: RefCell<HashMap<u64, AuthSourcesUpdateListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_AUTH_ATTEMPT_LISTENERS: RefCell<HashMap<u64, AuthAttemptUpdateListenerEntry>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_CHECKOUT_STATUS_LISTENERS: RefCell<HashMap<u64, CheckoutStatusUpdateListenerEntry>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_DIRECTORY_UPDATE_LISTENERS: RefCell<HashMap<u64, DirectoryUpdateListenerEntry>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_AGENT_ATTENTION_LISTENERS: RefCell<HashMap<u64, AgentAttentionListenerEntry>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_TERMINAL_ATTENTION_LISTENERS: RefCell<HashMap<u64, TerminalAttentionListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_PUMP_STARTED: RefCell<bool> = const { RefCell::new(false) };
     static ENGINE_MAILBOX_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
@@ -485,6 +502,14 @@ enum PendingEngineDispatch {
     AuthSourcesUpdate(AuthenticationSourcesUpdateDto),
     #[cfg(not(target_arch = "wasm32"))]
     AuthAttemptUpdate(AuthenticationAttemptUpdateDto),
+    #[cfg(not(target_arch = "wasm32"))]
+    CheckoutStatusUpdate(CheckoutStatusUpdateEventDto),
+    #[cfg(not(target_arch = "wasm32"))]
+    DirectoryUpdate(DirectoryWatchUpdateEventDto),
+    #[cfg(not(target_arch = "wasm32"))]
+    AgentAttention(AgentAttentionEventDto),
+    #[cfg(not(target_arch = "wasm32"))]
+    TerminalAttention(TerminalAttentionEventDto),
     SnapshotDirty,
 }
 
@@ -550,7 +575,11 @@ fn maybe_prune_thread_mailbox() {
         && ENGINE_PLUGIN_RPC_CLOSED_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_PLUGIN_NOTIFICATION_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_AUTH_SOURCES_LISTENERS.with(|m| m.borrow().is_empty())
-        && ENGINE_AUTH_ATTEMPT_LISTENERS.with(|m| m.borrow().is_empty());
+        && ENGINE_AUTH_ATTEMPT_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_CHECKOUT_STATUS_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_DIRECTORY_UPDATE_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_AGENT_ATTENTION_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_TERMINAL_ATTENTION_LISTENERS.with(|m| m.borrow().is_empty());
     if !all_empty {
         return;
     }
@@ -720,6 +749,38 @@ fn drain_pending_engine_dispatches() {
                         if sub_host == &ev.host_id {
                             cb.post(ev.clone());
                         }
+                    }
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingEngineDispatch::CheckoutStatusUpdate(ev) => {
+                ENGINE_CHECKOUT_STATUS_LISTENERS.with(|map| {
+                    for cb in map.borrow().values() {
+                        cb.post(ev.clone());
+                    }
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingEngineDispatch::DirectoryUpdate(ev) => {
+                ENGINE_DIRECTORY_UPDATE_LISTENERS.with(|map| {
+                    for cb in map.borrow().values() {
+                        cb.post(ev.clone());
+                    }
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingEngineDispatch::AgentAttention(ev) => {
+                ENGINE_AGENT_ATTENTION_LISTENERS.with(|map| {
+                    for cb in map.borrow().values() {
+                        cb.post(ev.clone());
+                    }
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingEngineDispatch::TerminalAttention(ev) => {
+                ENGINE_TERMINAL_ATTENTION_LISTENERS.with(|map| {
+                    for cb in map.borrow().values() {
+                        cb.post(ev.clone());
                     }
                 });
             }
@@ -1015,6 +1076,26 @@ impl RuntimeCore {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn emit_checkout_status_update(&self, ev: CheckoutStatusUpdateEventDto) {
+        enqueue_dispatch_all(PendingEngineDispatch::CheckoutStatusUpdate(ev));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emit_directory_update(&self, ev: DirectoryWatchUpdateEventDto) {
+        enqueue_dispatch_all(PendingEngineDispatch::DirectoryUpdate(ev));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emit_agent_attention(&self, ev: AgentAttentionEventDto) {
+        enqueue_dispatch_all(PendingEngineDispatch::AgentAttention(ev));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emit_terminal_attention(&self, ev: TerminalAttentionEventDto) {
+        enqueue_dispatch_all(PendingEngineDispatch::TerminalAttention(ev));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn emit_plugin_bridge_event(&self, host_id: &str, event: PluginBridgeEvent) {
         match event {
             PluginBridgeEvent::RpcEvent(ev) => {
@@ -1178,6 +1259,82 @@ impl HostRuntime {
         });
         Stop::new(move || {
             ENGINE_EVENT_LISTENERS.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+            maybe_prune_thread_mailbox();
+        })
+    }
+
+    /// Registers a listener for inbound `checkout_status_update` events across hosts.
+    pub fn on_checkout_status_update(
+        #[args(event)] listener: Callback<CheckoutStatusUpdateEventDto>,
+        cx: &mut ModuleCx,
+    ) -> Stop {
+        let _ = cx;
+        ensure_engine_pump();
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        ENGINE_CHECKOUT_STATUS_LISTENERS.with(|map| {
+            map.borrow_mut().insert(id, listener);
+        });
+        Stop::new(move || {
+            ENGINE_CHECKOUT_STATUS_LISTENERS.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+            maybe_prune_thread_mailbox();
+        })
+    }
+
+    /// Registers a listener for inbound `lyrel.fs.directory.update` events across hosts.
+    pub fn on_directory_update(
+        #[args(event)] listener: Callback<DirectoryWatchUpdateEventDto>,
+        cx: &mut ModuleCx,
+    ) -> Stop {
+        let _ = cx;
+        ensure_engine_pump();
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        ENGINE_DIRECTORY_UPDATE_LISTENERS.with(|map| {
+            map.borrow_mut().insert(id, listener);
+        });
+        Stop::new(move || {
+            ENGINE_DIRECTORY_UPDATE_LISTENERS.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+            maybe_prune_thread_mailbox();
+        })
+    }
+
+    /// Registers a listener for inbound `agent_attention_required` events across hosts.
+    pub fn on_agent_attention_required(
+        #[args(event)] listener: Callback<AgentAttentionEventDto>,
+        cx: &mut ModuleCx,
+    ) -> Stop {
+        let _ = cx;
+        ensure_engine_pump();
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        ENGINE_AGENT_ATTENTION_LISTENERS.with(|map| {
+            map.borrow_mut().insert(id, listener);
+        });
+        Stop::new(move || {
+            ENGINE_AGENT_ATTENTION_LISTENERS.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+            maybe_prune_thread_mailbox();
+        })
+    }
+
+    /// Registers a listener for inbound `terminal_attention_required` events across hosts.
+    pub fn on_terminal_attention_required(
+        #[args(event)] listener: Callback<TerminalAttentionEventDto>,
+        cx: &mut ModuleCx,
+    ) -> Stop {
+        let _ = cx;
+        ensure_engine_pump();
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        ENGINE_TERMINAL_ATTENTION_LISTENERS.with(|map| {
+            map.borrow_mut().insert(id, listener);
+        });
+        Stop::new(move || {
+            ENGINE_TERMINAL_ATTENTION_LISTENERS.with(|map| {
                 map.borrow_mut().remove(&id);
             });
             maybe_prune_thread_mailbox();
@@ -2195,6 +2352,11 @@ async fn finish_connected_host(
                                         error: None,
                                     });
                                 }
+                                if let Some(attn) =
+                                    parse_terminal_attention_event(&fwd_host_id, &val)
+                                {
+                                    fwd_rt.emit_terminal_attention(attn);
+                                }
                             }
                             "terminals_changed" => {
                                 let tid = payload
@@ -2315,6 +2477,33 @@ async fn finish_connected_host(
                                         serde_json::to_string(&run).ok(),
                                     );
                                 }
+                            }
+                            "checkout_status_update" => {
+                                if let Some(evt) =
+                                    parse_checkout_status_update_event(&fwd_host_id, &val)
+                                {
+                                    fwd_rt.emit_checkout_status_update(evt);
+                                }
+                            }
+                            "lyrel.fs.directory.update" => {
+                                if let Some(evt) =
+                                    parse_directory_watch_update_event(&fwd_host_id, &val)
+                                {
+                                    fwd_rt.emit_directory_update(evt);
+                                }
+                            }
+                            "agent_attention_required" => {
+                                if let Some(evt) = parse_agent_attention_event(&fwd_host_id, &val)
+                                {
+                                    fwd_rt.emit_agent_attention(evt);
+                                }
+                            }
+                            "workspace_update" => {
+                                fwd_rt.emit_event(
+                                    "workspaceUpdate",
+                                    &fwd_host_id,
+                                    serde_json::to_string(payload).ok(),
+                                );
                             }
                             _ => {}
                         }
@@ -3089,6 +3278,55 @@ impl HostApi {
             30_000,
         )
         .await
+    }
+
+    /// Marks a workspace as unread (`workspace.mark_unread.request`).
+    pub async fn mark_workspace_unread(
+        this: Instance<Self>,
+        workspace_id: String,
+    ) -> Result<bool, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.mark_unread.request",
+                "workspaceId": workspace_id,
+            }),
+            false,
+            15_000,
+        )
+        .await?;
+        Ok(resp
+            .get("payload")
+            .and_then(|p| p.get("workspace"))
+            .and_then(|w| w.get("unread"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true))
+    }
+
+    /// Clears a workspace's unread / attention state (`workspace.clear_attention.request`).
+    pub async fn clear_workspace_attention(
+        this: Instance<Self>,
+        workspace_id: String,
+    ) -> Result<bool, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.clear_attention.request",
+                "workspaceId": workspace_id,
+            }),
+            false,
+            15_000,
+        )
+        .await?;
+        let unread = resp
+            .get("payload")
+            .and_then(|p| p.get("workspace"))
+            .and_then(|w| w.get("unread"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(!unread)
     }
 
     /// Reads `lyrel.json` (fallback `paseo.json`) and its optimistic-concurrency revision.
@@ -5073,6 +5311,64 @@ impl HostApi {
             15_000,
         )
         .await
+    }
+
+    /// Subscribes to live directory-tree change notifications via `lyrel.fs.directory.subscribe.request`.
+    pub async fn subscribe_directory_watch(
+        this: Instance<Self>,
+        cwd: String,
+        path: String,
+        subscription_id: Option<String>,
+    ) -> Result<DirectorySubscribeResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "lyrel.fs.directory.subscribe.request",
+            "cwd": cwd,
+            "path": path,
+        });
+        if let Some(sub_id) = subscription_id.filter(|s| !s.trim().is_empty()) {
+            msg["subscriptionId"] = Value::String(sub_id);
+        }
+        let resp = send_host_rpc(&host_id, msg, true, 15_000).await?;
+        Ok(parse_directory_subscribe_result(&resp))
+    }
+
+    /// Unsubscribes from live directory-tree change notifications via `lyrel.fs.directory.unsubscribe.request`.
+    pub async fn unsubscribe_directory_watch(
+        this: Instance<Self>,
+        subscription_id: String,
+    ) -> Result<(), String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let _ = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.fs.directory.unsubscribe.request",
+                "subscriptionId": subscription_id,
+            }),
+            false,
+            15_000,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Reads local file bytes from a local filesystem path or `file://` URI (20 MiB cap).
+    pub async fn read_local_file_bytes(
+        this: Instance<Self>,
+        uri_or_path: String,
+    ) -> Result<LocalFileReadDto, String> {
+        let _ = this;
+        #[cfg(target_arch = "wasm32")]
+        {
+            read_local_file_bytes(&uri_or_path)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            client_runtime()
+                .spawn_blocking(move || read_local_file_bytes(&uri_or_path))
+                .await
+                .map_err(|err| format!("read_local_file_bytes task join error: {err}"))?
+        }
     }
 
     /// Issues a short-lived one-shot HTTP download token (`file_download_token_request`).

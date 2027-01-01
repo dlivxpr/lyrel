@@ -199,6 +199,71 @@ impl WorkspaceGitRuntimeStore {
         count
     }
 
+    /// Marks every tracked active directory equal to or inside `repo_root` as stale, bumps its
+    /// monotonic revision counter, and returns `(workspace_id, resolved_cwd, revision)` tuples
+    /// for pushing `checkout_status_update` notifications.
+    pub fn bump_revision_under_root(&self, repo_root: &Path) -> Vec<(String, String, u64)> {
+        let root_key = normalize_path_key(repo_root);
+        let prefix = if root_key.ends_with('/') {
+            root_key.clone()
+        } else {
+            format!("{root_key}/")
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matching_keys: Vec<String> = guard
+            .entries
+            .keys()
+            .filter(|k| *k == &root_key || k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        for key in matching_keys {
+            if let Some(entry) = guard.entries.get_mut(&key) {
+                entry.stale_epoch = entry.stale_epoch.saturating_add(1);
+                entry.revision = entry.revision.saturating_add(1);
+                let cwd = entry.resolved_cwd.clone();
+                let rev = entry.revision;
+                for ws_id in &entry.active_workspaces {
+                    out.push((ws_id.clone(), cwd.clone(), rev));
+                }
+            }
+            guard.stale_cwds.insert(key);
+        }
+        out
+    }
+
+    /// Bumps revision for a single `cwd` and returns `(workspace_id, resolved_cwd, revision)`
+    /// tuples for all active workspaces at that directory.
+    pub fn bump_revision_for_cwd(&self, cwd: &Path) -> Vec<(String, String, u64)> {
+        let key = normalize_path_key(cwd);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.entries.get_mut(&key) else {
+            return Vec::new();
+        };
+        entry.revision = entry.revision.saturating_add(1);
+        let resolved_cwd = entry.resolved_cwd.clone();
+        let rev = entry.revision;
+        entry
+            .active_workspaces
+            .iter()
+            .map(|ws_id| (ws_id.clone(), resolved_cwd.clone(), rev))
+            .collect()
+    }
+
+    /// Returns `(workspace_id, resolved_cwd, revision)` tuples for all active workspaces at `cwd`.
+    pub fn workspaces_for_cwd(&self, cwd: &Path) -> Vec<(String, String, u64)> {
+        let key = normalize_path_key(cwd);
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.entries.get(&key) else {
+            return Vec::new();
+        };
+        entry
+            .active_workspaces
+            .iter()
+            .map(|ws_id| (ws_id.clone(), entry.resolved_cwd.clone(), entry.revision))
+            .collect()
+    }
+
     /// Stores a Git snapshot for `cwd`, preserving any cached **Forge** payload.
     ///
     /// Clears `staleCwds` **only** when `refreshed == true`.

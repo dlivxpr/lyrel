@@ -326,6 +326,11 @@ impl CliProviderInstallationHooks {
             code: "provider_cli_spawn_failed",
             message: format!("Failed to spawn '{}': {err}", self.binary),
         })?;
+        // Ensure child + any Windows Scoop/Node/Bun wrapper descendants are terminated
+        // immediately on cancellation, timeout drop, or daemon exit.
+        let mut helper_job = child
+            .id()
+            .and_then(crate::managed_processes::HelperJobObject::attach);
 
         let mut stdout = child.stdout.take();
         let mut stderr = child.stderr.take();
@@ -344,6 +349,9 @@ impl CliProviderInstallationHooks {
                     _ = cancel.cancelled() => {
                         cancelled = true;
                         let _ = child.kill().await;
+                        if let Some(job) = helper_job.take() {
+                            job.terminate_and_close();
+                        }
                         break child.wait().await.ok();
                     }
                     res = child.wait() => break res.ok(),
@@ -354,6 +362,9 @@ impl CliProviderInstallationHooks {
                     _ = cancel.cancelled() => {
                         cancelled = true;
                         let _ = child.kill().await;
+                        if let Some(job) = helper_job.take() {
+                            job.terminate_and_close();
+                        }
                         break child.wait().await.ok();
                     }
                     res = async {

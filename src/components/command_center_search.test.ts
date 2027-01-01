@@ -1,5 +1,10 @@
 import { expect, test } from "nsh/test";
-import { changeRequestQuery, fuzzyMatch } from "./command_center_search";
+import {
+  changeRequestQuery,
+  fuzzyMatch,
+  mergeQuickOpenEntries,
+  searchQuickOpenFiles,
+} from "./command_center_search";
 import type { DirectoryWorkspaceView } from "./directory_state";
 import { normalizeShortcutOverride, shortcutConflicts } from "../store/shortcuts_store";
 import { cycleWorkspaceIndex, orderRecentWorkspaces } from "../store/workspace_mru_store";
@@ -39,4 +44,78 @@ test("Ticket 05 shortcut conflicts include common aliases and proper chord prefi
   expect(shortcutConflicts("ctrl+k", "")).toBe(false);
   expect(normalizeShortcutOverride("ctrl+q invalid-key")).toBe(null);
   expect(normalizeShortcutOverride("escape")).toBe(null);
+});
+
+test("Slice C Quick Open: searchQuickOpenFiles queries directorySuggestions for deep files, normalizes Windows paths, and merges openTabs + MRU", async () => {
+  const calls: Array<{ cwd: string; query: string }> = [];
+  const results = await searchQuickOpenFiles({
+    api: {
+      async fileExplorerList() {
+        throw new Error("should not call fileExplorerList when directorySuggestions succeeds");
+      },
+      async directorySuggestions(cwd, query) {
+        calls.push({ cwd, query });
+        return {
+          payload: {
+            entries: [
+              { path: "packages\\app\\src\\editor\\EditorPanel.tsx", kind: "file" },
+              { path: "./src/explorer/ExplorerSidebar.tsx", kind: "file" },
+            ],
+          },
+        };
+      },
+    },
+    cwd: "C:\\repo\\lyrel",
+    query: "edpnl",
+    recursive: true,
+    openTabs: ["src\\editor\\EditorPanel.tsx"],
+    mruFiles: ["src/editor/EditorPanel.tsx", "packages/app/src/editor/EditorPanel.tsx", "README.md"],
+  });
+
+  expect(calls).toEqual([{ cwd: "C:\\repo\\lyrel", query: "edpnl" }]);
+  expect(results.map((r) => r.path)).toEqual([
+    "src/editor/EditorPanel.tsx",
+    "packages/app/src/editor/EditorPanel.tsx",
+    "src/explorer/ExplorerSidebar.tsx",
+  ]);
+});
+
+test("Slice C Quick Open: searchQuickOpenFiles gracefully falls back to fileExplorerList when directorySuggestions fails or is unavailable", async () => {
+  const fallback = await searchQuickOpenFiles({
+    api: {
+      async fileExplorerList(_cwd, rel) {
+        if (!rel) {
+          return {
+            entries: [
+              { name: "src", path: "src", kind: "directory", size: 0, modifiedAt: "" },
+              { name: "README.md", path: "README.md", kind: "file", size: 10, modifiedAt: "" },
+            ],
+          };
+        }
+        return {
+          entries: [
+            { name: "deep.ts", path: "src\\deep.ts", kind: "file", size: 5, modifiedAt: "" },
+          ],
+        };
+      },
+      async directorySuggestions() {
+        throw new Error("daemon method unavailable");
+      },
+    },
+    cwd: "/repo",
+    query: "deep",
+    recursive: true,
+    openTabs: [],
+    mruFiles: [],
+  });
+
+  expect(fallback.map((e) => e.path)).toEqual(["src", "README.md", "src/deep.ts"]);
+
+  const merged = mergeQuickOpenEntries({
+    openTabs: ["src\\main.ts"],
+    mruFiles: ["src/main.ts", "docs/guide.md"],
+    entries: [{ name: "guide.md", path: "docs/guide.md", kind: "file", size: 0, modifiedAt: "" }],
+    query: "",
+  });
+  expect(merged.map((e) => e.path)).toEqual(["src/main.ts", "docs/guide.md"]);
 });
