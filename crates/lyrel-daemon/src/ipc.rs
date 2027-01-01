@@ -225,8 +225,22 @@ pub fn send_control_request(
     req: &ControlRequest,
     timeout: Duration,
 ) -> Result<ControlResponse, IpcError> {
-    let mut stream = connect_ipc(endpoint, timeout)?;
-    stream.request_json(req)
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remain = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut stream = connect_ipc(endpoint, remain.max(Duration::from_millis(1)))?;
+        match stream.request_json(req) {
+            Ok(resp) => return Ok(resp),
+            #[cfg(windows)]
+            Err(IpcError::Io(ref e))
+                if e.raw_os_error() == Some(233) && std::time::Instant::now() < deadline =>
+            {
+                // Transient Windows Named Pipe disconnect during listener handoff.
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Private local IPC listener secured to the current OS user.
@@ -721,8 +735,8 @@ mod win_pipe {
                 unsafe {
                     WaitNamedPipeW(wide.as_ptr(), remain_ms);
                 }
-            } else if code == 2
-            /* ERROR_FILE_NOT_FOUND */
+            } else if code == 2 /* ERROR_FILE_NOT_FOUND */
+                || code == 233 /* ERROR_PIPE_NOT_CONNECTED */
             {
                 std::thread::sleep(Duration::from_millis(15));
             } else {

@@ -987,10 +987,19 @@ async fn probe_binary_version(binary: &Path) -> Option<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = tokio::time::timeout(Duration::from_secs(2), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+    let child = cmd.spawn().ok()?;
+    let mut job = child
+        .id()
+        .and_then(crate::managed_processes::HelperJobObject::attach);
+    let output = match tokio::time::timeout(Duration::from_secs(2), child.wait_with_output()).await {
+        Ok(Ok(out)) => out,
+        _ => {
+            if let Some(j) = job.take() {
+                j.terminate_and_close();
+            }
+            return None;
+        }
+    };
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),

@@ -1,42 +1,23 @@
 import { expect, open, test } from "nsh/test";
 import os from "os";
-import { DesktopDaemon, HostRuntime, TestGitFixture } from "lyrel-native";
+import { HostRuntime, TestGitFixture } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 import {
   DIFF_FIXTURE_STORAGE_KEY,
   type DiffReviewFixtureConfig,
 } from "./DiffReviewFixture";
 
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-test("Desktop windows 1280x800 E2E: real daemon binary diff stream, inline comment add/edit/delete -> Composer Attachment tray, and sibling dual-workspace zero draft leakage", async () => {
-  const hostId = `s3_t09_desk_${Date.now()}`;
-  const gitRepo = TestGitFixture.createTempRepo();
-  const home = gitRepo.daemonHome;
-  const bin = daemonBinaryPath();
-  let managedStarted = false;
+test("Desktop windows 1280x800 E2E: daemon diff stream, inline comment/Composer tray, dual-workspace isolation & ChangesSidePane stats sharing one daemon", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "s3_t09_shared",
+    label: "Slice 3 T09 Daemon",
+  });
+  const hostId = daemon.hostId;
+  const serverId = daemon.serverId;
+  const gitRepo = daemon.gitRepo!;
+  const api = HostRuntime.getApi(hostId);
 
   try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    await HostRuntime.addHost({
-      hostId,
-      label: "Slice 3 T09 Daemon",
-      url: `ws://${probe.listen as string}/ws`,
-      transport: "directWs",
-    });
-    const connected = await HostRuntime.connect(hostId);
-    const serverId = connected.serverId || hostId;
-    const api = HostRuntime.getApi(hostId);
-
     const projRes = (await api.addProject(gitRepo.repoRoot)) as {
       payload: { project: { projectId: string } };
     };
@@ -178,24 +159,40 @@ test("Desktop windows 1280x800 E2E: real daemon binary diff stream, inline comme
     await app.press("role:button[Delete README.md:1]");
     await app.waitUntil(() => app.texts("id:fixture-draft-count")[0] === "drafts:0");
     expect(app.layout("id:diff-file-draft-count-README_md")).toBeNull();
+    await app.dispose();
+
+    // ChangesSidePane hydrates real non-zero diff stats on mount via checkoutDiffGet (reusing the same daemon & dirty README.md).
+    const cspCfg: DiffReviewFixtureConfig = {
+      hostId,
+      serverId,
+      cwd,
+      wsA,
+      wsB,
+      agentA: "ag_a",
+      agentB: "ag_b",
+      forceDesktop: true,
+      mode: "changes_side_pane",
+    };
+    const cspApp = await open("./DiffReviewFixture.tsx", {
+      platform: "windows",
+      width: 360,
+      height: 760,
+      colorScheme: "dark",
+      locale: "en-US",
+      storage: { [DIFF_FIXTURE_STORAGE_KEY]: JSON.stringify(cspCfg) },
+    });
+    await cspApp.waitFor("id:changes-side-pane");
+    await cspApp.waitFor("id:changes-side-pane-diff-stats", { timeout: 10_000 });
+    await cspApp.waitUntil(
+      () => {
+        const statsTxt = cspApp.texts("id:changes-side-pane-diff-stats").join(" ");
+        return !statsTxt.includes("+0") && statsTxt.includes("+");
+      },
+      { timeout: 10_000 },
+    );
+    await cspApp.dispose();
   } finally {
-    try {
-      await HostRuntime.removeHost(hostId, true);
-    } catch {
-      // Ignore cleanup failures.
-    }
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Ignore cleanup failures.
-      }
-    }
-    try {
-      TestGitFixture.removeTempDir(gitRepo.repoRoot);
-    } catch {
-      // Ignore cleanup failures.
-    }
+    await daemon.cleanup();
   }
 });
 
@@ -452,95 +449,6 @@ test("DiffReviewPanel at 550px center-dock width: wraps toolbar without clipping
   expect(sendFileBox!.x + sendFileBox!.width).toBeLessThanOrEqual(550);
   expect(Math.abs(statsBox!.y - sendFileBox!.y)).toBeLessThanOrEqual(8);
   expect(app.layout("id:diff-direct-send-btn")).toBeNull();
-});
-
-test("ChangesSidePane hydrates real non-zero diff stats on mount via checkoutDiffGet", async () => {
-  const hostId = `s5_csp_stats_${Date.now()}`;
-  const gitRepo = TestGitFixture.createTempRepo();
-  const home = gitRepo.daemonHome;
-  const bin = daemonBinaryPath();
-  let managedStarted = false;
-
-  try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    await HostRuntime.addHost({
-      hostId,
-      label: "CSP Stats Daemon",
-      url: `ws://${probe.listen as string}/ws`,
-      transport: "directWs",
-    });
-    const connected = await HostRuntime.connect(hostId);
-    const serverId = connected.serverId || hostId;
-    const api = HostRuntime.getApi(hostId);
-
-    const projRes = (await api.addProject(gitRepo.repoRoot)) as {
-      payload: { project: { projectId: string } };
-    };
-    const wsRes = (await api.createDirectoryWorkspace(
-      gitRepo.repoRoot,
-      projRes.payload.project.projectId,
-      "CSP WS",
-    )) as { payload: { workspace: { workspaceId: string; cwd: string } } };
-    const cwd = wsRes.payload.workspace.cwd;
-    const sep = os.platform() === "windows" ? "\\" : "/";
-    TestGitFixture.writeFile(`${cwd}${sep}README.md`, "# Updated\nLine two\nLine three\n");
-    api.dispose();
-
-    const cfg: DiffReviewFixtureConfig = {
-      hostId,
-      serverId,
-      cwd,
-      wsA: wsRes.payload.workspace.workspaceId,
-      wsB: `${wsRes.payload.workspace.workspaceId}_b`,
-      agentA: "ag_a",
-      agentB: "ag_b",
-      forceDesktop: true,
-      mode: "changes_side_pane",
-    };
-
-    const app = await open("./DiffReviewFixture.tsx", {
-      platform: "windows",
-      width: 360,
-      height: 760,
-      colorScheme: "dark",
-      locale: "en-US",
-      storage: { [DIFF_FIXTURE_STORAGE_KEY]: JSON.stringify(cfg) },
-    });
-
-    await app.waitFor("id:changes-side-pane");
-    await app.waitFor("id:changes-side-pane-diff-stats", { timeout: 10_000 });
-    await app.waitUntil(
-      () => {
-        const statsTxt = app.texts("id:changes-side-pane-diff-stats").join(" ");
-        return !statsTxt.includes("+0") && statsTxt.includes("+");
-      },
-      { timeout: 10_000 },
-    );
-  } finally {
-    try {
-      await HostRuntime.removeHost(hostId, true);
-    } catch {
-      // ignore cleanup failures
-    }
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // ignore cleanup failures
-      }
-    }
-    try {
-      TestGitFixture.removeTempDir(gitRepo.repoRoot);
-    } catch {
-      // ignore cleanup failures
-    }
-  }
 });
 
 test("Desktop windows 1280x800 (Slice B): DiffFocusTarget auto-expand & scroll, scope sync, per-file collapse preservation, and draft composer handoff", async () => {

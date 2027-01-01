@@ -1,26 +1,11 @@
 import { expect, test } from "nsh/test";
-import os from "os";
-import process from "process";
 import {
-  DesktopDaemon,
   HostRuntime,
   QrCodec,
   QrScanner,
 } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 import { runWithClientErrorHandling } from "./errors";
-
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const sep = os.platform() === "windows" ? "\\" : "/";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep}${prefix}-${suffix}`;
-}
 
 test("QrCodec and QrScanner enforce protected links and honest desktop fallback", async () => {
   // Desktop honestly reports native camera scanner unavailable.
@@ -78,30 +63,15 @@ test("QrCodec and QrScanner enforce protected links and honest desktop fallback"
 });
 
 test("Slice 4 HostApi round-trips Relay, Access, Pairing, Connected hosts, Hub, Triggers, and network-tunnel against isolated lyrel-daemon", async () => {
-  const home = isolatedTempHome("lyrel-s4-t08");
-  const hostId = `s4_host_${Date.now()}`;
-  let started = false;
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "s4_host",
+    label: "Slice 4 Test Daemon",
+  });
+  const home = daemon.home;
+  const hostId = daemon.hostId;
+  const probe = { serverId: daemon.serverId };
 
   try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: daemonBinaryPath(),
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    started = true;
-    const listen = probe.listen as string;
-    const wsUrl = `ws://${listen}/ws`;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Slice 4 Test Daemon",
-      url: wsUrl,
-      transport: "directWs",
-    });
-    const connected = await HostRuntime.connect(hostId);
-    expect(connected.state).toBe("connected");
-
     const api = HostRuntime.getApi(hostId);
 
     // 1. Relay status & opt-in config (independent useTls / publicUseTls).
@@ -202,7 +172,7 @@ test("Slice 4 HostApi round-trips Relay, Access, Pairing, Connected hosts, Hub, 
     if (!forbiddenTrig.ok) {
       expect(forbiddenTrig.error.daemonCode).toBe("path_forbidden");
     }
-    const externalRoot = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".";
+    const externalRoot = daemon.repoRoot!;
     const trig = await api.validateProjectTriggers(externalRoot);
     expect(trig.sourceDir).toBe(null);
     expect(trig.allValid).toBe(true);
@@ -213,13 +183,6 @@ test("Slice 4 HostApi round-trips Relay, Access, Pairing, Connected hosts, Hub, 
     expect(ticket.ttlMs).toBe(30_000);
     expect(ticket.path).toBe("/ws/tunnel");
   } finally {
-    await HostRuntime.removeHost(hostId, true).catch(() => {});
-    if (started) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup for isolated temp daemon.
-      }
-    }
+    await daemon.cleanup();
   }
 });

@@ -1,8 +1,7 @@
 import { expect, open, test } from "nsh/test";
-import os from "os";
 import path from "path";
-import process from "process";
-import { DesktopDaemon, HostRuntime } from "lyrel-native";
+import { HostRuntime } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 import {
   applyAgentProviderUpdateToTabs,
   applyWorkspaceDockLayoutEvent,
@@ -25,19 +24,6 @@ import {
 const FIXTURE_08_KEY = "lyrel.fixture.08";
 const FIXTURE_10_KEY = "lyrel.fixture.10";
 const SKILLS_MODEL_FIXTURE_KEY = "lyrel.fixture.skills_model";
-
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const sep = os.platform() === "windows" ? "\\" : "/";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep}${prefix}-${suffix}`;
-}
 
 const MULTI_PROVIDER_SNAPSHOT = {
   payload: {
@@ -148,29 +134,15 @@ const MULTI_PROVIDER_SNAPSHOT = {
 };
 
 test("macOS 1280x800 live AgentSessionPane: hydration separation, model->thinking refresh, zero error banners, and send after switch", async () => {
-  const home = isolatedTempHome("lyrel-slice-d-live");
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "e2e_slice_d",
+    label: "Slice D Live Daemon",
+  });
+  const home = daemon.repoRoot!;
   const projDir = path.resolve(".");
-  const bin = daemonBinaryPath();
-  const hostId = `e2e_slice_d_${Date.now()}`;
-  let managedStarted = false;
+  const hostId = daemon.hostId;
 
   try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    const listen = probe.listen as string;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Slice D Live Daemon",
-      url: `ws://${listen}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
     const api = HostRuntime.getApi(hostId);
 
     const projRes = (await api.addProject(projDir)) as {
@@ -286,18 +258,7 @@ test("macOS 1280x800 live AgentSessionPane: hydration separation, model->thinkin
     app.quit();
     api.dispose();
   } finally {
-    try {
-      await HostRuntime.removeHost(hostId, true);
-    } catch {
-      // Best-effort cleanup.
-    }
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
+    await daemon.cleanup();
   }
 });
 

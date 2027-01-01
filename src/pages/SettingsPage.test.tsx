@@ -1,31 +1,14 @@
 import { expect, open, test } from "nsh/test";
-import os from "os";
-import process from "process";
-import { DesktopDaemon, HostRuntime, TestGitFixture } from "lyrel-native";
+import { HostRuntime } from "lyrel-native";
 import { APPEARANCE_STORAGE_KEY } from "../store/appearance_store";
 import { SHELL_STORAGE_KEY } from "../store/shell_store";
 import { PROFILES_STORAGE_KEY } from "../composer/profiles";
 import { formatDaemonVersion, formatLatency } from "./settings/ClientHostsPage";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
 const SETTINGS_FIXTURE_SECTION_KEY = "lyrel.test.settings.section";
 const SETTINGS_FIXTURE_HOST_KEY = "lyrel.test.settings.hostId";
 const SETTINGS_FIXTURE_LOCALE_KEY = "lyrel.test.settings.locale";
-
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-function sep(): string {
-  return os.platform() === "windows" ? "\\" : "/";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep()}${prefix}-${suffix}`;
-}
 
 test("SettingsPage responsive breakpoints: list (<720), split (720..1279), and triple (>=1280)", async () => {
   // 1. Compact (<720): starts in list mode, tapping a section enters detail, back returns to list
@@ -127,29 +110,16 @@ test("SettingsPage This Device sections: Appearance SteppedSlider, Sidebar group
   await app.waitFor("id:community-links-row");
 });
 
-test("SettingsPage triple layout (>=1280) with live isolated Host: AgentProfiles, Projects, Providers, ClientHosts, Workspaces, Daemon, and Terminals", async () => {
-  const home = isolatedTempHome("lyrel-s7-settings");
-  const proj = TestGitFixture.createTempRepo();
-  const hostId = `s7_host_${Date.now()}`;
-  let started = false;
+test("SettingsPage triple layout (>=1280) with live isolated Host: AgentProfiles, Projects, Providers, ClientHosts, Workspaces, Daemon, Terminals & zh-CN wrapping", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "s7_host",
+    label: "Settings Test Host",
+    withTempRepo: {},
+  });
+  const hostId = daemon.hostId;
+  const proj = daemon.gitRepo!;
 
   try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: daemonBinaryPath(),
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    started = true;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Settings Test Host",
-      url: `ws://${probe.listen as string}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
-
     const api = HostRuntime.getApi(hostId);
     const added = (await api.addProject(proj.repoRoot)) as {
       payload: { project: { projectId: string } };
@@ -303,46 +273,8 @@ test("SettingsPage triple layout (>=1280) with live isolated Host: AgentProfiles
     expect(formatDaemonVersion("0.1.0")).toBe("v0.1.0");
     expect(formatDaemonVersion("v0.23.1")).toBe("v0.23.1");
     expect(formatDaemonVersion("  ")).toBeUndefined();
-  } finally {
-    await HostRuntime.removeHost(hostId, true).catch(() => {});
-    if (started) {
-      try {
-        DesktopDaemon.stop(home, false);
-        const deadline = Date.now() + 5_000;
-        while (Date.now() < deadline && DesktopDaemon.isAlive(home)) {
-          await new Promise((r) => setTimeout(r, 50));
-        }
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-    TestGitFixture.removeTempDir(proj.repoRoot);
-  }
-});
-
-test("AgentProfilesPage wraps empty-state card inside 320px triple column in zh-CN on macOS 1280x800", async () => {
-  const home = isolatedTempHome("lyrel-s7-profiles-wrap");
-  const hostId = `s7_wrap_${Date.now()}`;
-  let started = false;
-
-  try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: daemonBinaryPath(),
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    started = true;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Local",
-      url: `ws://${probe.listen as string}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
-
-    const app = await open("./SettingsPageFixture.tsx", {
+    // Verify AgentProfilesPage wraps empty-state card inside 320px triple column in zh-CN on macOS 1280x800 (reusing same daemon).
+    const wrapApp = await open("./SettingsPageFixture.tsx", {
       platform: "macos",
       width: 1280,
       height: 800,
@@ -352,17 +284,15 @@ test("AgentProfilesPage wraps empty-state card inside 320px triple column in zh-
         [SETTINGS_FIXTURE_LOCALE_KEY]: "zh-CN",
       },
     });
-
-    await app.waitFor("id:settings-nav-agent-profiles");
-    await app.press("id:settings-nav-agent-profiles");
-    await app.waitFor("id:agent-profiles-empty-add-button");
-    await app.press("id:agent-profiles-empty-add-button");
-    await app.waitFor("id:agent-profile-page");
-    await app.waitFor("id:settings-list-column");
-
-    const listColBox = app.layout("id:settings-list-column");
-    const cardBox = app.layout("id:agent-profiles-card");
-    const textBox = app.layout("id:agent-profiles-empty-text");
+    await wrapApp.waitFor("id:settings-nav-agent-profiles");
+    await wrapApp.press("id:settings-nav-agent-profiles");
+    await wrapApp.waitFor("id:agent-profiles-empty-add-button");
+    await wrapApp.press("id:agent-profiles-empty-add-button");
+    await wrapApp.waitFor("id:agent-profile-page");
+    await wrapApp.waitFor("id:settings-list-column");
+    const listColBox = wrapApp.layout("id:settings-list-column");
+    const cardBox = wrapApp.layout("id:agent-profiles-card");
+    const textBox = wrapApp.layout("id:agent-profiles-empty-text");
     expect(listColBox).not.toBeNull();
     expect(cardBox).not.toBeNull();
     expect(textBox).not.toBeNull();
@@ -371,17 +301,6 @@ test("AgentProfilesPage wraps empty-state card inside 320px triple column in zh-
     expect(textBox!.width).toBe(238);
     expect(textBox!.height).toBeGreaterThan(24);
   } finally {
-    await HostRuntime.removeHost(hostId, true).catch(() => {});
-    if (started) {
-      try {
-        DesktopDaemon.stop(home, false);
-        const deadline = Date.now() + 5_000;
-        while (Date.now() < deadline && DesktopDaemon.isAlive(home)) {
-          await new Promise((r) => setTimeout(r, 50));
-        }
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
+    await daemon.cleanup();
   }
 });

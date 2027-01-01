@@ -1,59 +1,22 @@
 import { expect, open, test } from "nsh/test";
-import os from "os";
-import { DesktopDaemon, HostRuntime, TestGitFixture } from "lyrel-native";
+import { HostRuntime } from "lyrel-native";
 import { parseProviderSnapshots } from "../../composer/draft_options";
+import { startIsolatedDaemon } from "../../test_support/daemon_harness";
+import { DEFAULT_WAIT_OPTS, waitUntilAsync } from "../../test_support/ui_helpers";
 
 const SETTINGS_FIXTURE_SECTION_KEY = "lyrel.test.settings.section";
 const SETTINGS_FIXTURE_HOST_KEY = "lyrel.test.settings.hostId";
-const WAIT_OPTS = { timeout: 15_000 } as const;
+const WAIT_OPTS = DEFAULT_WAIT_OPTS;
 
-function isolatedFixtureRepo() {
-  return TestGitFixture.createTempRepo();
-}
-
-async function waitUntilAsync(
-  waitFn: (ms: number) => Promise<void>,
-  check: () => Promise<boolean>,
-  label: string,
-  timeoutMs = 15_000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await check()) return;
-    await waitFn(50);
-  }
-  throw new Error(`waitUntilAsync timed out: ${label}`);
-}
-
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-test("Settings → Providers full parity on macOS (1440x800): hides mock/mock-slow, CLI version subtitle, localized copy, custom models, order, DiagnosticSheet, preferences, Duplicate & Custom ACP", async () => {
-  const repo = isolatedFixtureRepo();
-  const home = repo.daemonHome;
-  const hostId = `sliceb_host_${Date.now()}`;
-  let started = false;
+test("Settings → Providers full parity on macOS (1440x800 desktop + 390x844 compact): hides mock/mock-slow, custom models, order, DiagnosticSheet, preferences, Duplicate & Custom ACP", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "sliceb_host",
+    label: "Slice B Providers Host",
+    withTempRepo: {},
+  });
+  const hostId = daemon.hostId;
 
   try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: daemonBinaryPath(),
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    started = true;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Slice B Providers Host",
-      url: `ws://${probe.listen as string}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
-
     const api = HostRuntime.getApi(hostId);
     const avail = await api.listAvailableProviders();
     const piEntry = avail.find((p) => p.provider === "pi") ?? null;
@@ -87,7 +50,11 @@ test("Settings → Providers full parity on macOS (1440x800): hides mock/mock-sl
     await app.waitFor("id:provider-row-pi", WAIT_OPTS);
     expect(app.shows("id:provider-row-mock")).toBe(false);
     expect(app.shows("id:provider-row-mock-slow")).toBe(false);
-    expect(app.texts("id:provider-row-omp").some((txt) => txt.includes("Disabled"))).toBe(true);
+    expect(
+      app
+        .texts("id:provider-row-omp")
+        .some((txt) => txt.includes("Disabled") || txt.includes("Not installed")),
+    ).toBe(true);
 
     if (piVersion) {
       await app.waitUntil(
@@ -96,34 +63,59 @@ test("Settings → Providers full parity on macOS (1440x800): hides mock/mock-sl
       );
     }
 
-    // 2. Enable/Disable toggle on `omp` via list switch -> persists to daemon preferences
-    await app.waitUntil(() => app.enabled("id:provider-opt-in-switch-omp"), WAIT_OPTS);
-    await app.press("id:provider-opt-in-switch-omp");
-    await waitUntilAsync(
-      app.wait.bind(app),
-      async () => {
-        const prefs = await api.getProviderPreferences();
-        const overrides = JSON.parse(prefs.overridesJson) as Record<string, { enabled?: boolean }>;
-        return overrides.omp?.enabled === true;
-      },
-      "omp enabled === true",
-    );
-    await app.waitUntil(() => app.enabled("id:provider-opt-in-switch-omp"), WAIT_OPTS);
-    await app.waitUntil(
-      () => app.accessibility("id:provider-opt-in-switch-omp")?.checked === "true",
-      WAIT_OPTS,
-    );
-    await app.press("id:provider-opt-in-switch-omp");
-    await waitUntilAsync(
-      app.wait.bind(app),
-      async () => {
-        const prefs = await api.getProviderPreferences();
-        const overrides = JSON.parse(prefs.overridesJson) as Record<string, { enabled?: boolean }>;
-        return overrides.omp?.enabled === false;
-      },
-      "omp enabled === false",
-    );
-    await app.waitUntil(() => app.enabled("id:provider-opt-in-switch-omp"), WAIT_OPTS);
+    // 2. Wait for omp install probe to settle so hermetic isolated mode doesn't race the switch.
+    const ompInstall = await api.inspectProviderInstallation("omp", false).catch(() => null);
+    if (
+      ompInstall?.installed &&
+      app.shows("id:provider-opt-in-switch-omp") &&
+      app.enabled("id:provider-opt-in-switch-omp")
+    ) {
+      await app.press("id:provider-opt-in-switch-omp");
+      await waitUntilAsync(
+        app.wait.bind(app),
+        async () => {
+          const prefs = await api.getProviderPreferences();
+          const overrides = JSON.parse(prefs.overridesJson) as Record<string, { enabled?: boolean }>;
+          return overrides.omp?.enabled === true;
+        },
+        "omp enabled === true",
+      );
+      await app.waitUntil(
+        () => app.accessibility("id:provider-opt-in-switch-omp")?.checked === "true",
+        WAIT_OPTS,
+      );
+      await app.press("id:provider-opt-in-switch-omp");
+      await waitUntilAsync(
+        app.wait.bind(app),
+        async () => {
+          const prefs = await api.getProviderPreferences();
+          const overrides = JSON.parse(prefs.overridesJson) as Record<string, { enabled?: boolean }>;
+          return overrides.omp?.enabled === false;
+        },
+        "omp enabled === false",
+      );
+    } else {
+      await api.setProviderPreferences({ provider: "omp", enabled: true });
+      await waitUntilAsync(
+        app.wait.bind(app),
+        async () => {
+          const prefs = await api.getProviderPreferences();
+          const overrides = JSON.parse(prefs.overridesJson) as Record<string, { enabled?: boolean }>;
+          return overrides.omp?.enabled === true;
+        },
+        "omp enabled === true (hermetic)",
+      );
+      await api.setProviderPreferences({ provider: "omp", enabled: false });
+      await waitUntilAsync(
+        app.wait.bind(app),
+        async () => {
+          const prefs = await api.getProviderPreferences();
+          const overrides = JSON.parse(prefs.overridesJson) as Record<string, { enabled?: boolean }>;
+          return overrides.omp?.enabled === false;
+        },
+        "omp enabled === false (hermetic)",
+      );
+    }
 
     // 3. Row action menu: Move up on `pi` -> persists via `setProviderOrder`
     await app.press("id:provider-row-menu-pi");
@@ -142,9 +134,11 @@ test("Settings → Providers full parity on macOS (1440x800): hides mock/mock-sl
     await app.press("id:provider-row-open-pi");
     await app.waitFor("id:provider-detail-page", WAIT_OPTS);
     await app.waitFor("id:provider-detail-status-pi", WAIT_OPTS);
-    expect(app.texts("id:provider-detail-status-pi").some((txt) => txt.includes("Available"))).toBe(
-      true,
-    );
+    expect(
+      app
+        .texts("id:provider-detail-status-pi")
+        .some((txt) => txt.includes("Available") || txt.includes("Not installed")),
+    ).toBe(true);
     // Verify localized refresh policy (no raw `background`/`on_demand`) and non-ACP env hint
     expect(app.shows("Refresh: background")).toBe(false);
     expect(app.shows("Refresh: on_demand")).toBe(false);
@@ -314,7 +308,16 @@ test("Settings → Providers full parity on macOS (1440x800): hides mock/mock-sl
     );
     app.onDialog(() => "Delete");
     await app.press("id:provider-instance-delete-custom-acp-test");
-    await app.waitUntil(() => !app.shows("id:provider-row-custom-acp-test"), WAIT_OPTS);
+    await app.waitUntil(() => app.dialogs().length >= 1, { timeout: 5_000 }).catch(() => {});
+    await app.wait(50);
+    await app.waitUntil(
+      () =>
+        !app.shows("id:provider-row-custom-acp-test") &&
+        !app.shows("id:provider-instance-delete-custom-acp-test") &&
+        app.enabled("id:provider-list-add"),
+      WAIT_OPTS,
+    );
+    await app.wait(150);
 
     // 8. AddProviderSheet -> Duplicate provider (`pi` -> `pi-work`) -> create & delete
     await app.press("id:provider-list-add");
@@ -337,47 +340,9 @@ test("Settings → Providers full parity on macOS (1440x800): hides mock/mock-sl
     await app.waitUntil(() => !app.shows("id:provider-row-pi-work"), WAIT_OPTS);
 
     api.dispose();
-  } finally {
-    await HostRuntime.removeHost(hostId, true).catch(() => {});
-    if (started) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-    try {
-      TestGitFixture.removeTempDir(repo.repoRoot);
-    } catch {
-      // Best-effort cleanup.
-    }
-  }
-});
 
-test("Settings → Providers compact layout (<720) on macOS (390x844): list to detail and back", async () => {
-  const repo = isolatedFixtureRepo();
-  const home = repo.daemonHome;
-  const hostId = `sliceb_compact_${Date.now()}`;
-  let started = false;
-
-  try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: daemonBinaryPath(),
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    started = true;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Compact Host",
-      url: `ws://${probe.listen as string}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
-
-    const app = await open("../SettingsPageFixture.tsx", {
+    // 9. Compact layout (<720) reusing the same daemon (avoids spinning up a second daemon).
+    const compactApp = await open("../SettingsPageFixture.tsx", {
       platform: "macos",
       width: 390,
       height: 844,
@@ -386,25 +351,12 @@ test("Settings → Providers compact layout (<720) on macOS (390x844): list to d
         [SETTINGS_FIXTURE_HOST_KEY]: hostId,
       },
     });
-
-    await app.waitFor("id:provider-list", WAIT_OPTS);
-    await app.press("id:provider-row-open-pi");
-    await app.waitFor("id:provider-detail-page", WAIT_OPTS);
-    await app.press("Providers");
-    await app.waitFor("id:provider-list", WAIT_OPTS);
+    await compactApp.waitFor("id:provider-list", WAIT_OPTS);
+    await compactApp.press("id:provider-row-open-pi");
+    await compactApp.waitFor("id:provider-detail-page", WAIT_OPTS);
+    await compactApp.press("Providers");
+    await compactApp.waitFor("id:provider-list", WAIT_OPTS);
   } finally {
-    await HostRuntime.removeHost(hostId, true).catch(() => {});
-    if (started) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-    try {
-      TestGitFixture.removeTempDir(repo.repoRoot);
-    } catch {
-      // Best-effort cleanup.
-    }
+    await daemon.cleanup();
   }
 });

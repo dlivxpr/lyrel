@@ -54,13 +54,8 @@ impl TestGitFixture {
             std::fs::create_dir_all(&daemon_home)
                 .map_err(|e| format!("create temp daemon home dir: {e}"))?;
 
-            run_git(&repo, &["init", "-b", "main"])?;
-            run_git(&repo, &["config", "user.name", "LyrelTest"])?;
-            run_git(&repo, &["config", "user.email", "test@lyrel.local"])?;
-            std::fs::write(repo.join("README.md"), "# Lyrel temp repo\n")
-                .map_err(|e| format!("write README.md: {e}"))?;
-            run_git(&repo, &["add", "README.md"])?;
-            run_git(&repo, &["commit", "-m", "initial commit"])?;
+            let seed = get_or_init_seed_repo()?;
+            copy_dir_recursive(seed, &repo)?;
 
             if let Some(br) = extra_branch
                 .as_deref()
@@ -293,8 +288,104 @@ fn is_safe_temp_target(path: &std::path::Path) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn resolved_git_executable() -> &'static std::path::Path {
+    use std::sync::OnceLock;
+    static GIT_EXE: OnceLock<std::path::PathBuf> = OnceLock::new();
+    GIT_EXE
+        .get_or_init(|| {
+            #[cfg(windows)]
+            if std::env::var_os("GIT_EXEC_PATH").is_none()
+                && let Some(path_var) = std::env::var_os("PATH")
+            {
+                for dir in std::env::split_paths(&path_var) {
+                    let candidate = dir.join("git.exe");
+                    if !candidate.is_file() {
+                        continue;
+                    }
+                    let lower = candidate.to_string_lossy().to_ascii_lowercase();
+                    if lower.contains("\\ucrt64\\bin\\git.exe")
+                        || lower.contains("\\mingw64\\bin\\git.exe")
+                    {
+                        return candidate;
+                    }
+                    if let Some(pos) = lower.find("\\shims\\git.exe") {
+                        let scoop_root =
+                            std::path::PathBuf::from(&candidate.to_string_lossy()[..pos]);
+                        for rel in [
+                            "apps\\git\\current\\ucrt64\\bin\\git.exe",
+                            "apps\\git\\current\\mingw64\\bin\\git.exe",
+                        ] {
+                            let direct = scoop_root.join(rel);
+                            if direct.is_file() {
+                                return direct;
+                            }
+                        }
+                    }
+                    if let Some(parent) = dir.parent() {
+                        for rel in ["ucrt64\\bin\\git.exe", "mingw64\\bin\\git.exe"] {
+                            let direct = parent.join(rel);
+                            if direct.is_file() {
+                                return direct;
+                            }
+                        }
+                    }
+                    return candidate;
+                }
+            }
+            std::path::PathBuf::from("git")
+        })
+        .as_path()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn get_or_init_seed_repo() -> Result<&'static std::path::Path, String> {
+    use std::sync::OnceLock;
+    static SEED_REPO: OnceLock<Result<std::path::PathBuf, String>> = OnceLock::new();
+    let res = SEED_REPO.get_or_init(|| {
+        let seed_root = std::env::temp_dir().join(format!(
+            "lyrel-git-seed-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&seed_root).map_err(|e| format!("create seed repo dir: {e}"))?;
+        run_git(&seed_root, &["init", "-b", "main"])?;
+        run_git(&seed_root, &["config", "user.name", "LyrelTest"])?;
+        run_git(&seed_root, &["config", "user.email", "test@lyrel.local"])?;
+        run_git(&seed_root, &["config", "commit.gpgsign", "false"])?;
+        std::fs::write(seed_root.join("README.md"), "# Lyrel temp repo\n")
+            .map_err(|e| format!("write seed README.md: {e}"))?;
+        run_git(&seed_root, &["add", "README.md"])?;
+        run_git(&seed_root, &["commit", "-m", "initial commit"])?;
+        Ok(seed_root)
+    });
+    match res {
+        Ok(path) => Ok(path.as_path()),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("create dir {}: {e}", dst.display()))?;
+    for entry in std::fs::read_dir(src).map_err(|e| format!("read dir {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+        let ty = entry
+            .file_type()
+            .map_err(|e| format!("stat dir entry: {e}"))?;
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if ty.is_file() {
+            std::fs::copy(entry.path(), &target)
+                .map_err(|e| format!("copy {} -> {}: {e}", entry.path().display(), target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_git(cwd: &std::path::Path, args: &[&str]) -> Result<String, String> {
-    let output = std::process::Command::new("git")
+    let output = std::process::Command::new(resolved_git_executable())
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")

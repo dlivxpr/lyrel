@@ -8,10 +8,17 @@ publish.workspace = true
 [lib]
 name = "lyrel_daemon"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "lyrel-daemon"
 path = "src/main.rs"
+
+[[bin]]
+name = "lyrel-test-fake"
+path = "test_support/fake_binaries.rs"
+doc = false
+test = false
 
 [dependencies]
 argon2 = "0.5"

@@ -3215,7 +3215,7 @@ fn handle_projects_message(
                 {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let output = tokio::process::Command::new("git")
+                let output = tokio::process::Command::new(crate::git_cli::resolved_git_executable())
                     .arg("clone")
                     .arg("--")
                     .arg(&clone_url)
@@ -6186,32 +6186,32 @@ mod tests {
         let repo_dir = home.path().join("repo");
         std::fs::create_dir_all(&repo_dir).expect("create repo");
         std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write readme");
-        let init = Command::new("git")
+        let init = Command::new(crate::git_cli::resolved_git_executable())
             .args(["init", "-b", "main"])
             .current_dir(&repo_dir)
             .output()
             .expect("git init");
         if !init.status.success() {
-            let init2 = Command::new("git")
+            let init2 = Command::new(crate::git_cli::resolved_git_executable())
                 .args(["init"])
                 .current_dir(&repo_dir)
                 .output()
                 .expect("git init fallback");
             assert!(init2.status.success());
         }
-        let _ = Command::new("git")
+        let _ = Command::new(crate::git_cli::resolved_git_executable())
             .args(["config", "user.email", "test@lyrel.dev"])
             .current_dir(&repo_dir)
             .output();
-        let _ = Command::new("git")
+        let _ = Command::new(crate::git_cli::resolved_git_executable())
             .args(["config", "user.name", "Lyrel Test"])
             .current_dir(&repo_dir)
             .output();
-        let _ = Command::new("git")
+        let _ = Command::new(crate::git_cli::resolved_git_executable())
             .args(["add", "README.md"])
             .current_dir(&repo_dir)
             .output();
-        let _ = Command::new("git")
+        let _ = Command::new(crate::git_cli::resolved_git_executable())
             .args(["commit", "-m", "initial"])
             .current_dir(&repo_dir)
             .output();

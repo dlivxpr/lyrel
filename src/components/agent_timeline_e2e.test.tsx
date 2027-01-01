@@ -1,29 +1,15 @@
 import { expect, open, test } from "nsh/test";
-import os from "os";
-import process from "process";
 import {
   DesktopDaemon,
   HostRuntime,
   type TimelineItemDto,
 } from "lyrel-native";
+import { daemonBinaryPath, startIsolatedDaemon } from "../test_support/daemon_harness";
 
 const FIXTURE_CONFIG_KEY = "lyrel.fixture.08";
 
 const ONE_PIXEL_PNG =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII=";
-
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const sep = os.platform() === "windows" ? "\\" : "/";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep}${prefix}-${suffix}`;
-}
 
 test("native running indicators degrade cleanly under reduceMotion on Windows 1280x800", async () => {
   const app = await open("./AgentTimelineFixture.tsx", {
@@ -258,43 +244,27 @@ test("AgentTimeline renders inline images compactly alongside text/siblings, blo
 });
 
 test("full E2E Ticket 08 loop against isolated lyrel-daemon (mock provider): create project/ws/agent, stream Markdown via RichEditor, link intercept, image preview, resync & reconnect restore", async () => {
-  const home = isolatedTempHome("lyrel-e2e-ticket08");
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "e2e_chat",
+    label: "Ticket 08 Mock Daemon",
+  });
+  const home = daemon.home;
+  const repoDir = daemon.repoRoot!;
+  const listen = daemon.listen;
   const bin = daemonBinaryPath();
-  const hostId = `e2e_chat_${Date.now()}`;
-
-  let managedStarted = false;
+  const hostId = daemon.hostId;
 
   try {
-    // 1. Spawn isolated desktopManaged lyrel-daemon on ephemeral port.
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    expect(probe.found).toBe(true);
-    const listen = probe.listen as string;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Ticket 08 Mock Daemon",
-      url: `ws://${listen}/ws`,
-      transport: "directWs",
-    });
-    const connected = await HostRuntime.connect(hostId);
-    expect(connected.state).toBe("connected");
-
     const api = HostRuntime.getApi(hostId);
 
     // 2. Create real Project -> pure-directory Workspace -> mock Agent session.
-    const projRes = (await api.addProject(home)) as {
+    const projRes = (await api.addProject(repoDir)) as {
       payload: { project: { projectId: string } };
     };
     const projectId = projRes.payload.project.projectId;
 
     const wsRes = (await api.createDirectoryWorkspace(
-      home,
+      repoDir,
       projectId,
       "Chat Loop Workspace",
       "idem-chat-ws-08",
@@ -306,7 +276,7 @@ test("full E2E Ticket 08 loop against isolated lyrel-daemon (mock provider): cre
     const agentRes = (await api.createAgent({
       provider: "mock",
       model: "e2e-fast-stream",
-      cwd: home,
+      cwd: repoDir,
       workspaceId,
       title: "Mock Chat Session",
     })) as {
@@ -374,11 +344,10 @@ test("full E2E Ticket 08 loop against isolated lyrel-daemon (mock provider): cre
     //    and subsequent streamed messages arrive live!
     const stopRes = DesktopDaemon.stop(home, false);
     expect(stopRes).toBe("stopping");
-    managedStarted = false;
 
     for (let i = 0; i < 60; i++) {
       if (!DesktopDaemon.probe(home).found) break;
-      await new Promise((r) => setTimeout(r, 50));
+      await new Promise((r) => setTimeout(r, 25));
     }
 
     const restarted = await DesktopDaemon.startManaged({
@@ -387,7 +356,6 @@ test("full E2E Ticket 08 loop against isolated lyrel-daemon (mock provider): cre
       listen,
       timeoutMs: 15_000,
     });
-    managedStarted = true;
     expect(restarted.found).toBe(true);
 
     const resume = await HostRuntime.notifyForegroundResume(hostId);
@@ -402,16 +370,9 @@ test("full E2E Ticket 08 loop against isolated lyrel-daemon (mock provider): cre
     await app.press("id:composer-send-btn");
     await app.waitFor("Inspect existing daemon modules");
 
-    await HostRuntime.removeHost(hostId, true);
     api.dispose();
   } finally {
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
+    await daemon.cleanup();
   }
 });
 
@@ -420,14 +381,14 @@ async function waitForTimelineItem(
   agentId: string,
   needle: string,
 ): Promise<void> {
-  for (let i = 0; i < 50; i++) {
+  for (let i = 0; i < 120; i++) {
     const page = (await api.fetchTimeline(agentId, {
       direction: "tail",
       wholeTurns: true,
     })) as { payload?: { entries?: unknown[] } };
     const text = JSON.stringify(page?.payload?.entries ?? []);
     if (text.includes(needle)) return;
-    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => setTimeout(r, 25));
   }
   throw new Error(`Timed out waiting for timeline item containing '${needle}'`);
 }

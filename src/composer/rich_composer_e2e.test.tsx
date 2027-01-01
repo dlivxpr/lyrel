@@ -1,24 +1,10 @@
 import { expect, open, test } from "nsh/test";
-import os from "os";
 import path from "path";
-import process from "process";
-import { DesktopDaemon, HostRuntime } from "lyrel-native";
+import { HostRuntime } from "lyrel-native";
 import { DRAFTS_STORAGE_KEY, makeDraftKey } from "./draft_store";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
 const FIXTURE_10_KEY = "lyrel.fixture.10";
-
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const sep = os.platform() === "windows" ? "\\" : "/";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep}${prefix}-${suffix}`;
-}
 
 const TWO_PROVIDER_SNAPSHOT = {
   payload: {
@@ -116,31 +102,17 @@ const TWO_PROVIDER_SNAPSHOT = {
   },
 };
 
-test("Desktop 1280x800 E2E: @ and / suggestions, /mock handled-command, /clear, long-paste folding, binary upload, fork history, draft switch & idempotency reuse/rotate", async () => {
-  const home = isolatedTempHome("lyrel-e2e-ticket10-desk");
+test("RichComposer live daemon E2E (desktop, mobile iOS, add-project dialogs, paste/drop draft restore) sharing one daemon", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "e2e_t10_shared",
+    label: "Ticket 10 Daemon",
+  });
+  const hostId = daemon.hostId;
   const projDir = path.resolve(".");
-  const bin = daemonBinaryPath();
-  const hostId = `e2e_t10_desk_${Date.now()}`;
-  let managedStarted = false;
+  let api: ReturnType<typeof HostRuntime.getApi> | null = null;
 
   try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    const listen = probe.listen as string;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Ticket 10 Daemon",
-      url: `ws://${listen}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
-    const api = HostRuntime.getApi(hostId);
+    api = HostRuntime.getApi(hostId);
     await api.setProviderPreferences({ provider: "opencode", enabled: false });
 
     const projRes = (await api.addProject(projDir)) as {
@@ -289,45 +261,10 @@ test("Desktop 1280x800 E2E: @ and / suggestions, /mock handled-command, /clear, 
     expect(retryEntry.key).toBe(expectedRetryKey);
     expect(rotatedEntry.key).not.toBe(expectedRetryKey);
 
-    await HostRuntime.removeHost(hostId, true);
-    api.dispose();
-  } finally {
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-  }
-});
+    await app.dispose();
 
-test("Mobile 390x844 iOS E2E: explicit Send button strategy and daemon slash popup", async () => {
-  const home = isolatedTempHome("lyrel-e2e-ticket10-mob");
-  const projDir = path.resolve(".");
-  const bin = daemonBinaryPath();
-  const hostId = `e2e_t10_mob_${Date.now()}`;
-  let managedStarted = false;
-
-  try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    const listen = probe.listen as string;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Ticket 10 Mobile Daemon",
-      url: `ws://${listen}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
-    const api = HostRuntime.getApi(hostId);
-    await api.setProviderPreferences({ provider: "opencode", enabled: false });
+    // Sub-suite 2: Mobile 390x844 iOS reusing same daemon.
+    {
 
     const projRes = (await api.addProject(projDir)) as {
       payload: { project: { projectId: string } };
@@ -377,109 +314,12 @@ test("Mobile 390x844 iOS E2E: explicit Send button strategy and daemon slash pop
     await app.press("id:composer-send-btn");
     await app.waitFor("Command handled: /mock handled-command");
 
-    api.dispose();
-  } finally {
-    try {
-      await HostRuntime.removeHost(hostId, true);
-    } catch {
-      // Best-effort cleanup.
+    await app.dispose();
     }
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-        const deadline = Date.now() + 3000;
-        while (Date.now() < deadline && DesktopDaemon.isAlive(home)) {
-          await new Promise((r) => setTimeout(r, 50));
-        }
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-  }
-});
 
-test("DraftOptionsModel provider switch resets incompatible options and AgentProfile CRUD performs one-shot unbind", async () => {
-  const app = await open("./RichComposerFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 800,
-    storage: {
-      [FIXTURE_10_KEY]: JSON.stringify({
-        mode: "controls-provider-switch",
-        snapshotPayload: TWO_PROVIDER_SNAPSHOT,
-      }),
-    },
-  });
-
-  await app.waitFor("text:provider:mock");
-  await app.waitFor("text:thinking:high");
-
-  // 1. Create an AgentProfile from the current selection (`mock` / `high`).
-  await app.press("id:controls-profiles-btn");
-  await app.waitFor("id:agent-profiles-dialog");
-  await app.press("id:profiles-new-btn");
-  await app.type("id:profiles-name-input", "High Mock Profile");
-  await app.press("id:profiles-save-btn");
-  await app.waitFor("High Mock Profile");
-  await app.press("id:profiles-close-btn");
-
-  // 2. Switch provider `mock` -> `alt-daemon` via Select; verify incompatible fields reset!
-  await app.press("id:controls-provider-select");
-  await app.press("alt-daemon");
-  await app.waitFor("text:provider:alt-daemon");
-  await app.waitFor("text:model:alt-fast");
-  await app.waitFor("text:mode:strict");
-  await app.waitFor("text:thinking:none");
-  await app.waitFor('text:options:{"serviceTier":"standard"}');
-
-  // 3. Open AgentProfile dialog and Apply -> one-shot copy restores mock/high & immediately unbinds!
-  await app.press("id:controls-profiles-btn");
-  await app.waitFor("High Mock Profile");
-  await app.press("Apply");
-  await app.waitFor("Applied 'High Mock Profile' (one-shot, unbound).");
-  await app.waitFor("text:provider:mock");
-  await app.waitFor("text:thinking:high");
-
-  // 4. Subsequent manual tweak shows ZERO drift warning or binding badge.
-  await app.press("id:controls-thinking-select");
-  await app.press("Low");
-  await app.waitFor("text:thinking:low");
-  expect(app.texts().some((s) => s.toLowerCase().includes("drift"))).toBe(false);
-
-  // 5. Delete profile cleanly.
-  await app.press("id:controls-profiles-btn");
-  await app.press("label:Delete High Mock Profile");
-  await app.waitFor("No saved profiles yet.");
-  await app.press("id:profiles-close-btn");
-});
-
-test("Desktop 1280x800 E2E: Add Project via directory_suggestions, New Workspace Project directory progress & Slice 2-3 Worktree/Forge gating", async () => {
-  const home = isolatedTempHome("lyrel-e2e-ticket10-ws");
-  const projParent = path.resolve("src");
-  const bin = daemonBinaryPath();
-  const hostId = `e2e_t10_ws_${Date.now()}`;
-  let managedStarted = false;
-
-  try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    const listen = probe.listen as string;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Ticket 10 Workspace Daemon",
-      url: `ws://${listen}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
-    const api = HostRuntime.getApi(hostId);
-    await api.setProviderPreferences({ provider: "opencode", enabled: false });
-
+    // Sub-suite 3: Add Project via directory_suggestions.
+    {
+      const projParent = path.resolve("src");
     const app = await open("./RichComposerFixture.tsx", {
       platform: "windows",
       width: 1280,
@@ -523,86 +363,14 @@ test("Desktop 1280x800 E2E: Add Project via directory_suggestions, New Workspace
     const entries = wsList?.payload?.entries ?? wsList?.payload?.workspaces ?? [];
     expect(entries.some((w) => w.title === "Pure Dir Workspace")).toBe(true);
 
-    await HostRuntime.removeHost(hostId, true);
-    api.dispose();
-  } finally {
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
+      await app.dispose();
     }
-  }
-});
 
-test("Desktop 1280x800 E2E: Ctrl+L focus hint visibility and Shift+Enter newline vs Enter submit", async () => {
-  const app = await open("./RichComposerFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 800,
-    locale: "en",
-    storage: {
-      [FIXTURE_10_KEY]: JSON.stringify({
-        mode: "desktop",
-        draftId: "focus-hint-check",
-      }),
-    },
-  });
-
-  await app.waitFor("id:rich-composer");
-  // Empty + unfocused on desktop -> Paseo focus hint is shown cleanly
-  await app.waitFor("id:composer-focus-hint");
-  expect(app.texts("id:composer-focus-hint").join("")).toContain("Ctrl+L");
-
-  // Typing focuses editor and hides the focus hint; Shift+Enter adds a newline without sending
-  await app.type("id:composer-rich-editor", "First line");
-  await app.waitUntil(() => !app.shows("id:composer-focus-hint"));
-  await app.keyboard.press("shift+enter");
-  await app.type("id:composer-rich-editor", "Second line");
-  expect(app.shows("First line\nSecond line")).toBe(true);
-  expect(app.shows("id:composer-retry-key-notice")).toBe(false);
-
-  // Plain Enter submits in desktop Enter-send mode
-  await app.keyboard.press("enter");
-  await app.waitFor("id:composer-retry-key-notice");
-
-  app.quit();
-});
-
-test("Desktop 1280x800 E2E: paste.uris, onFileDrop OS drag-drop, and post-hydration draft restore with @mention", async () => {
-  const home = isolatedTempHome("lyrel-e2e-slice-e-composer");
-  const projDir = path.resolve(".");
-  const bin = daemonBinaryPath();
-  const hostId = `e2e_slice_e_comp_${Date.now()}`;
-  let managedStarted = false;
-
-  const pastedPath = path.resolve("README.md");
-  const droppedPath = path.resolve("DESIGN.md");
-
-  const toFileUri = (p: string) => {
-    const slashed = p.replace(/\\/g, "/");
-    return slashed.startsWith("/") ? `file://${slashed}` : `file:///${slashed}`;
-  };
-
-  try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    const listen = probe.listen as string;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Slice E Composer Daemon",
-      url: `ws://${listen}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
-    const api = HostRuntime.getApi(hostId);
+    // Sub-suite 4: paste.uris, onFileDrop OS drag-drop, and post-hydration draft restore.
+    {
+      const pastedPath = path.resolve("README.md");
+      const droppedPath = path.resolve("DESIGN.md");
+      const toFileUri = (fp: string) => { const s = fp.replace(/\\/g, "/"); return s.startsWith("/") ? `file://${s}` : `file:///${s}`; };
     await api.setProviderPreferences({ provider: "opencode", enabled: false });
 
     const projRes = (await api.addProject(projDir)) as {
@@ -712,19 +480,99 @@ test("Desktop 1280x800 E2E: paste.uris, onFileDrop OS drag-drop, and post-hydrat
       return atts.some((a) => a.label === "README.md") && atts.some((a) => a.label === "DESIGN.md");
     });
 
-    await HostRuntime.removeHost(hostId, true);
-    api.dispose();
-  } finally {
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-        const deadline = Date.now() + 3000;
-        while (Date.now() < deadline && DesktopDaemon.isAlive(home)) {
-          await new Promise((r) => setTimeout(r, 50));
-        }
-      } catch {
-        // Best-effort cleanup.
-      }
+      await app.dispose();
     }
+  } finally {
+    api?.dispose();
+    await daemon.cleanup();
   }
+});
+
+test("DraftOptionsModel provider switch resets incompatible options and AgentProfile CRUD performs one-shot unbind", async () => {
+  const app = await open("./RichComposerFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: {
+      [FIXTURE_10_KEY]: JSON.stringify({
+        mode: "controls-provider-switch",
+        snapshotPayload: TWO_PROVIDER_SNAPSHOT,
+      }),
+    },
+  });
+
+  await app.waitFor("text:provider:mock");
+  await app.waitFor("text:thinking:high");
+
+  // 1. Create an AgentProfile from the current selection (`mock` / `high`).
+  await app.press("id:controls-profiles-btn");
+  await app.waitFor("id:agent-profiles-dialog");
+  await app.press("id:profiles-new-btn");
+  await app.type("id:profiles-name-input", "High Mock Profile");
+  await app.press("id:profiles-save-btn");
+  await app.waitFor("High Mock Profile");
+  await app.press("id:profiles-close-btn");
+
+  // 2. Switch provider `mock` -> `alt-daemon` via Select; verify incompatible fields reset!
+  await app.press("id:controls-provider-select");
+  await app.press("alt-daemon");
+  await app.waitFor("text:provider:alt-daemon");
+  await app.waitFor("text:model:alt-fast");
+  await app.waitFor("text:mode:strict");
+  await app.waitFor("text:thinking:none");
+  await app.waitFor('text:options:{"serviceTier":"standard"}');
+
+  // 3. Open AgentProfile dialog and Apply -> one-shot copy restores mock/high & immediately unbinds!
+  await app.press("id:controls-profiles-btn");
+  await app.waitFor("High Mock Profile");
+  await app.press("Apply");
+  await app.waitFor("Applied 'High Mock Profile' (one-shot, unbound).");
+  await app.waitFor("text:provider:mock");
+  await app.waitFor("text:thinking:high");
+
+  // 4. Subsequent manual tweak shows ZERO drift warning or binding badge.
+  await app.press("id:controls-thinking-select");
+  await app.press("Low");
+  await app.waitFor("text:thinking:low");
+  expect(app.texts().some((s) => s.toLowerCase().includes("drift"))).toBe(false);
+
+  // 5. Delete profile cleanly.
+  await app.press("id:controls-profiles-btn");
+  await app.press("label:Delete High Mock Profile");
+  await app.waitFor("No saved profiles yet.");
+  await app.press("id:profiles-close-btn");
+});
+
+test("Desktop 1280x800 E2E: Ctrl+L focus hint visibility and Shift+Enter newline vs Enter submit", async () => {
+  const app = await open("./RichComposerFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en",
+    storage: {
+      [FIXTURE_10_KEY]: JSON.stringify({
+        mode: "desktop",
+        draftId: "focus-hint-check",
+      }),
+    },
+  });
+
+  await app.waitFor("id:rich-composer");
+  // Empty + unfocused on desktop -> Paseo focus hint is shown cleanly
+  await app.waitFor("id:composer-focus-hint");
+  expect(app.texts("id:composer-focus-hint").join("")).toContain("Ctrl+L");
+
+  // Typing focuses editor and hides the focus hint; Shift+Enter adds a newline without sending
+  await app.type("id:composer-rich-editor", "First line");
+  await app.waitUntil(() => !app.shows("id:composer-focus-hint"));
+  await app.keyboard.press("shift+enter");
+  await app.type("id:composer-rich-editor", "Second line");
+  expect(app.shows("First line\nSecond line")).toBe(true);
+  expect(app.shows("id:composer-retry-key-notice")).toBe(false);
+
+  // Plain Enter submits in desktop Enter-send mode
+  await app.keyboard.press("enter");
+  await app.waitFor("id:composer-retry-key-notice");
+
+  app.quit();
 });

@@ -8,6 +8,7 @@ publish.workspace = true
 [lib]
 name = "lyrel_terminal_worker"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "lyrel-terminal-worker"

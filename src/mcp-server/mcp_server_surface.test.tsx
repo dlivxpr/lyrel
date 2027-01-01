@@ -6,35 +6,127 @@ function textOf(app: App, selector: string): string {
   return app.texts(selector).join("");
 }
 
-test("Desktop (windows): Master toggle, mcpUrls copy, tunnel guard, and dual auth switches", async () => {
+test("Desktop (windows): default MCP surface (master toggle, urls, tunnel guard, presets/tokens, approvals, revoke AlertDialog, ConnectAppSheet & picker)", async () => {
   const app = await open("./ExternalMcpTestFixture.tsx", {
     platform: "windows",
     width: 1280,
     height: 900,
   });
 
+  // 1. Tunnel stability hint & TunnelsProviderPicker menu.
   await app.waitFor("id:mcp-server-status-pill");
+  await app.waitFor("id:mcp-tunnel-stability-hint");
+  expect(textOf(app, "id:mcp-tunnel-stability-hint")).toContain("Ephemeral URL");
+  expect(app.shows("id:mcp-tunnel-provider-select")).toBe(false);
+  expect(app.shows("id:mcp-tunnel-provider-tailscale-funnel")).toBe(false);
+  await app.press("id:mcp-server-tunnel-picker");
+  await app.waitFor("id:mcp-server-tunnel-picker-provider-tailscale-funnel");
+  await app.waitFor("id:mcp-server-tunnel-picker-provider-cloudflared");
+  await app.keyboard.press("escape");
+
+  // 2. ConnectAppSheet lists Paseo clients & Cursor steps.
+  await app.waitFor("id:mcp-server-connect-app");
+  await app.press("id:mcp-server-connect-app");
+  await app.waitFor("id:mcp-connect-sheet-list");
+  await app.waitFor("id:mcp-connect-app-claude");
+  await app.waitFor("id:mcp-connect-app-cursor");
+  await app.press("id:mcp-connect-app-cursor");
+  await app.waitFor("id:mcp-connect-sheet-detail-cursor");
+  await app.waitFor("id:mcp-connect-sheet-value");
+  await app.press("id:mcp-connect-sheet-copy-btn");
+  await app.waitUntil(() => textOf(app, "id:audit-copied").includes('"mcpServers"'));
+  await app.press("id:mcp-connect-sheet-back");
+  await app.waitFor("id:mcp-connect-sheet-list");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:mcp-connect-sheet-list"));
+
+  // 3. Token creation validates label, expands presets, reveals pmcp_ token once, and clears on close.
+  await app.waitFor("id:mcp-token-create-btn");
+  await app.press("id:mcp-token-create-btn");
+  await app.waitFor("text:Enter a label for the new token.");
+  expect(textOf(app, "id:audit-token")).toBe("TOKEN=none");
+  await app.waitFor("text:2 permission(s) selected");
+  await app.press("id:mcp-token-preset-orchestrate");
+  await app.waitFor("text:3 permission(s) selected");
+  await app.press("id:mcp-token-preset-full");
+  await app.waitFor("text:5 permission(s) selected");
+  await app.press("id:mcp-token-preset-read");
+  await app.waitFor("text:2 permission(s) selected");
+  await app.press("id:mcp-token-preset-orchestrate");
+  await app.press("id:mcp-token-permissions-disclosure-toggle");
+  await app.waitFor("id:mcp-token-perm-workspace.manage");
+  await app.press("id:mcp-token-perm-workspace.manage");
+  await app.waitFor("text:4 permission(s) selected");
+  await app.type("id:mcp-token-label-input", "Build Agent");
+  await app.press("id:mcp-token-create-btn");
+  await app.waitFor("id:mcp-token-reveal-body");
+  expect(textOf(app, "id:mcp-token-reveal-value")).toContain("pmcp_0123456789abcdef_");
+  const payload = JSON.parse(textOf(app, "id:audit-token").replace(/^TOKEN=/, ""));
+  expect(payload.label).toBe("Build Agent");
+  expect("preset" in payload).toBe(false);
+  expect(payload.permissions).toEqual([
+    "daemon.read",
+    "workspace.read",
+    "workspace.write",
+    "workspace.manage",
+  ]);
+  await app.press("id:mcp-token-reveal-copy-btn");
+  await app.waitUntil(() => textOf(app, "id:audit-copied").includes("pmcp_0123456789abcdef_"));
+  await app.press("id:mcp-token-reveal-close-btn");
+  await app.waitUntil(() => !app.shows("id:mcp-token-reveal-body"));
+
+  // 4. Live ddd-ddd approval queue approve and XXXXX-XXXXX approval code lifecycle.
+  await app.waitFor("id:mcp-approval-row-appr_live_1");
+  expect(textOf(app, "id:mcp-approval-code-appr_live_1")).toContain("482-917");
+  await app.press("id:mcp-approval-appr_live_1-preset-full");
+  await app.press("id:mcp-approval-approve-appr_live_1");
+  await app.waitUntil(() => textOf(app, "id:audit-decision").includes('"decision":"approve"'));
+  const decision = JSON.parse(textOf(app, "id:audit-decision").replace(/^DECISION=/, ""));
+  expect(decision.approvalId).toBe("appr_live_1");
+  expect(decision.permissions).toEqual([
+    "daemon.read",
+    "workspace.read",
+    "workspace.write",
+    "workspace.manage",
+    "automation.manage",
+  ]);
+  await app.waitFor("id:mcp-approvals-empty");
+  await app.press("id:mcp-code-preset-orchestrate");
+  await app.press("id:mcp-approval-code-generate-btn");
+  await app.waitFor("id:mcp-approval-code-display");
+  expect(textOf(app, "id:mcp-approval-code-value")).toBe("K7M2P-9QX4V");
+  await app.waitFor("text:Expires: 2026-12-27T02:10:00Z");
+  await app.press("id:mcp-approval-code-copy-btn");
+  await app.waitUntil(() => textOf(app, "id:audit-copied").includes("K7M2P-9QX4V"));
+  await app.press("id:mcp-approval-code-dismiss-btn");
+  await app.waitUntil(() => !app.shows("id:mcp-approval-code-display"));
+
+  // 5. Revoke credential uses destructive AlertDialog confirmation (Cancel keeps, Confirm revokes).
+  await app.waitFor("id:mcp-revoke-credential-cred_tok_1");
+  app.onDialog(() => "Cancel");
+  await app.press("id:mcp-revoke-credential-cred_tok_1");
+  expect(textOf(app, "id:audit-revoked")).toContain("COUNT=0");
+  expect(app.shows("id:mcp-credential-row-cred_tok_1")).toBe(true);
+  app.onDialog(() => "Revoke");
+  await app.press("id:mcp-revoke-credential-cred_tok_1");
+  await app.waitUntil(() =>
+    textOf(app, "id:audit-revoked").includes("REVOKED=cred_tok_1|COUNT=1"),
+  );
+  await app.waitUntil(() => !app.shows("id:mcp-credential-row-cred_tok_1"));
+
+  // 6. Master toggle, mcpUrls copy, tunnel guard, and dual auth switches.
   expect(app.shows("text:Enabled")).toBe(true);
   await app.waitFor("id:mcp-url-row-0");
-
-  // Copy active MCP URL.
   await app.press("id:mcp-copy-url-0");
   await app.waitUntil(() =>
     textOf(app, "id:audit-copied").includes("http://127.0.0.1:6789/mcp"),
   );
-
-  // Disable OAuth while bearerTokens stays on -> allowed.
   await app.press("id:mcp-auth-oauth-switch");
   await app.waitUntil(() => textOf(app, "id:audit-config").includes('"oauth":false'));
-
-  // Now attempt to disable bearerTokens while cloudflared tunnel is configured -> blocked by tunnel guard!
   await app.press("id:mcp-auth-bearer-switch");
   await app.waitFor("id:mcp-tunnel-guard-error");
   await app.waitFor("text:Keep either bearer tokens or OAuth enabled while a public tunnel is configured.");
-  // Confirm no second configure RPC was sent with bearerTokens: false.
   expect(textOf(app, "id:audit-config")).toContain("COUNT=1");
-
-  // Toggle master switch off -> updates status pill to Disabled.
   await app.press("id:mcp-enabled-switch");
   await app.waitUntil(() => textOf(app, "id:audit-config").includes('"enabled":false'));
   await app.waitFor("text:Disabled");
@@ -71,20 +163,6 @@ test("Desktop (windows): Both-auth-off warning, tunnel availability hints, ephem
   });
   await bothOff.waitFor("id:mcp-both-auth-off-warning");
   await bothOff.waitFor("text:Default permissions when auth is off: daemon.read");
-
-  // Ephemeral hint and unavailable provider reason/fix hint inside single TunnelsProviderPicker menu.
-  const def = await open("./ExternalMcpTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 900,
-  });
-  await def.waitFor("id:mcp-tunnel-stability-hint");
-  expect(textOf(def, "id:mcp-tunnel-stability-hint")).toContain("Ephemeral URL");
-  expect(def.shows("id:mcp-tunnel-provider-select")).toBe(false);
-  expect(def.shows("id:mcp-tunnel-provider-tailscale-funnel")).toBe(false);
-  await def.press("id:mcp-server-tunnel-picker");
-  await def.waitFor("id:mcp-server-tunnel-picker-provider-tailscale-funnel");
-  await def.keyboard.press("escape");
 
   // Stable hint on tailscale-funnel.
   const stable = await open("./ExternalMcpTestFixture.tsx", {
@@ -156,124 +234,6 @@ test("Desktop (windows): publicUrl inline validation, tri-state clear, and dupli
   await app.waitFor("text:Custom public URL cleared.");
 });
 
-test("Desktop (windows): Token creation validates label, expands presets, reveals pmcp_ token once, and clears on close", async () => {
-  const app = await open("./ExternalMcpTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 900,
-  });
-
-  await app.waitFor("id:mcp-token-create-btn");
-
-  // Empty label rejected inline.
-  await app.press("id:mcp-token-create-btn");
-  await app.waitFor("text:Enter a label for the new token.");
-  expect(textOf(app, "id:audit-token")).toBe("TOKEN=none");
-
-  // Presets expand explicitly.
-  await app.waitFor("text:2 permission(s) selected");
-  await app.press("id:mcp-token-preset-orchestrate");
-  await app.waitFor("text:3 permission(s) selected");
-  await app.press("id:mcp-token-preset-full");
-  await app.waitFor("text:5 permission(s) selected");
-  await app.press("id:mcp-token-preset-read");
-  await app.waitFor("text:2 permission(s) selected");
-
-  // Expand to Orchestrate, open explicit permissions disclosure, manually toggle workspace.manage -> 4 explicit permissions.
-  await app.press("id:mcp-token-preset-orchestrate");
-  await app.press("id:mcp-token-permissions-disclosure-toggle");
-  await app.waitFor("id:mcp-token-perm-workspace.manage");
-  await app.press("id:mcp-token-perm-workspace.manage");
-  await app.waitFor("text:4 permission(s) selected");
-
-  // Submit valid label -> single-reveal Dialog shows pmcp_ token.
-  await app.type("id:mcp-token-label-input", "Build Agent");
-  await app.press("id:mcp-token-create-btn");
-  await app.waitFor("id:mcp-token-reveal-body");
-  expect(textOf(app, "id:mcp-token-reveal-value")).toContain("pmcp_0123456789abcdef_");
-
-  // Submitted payload contains ONLY explicit permissions array (no preset name).
-  const payload = JSON.parse(textOf(app, "id:audit-token").replace(/^TOKEN=/, ""));
-  expect(payload.label).toBe("Build Agent");
-  expect("preset" in payload).toBe(false);
-  expect(payload.permissions).toEqual([
-    "daemon.read",
-    "workspace.read",
-    "workspace.write",
-    "workspace.manage",
-  ]);
-
-  // Copy token & close dialog -> dialog disappears and plaintext cleared.
-  await app.press("id:mcp-token-reveal-copy-btn");
-  await app.waitUntil(() => textOf(app, "id:audit-copied").includes("pmcp_0123456789abcdef_"));
-  await app.press("id:mcp-token-reveal-close-btn");
-  await app.waitUntil(() => !app.shows("id:mcp-token-reveal-body"));
-});
-
-test("Desktop (windows): Live ddd-ddd approval queue approve/deny and XXXXX-XXXXX approval code lifecycle", async () => {
-  const app = await open("./ExternalMcpTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 900,
-  });
-
-  // Live approval row shows verification code badge 482-917.
-  await app.waitFor("id:mcp-approval-row-appr_live_1");
-  expect(textOf(app, "id:mcp-approval-code-appr_live_1")).toContain("482-917");
-
-  // Choose Full preset and Approve.
-  await app.press("id:mcp-approval-appr_live_1-preset-full");
-  await app.press("id:mcp-approval-approve-appr_live_1");
-  await app.waitUntil(() => textOf(app, "id:audit-decision").includes('"decision":"approve"'));
-  const decision = JSON.parse(textOf(app, "id:audit-decision").replace(/^DECISION=/, ""));
-  expect(decision.approvalId).toBe("appr_live_1");
-  expect(decision.permissions).toEqual([
-    "daemon.read",
-    "workspace.read",
-    "workspace.write",
-    "workspace.manage",
-    "automation.manage",
-  ]);
-  await app.waitFor("id:mcp-approvals-empty");
-
-  // Generate pre-authorized approval code XXXXX-XXXXX, copy, then dismiss to clear.
-  await app.press("id:mcp-code-preset-orchestrate");
-  await app.press("id:mcp-approval-code-generate-btn");
-  await app.waitFor("id:mcp-approval-code-display");
-  expect(textOf(app, "id:mcp-approval-code-value")).toBe("K7M2P-9QX4V");
-  await app.waitFor("text:Expires: 2026-12-27T02:10:00Z");
-
-  await app.press("id:mcp-approval-code-copy-btn");
-  await app.waitUntil(() => textOf(app, "id:audit-copied").includes("K7M2P-9QX4V"));
-
-  await app.press("id:mcp-approval-code-dismiss-btn");
-  await app.waitUntil(() => !app.shows("id:mcp-approval-code-display"));
-});
-
-test("Desktop (windows): Revoke credential uses destructive AlertDialog confirmation (Cancel keeps, Confirm revokes)", async () => {
-  const app = await open("./ExternalMcpTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 900,
-  });
-
-  await app.waitFor("id:mcp-revoke-credential-cred_tok_1");
-
-  // Cancel keeps credential.
-  app.onDialog(() => "Cancel");
-  await app.press("id:mcp-revoke-credential-cred_tok_1");
-  expect(textOf(app, "id:audit-revoked")).toContain("COUNT=0");
-  expect(app.shows("id:mcp-credential-row-cred_tok_1")).toBe(true);
-
-  // Confirm revokes credential.
-  app.onDialog(() => "Revoke");
-  await app.press("id:mcp-revoke-credential-cred_tok_1");
-  await app.waitUntil(() =>
-    textOf(app, "id:audit-revoked").includes("REVOKED=cred_tok_1|COUNT=1"),
-  );
-  await app.waitUntil(() => !app.shows("id:mcp-credential-row-cred_tok_1"));
-});
-
 test("Desktop (windows): Connect guides switch tabs, copy safe-escaped snippets, and support hostile URLs", async () => {
   const app = await open("./ExternalMcpTestFixture.tsx", {
     platform: "windows",
@@ -303,38 +263,6 @@ test("Desktop (windows): Connect guides switch tabs, copy safe-escaped snippets,
   // Copy snippet.
   await app.press("id:mcp-guide-copy-btn");
   await app.waitUntil(() => textOf(app, "id:audit-copied").includes('"mcpServers"'));
-});
-
-test("Desktop (windows): ConnectAppSheet lists Paseo clients, renders Cursor steps, and TunnelsProviderPicker opens menu", async () => {
-  const app = await open("./ExternalMcpTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 900,
-  });
-
-  // Verify TunnelsProviderPicker trigger opens provider menu cleanly.
-  await app.waitFor("id:mcp-server-tunnel-picker");
-  await app.press("id:mcp-server-tunnel-picker");
-  await app.waitFor("id:mcp-server-tunnel-picker-provider-cloudflared");
-
-  // Dismiss menu and open ConnectAppSheet via "Connect a client".
-  await app.keyboard.press("escape");
-  await app.waitFor("id:mcp-server-connect-app");
-  await app.press("id:mcp-server-connect-app");
-  await app.waitFor("id:mcp-connect-sheet-list");
-  await app.waitFor("id:mcp-connect-app-claude");
-  await app.waitFor("id:mcp-connect-app-cursor");
-
-  // Drill down into Cursor steps and copy config.
-  await app.press("id:mcp-connect-app-cursor");
-  await app.waitFor("id:mcp-connect-sheet-detail-cursor");
-  await app.waitFor("id:mcp-connect-sheet-value");
-  await app.press("id:mcp-connect-sheet-copy-btn");
-  await app.waitUntil(() => textOf(app, "id:audit-copied").includes('"mcpServers"'));
-
-  // Back returns cleanly to list.
-  await app.press("id:mcp-connect-sheet-back");
-  await app.waitFor("id:mcp-connect-sheet-list");
 });
 
 test("Mobile (ios & android): Renders External MCP settings and bottom Sheet for single-reveal token", async () => {

@@ -235,35 +235,58 @@ pub fn send_local_ipc_json(endpoint: &str, request: &Value) -> Result<Value, Str
         use std::fs::OpenOptions;
         use std::time::{Duration, Instant};
 
+        fn is_transient_pipe_err(err: &std::io::Error) -> bool {
+            matches!(err.raw_os_error(), Some(2 | 109 | 231 | 232 | 233))
+        }
+
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut file = loop {
-            match OpenOptions::new().read(true).write(true).open(endpoint) {
-                Ok(f) => break f,
-                Err(err) if Instant::now() < deadline => {
-                    let _ = err;
-                    std::thread::sleep(Duration::from_millis(25));
+        loop {
+            let mut file = match OpenOptions::new().read(true).write(true).open(endpoint) {
+                Ok(f) => f,
+                Err(err) if is_transient_pipe_err(&err) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
                 }
                 Err(err) => {
                     return Err(format!(
                         "failed to connect to named pipe '{endpoint}': {err}"
                     ));
                 }
+            };
+            if let Err(err) = file
+                .write_all(&payload)
+                .and_then(|()| file.write_all(b"\n"))
+                .and_then(|()| file.flush())
+            {
+                if is_transient_pipe_err(&err) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                return Err(format!("failed to write named pipe request: {err}"));
             }
-        };
-        file.write_all(&payload)
-            .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.flush())
-            .map_err(|err| format!("failed to write named pipe request: {err}"))?;
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|err| format!("failed to read named pipe response: {err}"))?;
-        if line.trim().is_empty() {
-            return Err("local named pipe closed before replying".to_owned());
+            let mut reader = BufReader::new(file);
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(_) if line.trim().is_empty() && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                Ok(_) if line.trim().is_empty() => {
+                    return Err("local named pipe closed before replying".to_owned());
+                }
+                Ok(_) => {
+                    return serde_json::from_str(line.trim_end())
+                        .map_err(|err| format!("invalid named pipe JSON response: {err}"));
+                }
+                Err(err) if is_transient_pipe_err(&err) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                Err(err) => {
+                    return Err(format!("failed to read named pipe response: {err}"));
+                }
+            }
         }
-        serde_json::from_str(line.trim_end())
-            .map_err(|err| format!("invalid named pipe JSON response: {err}"))
     }
 }
 

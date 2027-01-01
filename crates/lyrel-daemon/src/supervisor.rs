@@ -405,9 +405,14 @@ fn spawn_and_await_worker(
     if let Some(ref web_dir) = config.static_dir {
         cmd.arg("--web-dir").arg(web_dir);
     }
+    let stderr_stdio = if crate::agent_types::is_isolated_test_mode() {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    };
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
+        .stderr(stderr_stdio);
 
     let mut child = cmd.spawn()?;
     let child_pid = child.id();

@@ -192,25 +192,29 @@ test("desktop windows: floating/docked toggle, state transitions, barge-in, mute
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:realtime-voice-floating-host"));
   expect(textOf(app, "id:fixture-focus-restored")).toBe("focusRestored=2");
-});
 
-test("desktop disconnect suspends active session and releases KeepAwake", async () => {
-  const app = await open("./RealtimeVoiceTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 800,
-  });
-
-  await waitFixtureReady(app);
+  // Reopen & simulate host disconnect -> suspends and releases KeepAwake.
   await app.press("id:fixture-open-voice-btn");
   await app.waitFor("Listening");
   expect(textOf(app, "id:fixture-keep-awake")).toBe("keepAwake=true");
-
   await app.press("id:fixture-sim-disconnect-btn");
   await app.waitFor("id:voice-suspended-card");
   await app.waitFor("Disconnected from Daemon — microphone and keep-awake were released.");
   expect(textOf(app, "id:fixture-keep-awake")).toBe("keepAwake=false");
   expect(textOf(app, "id:fixture-suspend-reason")).toBe("suspendReason=host_disconnected");
+
+  // Background lifecycle suspends active session and releases KeepAwake.
+  await app.setLifecycle("active");
+  await app.press("id:voice-panel-close-btn");
+  await app.waitUntil(() => !app.shows("id:voice-suspended-card"));
+  await app.press("id:fixture-open-voice-btn");
+  await app.waitFor("Listening");
+  expect(textOf(app, "id:fixture-keep-awake")).toBe("keepAwake=true");
+  await app.setLifecycle("background");
+  await app.waitFor("id:voice-suspended-card");
+  await app.waitFor("App moved to background — microphone, audio focus, and keep-awake were released.");
+  expect(textOf(app, "id:fixture-keep-awake")).toBe("keepAwake=false");
+  expect(textOf(app, "id:fixture-suspend-reason")).toBe("suspendReason=app_background");
 });
 
 test("mobile ios: global Sheet stack, >= 44pt touch targets, background suspend, and close focus restoration", async () => {
@@ -266,25 +270,6 @@ test("mobile android: global Sheet stack >= 48dp touch targets", async () => {
   const endBounds = app.layout("id:voice-end-btn");
   expect((muteBounds?.height ?? 0) >= 48).toBe(true);
   expect((endBounds?.height ?? 0) >= 48).toBe(true);
-});
-
-test("desktop background lifecycle suspends active session and releases KeepAwake", async () => {
-  const app = await open("./RealtimeVoiceTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 800,
-  });
-
-  await waitFixtureReady(app);
-  await app.press("id:fixture-open-voice-btn");
-  await app.waitFor("Listening");
-  expect(textOf(app, "id:fixture-keep-awake")).toBe("keepAwake=true");
-
-  await app.setLifecycle("background");
-  await app.waitFor("id:voice-suspended-card");
-  await app.waitFor("App moved to background — microphone, audio focus, and keep-awake were released.");
-  expect(textOf(app, "id:fixture-keep-awake")).toBe("keepAwake=false");
-  expect(textOf(app, "id:fixture-suspend-reason")).toBe("suspendReason=app_background");
 });
 
 test("guided voice_mode_disabled card navigates directly to Speech settings", async () => {

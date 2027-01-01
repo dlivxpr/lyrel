@@ -1,27 +1,13 @@
 import { expect, open, test } from "nsh/test";
-import os from "os";
-import process from "process";
-import { DesktopDaemon, HostRuntime } from "lyrel-native";
+import { HostRuntime } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
 const FIXTURE_11_KEY = "lyrel.fixture.11";
-
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const sep = os.platform() === "windows" ? "\\" : "/";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep}${prefix}-${suffix}`;
-}
 
 async function pollUntil(
   check: () => Promise<boolean>,
   timeoutMs = 5_000,
-  stepMs = 40,
+  stepMs = 20,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -31,83 +17,50 @@ async function pollUntil(
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
 
-async function withIsolatedDaemon(
-  fn: (ctx: {
-    home: string;
-    hostId: string;
-    agentId: string;
-    api: ReturnType<typeof HostRuntime.getApi>;
-  }) => Promise<void>,
-): Promise<void> {
-  const home = isolatedTempHome("lyrel-e2e-ticket11");
-  const bin = daemonBinaryPath();
-  const hostId = `t11_host_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-  let started = false;
-  try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    started = true;
-    expect(probe.found).toBe(true);
-    await HostRuntime.addHost({
-      hostId,
-      label: "Ticket 11 Test Daemon",
-      url: `ws://${probe.listen}/ws`,
-      transport: "directWs",
-    });
-    const conn = await HostRuntime.connect(hostId);
-    expect(conn.state).toBe("connected");
-    const api = HostRuntime.getApi(hostId);
-    const created = (await api.createAgent({
-      provider: "mock",
-      model: "e2e-fast-stream",
-      cwd: home,
-      title: "Ticket 11 Agent",
-    })) as { payload?: { agent?: { id?: string } } };
-    const agentId = created?.payload?.agent?.id ?? "";
-    expect(agentId.startsWith("agt_")).toBe(true);
-    await fn({ home, hostId, agentId, api });
-    api.dispose();
-  } finally {
-    try {
-      await HostRuntime.removeHost(hostId, true);
-    } catch {
-      // Best-effort cleanup.
-    }
-    if (started) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-      for (let i = 0; i < 60; i++) {
-        if (!DesktopDaemon.probe(home).found) break;
-        await new Promise((r) => setTimeout(r, 50));
-      }
-    }
-  }
+async function createTrackAgent(
+  api: ReturnType<typeof HostRuntime.getApi>,
+  home: string,
+  title: string,
+): Promise<string> {
+  const created = (await api.createAgent({
+    provider: "mock",
+    model: "e2e-fast-stream",
+    cwd: home,
+    title,
+  })) as { payload?: { agent?: { id?: string } } };
+  const agentId = created?.payload?.agent?.id ?? "";
+  expect(agentId.startsWith("agt_")).toBe(true);
+  return agentId;
 }
 
-test("Desktop E2E: Queue track edit, reorder, promote, remove, Stop held state & Resume", async () => {
-  await withIsolatedDaemon(async ({ home, hostId, agentId, api }) => {
-    const app = await open("./TracksFixture.tsx", {
-      platform: "windows",
-      width: 1280,
-      height: 800,
-      locale: "en",
-      storage: {
-        [FIXTURE_11_KEY]: JSON.stringify({
-          mode: "desktop",
-          hostId,
-          agentId,
-          cwd: home,
-        }),
-      },
-    });
-    await app.waitFor("id:agent-session-status-pill");
+test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capability gate, Mobile) sharing one isolated daemon", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "t11_shared",
+    label: "Ticket 11 Test Daemon",
+  });
+  const home = daemon.repoRoot!;
+  const hostId = daemon.hostId;
+  const api = HostRuntime.getApi(hostId);
+
+  try {
+    // 1. Desktop E2E: Queue track edit, reorder, promote, remove, Stop held state & Resume
+    {
+      const agentId = await createTrackAgent(api, home, "Ticket 11 Queue");
+      const app = await open("./TracksFixture.tsx", {
+        platform: "windows",
+        width: 1280,
+        height: 800,
+        locale: "en",
+        storage: {
+          [FIXTURE_11_KEY]: JSON.stringify({
+            mode: "desktop",
+            hostId,
+            agentId,
+            cwd: home,
+          }),
+        },
+      });
+      await app.waitFor("id:agent-session-status-pill");
 
     // Start a running turn using `[hold]` so queued messages stay queued.
     await api.sendPrompt(agentId, { text: "[hold]", attachments: [] });
@@ -137,8 +90,17 @@ test("Desktop E2E: Queue track edit, reorder, promote, remove, Stop held state &
     await app.waitFor("Second queued task");
 
     // 1. Edit q1 via Dialog + Field + Input (never AlertDialog input).
+    await app.waitFor(`id:queue-edit-${q1Id}`);
+    await app.waitFor(`id:queue-edit-${q2Id}`);
+    await app.waitUntil(
+      () =>
+        app.enabled(`id:queue-edit-${q1Id}`) &&
+        app.layout(`id:queue-edit-${q1Id}`) !== null,
+      { timeout: 5_000 },
+    );
+    await app.wait(150);
     await app.press(`id:queue-edit-${q1Id}`);
-    await app.waitFor("id:queue-edit-dialog");
+    await app.waitFor("id:queue-edit-dialog", { timeout: 8_000 });
     await app.clear("id:queue-edit-input");
     await app.type("id:queue-edit-input", "Updated first task");
     await app.press("id:queue-edit-save-btn");
@@ -189,11 +151,11 @@ test("Desktop E2E: Queue track edit, reorder, promote, remove, Stop held state &
     await app.waitUntil(() => !app.shows("id:queue-track-held-badge"));
 
     app.quit();
-  });
-});
+    }
 
-test("Desktop E2E: Subagents track hides Background agents, opens Side pane, and Tasks track displays checklist", async () => {
-  await withIsolatedDaemon(async ({ home, hostId, agentId, api }) => {
+    // 2. Desktop E2E: Subagents track hides Background agents, opens Side pane, and Tasks track displays checklist
+    {
+      const agentId = await createTrackAgent(api, home, "Ticket 11 Subagents");
     // Create a hidden Background child agent that MUST NEVER appear in Subagents track!
     const bgChild = (await api.createAgent({
       provider: "mock",
@@ -262,11 +224,11 @@ test("Desktop E2E: Subagents track hides Background agents, opens Side pane, and
     await app.waitFor("Read-only subagent inspected the repository layout.");
 
     app.quit();
-  });
-});
+    }
 
-test("Desktop E2E: Heartbeat pill CRUD (create, update cron, trigger, delete) scoped to current session", async () => {
-  await withIsolatedDaemon(async ({ home, hostId, agentId, api }) => {
+    // 3. Desktop E2E: Heartbeat pill CRUD (create, update cron, trigger, delete) scoped to current session
+    {
+      const agentId = await createTrackAgent(api, home, "Ticket 11 Heartbeat");
     const app = await open("./TracksFixture.tsx", {
       platform: "windows",
       width: 1280,
@@ -333,11 +295,11 @@ test("Desktop E2E: Heartbeat pill CRUD (create, update cron, trigger, delete) sc
     expect(listAfter?.payload?.heartbeats?.length ?? 0).toBe(0);
 
     app.quit();
-  });
-});
+    }
 
-test("Desktop E2E: Permission-blocked auto-deny-then-steer notice, Escape interrupt, and retracted steer one-click refill", async () => {
-  await withIsolatedDaemon(async ({ home, hostId, agentId, api }) => {
+    // 4. Desktop E2E: Permission-blocked auto-deny-then-steer notice, Escape interrupt, and retracted steer one-click refill
+    {
+      const agentId = await createTrackAgent(api, home, "Ticket 11 Steer");
     const app = await open("./TracksFixture.tsx", {
       platform: "windows",
       width: 1280,
@@ -394,11 +356,11 @@ test("Desktop E2E: Permission-blocked auto-deny-then-steer notice, Escape interr
     await app.waitUntil(() => app.shows("Unread steer refill text"));
 
     app.quit();
-  });
-});
+    }
 
-test("Desktop E2E: Steer button is capability-gated when provider lacks supportsSteer", async () => {
-  await withIsolatedDaemon(async ({ home, hostId, agentId, api }) => {
+    // 5. Desktop E2E: Steer button is capability-gated when provider lacks supportsSteer
+    {
+      const agentId = await createTrackAgent(api, home, "Ticket 11 CapGate");
     const app = await open("./TracksFixture.tsx", {
       platform: "windows",
       width: 1280,
@@ -428,11 +390,11 @@ test("Desktop E2E: Steer button is capability-gated when provider lacks supports
     await app.waitFor("Idle");
 
     app.quit();
-  });
-});
+    }
 
-test("Mobile E2E (390×844): Subagents track hides Background agents and opens transient Sheet tab without polluting persistent DockArea tabs", async () => {
-  await withIsolatedDaemon(async ({ home, hostId, agentId, api }) => {
+    // 6. Mobile E2E (390×844): Subagents track hides Background agents and opens transient Sheet tab
+    {
+      const agentId = await createTrackAgent(api, home, "Ticket 11 Mobile");
     await api.createAgent({
       provider: "mock",
       model: "e2e-fast-stream",
@@ -481,5 +443,13 @@ test("Mobile E2E (390×844): Subagents track hides Background agents and opens t
     expect(app.texts("id:fixture-11-persistent-tabs")).toEqual(beforeTabs);
 
     app.quit();
-  });
-});
+    }
+  } finally {
+    try {
+      api.dispose();
+    } catch {
+      // Best-effort cleanup.
+    }
+    await daemon.cleanup();
+  }
+}, 120_000);

@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import os from "os";
 import { DesktopDaemon, HostRuntime, TestGitFixture } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
 function collectTerminalDockTabIds(app: Awaited<ReturnType<typeof open>>): string[] {
   const ids: string[] = [];
@@ -80,32 +81,21 @@ function skipOnboardingStorage() {
   };
 }
 
-test("Dev-loop parity E2E (Slices A+B+C+E): live Changes -> Diff focus -> Draft handoff -> single Editor preview/pin/dirty/Ctrl+S/@mention -> Windows shortcuts -> safe Worktree archive", async () => {
-  const hostId = `devloop_abc_${Date.now()}`;
-  const gitRepo = TestGitFixture.createTempRepo("feat/base-extra");
-  const home = gitRepo.daemonHome;
-  const bin = daemonBinaryPath();
-  let managedStarted = false;
+test("Dev-loop parity E2E (Slices A+B+C+D+E): live Changes/Diff/Draft/Editor/Shortcuts/Archive + Terminal/DockArea/PTY recovery sharing one daemon", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "devloop_shared",
+    label: "Devloop Parity Lab",
+    withTempRepo: { baseBranch: "feat/base-extra" },
+  });
+  const hostId = daemon.hostId;
+  const gitRepo = { repoRoot: daemon.repoRoot!, daemonHome: daemon.home };
+  const home = daemon.home;
   let appCleanup: Awaited<ReturnType<typeof open>> | null = null;
+  let app1: Awaited<ReturnType<typeof open>> | null = null;
+  let app2: Awaited<ReturnType<typeof open>> | null = null;
   let wsCwd = "";
 
   try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Devloop Parity Lab",
-      url: `ws://${probe.listen as string}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
-
     const api = HostRuntime.getApi(hostId);
     const projRes = (await api.addProject(gitRepo.repoRoot)) as {
       payload: { project: { projectId: string } };
@@ -311,7 +301,7 @@ test("Dev-loop parity E2E (Slices A+B+C+E): live Changes -> Diff focus -> Draft 
     app.dispose();
     appCleanup = null;
 
-    const app2 = await open("../../App.tsx", {
+    app2 = await open("../../App.tsx", {
       platform: "windows",
       width: 1280,
       height: 800,
@@ -325,7 +315,7 @@ test("Dev-loop parity E2E (Slices A+B+C+E): live Changes -> Diff focus -> Draft 
     await app2.waitFor("id:workspace-header-bar", { timeout: 10_000 });
     await app2.waitFor("id:draft-agent-import-session-btn", { timeout: 10_000 });
     await app2.waitUntil(
-      () => app2.texts("id:composer-rich-editor").some((t) => t.includes("@notes.ts")),
+      () => app2!.texts("id:composer-rich-editor").some((t) => t.includes("@notes.ts")),
       { timeout: 10_000 },
     );
     await app2.waitFor("id:composer-attachment-tray", { timeout: 10_000 });
@@ -338,69 +328,36 @@ test("Dev-loop parity E2E (Slices A+B+C+E): live Changes -> Diff focus -> Draft 
     await app2.press("label:Workspace actions");
     await app2.waitFor("text:Archive workspace");
     await app2.press("text:Archive workspace");
-    await app2.waitUntil(() => app2.dialogs().length >= 1, { timeout: 8_000 });
+    await app2!.waitUntil(() => app2!.dialogs().length >= 1, { timeout: 8_000 });
     await app2.wait(50);
-    await app2.waitUntil(() => !app2.shows(`id:${rowId}`), { timeout: 12_000 });
+    await app2!.waitUntil(() => !app2!.shows(`id:${rowId}`), { timeout: 12_000 });
     await waitUntilAsync(async () => !TestGitFixture.pathExists(wsCwd), 8_000);
-  } finally {
     if (appCleanup) {
       await appCleanup.dispose();
-      await new Promise((r) => setTimeout(r, 80));
+      appCleanup = null;
     }
-    if (managedStarted) {
-      await stopIsolatedDaemon(hostId, home);
-    }
-    TestGitFixture.removeTempDir(gitRepo.repoRoot);
-    TestGitFixture.removeTempDir(home);
-  }
-});
 
-test("Dev-loop parity E2E (Slices C+D+E): Paseo clean Terminal canvas, DockArea multi-terminal creation, line:col link jump into single Editor tab, surviving PTY recovery on reconnect, and attention clear", async () => {
-  const hostId = `devloop_cde_${Date.now()}`;
-  const gitRepo = TestGitFixture.createTempRepo();
-  const home = gitRepo.daemonHome;
-  const bin = daemonBinaryPath();
-  let managedStarted = false;
-  let app1: Awaited<ReturnType<typeof open>> | null = null;
-  let app2: Awaited<ReturnType<typeof open>> | null = null;
-
-  try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Devloop Terminal Lab",
-      url: `ws://${probe.listen as string}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
-
-    const api = HostRuntime.getApi(hostId);
-    const projRes = (await api.addProject(gitRepo.repoRoot)) as {
+    // Part 2: Terminal canvas, DockArea multi-terminal creation, line:col link jump, PTY recovery on reconnect.
+    const termApi = HostRuntime.getApi(hostId);
+    const termProjRes = (await termApi.addProject(gitRepo.repoRoot)) as {
       payload: { project: { projectId: string } };
     };
-    const projectId = projRes.payload.project.projectId;
+    const termProjectId = termProjRes.payload.project.projectId;
 
-    const wsARes = (await api.createDirectoryWorkspace(
+    const wsARes = (await termApi.createDirectoryWorkspace(
       gitRepo.repoRoot,
-      projectId,
+      termProjectId,
       "Term Parity WS",
       "idem-devloop-term-ws",
     )) as {
       payload: { workspace: { workspaceId: string; cwd: string } };
     };
-    const workspaceId = wsARes.payload.workspace.workspaceId;
-    const wsCwd = wsARes.payload.workspace.cwd;
+    const termWorkspaceId = wsARes.payload.workspace.workspaceId;
+    wsCwd = wsARes.payload.workspace.cwd;
 
-    const wsBRes = (await api.createDirectoryWorkspace(
+    const wsBRes = (await termApi.createDirectoryWorkspace(
       gitRepo.repoRoot,
-      projectId,
+      termProjectId,
       "Idle Switch WS",
       "idem-devloop-idle-ws",
     )) as {
@@ -414,9 +371,9 @@ test("Dev-loop parity E2E (Slices C+D+E): Paseo clean Terminal canvas, DockArea 
     );
 
     const shell = interactiveShellLaunch();
-    const term = await api.createTerminal({
+    const term = await termApi.createTerminal({
       cwd: wsCwd,
-      workspaceId,
+      workspaceId: termWorkspaceId,
       name: "Live Parity Shell",
       command: shell.command,
       args: shell.args,
@@ -424,9 +381,9 @@ test("Dev-loop parity E2E (Slices C+D+E): Paseo clean Terminal canvas, DockArea 
       cols: 80,
     });
     const terminalId = term.terminalId;
-    api.dispose();
+    termApi.dispose();
 
-    const rowA = `sidebar-ws-${hostId}-${workspaceId}`;
+    const rowA = `sidebar-ws-${hostId}-${termWorkspaceId}`;
     const rowB = `sidebar-ws-${hostId}-${wsBId}`;
 
     // App Session 1: verify attention clear + Terminal toolbar + line:col link jump.
@@ -448,14 +405,27 @@ test("Dev-loop parity E2E (Slices C+D+E): Paseo clean Terminal canvas, DockArea 
       () => app1!.texts("id:workspace-header-bar").some((t) => t.includes("Idle Switch WS")),
       { timeout: 8_000 },
     );
+    await app1.waitFor("id:workspace-dock-area", { timeout: 8_000 }).catch(() => {});
+    await app1.wait(250);
 
+    // Wait for sidebar reorder/hover transition after selecting rowB to settle before right-clicking rowA.
+    await app1.waitFor(`id:${rowA}-trigger`, { timeout: 8_000 });
+    await app1.waitUntil(() => app1!.layout(`id:${rowA}-trigger`) !== null, { timeout: 5_000 });
+    await app1.wait(100);
     await app1.rightClick(`id:${rowA}-trigger`);
-    await app1.waitFor(`id:${rowA}-mark-unread`);
+    await app1.waitFor(`id:${rowA}-mark-unread`, { timeout: 8_000 });
+    await app1.waitUntil(
+      () =>
+        app1!.enabled(`id:${rowA}-mark-unread`) &&
+        (app1!.layout(`id:${rowA}-mark-unread`)?.height ?? 0) > 0,
+      { timeout: 5_000 },
+    );
+    await app1.wait(150);
     await app1.press(`id:${rowA}-mark-unread`);
-    await app1.waitUntil(() => !app1!.shows(`id:${rowA}-mark-unread`), {
-      timeout: 5_000,
-    });
     await app1.waitFor(`id:${rowA}-status-unread`, { timeout: 8_000 });
+    await app1.waitUntil(() => !app1!.shows(`id:${rowA}-mark-unread`), {
+      timeout: 8_000,
+    });
 
     await app1.press(`id:${rowA}-trigger`);
     await app1.waitFor("id:workspace-dock-area");
@@ -514,7 +484,7 @@ test("Dev-loop parity E2E (Slices C+D+E): Paseo clean Terminal canvas, DockArea 
     const apiSub = HostRuntime.getApi(hostId);
     try {
       await waitUntilAsync(async () => {
-        const list = await apiSub.listTerminals(null, workspaceId);
+        const list = await apiSub.listTerminals(null, termWorkspaceId);
         const other = list.find((t) => t.alive && t.terminalId !== terminalId);
         if (other) {
           secondTerminalId = other.terminalId;
@@ -535,7 +505,7 @@ test("Dev-loop parity E2E (Slices C+D+E): Paseo clean Terminal canvas, DockArea 
       // Click/focus `terminal-view` -> verify `api.listTerminals` confirms size ownership claimed (`sizeOwner != null`).
       await app1.press(`id:workspace-terminal-pane-${secondDockTabId} >> id:terminal-view`);
       await waitUntilAsync(async () => {
-        const list = await apiSub.listTerminals(null, workspaceId);
+        const list = await apiSub.listTerminals(null, termWorkspaceId);
         const target = list.find((t) => t.terminalId === secondTerminalId);
         return Boolean(target && target.sizeOwner !== null && target.sizeOwner !== undefined);
       }, 10_000);
@@ -625,7 +595,7 @@ test("Dev-loop parity E2E (Slices C+D+E): Paseo clean Terminal canvas, DockArea 
 
     const api3 = HostRuntime.getApi(hostId);
     try {
-      const terminalsAfterReconnect = await api3.listTerminals(null, workspaceId);
+      const terminalsAfterReconnect = await api3.listTerminals(null, termWorkspaceId);
       expect(terminalsAfterReconnect.filter((t) => t.alive)).toHaveLength(1);
       for (const termItem of terminalsAfterReconnect) {
         await api3.killTerminal(termItem.terminalId).catch(() => {});
@@ -634,17 +604,15 @@ test("Dev-loop parity E2E (Slices C+D+E): Paseo clean Terminal canvas, DockArea 
       api3.dispose();
     }
   } finally {
+    if (appCleanup) {
+      await appCleanup.dispose();
+    }
     if (app1) {
       await app1.dispose();
     }
     if (app2) {
       await app2.dispose();
     }
-    await new Promise((r) => setTimeout(r, 80));
-    if (managedStarted) {
-      await stopIsolatedDaemon(hostId, home);
-    }
-    TestGitFixture.removeTempDir(gitRepo.repoRoot);
-    TestGitFixture.removeTempDir(home);
+    await daemon.cleanup();
   }
-});
+}, 120_000);

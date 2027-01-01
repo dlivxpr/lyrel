@@ -1,8 +1,8 @@
 import { expect, open, test } from "nsh/test";
 import type { LayoutTreeNode } from "nsh/test";
 import os from "os";
-import process from "process";
-import { DesktopDaemon, HostRuntime } from "lyrel-native";
+import { HostRuntime } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
 const FIXTURE_KEY = "lyrel.fixture.terminal.t11";
 
@@ -13,19 +13,6 @@ function findNodeByType(nodes: readonly LayoutTreeNode[], type: string): LayoutT
     if (hit) return hit;
   }
   return null;
-}
-
-function resolveDaemonBinary(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const sep = os.platform() === "windows" ? "\\" : "/";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep}${prefix}-${suffix}`;
 }
 
 function interactiveShellLaunch(): { command: string; args: string[] } {
@@ -368,27 +355,19 @@ test("Mobile iOS (390x844) & Android (412x915) headless UI parity: TerminalAcces
   }
 });
 
-test("Desktop 1280x800 E2E: real lyrel-terminal-worker echo, chunked replay, find bar, links, resize claim/update arbitration & !terminal keymap guard", async () => {
-  const hostA = `t11_desk_a_${Date.now()}`;
-  const hostB = `t11_desk_b_${Date.now()}`;
-  const home = isolatedTempHome("lyrel-t11-desk");
-  const bin = resolveDaemonBinary();
-  let managedStarted = false;
+test("Desktop & Mobile E2E: real lyrel-terminal-worker echo, chunked replay, links, resize arbitration, !terminal guard & mobile accessory bar sharing one daemon", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "t11_term_a",
+    label: "Term A",
+  });
+  const hostA = daemon.hostId;
+  const hostB = `t11_term_b_${Date.now()}`;
+  const home = daemon.repoRoot!;
+  const wsUrl = daemon.url;
   let createdTerminalId: string | null = null;
 
   try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    const wsUrl = `ws://${probe.listen as string}/ws`;
-
-    await HostRuntime.addHost({ hostId: hostA, label: "Term A", url: wsUrl, transport: "directWs" });
     await HostRuntime.addHost({ hostId: hostB, label: "Term B", url: wsUrl, transport: "directWs" });
-    await HostRuntime.connect(hostA);
     await HostRuntime.connect(hostB);
 
     const apiA = HostRuntime.getApi(hostA);
@@ -532,75 +511,16 @@ test("Desktop 1280x800 E2E: real lyrel-terminal-worker echo, chunked replay, fin
       },
       { timeout: 5_000 },
     );
+    await app.dispose();
 
-    await apiA.killTerminal(term.terminalId);
-    createdTerminalId = null;
-    apiA.dispose();
-    apiB.dispose();
-    await HostRuntime.removeHost(hostA, true);
-    await HostRuntime.removeHost(hostB, true);
-  } finally {
-    if (createdTerminalId) {
-      try {
-        const cleanupApi = HostRuntime.getApi(hostA);
-        await cleanupApi.killTerminal(createdTerminalId);
-        cleanupApi.dispose();
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-  }
-});
-
-test("Mobile iOS (390x844) & Android (412x915): accessory key bar (Esc/Tab/Ctrl/arrows/Paste) calls clearInput() on every dispatch", async () => {
-  const hostId = `t11_mob_${Date.now()}`;
-  const home = isolatedTempHome("lyrel-t11-mob");
-  const bin = resolveDaemonBinary();
-  let managedStarted = false;
-  let createdTerminalId: string | null = null;
-
-  try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    await HostRuntime.addHost({
-      hostId,
-      label: "Mob Term",
-      url: `ws://${probe.listen as string}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
-    const api = HostRuntime.getApi(hostId);
-    const shell = interactiveShellLaunch();
-    const term = await api.createTerminal({
-      cwd: home,
-      name: "Mob Term",
-      command: shell.command,
-      args: shell.args,
-      rows: 24,
-      cols: 60,
-    });
-    createdTerminalId = term.terminalId;
-
-    // iOS: InputAccessoryView node present with >= 44x44pt buttons and clearInput() fired.
+    // 5. Mobile iOS (390x844) & Android (412x915): accessory key bar reusing the SAME daemon & live terminal!
     const iosApp = await open("./TerminalPaneFixture.tsx", {
       platform: "ios",
       width: 390,
       height: 844,
       storage: {
         [FIXTURE_KEY]: JSON.stringify({
-          hostId,
+          hostId: hostA,
           cwd: home,
           initialTerminalId: term.terminalId,
           autoCreate: false,
@@ -633,15 +553,15 @@ test("Mobile iOS (390x844) & Android (412x915): accessory key bar (Esc/Tab/Ctrl/
     await iosApp.press("id:terminal-acc-ctrl");
     await iosApp.press("id:terminal-acc-up");
     await iosApp.waitUntil(() => iosApp.texts("id:fixture-clear-input-count")[0] === "clear:4");
+    await iosApp.dispose();
 
-    // Android: bottom-docked bar (NO inputAccessory wrapper) with clearInput() fired on every tap.
     const andApp = await open("./TerminalPaneFixture.tsx", {
       platform: "android",
       width: 412,
       height: 915,
       storage: {
         [FIXTURE_KEY]: JSON.stringify({
-          hostId,
+          hostId: hostA,
           cwd: home,
           initialTerminalId: term.terminalId,
           autoCreate: false,
@@ -657,28 +577,24 @@ test("Mobile iOS (390x844) & Android (412x915): accessory key bar (Esc/Tab/Ctrl/
     await andApp.press("id:terminal-acc-left");
     await andApp.press("id:terminal-acc-right");
     await andApp.waitUntil(() => andApp.texts("id:fixture-clear-input-count")[0] === "clear:4");
+    await andApp.dispose();
 
-    await api.killTerminal(term.terminalId);
+    await apiA.killTerminal(term.terminalId);
     createdTerminalId = null;
-    api.dispose();
-    await HostRuntime.removeHost(hostId, true);
+    apiA.dispose();
+    apiB.dispose();
   } finally {
     if (createdTerminalId) {
       try {
-        const cleanupApi = HostRuntime.getApi(hostId);
+        const cleanupApi = HostRuntime.getApi(hostA);
         await cleanupApi.killTerminal(createdTerminalId);
         cleanupApi.dispose();
       } catch {
         // Best-effort cleanup.
       }
     }
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
+    await HostRuntime.removeHost(hostB, true).catch(() => {});
+    await daemon.cleanup();
   }
 });
 
@@ -689,7 +605,7 @@ async function waitUntilAsync(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, 20));
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for terminal condition`);
 }

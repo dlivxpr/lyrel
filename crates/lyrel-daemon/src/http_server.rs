@@ -769,11 +769,34 @@ impl SharedDaemonState {
             Arc::clone(&managed_processes),
             proxy_cfg.clone(),
         ));
-        let usage = Arc::new(UsageService::new(
-            Arc::clone(&daemon_config),
-            Some(Arc::clone(&provider_instances)),
-            proxy_cfg.clone(),
-        ));
+        let usage = if crate::agent_types::is_isolated_test_mode() {
+            let iso_env = lyrel_home.join("isolated-env");
+            let scope_provider = Arc::new(move || crate::usage::UsageDiscoveryScope {
+                env: std::collections::HashMap::new(),
+                home_dir: Some(iso_env.clone()),
+                app_data_dir: Some(iso_env.clone()),
+                xdg_config_home: Some(iso_env.clone()),
+                xdg_data_home: Some(iso_env.clone()),
+                path_env: Some(String::new()),
+                cli_overrides: std::collections::HashMap::new(),
+                endpoint_overrides: std::collections::HashMap::new(),
+                now_ms: None,
+            });
+            Arc::new(UsageService::with_options(
+                crate::usage::sources::default_all_sources(),
+                Arc::clone(&daemon_config),
+                Some(Arc::clone(&provider_instances)),
+                crate::usage::http::UsageHttpClient::new(proxy_cfg.clone()),
+                scope_provider,
+                Arc::new(crate::usage::RateLimitTracker::new()),
+            ))
+        } else {
+            Arc::new(UsageService::new(
+                Arc::clone(&daemon_config),
+                Some(Arc::clone(&provider_instances)),
+                proxy_cfg.clone(),
+            ))
+        };
         let notifications = Arc::new(NotificationService::new(
             lyrel_home.clone(),
             access.server_id().to_owned(),

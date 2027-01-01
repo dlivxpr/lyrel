@@ -1,39 +1,35 @@
 import { expect, open, test } from "nsh/test";
 import os from "os";
-import process from "process";
-import { DesktopDaemon, HostRuntime, TestGitFixture } from "lyrel-native";
+import { HostRuntime, TestGitFixture } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
 const FIXTURE_STORAGE_KEY = "lyrel.fixture.slice4.t10";
 
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
 function sep(): string {
   return os.platform() === "windows" ? "\\" : "/";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep()}${prefix}-${suffix}`;
 }
 
 function hasText(texts: string[], fragment: string): boolean {
   return texts.some((entry) => entry.includes(fragment));
 }
 
-test("Desktop (windows 1280x800): Connected host CRUD, AlertDialog remove, and Triggers-as-Code validation against real lyrel-daemon", async () => {
-  const home = isolatedTempHome("lyrel-s4-t10-desk");
-  const projLyrel = TestGitFixture.createTempRepo();
+test("Connected hosts, Hub Triggers-as-Code, ClientHostsPage & multi-host Sidebar badge sharing 2 parallel isolated daemons", async () => {
   const projCompat = TestGitFixture.createTempRepo();
-  const hostId = `t10_host_${Date.now()}`;
   const s = sep();
-  let started = false;
+  let daemonA: Awaited<ReturnType<typeof startIsolatedDaemon>> | null = null;
+  let daemonB: Awaited<ReturnType<typeof startIsolatedDaemon>> | null = null;
 
   try {
+    [daemonA, daemonB] = await Promise.all([
+      startIsolatedDaemon({ hostIdPrefix: "t10_a", label: "Alpha Host" }),
+      startIsolatedDaemon({ hostIdPrefix: "t10_b", label: "Beta Host" }),
+    ]);
+    const hostId = daemonA.hostId;
+    const hostB = daemonB.hostId;
+    const projLyrel = daemonA.gitRepo!;
+    const homeA = daemonA.repoRoot!;
+    const homeB = daemonB.repoRoot!;
+
     TestGitFixture.writeFile(
       `${projLyrel.repoRoot}${s}.lyrel${s}triggers${s}valid.yaml`,
       [
@@ -62,22 +58,6 @@ test("Desktop (windows 1280x800): Connected host CRUD, AlertDialog remove, and T
         "  prompt: Legacy prompt",
       ].join("\n"),
     );
-
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: daemonBinaryPath(),
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    started = true;
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Primary Daemon",
-      url: `ws://${probe.listen as string}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
 
     const app = await open("./HostsAndHubFixture.tsx", {
       platform: "windows",
@@ -178,17 +158,150 @@ test("Desktop (windows 1280x800): Connected host CRUD, AlertDialog remove, and T
     await compatApp.waitFor("All triggers valid");
     await compatApp.waitFor("legacy.yaml");
     await compatApp.waitFor("Workflow ID: legacy-summary");
-  } finally {
-    await HostRuntime.removeHost(hostId, true).catch(() => {});
-    if (started) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
+    await app.dispose();
+    await compatApp.dispose();
+
+    // Multi-host Sidebar badge enforcement across daemonA + daemonB.
+    const hostA = hostId;
+    const apiA = HostRuntime.getApi(hostA);
+    const pA = (await apiA.addProject(homeA)) as { payload: { project: { projectId: string } } };
+    const wA = (await apiA.createDirectoryWorkspace(homeA, pA.payload.project.projectId, "WS Alpha", "idem-t10-a")) as {
+      payload: { workspace: { workspaceId: string } };
+    };
+    const wsIdA = wA.payload.workspace.workspaceId;
+    apiA.dispose();
+
+    const apiB = HostRuntime.getApi(hostB);
+    const pB = (await apiB.addProject(homeB)) as { payload: { project: { projectId: string } } };
+    const wB = (await apiB.createDirectoryWorkspace(homeB, pB.payload.project.projectId, "WS Beta", "idem-t10-b")) as {
+      payload: { workspace: { workspaceId: string } };
+    };
+    const wsIdB = wB.payload.workspace.workspaceId;
+    apiB.dispose();
+
+    const shellApp = await open("../../App.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      storage: {
+        "lyrel.onboarding.state.v1": JSON.stringify({
+          status: "skipped",
+          currentStep: 0,
+          updatedAtMs: 0,
+        }),
+      },
+    });
+
+    const rowA = `sidebar-ws-${hostA}-${wsIdA}`;
+    const rowB = `sidebar-ws-${hostB}-${wsIdB}`;
+    await shellApp.waitFor(`id:${rowA}`);
+    await shellApp.waitFor(`id:${rowB}`);
+
+    await shellApp.waitFor(`id:${rowA}-host-badge`);
+    await shellApp.waitFor(`id:${rowB}-host-badge`);
+    expect(shellApp.texts(`id:${rowA}-host-badge`)).toEqual(["Alpha Host"]);
+    expect(shellApp.texts(`id:${rowB}-host-badge`)).toEqual(["Beta Host"]);
+
+    await shellApp.press("id:sidebar-settings-btn");
+    await shellApp.waitFor("id:settings-page");
+    await shellApp.press("id:settings-nav-sidebar");
+    await shellApp.waitFor("id:settings-sidebar-host-badges-switch");
+    await shellApp.press("id:settings-sidebar-host-badges-switch");
+    await shellApp.press("id:settings-back-btn");
+    await shellApp.waitFor(`id:${rowA}`);
+    await shellApp.waitUntil(() => shellApp.count(`id:${rowA}-host-badge`) === 0);
+    await shellApp.waitUntil(() => shellApp.count(`id:${rowB}-host-badge`) === 0);
+
+    await shellApp.press("id:sidebar-settings-btn");
+    await shellApp.waitFor("id:settings-page");
+    await shellApp.press("id:settings-nav-sidebar");
+    await shellApp.waitFor("id:settings-sidebar-host-badges-switch");
+    await shellApp.press("id:settings-sidebar-host-badges-switch");
+    await shellApp.press("id:settings-nav-hosts");
+    await shellApp.waitFor(`id:client-host-row-${hostA}`);
+    await shellApp.press(`id:client-host-row-${hostA}`);
+    await shellApp.waitFor("id:host-appearance-badge-display");
+    await shellApp.press("id:host-appearance-badge-display");
+    await shellApp.waitFor("role:option[Icon only]");
+    await shellApp.press("role:option[Icon only]");
+    await shellApp.waitUntil(() =>
+      shellApp.texts("id:host-appearance-badge-display").includes("Icon only") &&
+      shellApp.count("role:option[Icon only]") === 0,
+    );
+    await shellApp.press("id:client-host-back-breadcrumb");
+    await shellApp.waitFor(`id:client-host-row-${hostB}`);
+    await shellApp.press(`id:client-host-row-${hostB}`);
+    await shellApp.waitFor("id:host-appearance-badge-display");
+    await shellApp.press("id:host-appearance-badge-display");
+    await shellApp.waitFor("role:option[Hidden]");
+    await shellApp.press("role:option[Hidden]");
+    await shellApp.waitUntil(() =>
+      shellApp.texts("id:host-appearance-badge-display").includes("Hidden") &&
+      shellApp.count("role:option[Hidden]") === 0,
+    );
+    await shellApp.press("id:settings-back-btn");
+    await shellApp.waitFor(`id:${rowA}-host-badge-icon`);
+    await shellApp.waitUntil(() => shellApp.count(`id:${rowB}-host-badge`) === 0);
+    await shellApp.waitUntil(() => shellApp.count(`id:${rowB}-host-badge-icon`) === 0);
+
+    await shellApp.press("label:Display preferences");
+    await shellApp.waitFor("id:sidebar-host-filter-select");
+    await shellApp.press("id:sidebar-host-filter-select");
+    await shellApp.press("role:option[Alpha Host]");
+    await shellApp.keyboard.press("escape");
+    await shellApp.waitUntil(() => shellApp.count(`id:${rowA}-host-badge-icon`) === 0);
+    await shellApp.dispose();
+
+    // ClientHostsPage switching, latency probe, error refusal banner (reusing daemonA + unreachable host).
+    const unreachableId = `ch_unreach_${Date.now()}`;
+    await HostRuntime.addHost({
+      hostId: unreachableId,
+      label: "Unreachable Lab",
+      url: "ws://127.0.0.1:1/ws",
+      transport: "directWs",
+    });
+    await HostRuntime.connect(unreachableId).catch(() => {});
+
+    try {
+      const chApp = await open("./HostsAndHubFixture.tsx", {
+        platform: "windows",
+        width: 1280,
+        height: 800,
+        storage: {
+          [FIXTURE_STORAGE_KEY]: JSON.stringify({
+            scenario: "client_hosts",
+            activeHostId: unreachableId,
+          }),
+        },
+      });
+      await chApp.waitFor("id:client-hosts-section");
+      await chApp.waitFor(`id:client-host-row-${hostA}`);
+      await chApp.waitFor(`id:client-host-row-${unreachableId}`);
+
+      await chApp.press(`id:client-host-row-${hostA}`);
+      await chApp.waitFor("id:client-host-detail-page");
+      await chApp.waitFor("id:client-host-probe-btn");
+      await chApp.press("id:client-host-probe-btn");
+      await chApp.waitFor("id:client-host-detail-switch-btn");
+      await chApp.press("id:client-host-detail-switch-btn");
+      await chApp.waitUntil(() => chApp.texts("id:fixture-active-host")[0] === `ACTIVE=${hostA}`);
+
+      await chApp.press("id:client-host-back-breadcrumb");
+      await chApp.waitFor(`id:client-host-row-${unreachableId}`);
+      await chApp.press(`id:client-host-row-${unreachableId}`);
+      await chApp.waitFor("id:host-connection-error");
+      await chApp.waitFor("id:client-host-connect-btn");
+      await chApp.dispose();
+    } finally {
+      await HostRuntime.removeHost(unreachableId, true).catch(() => {});
     }
-    TestGitFixture.removeTempDir(projLyrel.repoRoot);
-    TestGitFixture.removeTempDir(projCompat.repoRoot);
+  } finally {
+    await Promise.all([daemonA?.cleanup(), daemonB?.cleanup()]);
+    try {
+      TestGitFixture.removeTempDir(projCompat.repoRoot);
+    } catch {
+      // Best-effort cleanup.
+    }
   }
 });
 
@@ -323,147 +436,6 @@ test("Mobile (ios 390x844 & android 412x915): Sheet presentation and honest SSH 
   }
 });
 
-test("Sidebar Host badge enforces all 3 conditions jointly across two live isolated Daemons", async () => {
-  const homeA = isolatedTempHome("lyrel-s4-t10-a");
-  const homeB = isolatedTempHome("lyrel-s4-t10-b");
-  const hostA = `t10_multi_a_${Date.now()}`;
-  const hostB = `t10_multi_b_${Date.now()}`;
-  let startedA = false;
-  let startedB = false;
-
-  try {
-    const [probeA, probeB] = await Promise.all([
-      DesktopDaemon.startManaged({
-        home: homeA,
-        executable: daemonBinaryPath(),
-        listen: "127.0.0.1:0",
-        timeoutMs: 15_000,
-      }),
-      DesktopDaemon.startManaged({
-        home: homeB,
-        executable: daemonBinaryPath(),
-        listen: "127.0.0.1:0",
-        timeoutMs: 15_000,
-      }),
-    ]);
-    startedA = true;
-    startedB = true;
-
-    await HostRuntime.addHost({ hostId: hostA, label: "Alpha Host", url: `ws://${probeA.listen as string}/ws`, transport: "directWs" });
-    await HostRuntime.addHost({ hostId: hostB, label: "Beta Host", url: `ws://${probeB.listen as string}/ws`, transport: "directWs" });
-    await Promise.all([HostRuntime.connect(hostA), HostRuntime.connect(hostB)]);
-
-    const apiA = HostRuntime.getApi(hostA);
-    const pA = (await apiA.addProject(homeA)) as { payload: { project: { projectId: string } } };
-    const wA = (await apiA.createDirectoryWorkspace(homeA, pA.payload.project.projectId, "WS Alpha", "idem-t10-a")) as {
-      payload: { workspace: { workspaceId: string } };
-    };
-    const wsIdA = wA.payload.workspace.workspaceId;
-    apiA.dispose();
-
-    const apiB = HostRuntime.getApi(hostB);
-    const pB = (await apiB.addProject(homeB)) as { payload: { project: { projectId: string } } };
-    const wB = (await apiB.createDirectoryWorkspace(homeB, pB.payload.project.projectId, "WS Beta", "idem-t10-b")) as {
-      payload: { workspace: { workspaceId: string } };
-    };
-    const wsIdB = wB.payload.workspace.workspaceId;
-    apiB.dispose();
-
-    const app = await open("../../App.tsx", {
-      platform: "windows",
-      width: 1280,
-      height: 800,
-      storage: {
-        "lyrel.onboarding.state.v1": JSON.stringify({
-          status: "skipped",
-          currentStep: 0,
-          updatedAtMs: 0,
-        }),
-      },
-    });
-
-    const rowA = `sidebar-ws-${hostA}-${wsIdA}`;
-    const rowB = `sidebar-ws-${hostB}-${wsIdB}`;
-    await app.waitFor(`id:${rowA}`);
-    await app.waitFor(`id:${rowB}`);
-
-    // Condition 1+2+3 all ON -> both name badges visible with real Host labels.
-    await app.waitFor(`id:${rowA}-host-badge`);
-    await app.waitFor(`id:${rowB}-host-badge`);
-    expect(app.texts(`id:${rowA}-host-badge`)).toEqual(["Alpha Host"]);
-    expect(app.texts(`id:${rowB}-host-badge`)).toEqual(["Beta Host"]);
-
-    // Condition 2: Toggle global Host badge switch OFF via Settings -> Sidebar.
-    await app.press("id:sidebar-settings-btn");
-    await app.waitFor("id:settings-page");
-    await app.press("id:settings-nav-sidebar");
-    await app.waitFor("id:settings-sidebar-host-badges-switch");
-    await app.press("id:settings-sidebar-host-badges-switch");
-    await app.press("id:settings-back-btn");
-    await app.waitFor(`id:${rowA}`);
-    await app.waitUntil(() => app.count(`id:${rowA}-host-badge`) === 0);
-    await app.waitUntil(() => app.count(`id:${rowB}-host-badge`) === 0);
-
-    // Turn global toggle ON, set Host A to "icon" and Host B to "hidden" via Settings -> Hosts -> Host Detail.
-    await app.press("id:sidebar-settings-btn");
-    await app.waitFor("id:settings-page");
-    await app.press("id:settings-nav-sidebar");
-    await app.waitFor("id:settings-sidebar-host-badges-switch");
-    await app.press("id:settings-sidebar-host-badges-switch");
-    await app.press("id:settings-nav-hosts");
-    await app.waitFor(`id:client-host-row-${hostA}`);
-    await app.press(`id:client-host-row-${hostA}`);
-    await app.waitFor("id:host-appearance-badge-display");
-    await app.press("id:host-appearance-badge-display");
-    await app.waitFor("role:option[Icon only]");
-    await app.press("role:option[Icon only]");
-    await app.waitUntil(() =>
-      app.texts("id:host-appearance-badge-display").includes("Icon only") &&
-      app.count("role:option[Icon only]") === 0,
-    );
-    await app.press("id:client-host-back-breadcrumb");
-    await app.waitFor(`id:client-host-row-${hostB}`);
-    await app.press(`id:client-host-row-${hostB}`);
-    await app.waitFor("id:host-appearance-badge-display");
-    await app.press("id:host-appearance-badge-display");
-    await app.waitFor("role:option[Hidden]");
-    await app.press("role:option[Hidden]");
-    await app.waitUntil(() =>
-      app.texts("id:host-appearance-badge-display").includes("Hidden") &&
-      app.count("role:option[Hidden]") === 0,
-    );
-    await app.press("id:settings-back-btn");
-    await app.waitFor(`id:${rowA}-host-badge-icon`);
-    await app.waitUntil(() => app.count(`id:${rowB}-host-badge`) === 0);
-    await app.waitUntil(() => app.count(`id:${rowB}-host-badge-icon`) === 0);
-
-    // Condition 1: Narrow Host filter to only Alpha Host -> visibleHostCount becomes 1 -> even icon badge hides!
-    await app.press("label:Display preferences");
-    await app.waitFor("id:sidebar-host-filter-select");
-    await app.press("id:sidebar-host-filter-select");
-    await app.press("role:option[Alpha Host]");
-    await app.keyboard.press("escape");
-    await app.waitUntil(() => app.count(`id:${rowA}-host-badge-icon`) === 0);
-  } finally {
-    await HostRuntime.removeHost(hostA, true).catch(() => {});
-    await HostRuntime.removeHost(hostB, true).catch(() => {});
-    if (startedA) {
-      try {
-        DesktopDaemon.stop(homeA, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-    if (startedB) {
-      try {
-        DesktopDaemon.stop(homeB, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-  }
-});
-
 test("Desktop & Mobile: AddConnectionModal presents Direct (Form | URI), Remote SSH, and Paste invite link flows cleanly", async () => {
   const desktop = await open("./HostsAndHubFixture.tsx", {
     platform: "windows",
@@ -507,6 +479,21 @@ test("Desktop & Mobile: AddConnectionModal presents Direct (Form | URI), Remote 
   await desktop.waitFor("id:pair-link-modal");
   await desktop.waitFor("id:pair-link-input");
 
+  // Verify SSH form registers host with transport === "sshTunnel" (never "directWs").
+  await desktop.press("id:add-connection-back-btn");
+  await desktop.waitFor("id:add-host-method-remote-ssh");
+  await desktop.press("id:add-host-method-remote-ssh");
+  await desktop.type("id:remote-ssh-target-input", "ssh://dev@127.0.0.1:1?remotePort=6789");
+  await desktop.press("id:remote-ssh-submit");
+  await desktop.waitUntil(() =>
+    HostRuntime.listHosts().some((h) => h.url.startsWith("ssh://dev@127.0.0.1:1")),
+  );
+  const sshHost = HostRuntime.listHosts().find((h) => h.url.startsWith("ssh://dev@127.0.0.1:1"));
+  expect(sshHost?.transport).toBe("sshTunnel");
+  if (sshHost) {
+    await HostRuntime.removeHost(sshHost.hostId, true).catch(() => {});
+  }
+
   // Mobile: SSH shows unavailable warning honestly.
   const mobile = await open("./HostsAndHubFixture.tsx", {
     platform: "ios",
@@ -521,107 +508,4 @@ test("Desktop & Mobile: AddConnectionModal presents Direct (Form | URI), Remote 
   await mobile.waitFor("id:add-host-method-remote-ssh");
   await mobile.press("id:add-host-method-remote-ssh");
   await mobile.waitFor("id:remote-ssh-unavailable");
-});
-
-test("Desktop (windows): ClientHostsPage switching, latency probe, error refusal banner, and AddConnectionModal SSH transport", async () => {
-  const home = isolatedTempHome("lyrel-s4-client-hosts");
-  const bin = daemonBinaryPath();
-  const hostA = `ch_a_${Date.now()}`;
-  const hostB = `ch_b_${Date.now()}`;
-  let started = false;
-
-  try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    started = true;
-    const wsUrlA = `ws://${probe.listen}/ws`;
-
-    await HostRuntime.addHost({
-      hostId: hostA,
-      label: "Primary Workstation",
-      url: wsUrlA,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostA);
-
-    await HostRuntime.addHost({
-      hostId: hostB,
-      label: "Unreachable Lab",
-      url: "ws://127.0.0.1:1/ws",
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostB).catch(() => {});
-
-    const app = await open("./HostsAndHubFixture.tsx", {
-      platform: "windows",
-      width: 1280,
-      height: 800,
-      storage: {
-        [FIXTURE_STORAGE_KEY]: JSON.stringify({
-          scenario: "client_hosts",
-          activeHostId: hostB,
-        }),
-      },
-    });
-
-    await app.waitFor("id:client-hosts-section");
-    await app.waitFor(`id:client-host-row-${hostA}`);
-    await app.waitFor(`id:client-host-row-${hostB}`);
-
-    // Open hostA detail -> probe latency & switch active host from hostB -> hostA.
-    await app.press(`id:client-host-row-${hostA}`);
-    await app.waitFor("id:client-host-detail-page");
-    await app.waitFor("id:client-host-probe-btn");
-    await app.press("id:client-host-probe-btn");
-    await app.waitFor("id:client-host-detail-switch-btn");
-    await app.press("id:client-host-detail-switch-btn");
-    await app.waitUntil(() => app.texts("id:fixture-active-host")[0] === `ACTIVE=${hostA}`);
-
-    // Navigate back and open unreachable hostB -> lastError surfaces structured Alert banner.
-    await app.press("id:client-host-back-breadcrumb");
-    await app.waitFor(`id:client-host-row-${hostB}`);
-    await app.press(`id:client-host-row-${hostB}`);
-    await app.waitFor("id:host-connection-error");
-    await app.waitFor("id:client-host-connect-btn");
-
-    // Verify SSH form registers host with transport === "sshTunnel" (never "directWs").
-    const sshApp = await open("./HostsAndHubFixture.tsx", {
-      platform: "windows",
-      width: 1280,
-      height: 800,
-      storage: {
-        [FIXTURE_STORAGE_KEY]: JSON.stringify({
-          scenario: "add_modal",
-          sshSupported: true,
-        }),
-      },
-    });
-    await sshApp.waitFor("id:fixture-open-add-connection-btn");
-    await sshApp.press("id:fixture-open-add-connection-btn");
-    await sshApp.press("id:add-host-method-remote-ssh");
-    await sshApp.type("id:remote-ssh-target-input", "ssh://dev@127.0.0.1:1?remotePort=6789");
-    await sshApp.press("id:remote-ssh-submit");
-    await sshApp.waitUntil(() =>
-      HostRuntime.listHosts().some((h) => h.url.startsWith("ssh://dev@127.0.0.1:1")),
-    );
-    const sshHost = HostRuntime.listHosts().find((h) => h.url.startsWith("ssh://dev@127.0.0.1:1"));
-    expect(sshHost?.transport).toBe("sshTunnel");
-    if (sshHost) {
-      await HostRuntime.removeHost(sshHost.hostId, true).catch(() => {});
-    }
-  } finally {
-    await HostRuntime.removeHost(hostA, true).catch(() => {});
-    await HostRuntime.removeHost(hostB, true).catch(() => {});
-    if (started) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-  }
 });

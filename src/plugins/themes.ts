@@ -8,6 +8,7 @@
  */
 import { setTheme, signal, type Theme, type Tokens } from "nsh";
 import { setRegisteredPluginThemes, type PluginThemeEntry } from "../ui";
+import { buildNshThemeForPreset } from "../ui/themes";
 
 /** Exact set of semantic token names allowed in Lyrel plugin theme overrides. */
 export const ALLOWED_PLUGIN_THEME_TOKENS = new Set<keyof Tokens>([
@@ -214,7 +215,14 @@ export function applyPluginTheme(pluginId: string, themeId: string): PluginTheme
     };
   }
   try {
-    setTheme({ cssVars: found.cssVars });
+    const baseVars = buildNshThemeForPreset("dark").cssVars;
+    setTheme({
+      cssVars: {
+        theme: { ...(baseVars.theme ?? {}), ...(found.cssVars.theme ?? {}) },
+        light: { ...(baseVars.light ?? {}), ...(found.cssVars.light ?? {}) },
+        dark: { ...(baseVars.dark ?? {}), ...(found.cssVars.dark ?? {}) },
+      },
+    });
     activeThemeKeySignal.set(key);
     return { ok: true, activeKey: key };
   } catch (err) {

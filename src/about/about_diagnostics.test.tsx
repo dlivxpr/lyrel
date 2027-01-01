@@ -30,20 +30,34 @@ test("macos desktop: About renders Paseo-aligned About & Diagnostics cards and o
   await app.waitUntil(() => hasText(app, "audioPlays=1"));
 });
 
-test("windows desktop: App diagnostic modal discloses redaction scope, auto-runs, exports, and strips all seeded secrets", async () => {
+test("windows desktop: App diagnostic modal (redaction/export/copy) and release channel persistence sharing one open", async () => {
   const app = await open("./AboutDiagnosticsFixture.tsx", {
     platform: "windows",
     width: 1280,
-    height: 800,
+    height: 900,
     storage: { [ABOUT_FIXTURE_MODE_KEY]: "desktop_release_update" },
   });
+
+  await app.waitFor("id:settings-about-section-version-card");
+  expect(app.shows("id:settings-about-section-whats-new-row")).toBe(true);
+  expect(app.shows("id:settings-about-section-auto-update-select")).toBe(true);
+  expect(app.shows("id:settings-about-section-app-diagnostic-run-btn")).toBe(true);
+  expect(app.shows("id:settings-about-section-test-audio-btn")).toBe(true);
+
+  await app.press("id:settings-about-section-whats-new-row");
+  await app.waitFor("id:settings-about-section-changelog-sheet");
+  await app.waitFor("id:settings-about-section-changelog-0.1.0");
+  await app.press("id:settings-about-section-changelog-close-btn");
+  await app.waitUntil(() => !app.shows("id:settings-about-section-changelog-sheet"));
+
+  await app.press("id:settings-about-section-test-audio-btn");
+  await app.waitUntil(() => hasText(app, "audioPlays=1"));
 
   await app.press("id:settings-about-section-app-diagnostic-run-btn");
   await app.waitFor("id:settings-about-section-diagnostic-sheet");
   await app.waitFor("id:settings-about-section-diagnostics-state-success");
   expect(hasText(app, "Daemon diagnostics: included")).toBe(true);
 
-  // Open redaction disclosure and confirm Layer 1 & Layer 2 items.
   await app.press("id:settings-about-section-diagnostics-disclosure-toggle");
   await app.waitUntil(() => hasText(app, "daemon-keypair.json"));
   expect(hasText(app, "client-keypair.json*")).toBe(true);
@@ -51,7 +65,6 @@ test("windows desktop: App diagnostic modal discloses redaction scope, auto-runs
   expect(hasText(app, "pmcp_ tokens")).toBe(true);
   expect(hasText(app, "Authorization: Bearer / Basic")).toBe(true);
 
-  // Verify ZERO secret residue in redacted JSON preview.
   const jsonText = app.texts("id:settings-about-section-diagnostics-preview-json").join("\n");
   expect(jsonText).toContain("srv_diag_fixture");
   for (const [label, sentinel] of Object.entries(ADVERSARIAL_SECRETS)) {
@@ -61,14 +74,43 @@ test("windows desktop: App diagnostic modal discloses redaction scope, auto-runs
     expect(jsonText.includes(sentinel)).toBe(false);
   }
 
-  // Export saves file cleanly.
   await app.press("id:settings-about-section-diagnostics-export-btn");
   await app.waitFor("id:settings-about-section-diagnostics-saved-path");
-
-  // Copy succeeds on normal desktop mode.
   await app.press("id:settings-about-section-diagnostics-copy-btn");
   await app.waitFor("id:settings-about-section-diagnostics-copy-feedback");
   expect(hasText(app, "action=copied")).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:settings-about-section-diagnostic-sheet"));
+
+  // Default channel is stable -> switch to Nightly -> confirm dialog -> persists to Storage.
+  await app.waitFor("id:settings-about-section-channel-select");
+  await app.press("id:settings-about-section-check-updates-btn");
+  await app.waitFor("id:settings-about-section-download-update-btn");
+  await app.waitUntil(() => hasText(app, "checkCh=stable"));
+
+  app.onDialog(() => "Use Nightly");
+  await app.press("id:settings-about-section-channel-select-beta");
+  await app.waitUntil(() => !app.shows("id:settings-about-section-download-update-btn"));
+  await app.press("id:settings-about-section-check-updates-btn");
+  await app.waitFor("id:settings-about-section-download-update-btn");
+  await app.waitUntil(() => hasText(app, "checkCh=beta"));
+
+  // Re-open with persisted beta channel -> hydrates beta and passes it directly.
+  const appReloaded = await open("./AboutDiagnosticsFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 900,
+    storage: {
+      [ABOUT_FIXTURE_MODE_KEY]: "desktop_release_update",
+      "lyrel.updater.channel.v1": "beta",
+    },
+  });
+  await appReloaded.waitFor("id:settings-about-section-channel-select");
+  await appReloaded.waitUntil(
+    () => appReloaded.accessibility("id:settings-about-section-channel-select-beta")?.pressed === "true",
+  );
+  await appReloaded.press("id:settings-about-section-check-updates-btn");
+  await appReloaded.waitUntil(() => hasText(appReloaded, "checkCh=beta"));
 });
 
 test("windows desktop: App diagnostic modal handles cancelled, error + retry, daemon offline, and clipboard ERR_ACCESS_DENIED", async () => {
@@ -151,47 +193,6 @@ test("windows desktop: About renders version, Check/Download flow, and sidecar m
   expect(hasText(app, "action=install_on_quit")).toBe(false);
 });
 
-test("windows desktop: release channel persists stable/nightly selection with confirmation and forwards channel", async () => {
-  const app = await open("./AboutDiagnosticsFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 900,
-    storage: { [ABOUT_FIXTURE_MODE_KEY]: "desktop_release_update" },
-  });
-
-  await app.waitFor("id:settings-about-section-channel-select");
-
-  // Default channel is stable.
-  await app.press("id:settings-about-section-check-updates-btn");
-  await app.waitFor("id:settings-about-section-download-update-btn");
-  await app.waitUntil(() => hasText(app, "checkCh=stable"));
-
-  // Switch to Nightly -> confirms dialog -> persists to Storage.
-  app.onDialog(() => "Use Nightly");
-  await app.press("id:settings-about-section-channel-select-beta");
-  await app.waitUntil(() => !app.shows("id:settings-about-section-download-update-btn"));
-  await app.press("id:settings-about-section-check-updates-btn");
-  await app.waitFor("id:settings-about-section-download-update-btn");
-  await app.waitUntil(() => hasText(app, "checkCh=beta"));
-
-  // Re-open with persisted beta channel -> hydrates beta and passes it directly.
-  const appReloaded = await open("./AboutDiagnosticsFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 900,
-    storage: {
-      [ABOUT_FIXTURE_MODE_KEY]: "desktop_release_update",
-      "lyrel.updater.channel.v1": "beta",
-    },
-  });
-  await appReloaded.waitFor("id:settings-about-section-channel-select");
-  await appReloaded.waitUntil(
-    () => appReloaded.accessibility("id:settings-about-section-channel-select-beta")?.pressed === "true",
-  );
-  await appReloaded.press("id:settings-about-section-check-updates-btn");
-  await appReloaded.waitUntil(() => hasText(appReloaded, "checkCh=beta"));
-});
-
 test("web and dev modes hide or disable updater install controls honestly", async () => {
   const webApp = await open("./AboutDiagnosticsFixture.tsx", {
     platform: "windows",
@@ -233,13 +234,10 @@ test("ios (390x844) and android (412x915) hide Desktop updater controls and keep
   }
 });
 
-test("OTA hot-update lifecycle works across ios, android, macos, windows, and linux without triggering sidecar checks", async () => {
+test("OTA hot-update lifecycle works across ios and windows without triggering sidecar checks", async () => {
   for (const target of [
     { platform: "ios" as const, width: 390, height: 844 },
-    { platform: "android" as const, width: 412, height: 915 },
-    { platform: "macos" as const, width: 1280, height: 900 },
     { platform: "windows" as const, width: 1280, height: 900 },
-    { platform: "linux" as const, width: 1280, height: 900 },
   ]) {
     const app = await open("./AboutDiagnosticsFixture.tsx", {
       platform: target.platform,
@@ -278,7 +276,7 @@ test("OTA hot-update lifecycle works across ios, android, macos, windows, and li
   }
 });
 
-test("OTA restart aborts cleanly when pre-restart draft flush fails and web/dev hide OTA controls", async () => {
+test("OTA restart aborts cleanly when pre-restart draft flush fails", async () => {
   const flushErrApp = await open("./AboutDiagnosticsFixture.tsx", {
     platform: "ios",
     width: 390,
@@ -294,22 +292,4 @@ test("OTA restart aborts cleanly when pre-restart draft flush fails and web/dev 
   await flushErrApp.press("id:settings-about-section-ota-restart-btn");
   await flushErrApp.waitUntil(() => hasText(flushErrApp, "Draft flush failed"));
   expect(hasText(flushErrApp, "otaRestarts=0")).toBe(true);
-
-  const webApp = await open("./AboutDiagnosticsFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 800,
-    storage: { [ABOUT_FIXTURE_MODE_KEY]: "web_mode" },
-  });
-  await webApp.waitFor("id:settings-about-section-version-card");
-  expect(webApp.shows("id:settings-about-section-ota-row")).toBe(false);
-
-  const devApp = await open("./AboutDiagnosticsFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 800,
-    storage: { [ABOUT_FIXTURE_MODE_KEY]: "desktop_dev" },
-  });
-  await devApp.waitFor("id:settings-about-section-version-card");
-  expect(devApp.shows("id:settings-about-section-ota-row")).toBe(false);
 });

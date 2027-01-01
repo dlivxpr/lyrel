@@ -1,0 +1,24 @@
+# Nextest configuration for Lyrel Rust workspace tests.
+# See docs/testing-architecture.md for tiering and profile details.
+
+[profile.default]
+test-threads = "num-cpus"
+# Windows Defender/handle teardown on huacnlee/cargo and short-lived plugin builds can lag
+# ~150-200ms past process exit even when zero child processes survive.
+leak-timeout = "1s"
+slow-timeout = { period = "30s", terminate-after = 2 }
+fail-fast = false
+
+[profile.fast]
+inherits = "default"
+default-filter = "not test(e2e) and not test(real_daemon) and not test(slice8_plugin_runtime)"
+slow-timeout = { period = "10s", terminate-after = 2 }
+fail-fast = true
+
+[profile.ci]
+inherits = "default"
+retries = 0
+leak-timeout = "1s"
+slow-timeout = { period = "45s", terminate-after = 2 }
+status-level = "pass"
+final-status-level = "slow"

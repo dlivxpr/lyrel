@@ -10,11 +10,14 @@ function findNodeByType(nodes: readonly LayoutTreeNode[], type: string): LayoutT
   return null;
 }
 
-test("iOS tablet (1024x768) renders native SplitView with sidebar/content/detail columns and >= 44pt targets", async () => {
+test("iOS tablet (1024x768) renders native SplitView with >= 44pt targets and registers app menu without Dock menu", async () => {
+  const ipadAppMenus: unknown[] = [];
+  const ipadDockMenus: unknown[] = [];
   const app = await open("../../App.tsx", {
     platform: "ios",
     width: 1024,
     height: 768,
+    locale: "en-US",
     storage: {
       "lyrel.onboarding.state.v1": JSON.stringify({
         status: "skipped",
@@ -22,9 +25,22 @@ test("iOS tablet (1024x768) renders native SplitView with sidebar/content/detail
         updatedAtMs: 0,
       }),
     },
+    modules: {
+      nsh: { "platform.idiom": "pad" },
+      "nsh/desktop": {
+        "Menu.setApplicationMenu": (items: unknown) => {
+          ipadAppMenus.push(items);
+        },
+        "Menu.setDockMenu": (items: unknown) => {
+          ipadDockMenus.push(items);
+        },
+      },
+    },
   });
 
   await app.waitFor("id:mobile-shell-tablet");
+  await app.waitUntil(() => ipadAppMenus.length >= 1);
+  expect(ipadDockMenus.length).toBe(0);
   await app.waitFor("id:mobile-split-view");
   await app.waitFor("id:mobile-split-sidebar-stack");
   await app.waitFor("id:mobile-split-content-stack");
@@ -87,11 +103,13 @@ test("Android tablet (1024x768) lays out SplitView columns side-by-side and open
   expect(app.shows("text:Transient Sheet tabs: 0")).toBe(true);
 });
 
-test("iOS phone (390x844) supports 3-panel switching, InputAccessoryView, global Sheet stack & transient Sheet tab isolation", async () => {
+test("iOS phone (390x844) supports 3-panel switching, InputAccessoryView, global Sheet stack, skips app menu & isolates transient Sheet tabs", async () => {
+  const iphoneAppMenus: unknown[] = [];
   const app = await open("../../App.tsx", {
     platform: "ios",
     width: 390,
     height: 844,
+    locale: "en-US",
     storage: {
       "lyrel.onboarding.state.v1": JSON.stringify({
         status: "skipped",
@@ -99,9 +117,17 @@ test("iOS phone (390x844) supports 3-panel switching, InputAccessoryView, global
         updatedAtMs: 0,
       }),
     },
+    modules: {
+      "nsh/desktop": {
+        "Menu.setApplicationMenu": (items: unknown) => {
+          iphoneAppMenus.push(items);
+        },
+      },
+    },
   });
 
   await app.waitFor("id:mobile-shell-phone");
+  expect(iphoneAppMenus.length).toBe(0);
   await app.waitFor("id:mobile-swipe-viewport");
   await app.waitFor("id:mobile-header-info-btn");
   await app.waitFor("id:mobile-ws-open-sheet-btn");
@@ -280,64 +306,4 @@ test("Android phone (412x915) enforces >= 48dp touch targets, omits InputAccesso
   await app.back();
   await app.waitUntil(() => !app.shows("id:settings-page"));
   await app.waitFor("id:mobile-workspace-scroll");
-});
-
-test("iPad registers application menu without Dock menu, while iPhone skips both", async () => {
-  const ipadAppMenus: unknown[] = [];
-  const ipadDockMenus: unknown[] = [];
-  const ipad = await open("../../App.tsx", {
-    platform: "ios",
-    width: 1024,
-    height: 768,
-    locale: "en-US",
-    storage: {
-      "lyrel.onboarding.state.v1": JSON.stringify({
-        status: "skipped",
-        currentStep: 0,
-        updatedAtMs: 0,
-      }),
-    },
-    modules: {
-      nsh: {
-        "platform.idiom": "pad",
-      },
-      "nsh/desktop": {
-        "Menu.setApplicationMenu": (items: unknown) => {
-          ipadAppMenus.push(items);
-        },
-        "Menu.setDockMenu": (items: unknown) => {
-          ipadDockMenus.push(items);
-        },
-      },
-    },
-  });
-  await ipad.waitFor("id:mobile-shell-tablet");
-  await ipad.waitUntil(() => ipadAppMenus.length >= 1);
-  expect(ipadDockMenus.length).toBe(0);
-  ipad.dispose();
-
-  const iphoneAppMenus: unknown[] = [];
-  const iphone = await open("../../App.tsx", {
-    platform: "ios",
-    width: 390,
-    height: 844,
-    locale: "en-US",
-    storage: {
-      "lyrel.onboarding.state.v1": JSON.stringify({
-        status: "skipped",
-        currentStep: 0,
-        updatedAtMs: 0,
-      }),
-    },
-    modules: {
-      "nsh/desktop": {
-        "Menu.setApplicationMenu": (items: unknown) => {
-          iphoneAppMenus.push(items);
-        },
-      },
-    },
-  });
-  await iphone.waitFor("id:mobile-shell-phone");
-  expect(iphoneAppMenus.length).toBe(0);
-  iphone.dispose();
 });

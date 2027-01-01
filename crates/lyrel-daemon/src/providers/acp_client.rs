@@ -4049,18 +4049,37 @@ async fn check_cached_binary_min_version(path: &std::path::Path, min_ver: (u64, 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let ok = match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
-        Ok(Ok(out)) => {
-            let text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            text.split_whitespace()
-                .find_map(parse_simple_semver)
-                .is_none_or(|parsed| parsed >= min_ver)
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let ok = match cmd.spawn() {
+        Ok(child) => {
+            let mut job = child
+                .id()
+                .and_then(crate::managed_processes::HelperJobObject::attach);
+            let res = tokio::time::timeout(Duration::from_secs(2), child.wait_with_output()).await;
+            if res.is_err()
+                && let Some(j) = job.take()
+            {
+                j.terminate_and_close();
+            }
+            match res {
+                Ok(Ok(out)) => {
+                    let text = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    text.split_whitespace()
+                        .find_map(parse_simple_semver)
+                        .is_none_or(|parsed| parsed >= min_ver)
+                }
+                _ => true,
+            }
         }
-        _ => true,
+        Err(_) => true,
     };
 
     if let Some(f) = fp {

@@ -710,12 +710,27 @@ test("Zero-eval client_loader enforces size cap, prototype safety, PluginBundleC
     screens: [{ id: "main", title: "Sample" }],
   });
   const wrongSha = "0".repeat(64);
-  const mismatchLoad = loadDeclarativeClientPlugin({
-    pluginId: "tampered-p",
-    version: "1.0.0",
-    clientContributionsJson: sampleJson,
-    expectedSha256: wrongSha,
-  });
+  const origWarn = console.warn;
+  const tamperedWarnings: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    tamperedWarnings.push(args.map(String).join(" "));
+  };
+  let mismatchLoad: ReturnType<typeof loadDeclarativeClientPlugin>;
+  try {
+    mismatchLoad = loadDeclarativeClientPlugin({
+      pluginId: "tampered-p",
+      version: "1.0.0",
+      clientContributionsJson: sampleJson,
+      expectedSha256: wrongSha,
+    });
+  } finally {
+    console.warn = origWarn;
+  }
+  expect(
+    tamperedWarnings.some(
+      (w) => w.includes("[plugin:tampered-p]") && w.includes("bundle_sha256_mismatch"),
+    ),
+  ).toBe(true);
   expect(mismatchLoad.ok).toBe(false);
   expect(mismatchLoad.status.state).toBe("failed");
   expect(mismatchLoad.status.errorCode).toBe("bundle_sha256_mismatch");

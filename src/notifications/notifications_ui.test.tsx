@@ -1,21 +1,8 @@
 import { expect, open, test } from "nsh/test";
-import os from "os";
-import process from "process";
-import { DesktopDaemon, HostRuntime, TestGitFixture } from "lyrel-native";
+import { HostRuntime, TestGitFixture } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
+import { SKIPPED_ONBOARDING_STORAGE } from "../test_support/ui_helpers";
 import { NOTIF_FIXTURE_MODE_KEY } from "./NotificationsFixture";
-
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const sep = os.platform() === "windows" ? "\\" : "/";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep}${prefix}-${suffix}`;
-}
 
 function hasText(app: { texts(selector?: string | null): string[] }, needle: string): boolean {
   return app.texts().some((line) => line.includes(needle));
@@ -150,28 +137,18 @@ test("web degradation: denied browser permission shows recoverable notice withou
 });
 
 test("windows desktop: Command Palette Ctrl+K, OS-accurate Ctrl+ keycaps, KeyboardShortcutsDialog, and Sidebar Mark as unread / clear attention", async () => {
-  const home = isolatedTempHome("lyrel-e2e-slice-e-shell");
-  const repo = TestGitFixture.createTempRepo();
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "slice_e_host",
+    label: "Slice E Host",
+  });
+  const hostId = daemon.hostId;
+  const repo = daemon.gitRepo!;
   TestGitFixture.writeFile(
     `${repo.repoRoot}/packages/deep/nested/QuickOpenProbe.ts`,
     "export const quickOpenProbe = true;\n",
   );
-  const hostId = `slice_e_host_${Date.now()}`;
-  const daemon = await DesktopDaemon.startManaged({
-    home,
-    executable: daemonBinaryPath(),
-    listen: "127.0.0.1:0",
-    timeoutMs: 15_000,
-  });
 
   try {
-    await HostRuntime.addHost({
-      hostId,
-      label: "Slice E Host",
-      url: `ws://${daemon.listen}/ws`,
-      transport: "directWs",
-    });
-    await HostRuntime.connect(hostId);
     const api = HostRuntime.getApi(hostId);
     let workspaceId: string;
     try {
@@ -199,11 +176,7 @@ test("windows desktop: Command Palette Ctrl+K, OS-accurate Ctrl+ keycaps, Keyboa
       locale: "en-US",
       storage: {
         "lyrel.bootstrap.skipAutoDaemon": "1",
-        "lyrel.onboarding.state.v1": JSON.stringify({
-          status: "skipped",
-          currentStep: 0,
-          updatedAtMs: 0,
-        }),
+        ...SKIPPED_ONBOARDING_STORAGE,
       },
     });
     try {
@@ -269,23 +242,14 @@ test("windows desktop: Command Palette Ctrl+K, OS-accurate Ctrl+ keycaps, Keyboa
       await app.keyboard.press("escape");
       await app.waitUntil(() => app.count("id:keyboard-shortcuts-search") === 0);
 
-      // Let WorkspaceScreen's initial mount RPCs settle before navigating away to avoid HostApi-disposed panics.
-      await new Promise((r) => setTimeout(r, 800));
+      // Navigate away via mod+n after WorkspaceScreen header is settled (no fixed 800ms sleep).
+      await app.waitFor("id:workspace-header-bar");
       await app.keyboard.press("mod+n");
       await app.waitFor("id:new-workspace-screen");
     } finally {
       app.dispose();
     }
   } finally {
-    try {
-      await HostRuntime.removeHost(hostId, true);
-    } finally {
-      DesktopDaemon.stop(home, false);
-      try {
-        TestGitFixture.removeTempDir(repo.repoRoot);
-      } catch {
-        // Best-effort temp repo cleanup.
-      }
-    }
+    await daemon.cleanup();
   }
 });

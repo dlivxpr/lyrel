@@ -1,45 +1,23 @@
 import { expect, open, test } from "nsh/test";
 import os from "os";
-import { DesktopDaemon, HostRuntime, TestGitFixture } from "lyrel-native";
+import { HostRuntime, TestGitFixture, type TempGitRepoDto } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
 const FIXTURE_STORAGE_KEY = "lyrel.fixture.s3.t08";
-
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
 
 function sep(): string {
   return os.platform() === "windows" ? "\\" : "/";
 }
 
-async function setupIsolatedDaemonAndTwoWorkspaces(tag: string) {
-  const hostId = `s3_t08_${tag}_${Date.now()}`;
+async function createExplorerWorkspaces(
+  api: ReturnType<typeof HostRuntime.getApi>,
+  extraRepos: TempGitRepoDto[],
+) {
   const gitRepo = TestGitFixture.createTempRepo("conflict-branch");
-  const home = gitRepo.daemonHome;
-  const bin = daemonBinaryPath();
+  extraRepos.push(gitRepo);
   const s = sep();
-
   TestGitFixture.writeFile(`${gitRepo.repoRoot}${s}src${s}alpha.ts`, "export const alpha = 1;\n");
   TestGitFixture.writeFile(`${gitRepo.repoRoot}${s}src${s}beta.rs`, "pub fn beta() -> u32 { 2 }\n");
-
-  const probe = await DesktopDaemon.startManaged({
-    home,
-    executable: bin,
-    listen: "127.0.0.1:0",
-    timeoutMs: 15_000,
-  });
-  await HostRuntime.addHost({
-    hostId,
-    label: "Slice 3 T08 Daemon",
-    url: `ws://${probe.listen as string}/ws`,
-    transport: "directWs",
-  });
-  const connected = await HostRuntime.connect(hostId);
-  const serverId = connected.serverId || hostId;
-  const api = HostRuntime.getApi(hostId);
-
   const projRes = (await api.addProject(gitRepo.repoRoot)) as {
     payload: { project: { projectId: string } };
   };
@@ -54,52 +32,31 @@ async function setupIsolatedDaemonAndTwoWorkspaces(tag: string) {
     projectId,
     "WS Beta",
   )) as { payload: { workspace: { workspaceId: string; cwd: string } } };
-
-  const wsA = wsARes.payload.workspace.workspaceId;
-  const wsB = wsBRes.payload.workspace.workspaceId;
   const cwd = wsARes.payload.workspace.cwd;
-
-  // Commit initial src files so Changes tests start from a clean baseline.
   await api.checkoutCommit(cwd, "add src files", true);
-
   return {
-    hostId,
-    serverId,
     cwd,
-    wsA,
-    wsB,
-    home,
-    gitRepo,
+    wsA: wsARes.payload.workspace.workspaceId,
+    wsB: wsBRes.payload.workspace.workspaceId,
     api,
-    cleanup: async () => {
-      try {
-        api.dispose();
-      } catch {
-        // ignore
-      }
-      try {
-        await HostRuntime.removeHost(hostId, true);
-      } catch {
-        // ignore
-      }
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // ignore
-      }
-      try {
-        TestGitFixture.removeTempDir(gitRepo.repoRoot);
-      } catch {
-        // ignore
-      }
-    },
   };
 }
 
-test("Desktop windows 1280x800 E2E: Explorer Files tree keyboard nav, filter, preview vs pin, CRUD + AlertDialog delete, 256KiB upload/download, pop-out & dual-workspace isolation", async () => {
-  const ctx = await setupIsolatedDaemonAndTwoWorkspaces("files");
+test("Explorer E2E (Files CRUD, Changes/conflicts, Mobile sheets, Live watch, Editor jump/save) sharing one isolated daemon", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "s3_t08_shared",
+    label: "Slice 3 T08 Daemon",
+  });
+  const hostId = daemon.hostId;
+  const serverId = daemon.serverId;
+  const api = HostRuntime.getApi(hostId);
+  const extraRepos: TempGitRepoDto[] = [];
   const s = sep();
+
   try {
+    // 1. Desktop windows 1280x800 E2E: Explorer Files tree keyboard nav, filter, preview vs pin, CRUD + AlertDialog delete, 256KiB upload/download
+    {
+      const ctx = { ...(await createExplorerWorkspaces(api, extraRepos)), hostId, serverId };
     // Verify 256 KiB+ binary streaming upload through HostApi.fileUpload.
     const bigBytes = new Uint8Array(280 * 1024);
     for (let i = 0; i < bigBytes.length; i += 1) bigBytes[i] = i % 253;
@@ -281,15 +238,12 @@ test("Desktop windows 1280x800 E2E: Explorer Files tree keyboard nav, filter, pr
     await app.press("id:explorer-upload-submit-btn");
     await app.waitUntil(() => !app.shows("id:explorer-upload-dialog"));
     await app.waitFor("id:fixture-explorer-notice");
-  } finally {
-    await ctx.cleanup();
-  }
-});
+    await app.dispose();
+    }
 
-test("Desktop windows 1280x800 E2E: Explorer Changes tree stage/unstage, destructive AlertDialog discard confirm, and Git merge conflict pinning", async () => {
-  const ctx = await setupIsolatedDaemonAndTwoWorkspaces("changes");
-  const s = sep();
-  try {
+    // 2. Desktop windows 1280x800 E2E: Explorer Changes tree stage/unstage, AlertDialog discard, merge conflict pinning
+    {
+      const ctx = { ...(await createExplorerWorkspaces(api, extraRepos)), hostId, serverId };
     TestGitFixture.writeFile(`${ctx.cwd}${s}README.md`, "# Modified locally\n");
     TestGitFixture.writeFile(`${ctx.cwd}${s}untracked.txt`, "new untracked file\n");
 
@@ -365,14 +319,12 @@ test("Desktop windows 1280x800 E2E: Explorer Changes tree stage/unstage, destruc
     // Clicking "Resolve with Agent" forwards conflict file list.
     await app.press("id:fixture-explorer-resolve-conflicts-btn");
     await app.waitUntil(() => app.texts("id:fixture-resolve-conflicts")[0] === "resolve:README.md");
-  } finally {
-    await ctx.cleanup();
-  }
-});
+    await app.dispose();
+    }
 
-test("Mobile iOS (390x844) & Android (412x915) E2E: Explorer opens files as transient Sheet tabs without polluting persistent Tab switcher", async () => {
-  const ctx = await setupIsolatedDaemonAndTwoWorkspaces("mobile");
-  try {
+    // 3. Mobile iOS (390x844) & Android (412x915) E2E: Explorer opens files as transient Sheet tabs
+    {
+      const ctx = { ...(await createExplorerWorkspaces(api, extraRepos)), hostId, serverId };
     for (const vp of [
       { platform: "ios" as const, width: 390, height: 844 },
       { platform: "android" as const, width: 412, height: 915 },
@@ -408,16 +360,13 @@ test("Mobile iOS (390x844) & Android (412x915) E2E: Explorer opens files as tran
       // Close transient Sheet tab.
       await app.press("id:mobile-sheet-close-sheet-file-README_md");
       await app.waitUntil(() => app.texts("id:fixture-sheet-tabs")[0] === "sheetTabs:0");
+      await app.dispose();
     }
-  } finally {
-    await ctx.cleanup();
-  }
-});
+    }
 
-test("Desktop windows 1280x800 E2E: Live directory watch auto-refreshes visible expanded dirs and Add-to-chat injects @path", async () => {
-  const ctx = await setupIsolatedDaemonAndTwoWorkspaces("live_watch");
-  const s = sep();
-  try {
+    // 4. Desktop windows 1280x800 E2E: Live directory watch auto-refreshes & Add-to-chat
+    {
+      const ctx = { ...(await createExplorerWorkspaces(api, extraRepos)), hostId, serverId };
     const app = await open("./ExplorerFixture.tsx", {
       platform: "windows",
       width: 1280,
@@ -464,14 +413,12 @@ test("Desktop windows 1280x800 E2E: Live directory watch auto-refreshes visible 
       () => app.texts("id:fixture-added-to-chat")[0] === "chat:@src/alpha.ts",
       { timeout: 10_000 },
     );
-  } finally {
-    await ctx.cleanup();
-  }
-});
+    await app.dispose();
+    }
 
-test("Desktop windows 1280x800 E2E: Closing a jumped-to Editor tab keeps it closed and EditorPanel focus never mutates or resurrects commandBus commands", async () => {
-  const ctx = await setupIsolatedDaemonAndTwoWorkspaces("editor_jump_close");
-  try {
+    // 5. Desktop windows 1280x800 E2E: Closing jumped-to Editor tab & commandBus safety
+    {
+      const ctx = { ...(await createExplorerWorkspaces(api, extraRepos)), hostId, serverId };
     const app = await open("./ExplorerFixture.tsx", {
       platform: "windows",
       width: 1280,
@@ -563,7 +510,21 @@ test("Desktop windows 1280x800 E2E: Closing a jumped-to Editor tab keeps it clos
     await app.waitUntil(() => !app.shows("id:editor-panel"));
     await app.press("id:fixture-refresh-cmds-btn");
     expect(app.texts("id:fixture-cmd-summary")[0]).toBe("cmds:save:none|find:none");
+    await app.dispose();
+    }
   } finally {
-    await ctx.cleanup();
+    try {
+      api.dispose();
+    } catch {
+      // ignore
+    }
+    await daemon.cleanup();
+    for (const r of extraRepos) {
+      try {
+        TestGitFixture.removeTempDir(r.repoRoot);
+      } catch {
+        // ignore
+      }
+    }
   }
-});
+}, 120_000);

@@ -161,7 +161,7 @@ test("store exposes saveDefinition when attachClient receives projectRoot + save
   expect(store.canSaveDefinition()).toBe(false);
 });
 
-test("Desktop (windows 1280x800): definitions show source/conflict badges, validation status, manual trigger, loading/empty/error states", async () => {
+test("Desktop (windows 1280x800): default Workflows (definitions/triggers, runs/gates/cancel, YAML validator, create/edit/delete)", async () => {
   const app = await open("./WorkflowsTestFixture.tsx", {
     platform: "windows",
     width: 1280,
@@ -171,19 +171,13 @@ test("Desktop (windows 1280x800): definitions show source/conflict badges, valid
 
   await app.waitFor("id:workflows-panel");
   await app.waitFor("id:workflow-def-pr-pipeline");
-
-  // Source badges distinguish .lyrel/triggers/, .paseo/triggers/, and Daemon
   expect(textOf(app, "id:workflow-def-source-pr-pipeline")).toContain(".lyrel/triggers/");
   expect(textOf(app, "id:workflow-def-source-release-gate")).toContain(".paseo/triggers/");
   expect(textOf(app, "id:workflow-def-source-nightly-audit")).toContain("Daemon");
-
-  // Conflict policies displayed
   expect(textOf(app, "id:workflow-def-conflict-pr-pipeline")).toContain("queue");
   expect(textOf(app, "id:workflow-def-conflict-release-gate")).toContain("cancel_previous");
   expect(textOf(app, "id:workflow-def-conflict-nightly-audit")).toContain("signal");
   expect(textOf(app, "id:workflow-def-conflict-broken-cycle")).toContain("ignore");
-
-  // Invalid definition displays diagnostic count
   expect(textOf(app, "id:workflow-def-broken-cycle")).toContain("Invalid");
 
   // Manual trigger subject draft survives sibling workflow draft edits, IME composition, and store refresh.
@@ -198,6 +192,91 @@ test("Desktop (windows 1280x800): definitions show source/conflict badges, valid
   await app.compose("id:workflow-trigger-subject-pr-pipeline", "");
   await app.press("id:workflow-trigger-btn-pr-pipeline");
   await app.waitFor("text:Triggered (queued)");
+
+  // YAML validator diagnostics & save extension validation.
+  await app.press("id:workflows-tab-validator");
+  await app.waitFor("id:workflow-yaml-validator");
+  await app.press("id:workflow-yaml-load-sample-btn");
+  await app.waitFor("id:workflow-yaml-valid-pill");
+  expect(textOf(app, "id:workflow-yaml-meta")).toContain("pr-pipeline");
+  expect(textOf(app, "id:workflow-yaml-meta")).toContain("triage");
+  expect(textOf(app, "id:workflow-yaml-meta")).toContain("queue");
+  expect(textOf(app, "id:workflow-yaml-states")).toContain("approve");
+  expect(textOf(app, "id:workflow-yaml-states")).toContain("triage");
+  await app.press("id:workflow-yaml-clear-btn");
+  await app.type("id:workflow-yaml-input", SAMPLE_SELF_ESCAPE_YAML);
+  await app.waitFor("id:workflow-yaml-invalid-pill");
+  expect(textOf(app, "id:workflow-yaml-diagnostics")).toContain("SELF_LOOP_MAX_LOOPS_EXCEEDED");
+  await app.press("id:workflow-yaml-load-sample-btn");
+  await app.waitFor("id:workflow-yaml-valid-pill");
+  await app.clear("id:workflow-yaml-filename-input");
+  await app.type("id:workflow-yaml-filename-input", "bad.txt");
+  await app.press("id:workflow-yaml-save-btn");
+  await app.waitFor("id:workflow-yaml-save-feedback");
+  expect(textOf(app, "id:workflow-yaml-save-feedback")).toContain(".yml or .yaml");
+
+  // Create Daemon workflow, edit existing definition, delete with AlertDialog confirmation.
+  await app.press("id:workflows-tab-definitions");
+  await app.waitFor("id:workflows-new-btn");
+  await app.press("id:workflows-new-btn");
+  await app.waitFor("id:workflow-save-target-daemon");
+  await app.press("id:workflow-save-target-daemon");
+  await app.clear("id:workflow-yaml-input");
+  await app.type(
+    "id:workflow-yaml-input",
+    `id: custom-daemon-flow\non:\n  manual: {}\ninitial: check\nstates:\n  check:\n    kind: agent\n    prompt: "Check"\n    on:\n      ok: done\n`,
+  );
+  await app.waitFor("id:workflow-yaml-valid-pill");
+  await app.press("id:workflow-yaml-save-btn");
+  await app.waitFor("id:workflow-yaml-save-feedback");
+  await app.press("id:workflows-tab-definitions");
+  await app.waitFor("id:workflow-def-custom-daemon-flow");
+  expect(textOf(app, "id:workflow-def-source-custom-daemon-flow")).toContain("Daemon");
+  await app.press("id:workflow-def-edit-pr-pipeline");
+  await app.waitFor("id:workflow-yaml-validator");
+  expect(app.value("id:workflow-yaml-filename-input")).toBe("pr-pipeline.yml");
+  expect(app.value("id:workflow-yaml-input")).toContain("id: pr-pipeline");
+  await app.press("id:workflows-tab-definitions");
+  await app.waitFor("id:workflow-def-delete-custom-daemon-flow");
+  app.onDialog(() => "Cancel");
+  await app.press("id:workflow-def-delete-custom-daemon-flow");
+  expect(app.shows("id:workflow-def-custom-daemon-flow")).toBe(true);
+  app.onDialog(() => "Delete");
+  await app.press("id:workflow-def-delete-custom-daemon-flow");
+  await app.waitUntil(() => !app.shows("id:workflow-def-custom-daemon-flow"));
+
+  // Runs tab: outcome vs engineResult, gates, note draft, cancel, cancelled gate.
+  await app.press("id:workflows-tab-runs");
+  await app.waitFor("id:workflow-run-row-run_active_1");
+  await app.waitFor("id:workflow-run-detail");
+  expect(textOf(app, "id:workflow-attempt-att_1")).toContain("Outcome");
+  expect(textOf(app, "id:workflow-attempt-att_1")).toContain("ok");
+  expect(textOf(app, "id:workflow-attempt-att_2")).toContain("Engine result");
+  expect(textOf(app, "id:workflow-attempt-att_2")).toContain("timed_out");
+  expect(textOf(app, "id:workflow-attempt-att_3")).toContain("skipped");
+  expect(textOf(app, "id:workflow-attempt-att_4")).toContain("needs_retry");
+  expect(textOf(app, "id:workflow-attempt-att_4")).toContain("max_loops_exceeded");
+  expect(app.shows("id:workflow-gate-card-gate_open_1")).toBe(true);
+  expect(textOf(app, "id:workflow-gate-card-gate_open_1")).toContain("Recommended");
+  expect(textOf(app, "id:workflow-gate-card-gate_resolved_1")).toContain("Resolved: Approve");
+  expect(textOf(app, "id:workflow-gate-card-gate_resolved_1")).toContain("alice");
+  expect(textOf(app, "id:workflow-gate-card-gate_expired_1")).toContain("expired");
+  await app.type("id:workflow-gate-note-gate_open_1", "Approved for prod");
+  await app.compose("id:workflow-gate-note-gate_open_1", "ok");
+  await app.press("id:workflows-refresh-btn");
+  await app.waitFor("id:workflow-gate-note-gate_open_1");
+  expect(app.value("id:workflow-gate-note-gate_open_1")).toBe("Approved for prod");
+  await app.compose("id:workflow-gate-note-gate_open_1", "");
+  await app.press("id:workflow-gate-choice-gate_open_1-ship");
+  await app.waitFor("text:Resolved: Ship now");
+  await app.press("id:workflow-run-cancel-btn");
+  await app.waitFor("text:Terminal reason: user_cancelled");
+  await app.press("id:workflow-run-row-run_done_2");
+  await app.waitFor("id:workflow-gate-card-gate_cancelled_1");
+  expect(textOf(app, "id:workflow-gate-card-gate_cancelled_1")).toContain("cancelled");
+});
+
+test("Desktop (windows 1280x800): empty, error, loading, and gate_error states", async () => {
 
   // Empty state
   const emptyApp = await open("./WorkflowsTestFixture.tsx", {
@@ -227,57 +306,6 @@ test("Desktop (windows 1280x800): definitions show source/conflict badges, valid
     storage: { [WORKFLOWS_FIXTURE_MODE_KEY]: "loading" },
   });
   await loadApp.waitFor("id:workflows-loading");
-});
-
-test("Desktop (windows 1280x800): runs detail separates outcome vs engineResult, resolves/displays gate states, and cancels active runs", async () => {
-  const app = await open("./WorkflowsTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 800,
-    storage: { [WORKFLOWS_FIXTURE_MODE_KEY]: "default" },
-  });
-
-  await app.waitFor("id:workflows-panel");
-  await app.press("id:workflows-tab-runs");
-  await app.waitFor("id:workflow-run-row-run_active_1");
-
-  // Inspect active run detail
-  await app.waitFor("id:workflow-run-detail");
-
-  // Strict separation: business outcome vs engineResult
-  expect(textOf(app, "id:workflow-attempt-att_1")).toContain("Outcome");
-  expect(textOf(app, "id:workflow-attempt-att_1")).toContain("ok");
-  expect(textOf(app, "id:workflow-attempt-att_2")).toContain("Engine result");
-  expect(textOf(app, "id:workflow-attempt-att_2")).toContain("timed_out");
-  expect(textOf(app, "id:workflow-attempt-att_3")).toContain("skipped");
-  expect(textOf(app, "id:workflow-attempt-att_4")).toContain("needs_retry");
-  expect(textOf(app, "id:workflow-attempt-att_4")).toContain("max_loops_exceeded");
-
-  // Gate cards: open, resolved, expired
-  expect(app.shows("id:workflow-gate-card-gate_open_1")).toBe(true);
-  expect(textOf(app, "id:workflow-gate-card-gate_open_1")).toContain("Recommended");
-  expect(textOf(app, "id:workflow-gate-card-gate_resolved_1")).toContain("Resolved: Approve");
-  expect(textOf(app, "id:workflow-gate-card-gate_resolved_1")).toContain("alice");
-  expect(textOf(app, "id:workflow-gate-card-gate_expired_1")).toContain("expired");
-
-  // Open gate note draft survives sibling updates and IME composition, then resolves with note.
-  await app.type("id:workflow-gate-note-gate_open_1", "Approved for prod");
-  await app.compose("id:workflow-gate-note-gate_open_1", "ok");
-  await app.press("id:workflows-refresh-btn");
-  await app.waitFor("id:workflow-gate-note-gate_open_1");
-  expect(app.value("id:workflow-gate-note-gate_open_1")).toBe("Approved for prod");
-  await app.compose("id:workflow-gate-note-gate_open_1", "");
-  await app.press("id:workflow-gate-choice-gate_open_1-ship");
-  await app.waitFor("text:Resolved: Ship now");
-
-  // Cancel active run
-  await app.press("id:workflow-run-cancel-btn");
-  await app.waitFor("text:Terminal reason: user_cancelled");
-
-  // Cancelled gate state on second run
-  await app.press("id:workflow-run-row-run_done_2");
-  await app.waitFor("id:workflow-gate-card-gate_cancelled_1");
-  expect(textOf(app, "id:workflow-gate-card-gate_cancelled_1")).toContain("cancelled");
 
   // Gate error banner
   const gateErrApp = await open("./WorkflowsTestFixture.tsx", {
@@ -293,43 +321,6 @@ test("Desktop (windows 1280x800): runs detail separates outcome vs engineResult,
   await gateErrApp.waitFor("id:workflow-gate-error-gate_open_1");
   expect(textOf(gateErrApp, "id:workflow-gate-error-gate_open_1")).toContain("[redacted]");
   expect(textOf(gateErrApp, "id:workflow-gate-error-gate_open_1")).not.toContain("hidden-val");
-});
-
-test("Desktop (windows 1280x800): live YAML validator displays instant rust diagnostics and valid metadata", async () => {
-  const app = await open("./WorkflowsTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 800,
-    storage: { [WORKFLOWS_FIXTURE_MODE_KEY]: "default" },
-  });
-
-  await app.waitFor("id:workflows-panel");
-  await app.press("id:workflows-tab-validator");
-  await app.waitFor("id:workflow-yaml-validator");
-
-  // Load sample valid workflow
-  await app.press("id:workflow-yaml-load-sample-btn");
-  await app.waitFor("id:workflow-yaml-valid-pill");
-  expect(textOf(app, "id:workflow-yaml-meta")).toContain("pr-pipeline");
-  expect(textOf(app, "id:workflow-yaml-meta")).toContain("triage");
-  expect(textOf(app, "id:workflow-yaml-meta")).toContain("queue");
-  expect(textOf(app, "id:workflow-yaml-states")).toContain("approve");
-  expect(textOf(app, "id:workflow-yaml-states")).toContain("triage");
-
-  // Replace with invalid unbounded cycle YAML
-  await app.press("id:workflow-yaml-clear-btn");
-  await app.type("id:workflow-yaml-input", SAMPLE_SELF_ESCAPE_YAML);
-  await app.waitFor("id:workflow-yaml-invalid-pill");
-  expect(textOf(app, "id:workflow-yaml-diagnostics")).toContain("SELF_LOOP_MAX_LOOPS_EXCEEDED");
-
-  // Save with valid YAML & invalid extension shows Alert validation feedback
-  await app.press("id:workflow-yaml-load-sample-btn");
-  await app.waitFor("id:workflow-yaml-valid-pill");
-  await app.clear("id:workflow-yaml-filename-input");
-  await app.type("id:workflow-yaml-filename-input", "bad.txt");
-  await app.press("id:workflow-yaml-save-btn");
-  await app.waitFor("id:workflow-yaml-save-feedback");
-  expect(textOf(app, "id:workflow-yaml-save-feedback")).toContain(".yml or .yaml");
 });
 
 test("Mobile (ios 390x844 & android 412x915): responsive runs navigation, gate resolution, and YAML validator work cleanly", async () => {
@@ -368,64 +359,6 @@ test("Mobile (ios 390x844 & android 412x915): responsive runs navigation, gate r
     await app.press("id:workflow-yaml-load-sample-btn");
     await app.waitFor("id:workflow-yaml-valid-pill");
   }
-});
-
-test("Desktop (windows 1280x800): creates Daemon workflow, edits existing definition, and deletes with AlertDialog confirmation", async () => {
-  const app = await open("./WorkflowsTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 800,
-    storage: { [WORKFLOWS_FIXTURE_MODE_KEY]: "default" },
-  });
-
-  await app.waitFor("id:workflows-panel");
-  await app.waitFor("id:workflow-def-pr-pipeline");
-
-  // 1. Create a new Daemon-persisted workflow from header CTA
-  await app.press("id:workflows-new-btn");
-  await app.waitFor("id:workflow-yaml-validator");
-  await app.waitFor("id:workflow-save-target-daemon");
-  await app.press("id:workflow-save-target-daemon");
-  await app.clear("id:workflow-yaml-input");
-  await app.type(
-    "id:workflow-yaml-input",
-    `id: custom-daemon-flow
-on:
-  manual: {}
-initial: check
-states:
-  check:
-    kind: agent
-    prompt: "Check"
-    on:
-      ok: done
-`,
-  );
-  await app.waitFor("id:workflow-yaml-valid-pill");
-  await app.press("id:workflow-yaml-save-btn");
-  await app.waitFor("id:workflow-yaml-save-feedback");
-
-  // Switch back to Definitions tab and see the new Daemon workflow
-  await app.press("id:workflows-tab-definitions");
-  await app.waitFor("id:workflow-def-custom-daemon-flow");
-  expect(textOf(app, "id:workflow-def-source-custom-daemon-flow")).toContain("Daemon");
-
-  // 2. Edit an existing .lyrel/triggers/ definition -> opens validator pre-filled with filename & YAML
-  await app.press("id:workflow-def-edit-pr-pipeline");
-  await app.waitFor("id:workflow-yaml-validator");
-  expect(app.value("id:workflow-yaml-filename-input")).toBe("pr-pipeline.yml");
-  expect(app.value("id:workflow-yaml-input")).toContain("id: pr-pipeline");
-
-  // 3. Delete definition -> Cancel preserves, Delete removes
-  await app.press("id:workflows-tab-definitions");
-  await app.waitFor("id:workflow-def-delete-custom-daemon-flow");
-  app.onDialog(() => "Cancel");
-  await app.press("id:workflow-def-delete-custom-daemon-flow");
-  expect(app.shows("id:workflow-def-custom-daemon-flow")).toBe(true);
-
-  app.onDialog(() => "Delete");
-  await app.press("id:workflow-def-delete-custom-daemon-flow");
-  await app.waitUntil(() => !app.shows("id:workflow-def-custom-daemon-flow"));
 });
 
 test("resolveWorkspaceWorkflowProjectRoot resolves owning project rootPath for managed worktree workspaces", () => {

@@ -183,7 +183,7 @@ test("Desktop (windows): default pins (pins === null) auto-pin summary windows i
   expect(summaryText).toContain("84%");
 });
 
-test("Desktop (windows): Check usage toggle off hides sidebar item & stops polling; COMPAT(usageSetting) defaults enabled", async () => {
+test("Desktop (windows): default Usage surface (agent session card, modal/plots/pin/refresh/Escape & Check usage toggle off)", async () => {
   const app = await open("./UsageTestFixture.tsx", {
     platform: "windows",
     width: 1280,
@@ -194,11 +194,46 @@ test("Desktop (windows): Check usage toggle off hides sidebar item & stops polli
   await app.waitFor("id:usage-options-btn");
   await app.waitFor("id:usage-sidebar-item");
   expect(app.shows("id:usage-sidebar-summary")).toBe(true);
-
-  // Settings -> Usage renders Antigravity (not_fetched) with per-card Refresh button.
   await app.waitFor("id:settings-usage-card-refresh-rep_antigravity_manual");
 
-  // Open Options gear popover and toggle Check usage off -> immediately stops polling and hides sidebar item.
+  // 1. Agent session Usage card has NO Pin button.
+  await app.waitFor("id:agent-session-usage-card");
+  expect(app.shows("id:agent-session-usage-report-rep_claude_work")).toBe(true);
+  expect(app.shows("id:settings-usage-pin-claude-5h")).toBe(true);
+  expect(app.accessibility("id:agent-session-usage-card")?.role ?? "").not.toBe("checkbox");
+
+  // 2. Usage modal renders Dialog, plots, USD <$1 precision, honest status banners, Pin sync, forceRefresh, and Escape close.
+  await app.press("id:usage-sidebar-item");
+  await app.waitFor("id:usage-modal-dialog");
+  expect(app.shows("id:usage-modal-distribution-chart")).toBe(false);
+  expect(app.shows("id:usage-gauge-rep_claude_work")).toBe(true);
+  expect(app.shows("id:usage-bar-chart-rep_claude_work")).toBe(true);
+  await app.press("id:usage-modal-options-btn");
+  await app.waitFor("id:usage-modal-display-segmented");
+  await app.waitFor("id:usage-modal-sidebar-switch");
+  expect(app.shows("text:Show Usage in sidebar")).toBe(true);
+  await app.press("id:usage-modal-options-btn");
+  await app.waitUntil(() => !app.shows("id:usage-modal-display-segmented"));
+  await app.press("id:usage-modal-options-btn");
+  await app.waitFor("id:usage-modal-display-segmented");
+  await app.keyboard.press("Escape");
+  await app.waitUntil(() => !app.shows("id:usage-modal-display-segmented"));
+  expect(app.shows("id:usage-modal-dialog")).toBe(true);
+  expect(app.shows("text:Used: $0.0123")).toBe(true);
+  expect(app.shows("text:Claude Personal · Claude Work")).toBe(true);
+  expect(app.shows("id:usage-banner-deferred-rep_codex_deferred")).toBe(true);
+  expect(app.shows("id:usage-banner-unavailable-rep_cursor_rejected")).toBe(true);
+  expect(app.shows("id:usage-banner-not-fetched-rep_antigravity_manual")).toBe(true);
+  expect(app.shows("id:usage-banner-error-rep_minimax_error")).toBe(true);
+  await app.press("id:usage-modal-refresh-btn");
+  await app.waitUntil(() => textOf(app, "id:audit-refresh").includes('"forceRefresh":true'));
+  expect(app.shows("id:usage-sidebar-entry-rep_openrouter")).toBe(true);
+  await app.press("id:usage-pin-openrouter-host-balance-credits");
+  expect(app.shows("id:usage-sidebar-entry-rep_openrouter")).toBe(false);
+  await app.keyboard.press("Escape");
+  await app.waitUntil(() => textOf(app, "id:audit-modal") === "MODAL=false");
+
+  // 3. Check usage toggle off immediately stops polling and hides sidebar item.
   await app.press("id:usage-options-btn");
   await app.waitFor("id:usage-check-switch");
   await app.press("id:usage-check-switch");
@@ -207,20 +242,29 @@ test("Desktop (windows): Check usage toggle off hides sidebar item & stops polli
   expect(textOf(app, "id:audit-enabled")).toContain("ENABLED=false");
   expect(textOf(app, "id:audit-subscribes")).toContain("false");
   expect(app.shows("id:usage-sidebar-item")).toBe(false);
+});
 
-  // Legacy host without usageSetting -> defaults enabled and shows honest unsupported note in options popover.
+test("Desktop (windows): legacy host COMPAT(usageSetting) & no_agent_report hide card", async () => {
   const legacyApp = await open("./UsageTestFixture.tsx", {
     platform: "windows",
     width: 1280,
     height: 800,
     storage: { [USAGE_FIXTURE_MODE_KEY]: "legacy_host" },
   });
-
   await legacyApp.waitFor("id:usage-options-btn");
   await legacyApp.press("id:usage-options-btn");
   await legacyApp.waitFor("id:usage-settings-unsupported-note");
   expect(textOf(legacyApp, "id:audit-enabled")).toBe("ENABLED=true|SUPPORTED=false");
   expect(legacyApp.shows("id:usage-sidebar-item")).toBe(true);
+
+  const noReportApp = await open("./UsageTestFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: { [USAGE_FIXTURE_MODE_KEY]: "no_agent_report" },
+  });
+  await noReportApp.waitFor("id:usage-sidebar-item");
+  expect(noReportApp.shows("id:agent-session-usage-card")).toBe(false);
 });
 
 test("Desktop (windows): Sidebar cold-start Skeleton matches memorized 2 lines, folds cleanly when narrow, and falls back when empty", async () => {
@@ -260,88 +304,6 @@ test("Desktop (windows): Sidebar cold-start Skeleton matches memorized 2 lines, 
   await emptyApp.waitFor("id:usage-sidebar-empty");
   await emptyApp.press("id:usage-sidebar-item");
   await emptyApp.waitFor("id:usage-modal-empty");
-});
-
-test("Desktop (windows): Usage modal renders Dialog, plots, USD <$1 precision, honest status banners, Pin sync, forceRefresh, and Escape close", async () => {
-  const app = await open("./UsageTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 800,
-    storage: { [USAGE_FIXTURE_MODE_KEY]: "default" },
-  });
-
-  await app.waitFor("id:usage-sidebar-item");
-  await app.press("id:usage-sidebar-item");
-  await app.waitFor("id:usage-modal-dialog");
-
-  // Per-provider cards & semantic plot wrappers rendered without an overlapping multi-provider chart above cards.
-  expect(app.shows("id:usage-modal-distribution-chart")).toBe(false);
-  expect(app.shows("id:usage-gauge-rep_claude_work")).toBe(true);
-  expect(app.shows("id:usage-bar-chart-rep_claude_work")).toBe(true);
-
-  // Options popover exposes labeled "Show Usage in sidebar" switch + SegmentedControl display mode.
-  await app.press("id:usage-modal-options-btn");
-  await app.waitFor("id:usage-modal-display-segmented");
-  await app.waitFor("id:usage-modal-sidebar-switch");
-  expect(app.shows("text:Show Usage in sidebar")).toBe(true);
-  await app.press("id:usage-modal-options-btn");
-  await app.waitUntil(() => !app.shows("id:usage-modal-display-segmented"));
-
-  // Reopen options popover and dismiss with Escape (leaving the Usage Dialog open).
-  await app.press("id:usage-modal-options-btn");
-  await app.waitFor("id:usage-modal-display-segmented");
-  await app.keyboard.press("Escape");
-  await app.waitUntil(() => !app.shows("id:usage-modal-display-segmented"));
-  expect(app.shows("id:usage-modal-dialog")).toBe(true);
-
-  // USD < $1 keeps 4 decimals ($0.0123), compact sidebar shows $14 / $1.2K.
-  expect(app.shows("text:Used: $0.0123")).toBe(true);
-  expect(app.shows("text:Claude Personal · Claude Work")).toBe(true);
-
-  // Honest status banners.
-  expect(app.shows("id:usage-banner-deferred-rep_codex_deferred")).toBe(true);
-  expect(app.shows("id:usage-banner-unavailable-rep_cursor_rejected")).toBe(true);
-  expect(app.shows("id:usage-banner-not-fetched-rep_antigravity_manual")).toBe(true);
-  expect(app.shows("id:usage-banner-error-rep_minimax_error")).toBe(true);
-
-  // Manual Refresh sends forceRefresh: true.
-  await app.press("id:usage-modal-refresh-btn");
-  await app.waitUntil(() => textOf(app, "id:audit-refresh").includes('"forceRefresh":true'));
-
-  // Device-local per-balance Pin toggle unpins OpenRouter credits from sidebar immediately.
-  expect(app.shows("id:usage-sidebar-entry-rep_openrouter")).toBe(true);
-  await app.press("id:usage-pin-openrouter-host-balance-credits");
-  expect(app.shows("id:usage-sidebar-entry-rep_openrouter")).toBe(false);
-
-  // Escape closes the Dialog and clears modal open state.
-  await app.keyboard.press("Escape");
-  await app.waitUntil(() => textOf(app, "id:audit-modal") === "MODAL=false");
-});
-
-test("Desktop (windows): Agent session Usage card has NO Pin button and auto-hides when no linked report exists", async () => {
-  const app = await open("./UsageTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 800,
-    storage: { [USAGE_FIXTURE_MODE_KEY]: "default" },
-  });
-
-  await app.waitFor("id:agent-session-usage-card");
-  expect(app.shows("id:agent-session-usage-report-rep_claude_work")).toBe(true);
-  // Modal is closed, so zero per-window Pin checkboxes exist inside the agent session card view.
-  expect(app.shows("id:agent-session-usage-report-rep_claude_work")).toBe(true);
-  expect(app.shows("id:settings-usage-pin-claude-5h")).toBe(true); // From Settings card above.
-  expect(app.accessibility("id:agent-session-usage-card")?.role ?? "").not.toBe("checkbox");
-
-  const noReportApp = await open("./UsageTestFixture.tsx", {
-    platform: "windows",
-    width: 1280,
-    height: 800,
-    storage: { [USAGE_FIXTURE_MODE_KEY]: "no_agent_report" },
-  });
-
-  await noReportApp.waitFor("id:usage-sidebar-item");
-  expect(noReportApp.shows("id:agent-session-usage-card")).toBe(false);
 });
 
 test("Mobile (ios & android): Usage modal opens as bottom Sheet stack", async () => {

@@ -96,13 +96,71 @@ pub struct GitRunOptions<'a> {
     pub config_overrides: &'a [(&'a str, &'a str)],
 }
 
+/// Resolves the fastest real `git` executable path (bypassing Windows Scoop/cmd/bin wrapper
+/// shims when `ucrt64\bin\git.exe` or `mingw64\bin\git.exe` is directly available), falling back
+/// cleanly to `"git"` when not applicable or when custom `GIT_EXEC_PATH` is configured.
+pub fn resolved_git_executable() -> &'static Path {
+    use std::sync::OnceLock;
+    static GIT_EXE: OnceLock<PathBuf> = OnceLock::new();
+    GIT_EXE
+        .get_or_init(|| {
+            #[cfg(windows)]
+            {
+                if std::env::var_os("GIT_EXEC_PATH").is_none()
+                    && let Some(found) = find_windows_direct_git()
+                {
+                    return found;
+                }
+            }
+            PathBuf::from("git")
+        })
+        .as_path()
+}
+
+#[cfg(windows)]
+fn find_windows_direct_git() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join("git.exe");
+        if !candidate.is_file() {
+            continue;
+        }
+        let lower = candidate.to_string_lossy().to_ascii_lowercase();
+        // Direct ucrt64/mingw64 binary already optimal.
+        if lower.contains("\\ucrt64\\bin\\git.exe") || lower.contains("\\mingw64\\bin\\git.exe") {
+            return Some(candidate);
+        }
+        // Scoop shim layout: <scoop>\shims\git.exe -> <scoop>\apps\git\current\{ucrt64,mingw64}\bin\git.exe
+        if let Some(pos) = lower.find("\\shims\\git.exe") {
+            let scoop_root = PathBuf::from(&candidate.to_string_lossy()[..pos]);
+            for rel in ["apps\\git\\current\\ucrt64\\bin\\git.exe", "apps\\git\\current\\mingw64\\bin\\git.exe"] {
+                let direct = scoop_root.join(rel);
+                if direct.is_file() {
+                    return Some(direct);
+                }
+            }
+        }
+        // Git for Windows layout: <root>\{cmd,bin}\git.exe -> <root>\{ucrt64,mingw64}\bin\git.exe
+        if let Some(parent) = dir.parent() {
+            for rel in ["ucrt64\\bin\\git.exe", "mingw64\\bin\\git.exe"] {
+                let direct = parent.join(rel);
+                if direct.is_file() {
+                    return Some(direct);
+                }
+            }
+        }
+        return Some(candidate);
+    }
+    None
+}
+
 /// Runs `git` with `shell: false`, `GIT_OPTIONAL_LOCKS=0`, `LC_ALL=C`, and `GIT_TERMINAL_PROMPT=0`.
 pub fn run_git<I, S>(args: I, opts: GitRunOptions<'_>) -> Result<GitOutput, GitError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(resolved_git_executable());
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0");
@@ -185,7 +243,15 @@ where
                         args: rendered,
                     });
                 }
-                thread::sleep(Duration::from_millis(5));
+                let elapsed = start.elapsed();
+                let wait = if elapsed < Duration::from_millis(20) {
+                    Duration::from_millis(1)
+                } else if elapsed < Duration::from_millis(100) {
+                    Duration::from_millis(2)
+                } else {
+                    Duration::from_millis(5)
+                };
+                thread::sleep(wait);
             }
         }
     };

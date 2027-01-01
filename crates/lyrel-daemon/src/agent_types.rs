@@ -770,6 +770,11 @@ pub fn stat_binary_fingerprint(path: &Path) -> Option<BinaryFingerprint> {
     })
 }
 
+/// Returns `true` when running under hermetic test isolation (`LYREL_TEST_ISOLATED=1`).
+pub fn is_isolated_test_mode() -> bool {
+    std::env::var("LYREL_TEST_ISOLATED").as_deref() == Ok("1")
+}
+
 /// Resolves an executable strictly via filesystem `stat` checks along `PATH` (and `PATHEXT` on
 /// Windows). Never spawns `which`, `where`, or any shell command.
 pub fn resolve_binary_on_path(binary: &str) -> Option<PathBuf> {
@@ -780,6 +785,9 @@ pub fn resolve_binary_on_path(binary: &str) -> Option<PathBuf> {
     let direct = Path::new(trimmed);
     if direct.components().count() > 1 || direct.is_absolute() {
         return direct.is_file().then(|| direct.to_path_buf());
+    }
+    if is_isolated_test_mode() {
+        return None;
     }
     let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]

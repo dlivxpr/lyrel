@@ -688,24 +688,29 @@ export function AppShell(props: AppShellProps): JSX.Element {
     const notice = lastPopOutNotice() ?? shellStatusBanner();
     if (!notice) return;
     const hasUndo = Boolean(lastUndoArchive());
-    toastQueue.show({
-      id: hasUndo ? "shell-archive-undo" : "shell-notice",
-      variant: "info",
-      title: notice,
-      timeout: hasUndo ? 8000 : 4500,
-      actionLabel: hasUndo ? t("shell.archive.undoAction") : undefined,
-      onAction: hasUndo
-        ? () => {
-            void commandBus.execute(COMMAND_IDS.workspaceArchiveUndo, "button");
-          }
-        : undefined,
+    let cancelled = false;
+    cleanup(() => {
+      cancelled = true;
     });
-    if (!hasUndo) {
-      queueMicrotask(() => {
+    queueMicrotask(() => {
+      if (cancelled) return;
+      toastQueue.show({
+        id: hasUndo ? "shell-archive-undo" : "shell-notice",
+        variant: "info",
+        title: notice,
+        timeout: hasUndo ? 8000 : 4500,
+        actionLabel: hasUndo ? t("shell.archive.undoAction") : undefined,
+        onAction: hasUndo
+          ? () => {
+              void commandBus.execute(COMMAND_IDS.workspaceArchiveUndo, "button");
+            }
+          : undefined,
+      });
+      if (!hasUndo) {
         setLastPopOutNotice(null);
         setShellStatusBanner(null);
-      });
-    }
+      }
+    });
   });
   const lastUndoArchive = signal<{
     hostId: string;

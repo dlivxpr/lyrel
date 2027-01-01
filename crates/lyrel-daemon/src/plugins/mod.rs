@@ -1514,6 +1514,8 @@ impl PluginRuntimeService {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
         let output = tokio::time::timeout(PLUGIN_BUILD_TIMEOUT, cmd.output())
             .await

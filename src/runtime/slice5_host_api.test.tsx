@@ -1,44 +1,22 @@
 import { expect, test } from "nsh/test";
-import os from "os";
-import process from "process";
 import {
-  DesktopDaemon,
   HostRuntime,
   type HostServerFeaturesDto,
   type RuntimeEventDto,
 } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 import { runWithClientErrorHandling } from "./errors";
 
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const sep = os.platform() === "windows" ? "\\" : "/";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep}${prefix}-${suffix}`;
-}
-
 test("Slice 5 HostApi cross-language E2E: features, MCP configure/tri-state/guard/tokens/approval-code, tunnels, and Usage", async () => {
-  const home = isolatedTempHome("lyrel-s5-t08");
-  const bin = daemonBinaryPath();
-  const hostId = `s5_host_${Date.now()}`;
-  let managedStarted = false;
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "s5_host",
+    label: "Slice 5 Isolated Daemon",
+    connectHost: false,
+  });
+  const hostId = daemon.hostId;
+  const wsUrl = daemon.url;
 
   try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    const listen = probe.listen as string;
-    const wsUrl = `ws://${listen}/ws`;
-
     const events: RuntimeEventDto[] = [];
     const stopEvents = await HostRuntime.onEvent((evt) => {
       if (evt.hostId === hostId) events.push(evt);
@@ -154,15 +132,8 @@ test("Slice 5 HostApi cross-language E2E: features, MCP configure/tri-state/guar
     expect(events.some((e) => e.kind === "mcpServerAccessChanged")).toBe(true);
 
     stopEvents();
-    await HostRuntime.removeHost(hostId, true);
     api.dispose();
   } finally {
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup for isolated temp daemon.
-      }
-    }
+    await daemon.cleanup();
   }
 });

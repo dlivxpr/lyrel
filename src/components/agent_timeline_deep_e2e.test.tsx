@@ -1,100 +1,89 @@
 import { expect, open, test } from "nsh/test";
-import os from "os";
-import process from "process";
-import { DesktopDaemon, HostRuntime } from "lyrel-native";
+import { HostRuntime } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
 const FIXTURE_CONFIG_KEY = "lyrel.fixture.08";
-
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const sep = os.platform() === "windows" ? "\\" : "/";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep}${prefix}-${suffix}`;
-}
 
 async function waitForTimelineItem(
   api: ReturnType<typeof HostRuntime.getApi>,
   agentId: string,
   needle: string,
 ): Promise<void> {
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 120; i++) {
     const page = (await api.fetchTimeline(agentId, {
       direction: "tail",
       wholeTurns: true,
     })) as { payload?: { entries?: unknown[] } };
     const text = JSON.stringify(page?.payload?.entries ?? []);
     if (text.includes(needle)) return;
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, 40));
   }
   throw new Error(`Timed out waiting for timeline item containing '${needle}'`);
 }
 
-async function startIsolatedSession(prefix: string) {
-  const home = isolatedTempHome(prefix);
-  const bin = daemonBinaryPath();
-  const hostId = `${prefix}_${Date.now()}`;
-
-  const probe = await DesktopDaemon.startManaged({
-    home,
-    executable: bin,
-    listen: "127.0.0.1:0",
-    timeoutMs: 15_000,
-  });
-  expect(probe.found).toBe(true);
-  const listen = probe.listen as string;
-
-  await HostRuntime.addHost({
-    hostId,
-    label: "Ticket 09 Mock Daemon",
-    url: `ws://${listen}/ws`,
-    transport: "directWs",
-  });
-  const connected = await HostRuntime.connect(hostId);
-  expect(connected.state).toBe("connected");
-
-  const api = HostRuntime.getApi(hostId);
-  const projRes = (await api.addProject(home)) as {
-    payload: { project: { projectId: string } };
-  };
-  const projectId = projRes.payload.project.projectId;
-  const wsRes = (await api.createDirectoryWorkspace(
-    home,
-    projectId,
-    "Ticket 09 Workspace",
-    `idem-${prefix}-${Date.now()}`,
-  )) as { payload: { workspace: { workspaceId: string } } };
-  const workspaceId = wsRes.payload.workspace.workspaceId;
-
+async function createAgent(
+  api: ReturnType<typeof HostRuntime.getApi>,
+  home: string,
+  workspaceId: string,
+  title: string,
+): Promise<string> {
   const agentRes = (await api.createAgent({
     provider: "mock",
     model: "e2e-fast-stream",
     cwd: home,
     workspaceId,
-    title: "Deep Timeline Session",
+    title,
   })) as { payload: { agent: { id: string } } };
-  const agentId = agentRes.payload.agent.id;
-
-  return { home, hostId, agentId, api };
+  return agentRes.payload.agent.id;
 }
 
-test("Desktop Windows 1280x800 E2E: tool grouping, ordered permissions, question skip vs cancel, Usage HoverCard, Rewind AlertDialog + unknown recovery, completed/live Fork, read-only subagent, and pane-find", async () => {
-  const { home, hostId, agentId, api } = await startIsolatedSession("lyrel-t09-win");
-  let managedStarted = true;
+test("Agent timeline deep E2E (Desktop, read-only subagent, Mobile iOS) sharing one isolated daemon", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "lyrel_t09_shared",
+    label: "Ticket 09 Mock Daemon",
+  });
+  const hostId = daemon.hostId;
+  const home = daemon.repoRoot!;
+  const api = HostRuntime.getApi(hostId);
 
   try {
-    // Seed a turn with consecutive same-kind read_file tool calls + markdown.
+    const projRes = (await api.addProject(home)) as {
+      payload: { project: { projectId: string } };
+    };
+    const projectId = projRes.payload.project.projectId;
+    const wsRes = (await api.createDirectoryWorkspace(
+      home,
+      projectId,
+      "Ticket 09 Workspace",
+      `idem-t09-${Date.now()}`,
+    )) as { payload: { workspace: { workspaceId: string } } };
+    const workspaceId = wsRes.payload.workspace.workspaceId;
+
+    const agentId = await createAgent(api, home, workspaceId, "Deep Timeline Session");
+    const roAgentId = await createAgent(api, home, workspaceId, "Read-only Explorer");
+    const iosAgentId = await createAgent(api, home, workspaceId, "Mobile Session");
+
+    // Seed all 3 agents' turns up front before opening fixtures.
     await api.sendPrompt(agentId, {
       text: "Seed tools [tools]",
       clientMessageId: "cmsg_t09_tools",
       attachments: [],
     });
-    await waitForTimelineItem(api, agentId, "Read Cargo.toml");
+    await api.sendPrompt(roAgentId, {
+      text: "Subagent summary turn",
+      clientMessageId: "cmsg_t09_ro",
+      attachments: [],
+    });
+    await api.sendPrompt(iosAgentId, {
+      text: "Mobile tools [tools]",
+      clientMessageId: "cmsg_t09_ios_tools",
+      attachments: [],
+    });
+    await Promise.all([
+      waitForTimelineItem(api, agentId, "Read Cargo.toml"),
+      waitForTimelineItem(api, roAgentId, "Mock Markdown Heading"),
+      waitForTimelineItem(api, iosAgentId, "Read Cargo.toml"),
+    ]);
 
     await api.sendPrompt(agentId, {
       text: "Seed prose turn",
@@ -260,33 +249,10 @@ test("Desktop Windows 1280x800 E2E: tool grouping, ordered permissions, question
     await app.press("Rewind conversation & files");
     await app.waitFor("Start a conversation");
     await app.waitFor("Seed tools [tools]");
+    await app.dispose();
 
-    await HostRuntime.removeHost(hostId, true);
-    api.dispose();
-  } finally {
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-  }
-});
-
-test("Desktop read-only provider subagent pane disables Fork and Rewind", async () => {
-  const { home, hostId, agentId, api } = await startIsolatedSession("lyrel-t09-ro");
-  let managedStarted = true;
-
-  try {
-    await api.sendPrompt(agentId, {
-      text: "Subagent summary turn",
-      clientMessageId: "cmsg_t09_ro",
-      attachments: [],
-    });
-    await waitForTimelineItem(api, agentId, "Mock Markdown Heading");
-
-    const app = await open("./AgentTimelineFixture.tsx", {
+    // 8. Desktop read-only provider subagent pane disables Fork and Rewind.
+    const roApp = await open("./AgentTimelineFixture.tsx", {
       platform: "windows",
       width: 1280,
       height: 800,
@@ -294,49 +260,23 @@ test("Desktop read-only provider subagent pane disables Fork and Rewind", async 
         [FIXTURE_CONFIG_KEY]: JSON.stringify({
           mode: "live",
           hostId,
-          agentId,
+          agentId: roAgentId,
           title: "Read-only Explorer",
           readOnly: true,
         }),
       },
     });
 
-    await app.waitFor("Read-only Explorer");
-    await app.waitFor("id:agent-session-readonly-badge");
-    // Composer is hidden in read-only subagent pane.
-    expect(app.shows("id:composer-send-btn")).toBe(false);
+    await roApp.waitFor("Read-only Explorer");
+    await roApp.waitFor("id:agent-session-readonly-badge");
+    expect(roApp.shows("id:composer-send-btn")).toBe(false);
+    expect(roApp.shows("id:turn-fork-menu")).toBe(false);
+    expect(roApp.shows("label:Fork")).toBe(false);
+    expect(roApp.shows("label:Rewind")).toBe(false);
+    await roApp.dispose();
 
-    // Fork and user-message Rewind are omitted in read-only subagent panes matching Paseo.
-    expect(app.shows("id:turn-fork-menu")).toBe(false);
-    expect(app.shows("label:Fork")).toBe(false);
-    expect(app.shows("label:Rewind")).toBe(false);
-
-    await HostRuntime.removeHost(hostId, true);
-    api.dispose();
-  } finally {
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-  }
-});
-
-test("Mobile iOS 390x844 E2E: collapsed tool group, Usage report Sheet, Fork Menu, and pane-find", async () => {
-  const { home, hostId, agentId, api } = await startIsolatedSession("lyrel-t09-ios");
-  let managedStarted = true;
-
-  try {
-    await api.sendPrompt(agentId, {
-      text: "Mobile tools [tools]",
-      clientMessageId: "cmsg_t09_ios_tools",
-      attachments: [],
-    });
-    await waitForTimelineItem(api, agentId, "Read Cargo.toml");
-
-    const app = await open("./AgentTimelineFixture.tsx", {
+    // 9. Mobile iOS 390x844 E2E: collapsed tool group, Fork Menu, and pane-find.
+    const iosApp = await open("./AgentTimelineFixture.tsx", {
       platform: "ios",
       width: 390,
       height: 844,
@@ -344,41 +284,34 @@ test("Mobile iOS 390x844 E2E: collapsed tool group, Usage report Sheet, Fork Men
         [FIXTURE_CONFIG_KEY]: JSON.stringify({
           mode: "live",
           hostId,
-          agentId,
+          agentId: iosAgentId,
           title: "Mobile Session",
         }),
       },
     });
 
-    await app.waitFor("Mobile Session");
-    await app.waitFor("1 command, 2 reads, 1 search, 1 edit, 1 fetch");
-
-    // Mobile Fork Menu works cleanly with locked boundarySeq. (Usage report is hidden when no provider token metrics are present.)
-    await app.press("Fork >> nth=0");
-    await app.waitFor("Fork in a new tab");
-    await app.press("Fork in a new tab");
-    await app.waitUntil(() => !app.texts().includes("Fork in a new tab"));
-    await app.waitUntil(() =>
-      app.texts().some((t) => t.includes("Forked session into new tab:")),
+    await iosApp.waitFor("Mobile Session");
+    await iosApp.waitFor("1 command, 2 reads, 1 search, 1 edit, 1 fetch");
+    await iosApp.press("Fork >> nth=0");
+    await iosApp.waitFor("Fork in a new tab");
+    await iosApp.press("Fork in a new tab");
+    await iosApp.waitUntil(() => !iosApp.texts().includes("Fork in a new tab"));
+    await iosApp.waitUntil(() =>
+      iosApp.texts().some((t) => t.includes("Forked session into new tab:")),
     );
-
-    // Mobile pane-find opens via search button, finds matches, and closes cleanly.
-    await app.press("id:agent-session-find-btn");
-    await app.waitFor("id:pane-find-bar");
-    await app.type("id:pane-find-input", "Read");
-    await app.waitUntil(() => app.texts().some((t) => /^\d+ \/ \d+$/.test(t) && !t.startsWith("0 /")));
-    await app.press("id:pane-find-close");
-    await app.waitUntil(() => !app.shows("id:pane-find-bar"));
-
-    await HostRuntime.removeHost(hostId, true);
-    api.dispose();
+    await iosApp.press("id:agent-session-find-btn");
+    await iosApp.waitFor("id:pane-find-bar");
+    await iosApp.type("id:pane-find-input", "Read");
+    await iosApp.waitUntil(() => iosApp.texts().some((t) => /^\d+ \/ \d+$/.test(t) && !t.startsWith("0 /")));
+    await iosApp.press("id:pane-find-close");
+    await iosApp.waitUntil(() => !iosApp.shows("id:pane-find-bar"));
+    await iosApp.dispose();
   } finally {
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
+    try {
+      api.dispose();
+    } catch {
+      // Best-effort cleanup.
     }
+    await daemon.cleanup();
   }
-});
+}, 120_000);

@@ -36,6 +36,8 @@ lerna-debug.log*
 coverage/
 .nyc_output/
 *.lcov
+*.profraw
+*.profdata
 
 # Caches
 .cache/

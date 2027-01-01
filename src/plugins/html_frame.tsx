@@ -87,9 +87,23 @@ export function sanitizeOriginAllowlist(domains: readonly string[] | undefined):
   return Object.freeze(out);
 }
 
-/** Extracts origin `(scheme://host[:port])` patterns preserving exact scheme and port. */
+/**
+ * Extracts deduplicated bare host patterns for NSH `WebView.allowNavigation`.
+ * NSH requires host names (`*`, `*.example.com`, or a host name without scheme/port);
+ * full scheme and port enforcement remains in `buildStrictFrameCsp` and `isFrameNavigationAllowed`.
+ */
 export function extractAllowNavigationHosts(domains: readonly string[] | undefined): string[] {
-  return [...sanitizeOriginAllowlist(domains)];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const origin of sanitizeOriginAllowlist(domains)) {
+    const match = origin.match(/^https?:\/\/(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/);
+    if (!match) continue;
+    const host = match[1].replace(/^\[|\]$/g, "").toLowerCase();
+    if (!host || seen.has(host)) continue;
+    seen.add(host);
+    out.push(host);
+  }
+  return out;
 }
 
 /** Builds a restrictive Content-Security-Policy string for `HtmlFrame`. */

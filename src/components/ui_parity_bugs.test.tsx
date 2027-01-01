@@ -87,75 +87,7 @@ test("Bug 4: Pressing Enter in desktop RichComposer sends the message", async ()
   await app.waitFor("text:sent:1:hello enter send", { timeout: 1500 });
 });
 
-test("Bug 5: ChatOutlineRail opens on hover and popover is vertically aligned near the rail ticks", async () => {
-  const app = await open("./UiParityBugsFixture.tsx", {
-    platform: "macos",
-    width: 1280,
-    height: 800,
-    storage: { [MODE_KEY]: "timeline" },
-  });
-  await app.waitFor("id:chat-outline-rail");
-
-  // Hovering over the rail must open the floating prompt preview popover
-  await app.hover("id:chat-outline-rail");
-  await app.waitFor("id:chat-outline-popover", { timeout: 1500 });
-
-  const tree = app.layoutTree();
-  const railTicks = findNodeByTestId(tree, "chat-outline-ticks");
-  const popover = findNodeByTestId(tree, "chat-outline-popover");
-  expect(railTicks).not.toBeNull();
-  expect(popover).not.toBeNull();
-
-  const ticksCenterY = railTicks!.frame.y + railTicks!.frame.height / 2;
-  const popoverCenterY = popover!.frame.y + popover!.frame.height / 2;
-  // Popover must be anchored vertically near the ticks, not shot up to top-0!
-  expect(Math.abs(popoverCenterY - ticksCenterY)).toBeLessThan(80);
-});
-
-test("Bug 6: Thought summary uses Paseo label (not '1 thought') and repeated expand/collapse does not shift content upward", async () => {
-  const app = await open("./UiParityBugsFixture.tsx", {
-    platform: "macos",
-    width: 1280,
-    height: 800,
-    storage: { [MODE_KEY]: "timeline" },
-  });
-  await app.waitFor("id:agent-timeline-list");
-
-  // Should NOT display legacy "1 thought"
-  const tree = app.layoutTree();
-  const a2Before = findNodeByTestId(tree, "timeline-markdown-a2");
-  expect(a2Before).not.toBeNull();
-  const initialY = a2Before!.frame.y;
-
-  // Find the second turn summary toggle (for t2)
-  const findAllByPrefix = (nodes: readonly LayoutTreeNode[], prefix: string): LayoutTreeNode[] => {
-    const out: LayoutTreeNode[] = [];
-    for (const n of nodes) {
-      if (n.testID?.startsWith(prefix)) out.push(n);
-      out.push(...findAllByPrefix(n.children, prefix));
-    }
-    return out;
-  };
-  const toggles = findAllByPrefix(tree, "timeline-turn-summary-toggle-");
-  expect(toggles.length).toBeGreaterThanOrEqual(2);
-  const toggleId = toggles[toggles.length - 1]!.testID!;
-
-  // Expand and collapse 3 times
-  for (let i = 0; i < 3; i++) {
-    await app.press(`id:${toggleId}`);
-    await app.press(`id:${toggleId}`);
-  }
-
-  const a2After = findNodeByTestId(app.layoutTree(), "timeline-markdown-a2");
-  expect(a2After).not.toBeNull();
-  // Content must return to its original vertical position without upward drift!
-  expect(Math.abs(a2After!.frame.y - initialY)).toBeLessThanOrEqual(4);
-  // Label should be Paseo's "Thinking", never "1 thought"
-  expect(JSON.stringify(app.accessibility())).not.toContain("1 thought");
-  expect(JSON.stringify(app.accessibility())).toContain("Thinking");
-});
-
-test("Bug 3: Streaming updates preserve object identity for unchanged rows and keep TextView mounted in-place", async () => {
+test("Bug 3+5+6: ChatOutlineRail hover alignment, thought summary expand/collapse stability, and streaming chunk identity", async () => {
   const { stabilizeDisplayEntries } = await import("./timeline_utils");
   const entryA = {
     kind: "item" as const,
@@ -191,21 +123,59 @@ test("Bug 3: Streaming updates preserve object identity for unchanged rows and k
   };
   const entryAClone = { ...entryA, item: { ...entryA.item, item: { type: "user_message", text: "hi" } } };
   const entryB2 = { ...entryB1, item: { ...entryB1.item, item: { type: "assistant_message", text: "Hello world" } } };
-
-  const prev = [entryA, entryB1];
-  const next = stabilizeDisplayEntries(prev, [entryAClone, entryB2]);
-  // Unchanged row MUST keep exact reference identity (===)
+  const next = stabilizeDisplayEntries([entryA, entryB1], [entryAClone, entryB2]);
   expect(next[0]).toBe(entryA);
-  // Changed streaming row gets the new payload
   expect(next[1]).toBe(entryB2);
 
-  // Also verify live streaming chunks in AgentTimeline update smoothly without crashing or drifting
   const app = await open("./UiParityBugsFixture.tsx", {
     platform: "macos",
     width: 1280,
     height: 800,
     storage: { [MODE_KEY]: "timeline" },
   });
+  await app.waitFor("id:agent-timeline-list");
+  await app.waitFor("id:chat-outline-rail");
+
+  // Bug 5: hover popover anchored near ticks.
+  await app.hover("id:chat-outline-rail");
+  await app.waitFor("id:chat-outline-popover", { timeout: 1500 });
+  const hoverTree = app.layoutTree();
+  const railTicks = findNodeByTestId(hoverTree, "chat-outline-ticks");
+  const popover = findNodeByTestId(hoverTree, "chat-outline-popover");
+  expect(railTicks).not.toBeNull();
+  expect(popover).not.toBeNull();
+  const ticksCenterY = railTicks!.frame.y + railTicks!.frame.height / 2;
+  const popoverCenterY = popover!.frame.y + popover!.frame.height / 2;
+  expect(Math.abs(popoverCenterY - ticksCenterY)).toBeLessThan(80);
+  await app.keyboard.press("escape");
+
+  // Bug 6: Thought summary uses Paseo label (not '1 thought') and 3x toggle stays stable.
+  const tree = app.layoutTree();
+  const a2Before = findNodeByTestId(tree, "timeline-markdown-a2");
+  expect(a2Before).not.toBeNull();
+  const initialY = a2Before!.frame.y;
+  const findAllByPrefix = (nodes: readonly LayoutTreeNode[], prefix: string): LayoutTreeNode[] => {
+    const out: LayoutTreeNode[] = [];
+    for (const n of nodes) {
+      if (n.testID?.startsWith(prefix)) out.push(n);
+      out.push(...findAllByPrefix(n.children, prefix));
+    }
+    return out;
+  };
+  const toggles = findAllByPrefix(tree, "timeline-turn-summary-toggle-");
+  expect(toggles.length).toBeGreaterThanOrEqual(2);
+  const toggleId = toggles[toggles.length - 1]!.testID!;
+  for (let i = 0; i < 3; i++) {
+    await app.press(`id:${toggleId}`);
+    await app.press(`id:${toggleId}`);
+  }
+  const a2After = findNodeByTestId(app.layoutTree(), "timeline-markdown-a2");
+  expect(a2After).not.toBeNull();
+  expect(Math.abs(a2After!.frame.y - initialY)).toBeLessThanOrEqual(4);
+  expect(JSON.stringify(app.accessibility())).not.toContain("1 thought");
+  expect(JSON.stringify(app.accessibility())).toContain("Thinking");
+
+  // Bug 3: live streaming chunks update smoothly in place.
   await app.waitFor("id:timeline-markdown-a2");
   await app.press("id:btn-stream-chunk");
   await app.press("id:btn-stream-chunk");
@@ -286,60 +256,7 @@ test("Slice 3 Audit Regression: User message fade gradient, expanded fetch tool 
   await app.waitUntil(() => !app.shows("id:attachment-lightbox"), { timeout: 1500 });
 });
 
-test("Slice 3 Re-audit Regression: reactive Focus Mode prefix exit button & deferred showNewTabMenu trigger", async () => {
-  const app = await open("./UiParityBugsFixture.tsx", {
-    platform: "macos",
-    width: 1280,
-    height: 800,
-    locale: "en-US",
-    storage: { [MODE_KEY]: "slice3-workspace" },
-  });
-  await app.waitFor("id:slice3-workspace-root");
-  await app.waitFor("id:workspace-dock-area");
-  await app.waitFor("id:workspace-new-tab-btn");
-
-  // FAIL-4: toggling Focus Mode false -> true mounts workspace-focus-prefix & focus-mode-exit-btn inside DockArea
-  expect(app.shows("id:focus-mode-exit-btn")).toBe(false);
-  await app.press("id:slice3-toggle-focus-btn");
-  await app.waitFor("id:workspace-focus-prefix", { timeout: 1500 });
-  await app.waitFor("id:focus-mode-exit-btn", { timeout: 1500 });
-
-  // Clicking focus-mode-exit-btn restores header and removes focus-mode-exit-btn
-  await app.press("id:focus-mode-exit-btn");
-  await app.waitUntil(() => !app.shows("id:focus-mode-exit-btn"), { timeout: 1500 });
-  await app.waitFor("id:workspace-header-bar", { timeout: 1500 });
-
-  // FAIL-11: inline floating overlay opens/closes reliably across 3 consecutive cycles + backdrop + Escape + showNewTabMenu
-  for (let cycle = 0; cycle < 3; cycle++) {
-    await app.press("id:workspace-new-tab-btn");
-    await app.waitFor("id:workspace-new-tab-menu-content", { timeout: 1500 });
-    await app.waitFor("id:workspace-new-tab-menu-backdrop", { timeout: 1500 });
-    await app.waitFor("text:Agent", { timeout: 1500 });
-    if (cycle === 0) {
-      await app.press("id:workspace-header-archived-agents");
-      await app.waitFor("id:workspace-new-tab-archived-back", { timeout: 1500 });
-      await app.press("id:workspace-new-tab-archived-back");
-      await app.waitFor("text:Agent", { timeout: 1500 });
-    }
-    if (cycle === 1) {
-      await app.press("id:workspace-new-tab-menu-backdrop");
-    } else {
-      await app.keyboard.press("escape");
-    }
-    await app.waitUntil(() => !app.shows("id:workspace-new-tab-menu-content"), { timeout: 1500 });
-  }
-
-  // Programmatic showNewTabMenu opens & syncs with Escape so subsequent direct clicks still work
-  await app.press("id:slice3-show-new-tab-menu-btn");
-  await app.waitFor("id:workspace-new-tab-menu-content", { timeout: 1500 });
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("id:workspace-new-tab-menu-content"), { timeout: 1500 });
-  await app.press("id:workspace-new-tab-btn");
-  await app.waitFor("id:workspace-new-tab-menu-content", { timeout: 1500 });
-});
-
-test("Slice 5 Integration Regression: TerminalPane toolbar hidden, + Diff menu, side-pane Files/Changes switch + bounded Commit drawer, and local directWs native path policy", async () => {
-  // FAIL-8: connected local/loopback directWs hosts enable native open/reveal actions
+test("Slice 3+5+R2 workspace regressions: Focus Mode, new-tab menu, side-pane switch, native path policy, and Split Right", async () => {
   expect(
     canHostUseNativePathActions(
       { state: "connected", transport: "directWs", url: "ws://127.0.0.1:6789/ws" },
@@ -365,45 +282,6 @@ test("Slice 5 Integration Regression: TerminalPane toolbar hidden, + Diff menu, 
     ),
   ).toBe(false);
 
-  const app = await open("./UiParityBugsFixture.tsx", {
-    platform: "macos",
-    width: 1280,
-    height: 800,
-    locale: "en-US",
-    storage: { [MODE_KEY]: "slice3-workspace" },
-  });
-  await app.waitFor("id:slice3-workspace-root");
-  await app.waitFor("id:workspace-dock-area");
-
-  // Paseo clean canvas parity: TerminalPane inside WorkspaceScreen hides inner toolbar/tab strip (`showToolbar={false}`)
-  await app.waitFor("id:terminal-viewport-wrapper", { timeout: 1500 });
-  expect(app.shows("id:terminal-toolbar")).toBe(false);
-  expect(app.shows("id:terminal-tabs-strip")).toBe(false);
-
-  // FAIL-4: New Tab menu includes Diff (`⇧⌘G`) and opens center DiffReviewPanel
-  await app.press("id:workspace-new-tab-btn");
-  await app.waitFor("id:workspace-new-tab-menu-diff", { timeout: 1500 });
-  await app.press("id:workspace-new-tab-menu-diff");
-  await app.waitFor("id:workspace-diff-pane-diff:ws-focus", { timeout: 1500 });
-
-  // FAIL-4 + FAIL-8: Side pane toggles open, shows compact ChangesSidePane with expandable Commit drawer,
-  // and clicking `Files` (`side-pane-tab-files`) reliably switches to ExplorerSidebar (with hideModeTabs)
-  await app.press("id:workspace-toggle-side-pane-btn");
-  await app.waitFor("id:workspace-side-pane-dock", { timeout: 1500 });
-  await app.waitFor("id:side-pane-changes-panel", { timeout: 1500 });
-  await app.press("id:side-pane-commit-toggle");
-  await app.waitFor("id:side-pane-commit-drawer", { timeout: 1500 });
-
-  await app.press("id:side-pane-tab-files");
-  await app.waitFor("id:explorer-sidebar-filter-input", { timeout: 1500 });
-  expect(app.shows("id:explorer-sidebar-tabs")).toBe(false);
-  expect(app.shows("id:side-pane-changes-panel")).toBe(false);
-
-  await app.press("id:side-pane-tab-changes");
-  await app.waitFor("id:side-pane-changes-panel", { timeout: 1500 });
-});
-
-test("R2-FAIL-1: splitDockLayoutTree and Split Right create two side-by-side DockArea tab groups", async () => {
   const splitLayout = splitDockLayoutTree(
     undefined,
     [{ id: "terminal:1", kind: "terminal", title: "Terminal" }],
@@ -427,8 +305,6 @@ test("R2-FAIL-1: splitDockLayoutTree and Split Right create two side-by-side Doc
       }
     }
   }
-
-  // Subsequent non-split tab preserves both split groups cleanly
   const afterNewTab = reconcileDockLayout(
     splitLayout,
     ["terminal:1", "terminal:split:1", "diff:ws-focus"],
@@ -444,58 +320,89 @@ test("R2-FAIL-1: splitDockLayoutTree and Split Right create two side-by-side Doc
     }
   }
 
-  // Narrow center dock below DockArea's 600pt compact threshold by opening the 360px Right Side Pane on a 920px window
   const app = await open("./UiParityBugsFixture.tsx", {
     platform: "macos",
-    width: 920,
+    width: 1280,
     height: 800,
     locale: "en-US",
     storage: { [MODE_KEY]: "slice3-workspace" },
   });
   await app.waitFor("id:slice3-workspace-root");
   await app.waitFor("id:workspace-dock-area");
+  await app.waitFor("id:workspace-new-tab-btn");
+
+  // 1. Focus Mode toggle & exit.
+  expect(app.shows("id:focus-mode-exit-btn")).toBe(false);
+  await app.press("id:slice3-toggle-focus-btn");
+  await app.waitFor("id:workspace-focus-prefix", { timeout: 1500 });
+  await app.waitFor("id:focus-mode-exit-btn", { timeout: 1500 });
+  await app.press("id:focus-mode-exit-btn");
+  await app.waitUntil(() => !app.shows("id:focus-mode-exit-btn"), { timeout: 1500 });
+  await app.waitFor("id:workspace-header-bar", { timeout: 1500 });
+
+  // 2. Clean terminal canvas & New Tab menu 3x cycles + Diff menu.
+  await app.waitFor("id:terminal-viewport-wrapper", { timeout: 1500 });
+  expect(app.shows("id:terminal-toolbar")).toBe(false);
+  expect(app.shows("id:terminal-tabs-strip")).toBe(false);
+
+  for (let cycle = 0; cycle < 3; cycle++) {
+    await app.press("id:workspace-new-tab-btn");
+    await app.waitFor("id:workspace-new-tab-menu-content", { timeout: 1500 });
+    await app.waitFor("id:workspace-new-tab-menu-backdrop", { timeout: 1500 });
+    await app.waitFor("text:Agent", { timeout: 1500 });
+    if (cycle === 0) {
+      await app.press("id:workspace-header-archived-agents");
+      await app.waitFor("id:workspace-new-tab-archived-back", { timeout: 1500 });
+      await app.press("id:workspace-new-tab-archived-back");
+      await app.waitFor("text:Agent", { timeout: 1500 });
+    }
+    if (cycle === 1) {
+      await app.press("id:workspace-new-tab-menu-backdrop");
+    } else {
+      await app.keyboard.press("escape");
+    }
+    await app.waitUntil(() => !app.shows("id:workspace-new-tab-menu-content"), { timeout: 1500 });
+  }
+
+  await app.press("id:slice3-show-new-tab-menu-btn");
+  await app.waitFor("id:workspace-new-tab-menu-content", { timeout: 1500 });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:workspace-new-tab-menu-content"), { timeout: 1500 });
+
+  // 3. Narrow 920px center dock Split Right before adding Diff tab.
+  await app.setViewport(920, 800);
   await app.press("id:workspace-toggle-side-pane-btn");
   await app.waitFor("id:workspace-side-pane-dock", { timeout: 1500 });
-
   const dockNode = findNodeByTestId(app.layoutTree(), "workspace-dock-area");
   expect(dockNode).not.toBeNull();
   expect(dockNode!.frame.width).toBeLessThan(600);
-
-  const initialPanes = app
-    .layoutTree()
-    .flatMap(function collect(n): LayoutTreeNode[] {
-      return [
-        ...(n.testID?.startsWith("workspace-terminal-pane-") ? [n] : []),
-        ...n.children.flatMap(collect),
-      ];
-    });
-  expect(initialPanes.length).toBe(1);
-
+  const collectTermPanes = (nodes: readonly LayoutTreeNode[]): LayoutTreeNode[] =>
+    nodes.flatMap((n) => [
+      ...(n.testID?.startsWith("workspace-terminal-pane-") ? [n] : []),
+      ...collectTermPanes(n.children),
+    ]);
+  expect(collectTermPanes(app.layoutTree()).length).toBe(1);
   await app.press("id:workspace-tab-more-btn");
   await app.waitFor("id:workspace-tab-more-split-right", { timeout: 1500 });
   await app.press("id:workspace-tab-more-split-right");
-
-  await app.waitUntil(() => {
-    const panes = app
-      .layoutTree()
-      .flatMap(function collect(n): LayoutTreeNode[] {
-        return [
-          ...(n.testID?.startsWith("workspace-terminal-pane-") ? [n] : []),
-          ...n.children.flatMap(collect),
-        ];
-      });
-    return panes.length === 2;
-  }, { timeout: 1500 });
-
-  const splitPanes = app
-    .layoutTree()
-    .flatMap(function collect(n): LayoutTreeNode[] {
-      return [
-        ...(n.testID?.startsWith("workspace-terminal-pane-") ? [n] : []),
-        ...n.children.flatMap(collect),
-      ];
-    })
-    .sort((a, b) => a.frame.x - b.frame.x);
+  await app.waitUntil(() => collectTermPanes(app.layoutTree()).length === 2, { timeout: 1500 });
+  const splitPanes = collectTermPanes(app.layoutTree()).sort((a, b) => a.frame.x - b.frame.x);
   expect(splitPanes).toHaveLength(2);
   expect(splitPanes[0]!.frame.x).toBeLessThan(splitPanes[1]!.frame.x);
+
+  // 4. Add Diff tab & switch side-pane Changes/Files tabs.
+  await app.setViewport(1280, 800);
+  await app.press("id:workspace-new-tab-btn >> nth=0");
+  await app.waitFor("id:workspace-new-tab-menu-diff", { timeout: 1500 });
+  await app.press("id:workspace-new-tab-menu-diff");
+  await app.waitFor("id:workspace-diff-pane-diff:ws-focus", { timeout: 1500 });
+  await app.waitFor("id:side-pane-changes-panel", { timeout: 1500 });
+  await app.press("id:side-pane-commit-toggle");
+  await app.waitFor("id:side-pane-commit-drawer", { timeout: 1500 });
+  await app.press("id:side-pane-tab-files");
+  await app.waitFor("id:explorer-sidebar-filter-input", { timeout: 1500 });
+  expect(app.shows("id:explorer-sidebar-tabs")).toBe(false);
+  expect(app.shows("id:side-pane-changes-panel")).toBe(false);
+  await app.press("id:side-pane-tab-changes");
+  await app.waitFor("id:side-pane-changes-panel", { timeout: 1500 });
 });

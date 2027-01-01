@@ -1703,25 +1703,25 @@ mod tests {
         let readme = repo_dir.join("README.md");
         fs::write(&readme, "initial\n").expect("write README");
 
-        let init = Command::new("git")
+        let init = Command::new(crate::git_cli::resolved_git_executable())
             .args(["init"])
             .current_dir(&repo_dir)
             .output()
             .expect("git init");
         assert!(init.status.success(), "git init failed: {init:?}");
-        let _ = Command::new("git")
+        let _ = Command::new(crate::git_cli::resolved_git_executable())
             .args(["config", "user.email", "test@lyrel.dev"])
             .current_dir(&repo_dir)
             .output();
-        let _ = Command::new("git")
+        let _ = Command::new(crate::git_cli::resolved_git_executable())
             .args(["config", "user.name", "Lyrel Test"])
             .current_dir(&repo_dir)
             .output();
-        let _ = Command::new("git")
+        let _ = Command::new(crate::git_cli::resolved_git_executable())
             .args(["add", "README.md"])
             .current_dir(&repo_dir)
             .output();
-        let _ = Command::new("git")
+        let _ = Command::new(crate::git_cli::resolved_git_executable())
             .args(["commit", "-m", "initial"])
             .current_dir(&repo_dir)
             .output();

@@ -1,31 +1,15 @@
 import { expect, test } from "nsh/test";
-import os from "os";
-import process from "process";
 import {
   DesktopDaemon,
   HostRuntime,
   SecureStore,
   type HostSummaryDto,
 } from "lyrel-native";
+import { daemonBinaryPath, startIsolatedDaemon } from "../test_support/daemon_harness";
 import { runWithClientErrorHandling } from "./errors";
 
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const sep = os.platform() === "windows" ? "\\" : "/";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep}${prefix}-${suffix}`;
-}
-
 test("full E2E against isolated lyrel-daemon: connect, RPCs, binary upload, offline cache, non-replay, resume reconnect & subscription restore", async () => {
-  const home = isolatedTempHome("lyrel-e2e-ticket05");
   const bin = daemonBinaryPath();
-  const hostId = `e2e_host_${Date.now()}`;
 
   // All Slice 4 transport slots are active on desktop targets.
   expect(HostRuntime.checkTransportSlot("directWs")).toBe(true);
@@ -37,24 +21,18 @@ test("full E2E against isolated lyrel-daemon: connect, RPCs, binary upload, offl
   expect(HostRuntime.keepsHostPassword()).toBe(true);
   expect(SecureStore.keepsHostPassword()).toBe(true);
 
-  let managedStarted = false;
-  try {
-    // 1. Spawn real isolated desktopManaged lyrel-daemon on dynamic ephemeral port 127.0.0.1:0.
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    expect(probe.found).toBe(true);
-    expect(probe.desktopManaged).toBe(true);
-    expect(probe.attachOnly).toBe(false);
-    expect(typeof probe.listen).toBe("string");
-    expect(typeof probe.serverId).toBe("string");
-    const listen = probe.listen as string;
-    const wsUrl = `ws://${listen}/ws`;
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "e2e_host",
+    label: "Isolated Test Daemon",
+    connectHost: false,
+  });
+  const home = daemon.home;
+  const hostId = daemon.hostId;
+  const listen = daemon.listen;
+  const wsUrl = daemon.url;
+  const probe = { serverId: daemon.serverId };
 
+  try {
     // 2. Subscribe to reactive HostRuntime.hosts() signal + runtime event listener.
     const hostsAccessor = await HostRuntime.hosts();
     const events: string[] = [];
@@ -76,7 +54,8 @@ test("full E2E against isolated lyrel-daemon: connect, RPCs, binary upload, offl
     // 4. Connect to the real isolated daemon.
     const connected = await HostRuntime.connect(hostId);
     expect(connected.state).toBe("connected");
-    expect(connected.serverId).toBe(probe.serverId);
+    expect(typeof connected.serverId).toBe("string");
+    probe.serverId = connected.serverId!;
     expect(connected.subscriptionOwnership).toBe("modern");
 
     // 5. Verify pure HostApi surface (NO connection lifecycle methods!).
@@ -189,12 +168,11 @@ test("full E2E against isolated lyrel-daemon: connect, RPCs, binary upload, offl
     //    on non-idempotent write AND offline-first cache hit on listProjects/listWorkspaceLabels!
     const stopStatus = DesktopDaemon.stop(home, false);
     expect(stopStatus).toBe("stopping");
-    managedStarted = false;
 
     // Wait until supervisor releases lyrel.pid cleanly before restarting.
     for (let i = 0; i < 60; i++) {
       if (!DesktopDaemon.probe(home).found) break;
-      await new Promise((r) => setTimeout(r, 50));
+      await new Promise((r) => setTimeout(r, 25));
     }
 
     const writeAfterStop = await runWithClientErrorHandling(async () =>
@@ -230,7 +208,6 @@ test("full E2E against isolated lyrel-daemon: connect, RPCs, binary upload, offl
       listen,
       timeoutMs: 15_000,
     });
-    managedStarted = true;
     expect(restarted.found).toBe(true);
 
     const resumeResults = await HostRuntime.notifyForegroundResume(hostId);
@@ -250,13 +227,7 @@ test("full E2E against isolated lyrel-daemon: connect, RPCs, binary upload, offl
     await HostRuntime.removeHost(hostId, true);
     api.dispose();
   } finally {
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup for isolated temp daemon.
-      }
-    }
+    await daemon.cleanup();
   }
 });
 

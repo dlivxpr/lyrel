@@ -798,8 +798,14 @@ fn spawn_detached(
         Ok(pid)
     }
 
-    let full_flags =
-        CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB;
+    let fallback_flags = CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW;
+    if std::env::var("LYREL_TEST_ISOLATED").as_deref() == Ok("1") {
+        // Keep test-spawned terminal workers inside the test runner's Job Object so they cannot
+        // outlive an aborted test run or hold inherited pipes open.
+        let pid = spawn_with_flags(exe_path, &build_args(Some(false)), log_path, fallback_flags)?;
+        return Ok((pid, Some(false)));
+    }
+    let full_flags = fallback_flags | CREATE_BREAKAWAY_FROM_JOB;
     match spawn_with_flags(exe_path, &build_args(Some(true)), log_path, full_flags) {
         Ok(pid) => Ok((pid, Some(true))),
         Err(err) if err.raw_os_error() == Some(5 /* ERROR_ACCESS_DENIED */) => {
@@ -809,7 +815,6 @@ fn spawn_detached(
                     "[launcher] CREATE_BREAKAWAY_FROM_JOB denied ({err}); retrying detached without breakaway"
                 ),
             );
-            let fallback_flags = CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW;
             let pid =
                 spawn_with_flags(exe_path, &build_args(Some(false)), log_path, fallback_flags)?;
             Ok((pid, Some(false)))

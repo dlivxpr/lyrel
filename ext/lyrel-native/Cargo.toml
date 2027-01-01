@@ -6,6 +6,33 @@ publish = false
 
 [workspace]
 
+[lib]
+doctest = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.qrcode]
+opt-level = 3
+
+[profile.dev.package.rqrr]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.serde_json]
+opt-level = 3
+
 [dependencies]
 nsh-core = "=0.12.0"
 nsh-base = { version = "=0.12.0", default-features = false }

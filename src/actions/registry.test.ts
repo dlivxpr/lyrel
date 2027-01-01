@@ -224,9 +224,20 @@ test("keymap.bind failure on one shortcut does not abort binding subsequent shor
     },
   });
 
-  const stop = bus.bindKeymap();
-  await Promise.resolve();
-  await Promise.resolve();
+  const origWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+  let stop: (() => void) | undefined;
+  try {
+    stop = bus.bindKeymap();
+    await Promise.resolve();
+    await Promise.resolve();
+  } finally {
+    console.warn = origWarn;
+  }
+  expect(warnings.some((w) => w.includes('skipped shortcut') && w.includes("+alt+t"))).toBe(true);
 
   const strokes = bound.map((b) => b.stroke);
   expect(strokes.some((s) => s.endsWith("+k"))).toBe(true);
@@ -243,6 +254,6 @@ test("keymap.bind failure on one shortcut does not abort binding subsequent shor
     "editor.save",
   ]);
 
-  stop();
+  stop?.();
   expect(unbound.length).toBe(bound.length);
 });

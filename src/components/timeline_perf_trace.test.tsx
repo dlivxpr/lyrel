@@ -1,48 +1,19 @@
 import { expect, open, test } from "nsh/test";
-import os from "os";
-import process from "process";
-import { DesktopDaemon, HostRuntime } from "lyrel-native";
+import { HostRuntime } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
+import { SKIPPED_ONBOARDING_STORAGE } from "../test_support/ui_helpers";
 
 const FIXTURE_CONFIG_KEY = "lyrel.fixture.08";
 
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
-function isolatedTempHome(prefix: string): string {
-  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
-  const sep = os.platform() === "windows" ? "\\" : "/";
-  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-  return `${base}${sep}${prefix}-${suffix}`;
-}
-
 test("perf trace: cold-start baseline and mock bursty-stream (1,024 lines) incremental updates", async () => {
-  const home = isolatedTempHome("lyrel-perf-t12");
-  const bin = daemonBinaryPath();
-  const hostId = `t12_perf_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-  let managedStarted = false;
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "t12_perf",
+    label: "Ticket 12 Perf Daemon",
+  });
+  const home = daemon.repoRoot!;
+  const hostId = daemon.hostId;
+  const api = HostRuntime.getApi(hostId);
   try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    expect(probe.found).toBe(true);
-
-    await HostRuntime.addHost({
-      hostId,
-      label: "Ticket 12 Perf Daemon",
-      url: `ws://${probe.listen}/ws`,
-      transport: "directWs",
-    });
-    const conn = await HostRuntime.connect(hostId);
-    expect(conn.state).toBe("connected");
-
-    const api = HostRuntime.getApi(hostId);
     const created = (await api.createAgent({
       provider: "mock",
       model: "bursty-stream",
@@ -93,7 +64,7 @@ test("perf trace: cold-start baseline and mock bursty-stream (1,024 lines) incre
         burstComplete = true;
         break;
       }
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => setTimeout(r, 20));
     }
     expect(burstComplete).toBe(true);
     const streamElapsedMs = Date.now() - streamStartMs;
@@ -119,11 +90,7 @@ test("perf trace: cold-start baseline and mock bursty-stream (1,024 lines) incre
       height: 800,
       storage: {
         "lyrel.bootstrap.skipAutoDaemon": "1",
-        "lyrel.onboarding.state.v1": JSON.stringify({
-          status: "skipped",
-          currentStep: 0,
-          updatedAtMs: 0,
-        }),
+        ...SKIPPED_ONBOARDING_STORAGE,
       },
     });
     await shellApp.waitFor("id:sidebar-toggle-btn");
@@ -131,20 +98,8 @@ test("perf trace: cold-start baseline and mock bursty-stream (1,024 lines) incre
     console.log(`[perf] app_shell_cold_start_ms=${shellColdStartMs}`);
     await shellApp.dispose();
     await app.dispose();
-
-    await HostRuntime.removeHost(hostId, true);
     api.dispose();
   } finally {
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // Best-effort cleanup.
-      }
-      for (let i = 0; i < 60; i++) {
-        if (!DesktopDaemon.probe(home).found) break;
-        await new Promise((r) => setTimeout(r, 50));
-      }
-    }
+    await daemon.cleanup();
   }
 });

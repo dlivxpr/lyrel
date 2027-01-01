@@ -1,40 +1,21 @@
 import { expect, open, test } from "nsh/test";
 import os from "os";
-import { DesktopDaemon, HostRuntime, TestGitFixture } from "lyrel-native";
+import { HostRuntime, TestGitFixture } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
 const FIXTURE_STORAGE_KEY = "lyrel.fixture.slice3.t07";
 
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
 test("Desktop 1280x800 E2E: lyrel-native Slice 3 bridge (FS/Git/Diff 0x40-0x42/256KiB upload/Forge manifest) + dual-keying isolation across two workspaces sharing (serverId, cwd)", async () => {
-  const hostId = `s3_t07_desk_${Date.now()}`;
-  const gitRepo = TestGitFixture.createTempRepo();
-  const home = gitRepo.daemonHome;
-  const bin = daemonBinaryPath();
-  let managedStarted = false;
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "s3_t07_desk",
+    label: "Slice 3 Daemon",
+  });
+  const hostId = daemon.hostId;
+  const serverId = daemon.serverId;
+  const gitRepo = daemon.gitRepo!;
+  const api = HostRuntime.getApi(hostId);
 
   try {
-    const probe = await DesktopDaemon.startManaged({
-      home,
-      executable: bin,
-      listen: "127.0.0.1:0",
-      timeoutMs: 15_000,
-    });
-    managedStarted = true;
-    const summary = await HostRuntime.addHost({
-      hostId,
-      label: "Slice 3 Daemon",
-      url: `ws://${probe.listen as string}/ws`,
-      transport: "directWs",
-    });
-    expect(summary.hostId).toBe(hostId);
-    const connected = await HostRuntime.connect(hostId);
-    const serverId = connected.serverId || hostId;
-    const api = HostRuntime.getApi(hostId);
 
     // 1. Static 5-brand Forge manifest exposed from lyrel-protocol::forge_manifest.
     const forges = api.forgeDefinitions();
@@ -231,22 +212,6 @@ test("Desktop 1280x800 E2E: lyrel-native Slice 3 bridge (FS/Git/Diff 0x40-0x42/2
 
     api.dispose();
   } finally {
-    try {
-      await HostRuntime.removeHost(hostId, true);
-    } catch {
-      // ignore cleanup error
-    }
-    if (managedStarted) {
-      try {
-        DesktopDaemon.stop(home, false);
-      } catch {
-        // ignore cleanup error
-      }
-    }
-    try {
-      TestGitFixture.removeTempDir(gitRepo.repoRoot);
-    } catch {
-      // ignore cleanup error
-    }
+    await daemon.cleanup();
   }
 });

@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import os from "os";
-import { DesktopDaemon, HostRuntime, TestGitFixture } from "lyrel-native";
+import { HostRuntime, TestGitFixture, type TempGitRepoDto } from "lyrel-native";
+import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
 const EDITOR_FIXTURE_KEY = "lyrel.fixture.slice3.t10";
 
@@ -11,37 +12,17 @@ const TINY_PNG_BASE64 =
 // Minimal PDF header bytes encoded as base64.
 const TINY_PDF_BASE64 = "JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyA+PgplbmRvYmoKJSUlRU9GCg==";
 
-function daemonBinaryPath(): string {
-  return os.platform() === "windows"
-    ? "target/debug/lyrel-daemon.exe"
-    : "target/debug/lyrel-daemon";
-}
-
 function sep(): string {
   return os.platform() === "windows" ? "\\" : "/";
 }
 
-async function setupIsolatedDaemon(tag: string) {
-  const hostId = `s3_t10_${tag}_${Date.now()}`;
+async function createRepoWorkspace(
+  api: ReturnType<typeof HostRuntime.getApi>,
+  label: string,
+  extraRepos: TempGitRepoDto[],
+): Promise<{ cwd: string; workspaceId: string }> {
   const gitRepo = TestGitFixture.createTempRepo();
-  const home = gitRepo.daemonHome;
-  const bin = daemonBinaryPath();
-  const probe = await DesktopDaemon.startManaged({
-    home,
-    executable: bin,
-    listen: "127.0.0.1:0",
-    timeoutMs: 15_000,
-  });
-  await HostRuntime.addHost({
-    hostId,
-    label: "Slice 3 T10 Daemon",
-    url: `ws://${probe.listen as string}/ws`,
-    transport: "directWs",
-  });
-  const connected = await HostRuntime.connect(hostId);
-  const serverId = connected.serverId || hostId;
-  const api = HostRuntime.getApi(hostId);
-
+  extraRepos.push(gitRepo);
   const projRes = (await api.addProject(gitRepo.repoRoot)) as {
     payload: { project: { projectId: string } };
   };
@@ -49,40 +30,28 @@ async function setupIsolatedDaemon(tag: string) {
   const wsRes = (await api.createDirectoryWorkspace(
     gitRepo.repoRoot,
     projectId,
-    "WS Editor E2E",
+    label,
   )) as { payload: { workspace: { workspaceId: string; cwd: string } } };
-  const workspaceId = wsRes.payload.workspace.workspaceId;
-  const cwd = wsRes.payload.workspace.cwd;
-
-  const cleanup = async () => {
-    try {
-      api.dispose();
-    } catch {
-      // ignore
-    }
-    try {
-      await HostRuntime.removeHost(hostId, true);
-    } catch {
-      // ignore
-    }
-    try {
-      DesktopDaemon.stop(home, false);
-    } catch {
-      // ignore
-    }
-    try {
-      TestGitFixture.removeTempDir(gitRepo.repoRoot);
-    } catch {
-      // ignore
-    }
+  return {
+    cwd: wsRes.payload.workspace.cwd,
+    workspaceId: wsRes.payload.workspace.workspaceId,
   };
-
-  return { hostId, serverId, cwd, workspaceId, api, gitRepo, cleanup };
 }
 
-test("Desktop E2E: multi-tab Editor save, live fs.file.update silent refresh, and Stale-write conflict banner 3 resolution paths", async () => {
-  const ctx = await setupIsolatedDaemon("editor");
+test("Editor & Branch E2E (save/stale conflict, previews, branch/stash/merge conflict, recovery) sharing one isolated daemon", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "s3_t10_shared",
+    label: "Slice 3 T10 Daemon",
+  });
+  const hostId = daemon.hostId;
+  const serverId = daemon.serverId;
+  const api = HostRuntime.getApi(hostId);
+  const extraRepos: TempGitRepoDto[] = [];
+
   try {
+    // Sub-suite 1: multi-tab Editor save, live fs.file.update silent refresh, and Stale-write conflict banner
+    {
+      const ctx = { ...(await createRepoWorkspace(api, "WS Editor E2E", extraRepos)), hostId, serverId, api };
     // Seed a TypeScript file and a second text file.
     await ctx.api.fsFileWrite({
       cwd: ctx.cwd,
@@ -227,14 +196,12 @@ test("Desktop E2E: multi-tab Editor save, live fs.file.update silent refresh, an
     await app.waitFor("id:editor-code-view", { timeout: 10_000 });
     expect(app.shows("id:editor-empty")).toBe(false);
     expect(app.shows("id:editor-tabs")).toBe(false);
-  } finally {
-    await ctx.cleanup();
-  }
-});
+    await app.dispose();
+    }
 
-test("Desktop E2E: non-text preview routing (Markdown TextView/Editor toggle, Image, PDF/binary download & graceful platform fallback)", async () => {
-  const ctx = await setupIsolatedDaemon("preview");
-  try {
+    // Sub-suite 2: non-text preview routing (Markdown TextView/Editor toggle, Image, PDF/binary download)
+    {
+      const ctx = { ...(await createRepoWorkspace(api, "WS Preview E2E", extraRepos)), hostId, serverId, api };
     await ctx.api.fsFileWrite({
       cwd: ctx.cwd,
       path: "guide.md",
@@ -310,14 +277,12 @@ test("Desktop E2E: non-text preview routing (Markdown TextView/Editor toggle, Im
         (app.texts("id:editor-binary-message")[0] ?? "").includes("unavailable on the current platform"),
       { timeout: 10_000 },
     );
-  } finally {
-    await ctx.cleanup();
-  }
-});
+    await app.dispose();
+    }
 
-test("Desktop E2E: BranchSwitcher (live validateBranch, create/switch, AI commit message, stash) and Git merge conflict jump + Resolve with Agent", async () => {
-  const ctx = await setupIsolatedDaemon("git");
-  try {
+    // Sub-suite 3: BranchSwitcher & Git merge conflict jump + Resolve with Agent
+    {
+      const ctx = { ...(await createRepoWorkspace(api, "WS Git E2E", extraRepos)), hostId, serverId, api };
     // Capture initial branch name (typically main or master).
     const initialStatus = (await ctx.api.checkoutStatus(ctx.cwd)) as {
       payload?: { status?: { branch?: string } };
@@ -437,14 +402,12 @@ test("Desktop E2E: BranchSwitcher (live validateBranch, create/switch, AI commit
         ),
       { timeout: 10_000 },
     );
-  } finally {
-    await ctx.cleanup();
-  }
-});
+    await app.dispose();
+    }
 
-test("Windows 1280x800 E2E: BranchSwitcher debounced collision check and error recovery banner retry/dismiss", async () => {
-  const ctx = await setupIsolatedDaemon("branch-recovery");
-  try {
+    // Sub-suite 4: BranchSwitcher debounced collision check and error recovery banner retry/dismiss
+    {
+      const ctx = { ...(await createRepoWorkspace(api, "WS Branch Recovery", extraRepos)), hostId, serverId, api };
     const app = await open("./EditorBranchFixture.tsx", {
       platform: "windows",
       width: 1280,
@@ -484,7 +447,21 @@ test("Windows 1280x800 E2E: BranchSwitcher debounced collision check and error r
     await app.waitFor("id:branch-feedback-dismiss-btn");
     await app.press("id:branch-feedback-dismiss-btn");
     await app.waitUntil(() => !app.shows("id:branch-feedback"), { timeout: 5_000 });
+    await app.dispose();
+    }
   } finally {
-    await ctx.cleanup();
+    try {
+      api.dispose();
+    } catch {
+      // ignore
+    }
+    await daemon.cleanup();
+    for (const r of extraRepos) {
+      try {
+        TestGitFixture.removeTempDir(r.repoRoot);
+      } catch {
+        // ignore
+      }
+    }
   }
-});
+}, 120_000);

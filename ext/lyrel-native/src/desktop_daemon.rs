@@ -321,6 +321,11 @@ impl DesktopDaemon {
                 }
                 #[cfg(not(windows))]
                 let _ = extra_flags;
+                if Self::is_test_runner()
+                    && std::env::var("LYREL_TEST_ALLOW_HOST_PROBES").as_deref() != Ok("1")
+                {
+                    cmd.env("LYREL_TEST_ISOLATED", "1");
+                }
                 cmd.stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
@@ -330,23 +335,35 @@ impl DesktopDaemon {
             #[cfg(windows)]
             {
                 let [primary_flags, fallback_flags] = windows_managed_daemon_flag_attempts();
-                match spawn_managed_command(Some(primary_flags)) {
-                    Ok(_) => {}
-                    Err(err) if err.raw_os_error() == Some(5 /* ERROR_ACCESS_DENIED */) => {
-                        spawn_managed_command(Some(fallback_flags)).map_err(|fallback_err| {
-                            coded_error(
-                                CODE_DAEMON_MANAGER_ERROR,
-                                format!("failed to spawn managed daemon: {fallback_err}"),
-                                false,
-                            )
-                        })?;
-                    }
-                    Err(err) => {
-                        return Err(coded_error(
+                // Keep test-spawned daemons inside the test runner's Job Object so they cannot
+                // outlive `nsh test` or hold inherited pipes open if a runner exits early.
+                if Self::is_test_runner() {
+                    spawn_managed_command(Some(fallback_flags)).map_err(|err| {
+                        coded_error(
                             CODE_DAEMON_MANAGER_ERROR,
                             format!("failed to spawn managed daemon: {err}"),
                             false,
-                        ));
+                        )
+                    })?;
+                } else {
+                    match spawn_managed_command(Some(primary_flags)) {
+                        Ok(_) => {}
+                        Err(err) if err.raw_os_error() == Some(5 /* ERROR_ACCESS_DENIED */) => {
+                            spawn_managed_command(Some(fallback_flags)).map_err(|fallback_err| {
+                                coded_error(
+                                    CODE_DAEMON_MANAGER_ERROR,
+                                    format!("failed to spawn managed daemon: {fallback_err}"),
+                                    false,
+                                )
+                            })?;
+                        }
+                        Err(err) => {
+                            return Err(coded_error(
+                                CODE_DAEMON_MANAGER_ERROR,
+                                format!("failed to spawn managed daemon: {err}"),
+                                false,
+                            ));
+                        }
                     }
                 }
             }
@@ -375,7 +392,7 @@ impl DesktopDaemon {
                         true,
                     ));
                 }
-                timer(std::time::Duration::from_millis(50)).await;
+                timer(std::time::Duration::from_millis(10)).await;
             }
         }
     }
@@ -1041,18 +1058,148 @@ pub(crate) fn stop_managed_daemon(
             false,
         )
     })?;
+    let supervisor_pid = probe.pid;
+    let is_test = DesktopDaemon::is_test_runner();
+    let worker_pid = if is_test {
+        crate::transport::send_local_ipc_json(&endpoint, &serde_json::json!({ "type": "status" }))
+            .ok()
+            .and_then(|val| val.get("worker_pid").or_else(|| val.get("workerPid")).cloned())
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+    } else {
+        None
+    };
+
     let req = serde_json::json!({
         "type": "stop",
         "keep_terminals": keep_terminals,
         "reason": reason,
     });
-    let resp = crate::transport::send_local_ipc_json(&endpoint, &req)?;
+    let ipc_res = crate::transport::send_local_ipc_json(&endpoint, &req);
+
+    if is_test {
+        wait_and_ensure_test_daemon_exited(home, supervisor_pid, worker_pid, ipc_res.is_ok());
+    }
+
+    let resp = ipc_res?;
     let status = resp
         .get("status")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("stopping")
         .to_owned();
     Ok(status)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_pid_running_os(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        match out {
+            Ok(o) => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                let needle = format!(",\"{pid}\",");
+                text.contains(&needle)
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::process::{Command, Stdio};
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn force_kill_pid_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        use std::process::{Command, Stdio};
+        let _ = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_and_ensure_test_daemon_exited(
+    home: &std::path::Path,
+    supervisor_pid: Option<u32>,
+    worker_pid: Option<u32>,
+    ipc_ok: bool,
+) {
+    let pid_path = home.join("lyrel.pid");
+    if ipc_ok {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while pid_path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    let mut pids = Vec::new();
+    if let Some(sp) = supervisor_pid {
+        pids.push(sp);
+    }
+    if let Some(wp) = worker_pid
+        && !pids.contains(&wp)
+    {
+        pids.push(wp);
+    }
+    for pid in pids {
+        if !is_pid_running_os(pid) {
+            continue;
+        }
+        if ipc_ok {
+            let grace = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while is_pid_running_os(pid) && std::time::Instant::now() < grace {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        if is_pid_running_os(pid) {
+            force_kill_pid_tree(pid);
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
