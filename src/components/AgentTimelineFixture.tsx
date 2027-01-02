@@ -9,10 +9,10 @@ import {
   ToolShimmer,
   type RichEditorRef,
 } from "../ui";
-import { AgentSessionPane } from "./AgentSessionPane";
+import { AgentSessionPane } from "../agent_session/AgentSessionPane";
 import { AgentTimeline } from "./AgentTimeline";
 
-export const FIXTURE_CONFIG_KEY = "lyrel.fixture.08";
+export const FIXTURE_CONFIG_KEY = "lyrel.fixture.agent_timeline";
 
 export interface AgentTimelineFixtureConfig {
   mode: "live" | "static-indicators" | "pagination-and-safety";
@@ -27,8 +27,8 @@ export interface AgentTimelineFixtureConfig {
 }
 
 /**
- * Dedicated headless/desktop test harness for Ticket 08 (`AgentSessionPane`,
- * `AgentTimeline`, `BasicComposer`, native running indicators & `reduceMotion`).
+ * Dedicated headless/desktop test harness for `AgentSessionPane`,
+ * `AgentTimeline`, `BasicComposer`, native running indicators & `reduceMotion`.
  * Zero top-level `signal()` calls: reads initial config asynchronously from `nsh` `Storage.getItem`.
  */
 export function AgentTimelineFixture(): JSX.Element {

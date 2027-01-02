@@ -1,5 +1,5 @@
 /**
- * Daemon-authoritative `DraftOptionsModel` (Slice 1 Ticket 10).
+ * Daemon-authoritative `DraftOptionsModel`.
  * Reads Provider / Model / Mode / Thinking / provider-native controls strictly
  * from the daemon's `get_providers_snapshot_request` catalog snapshot.
  * Never fabricates fake local models when connected to a daemon.

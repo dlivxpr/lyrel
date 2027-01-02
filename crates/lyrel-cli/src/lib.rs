@@ -8,15 +8,12 @@
 //! - Full `clap` CLI frontend (`daemon`, top-level shortcuts, `onboard`).
 
 pub mod cli;
-pub mod daemon_cmds;
+pub mod commands;
+pub mod daemon_rpc_client;
 pub mod exit_code;
-pub mod extended_cmds;
-pub mod extended_rpc;
 pub mod host_keys;
 pub mod output;
-pub mod rpc_client;
 pub mod signal;
-pub mod workflow_cmds;
 
 use std::path::PathBuf;
 
@@ -26,20 +23,23 @@ use lyrel_daemon::paths::{default_port, resolve_lyrel_home};
 use lyrel_daemon::supervisor::{SupervisorConfig, WorkerConfig, run_supervisor, run_worker};
 
 use crate::cli::{Cli, Commands, DaemonCommand, OnboardArgs};
-use crate::daemon_cmds::{
+use crate::commands::agent::{
+    cmd_agent, cmd_agent_archive, cmd_agent_attach, cmd_agent_delete, cmd_agent_import,
+    cmd_agent_inspect, cmd_agent_logs, cmd_agent_ls, cmd_agent_run, cmd_agent_send, cmd_agent_stop,
+    cmd_agent_wait,
+};
+use crate::commands::daemon::{
     cmd_daemon_config, cmd_daemon_pair, cmd_daemon_reload, cmd_daemon_restart, cmd_daemon_run,
     cmd_daemon_set_password, cmd_daemon_start, cmd_daemon_status, cmd_daemon_stop, cmd_onboard,
     resolve_home,
 };
+use crate::commands::open_dir::{classify_implicit_dir, dispatch_open_project};
+use crate::commands::terminal_script::{cmd_script, cmd_terminal};
+use crate::commands::workspace_project::{cmd_clone, cmd_project, cmd_workspace, cmd_worktree};
+use crate::commands::{access_auth, host_hub, plugin, provider_usage, schedule_heartbeat, speech};
 use crate::exit_code::{CliError, EXIT_OK, EXIT_SIGINT, EXIT_USAGE};
 use crate::output::{OutputContext, OutputFormat};
 use crate::signal::{install_sigint_handler, is_interrupted};
-use crate::workflow_cmds::{
-    classify_implicit_dir, cmd_agent, cmd_agent_archive, cmd_agent_attach, cmd_agent_delete,
-    cmd_agent_import, cmd_agent_inspect, cmd_agent_logs, cmd_agent_ls, cmd_agent_run,
-    cmd_agent_send, cmd_agent_stop, cmd_agent_wait, cmd_clone, cmd_project, cmd_script,
-    cmd_terminal, cmd_workspace, cmd_worktree, dispatch_open_project,
-};
 
 /// Fast-path dispatcher executed before `clap` parsing so `hooks` and internal worker roles
 /// incur zero CLI-parser overhead.
@@ -199,7 +199,7 @@ fn execute_parsed(cli: Cli, out: &OutputContext) -> Result<i32, CliError> {
         Some(Commands::Workspace { command }) => {
             cmd_workspace(&home, host_ref, &command, out).map(|()| EXIT_OK)
         }
-        // COMPAT(cliWorktree): remove after 2027-01-17
+        // COMPAT(worktreeCli): remove after 2027-01-17
         Some(Commands::Worktree { command }) => {
             cmd_worktree(&home, host_ref, &command, out).map(|()| EXIT_OK)
         }
@@ -251,47 +251,44 @@ fn execute_parsed(cli: Cli, out: &OutputContext) -> Result<i32, CliError> {
             DaemonCommand::SetPassword(args) => cmd_daemon_set_password(&home, &args, out),
         }
         .map(|()| EXIT_OK),
-        // --- Slice 9 Ticket 03 subcommand groups ---
+        // --- Admin, provider, connectivity, access, plugin, and speech subcommand groups ---
         Some(Commands::Schedule { command }) => {
-            extended_cmds::cmd_schedule(&home, host_override.as_deref(), &command, out)
+            schedule_heartbeat::cmd_schedule(&home, host_override.as_deref(), &command, out)
                 .map(|()| EXIT_OK)
         }
         Some(Commands::Heartbeat { command }) => {
-            extended_cmds::cmd_heartbeat(&home, host_override.as_deref(), &command, out)
+            schedule_heartbeat::cmd_heartbeat(&home, host_override.as_deref(), &command, out)
                 .map(|()| EXIT_OK)
         }
         Some(Commands::Provider { command }) => {
-            extended_cmds::cmd_provider(&home, host_override.as_deref(), &command, out)
+            provider_usage::cmd_provider(&home, host_override.as_deref(), &command, out)
                 .map(|()| EXIT_OK)
         }
         Some(Commands::Usage { command }) => {
-            extended_cmds::cmd_usage(&home, host_override.as_deref(), &command, out)
+            provider_usage::cmd_usage(&home, host_override.as_deref(), &command, out)
                 .map(|()| EXIT_OK)
         }
         Some(Commands::Host { command }) => {
-            extended_cmds::cmd_host(&home, host_override.as_deref(), &command, out)
-                .map(|()| EXIT_OK)
+            host_hub::cmd_host(&home, host_override.as_deref(), &command, out).map(|()| EXIT_OK)
         }
         Some(Commands::Hub { command }) => {
-            extended_cmds::cmd_hub(&home, host_override.as_deref(), &command, out).map(|()| EXIT_OK)
+            host_hub::cmd_hub(&home, host_override.as_deref(), &command, out).map(|()| EXIT_OK)
         }
         Some(Commands::Access { command }) => {
-            extended_cmds::cmd_access(&home, host_override.as_deref(), &command, out)
+            access_auth::cmd_access(&home, host_override.as_deref(), &command, out)
                 .map(|()| EXIT_OK)
         }
         Some(Commands::Auth { command }) => {
-            extended_cmds::cmd_auth(&home, host_override.as_deref(), &command, out)
-                .map(|()| EXIT_OK)
+            access_auth::cmd_auth(&home, host_override.as_deref(), &command, out).map(|()| EXIT_OK)
         }
         Some(Commands::Permit { command }) => {
-            extended_cmds::cmd_permit(&home, host_override.as_deref(), &command, out)
+            access_auth::cmd_permit(&home, host_override.as_deref(), &command, out)
                 .map(|()| EXIT_OK)
         }
         Some(Commands::Plugin { command }) => {
-            extended_cmds::cmd_plugin(&home, host_override.as_deref(), &command, out)
-                .map(|()| EXIT_OK)
+            plugin::cmd_plugin(&home, host_override.as_deref(), &command, out).map(|()| EXIT_OK)
         }
-        Some(Commands::Speech { command }) => Ok(extended_cmds::cmd_speech(&home, &command, out)),
+        Some(Commands::Speech { command }) => Ok(speech::cmd_speech(&home, &command, out)),
     }
 }
 

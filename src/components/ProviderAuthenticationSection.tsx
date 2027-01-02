@@ -12,7 +12,7 @@ import {
   findAuthenticationSource,
   isAuthenticationAttemptTerminal,
   normalizeAuthenticationAttemptState,
-} from "./provider_auth_projection";
+} from "../providers/auth_status_projection";
 
 const ATTEMPT_STORAGE_PREFIX = "lyrel.provider-auth.attempt";
 

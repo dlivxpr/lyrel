@@ -1,24 +1,32 @@
 import { expect, test } from "nsh/test";
 import type { TimelineItemDto } from "lyrel-native";
 import { TextView } from "../ui";
+import { extractPlainTextFromRichDoc } from "../composer/rich_doc_codec";
 import {
-  buildForkPayload,
   buildTimelineDisplayEntries,
   buildTurnSummaries,
-  classifyDocumentImageLayouts,
-  computeAnchorAfterPrepend,
-  extractPlainTextFromRichDoc,
-  getBottomAnchorState,
-  formatWorkspaceLinkTarget,
   groupTimelineItems,
-  isMultiAllowPermission,
-  isRewindUnknownError,
+} from "../timeline/activity_aggregator";
+import {
+  classifyDocumentImageLayouts,
   isSafeInlineImageUrl,
-  normalizeToolCallKind,
-  parseWorkspaceLink,
-  preserveScrollAnchor,
   resolveTimelineImagePresentation,
-} from "./timeline_utils";
+} from "../timeline/markdown_image_classifier";
+import {
+  computeAnchorAfterPrepend,
+  getBottomAnchorState,
+  preserveScrollAnchor,
+} from "../timeline/scroll_anchor";
+import { normalizeToolCallKind } from "../timeline/tool_call_normalizer";
+import {
+  formatWorkspaceLinkTarget,
+  parseWorkspaceLink,
+} from "../timeline/workspace_link_parser";
+import { isMultiAllowPermission } from "../timeline/PermissionApprovalCard";
+import {
+  buildForkPayload,
+  isRewindUnknownError,
+} from "../agent_session/rewind_fork_controller";
 
 test("parseWorkspaceLink intercepts relative paths and path:line(:col) targets", () => {
   expect(parseWorkspaceLink("README.md")).toEqual({

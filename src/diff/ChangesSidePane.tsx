@@ -4,7 +4,6 @@ import {
   computed,
   effect,
   reduceMotion,
-  Scroll,
   signal,
   Text,
   View,
@@ -12,10 +11,9 @@ import {
 } from "nsh";
 import { t } from "nsh/i18n";
 import { HostRuntime } from "lyrel-native";
-import { subscribeCheckoutChanges } from "../components/directory_state";
+import { subscribeCheckoutChanges } from "../store/workspace_catalog_store";
 import {
   discardExplorerPaths,
-  formatRelativeCommitTime,
   listExplorerCommits,
   parseCheckoutStatus,
   refreshCheckoutChanges,
@@ -28,13 +26,15 @@ import { normalizeGitRelPath, parseBranchSuggestions } from "../editor/git_utils
 import {
   getActiveDiffCompareKey,
   getDiffCompareOverride,
+  setActiveDiffScope,
+  setDiffFocusTarget,
+} from "../store/code_review_store";
+import {
   getGitDiff,
   getGitStatus,
   normalizeSurfaceCwd,
-  setActiveDiffScope,
-  setDiffFocusTarget,
   setGitDiff,
-} from "../store";
+} from "../store/repository_surface_store";
 import {
   buildChangedFilesTree,
   changedFilesTreeToEntries,
@@ -43,15 +43,25 @@ import {
   indexChangedFilesTree,
   resolvePrimaryChangeGroup,
   type ChangedFileNodeInput,
-  type ChangedFilesTreeDirNode,
 } from "./changed_files_tree";
+import {
+  buildDiffStatsByPath,
+  buildStableFileFlagsMap,
+  changeFileBaseName,
+  computeFolderStatsMap,
+  diffCompareParam,
+  scopeFromCompareOverride,
+  serializeTreeEntries,
+  statusGlyphMeta,
+  type ChangesCompareScope,
+  type StableFileRowFlags,
+} from "./changes_tree_projection";
 import { computeSnapshotTotals, normalizeDiffPath } from "./diff_projection";
+import { RecentCommitsDrawer } from "./RecentCommitsDrawer";
 import {
   AlertDialog,
-  Badge,
   Button,
   ContextMenu,
-  Empty,
   FileIcon,
   Icon,
   IconButton,
@@ -65,7 +75,7 @@ import {
   type TreeItem,
 } from "../ui";
 
-export type ChangesCompareScope = "all" | "uncommitted" | "committed";
+export type { ChangesCompareScope };
 
 export interface ChangesSidePaneProps {
   /** Target host ID owning the daemon connection. */
@@ -110,123 +120,8 @@ export interface ChangesSidePaneProps {
   readonly class?: string;
 }
 
-function baseName(relPath: string): string {
-  const norm = normalizeGitRelPath(relPath);
-  const idx = norm.lastIndexOf("/");
-  return idx >= 0 ? norm.slice(idx + 1) : norm;
-}
-
-function statusGlyphMeta(file: Pick<ChangedFileNodeInput, "status" | "conflicted" | "untracked">): {
-  glyph: string;
-  textClass: string;
-  boxClass: string;
-} {
-  if (file.conflicted) {
-    return {
-      glyph: "!",
-      textClass: "text-destructive",
-      boxClass: "border-destructive/60 bg-destructive/10",
-    };
-  }
-  const s = file.status.toLowerCase();
-  if (file.untracked || s === "added" || s === "add" || s === "untracked") {
-    return {
-      glyph: "+",
-      textClass: "text-diff-add-foreground",
-      boxClass: "border-diff-add-foreground/50 bg-diff-add-foreground/10",
-    };
-  }
-  if (s === "deleted" || s === "delete" || s === "removed") {
-    return {
-      glyph: "−",
-      textClass: "text-diff-remove-foreground",
-      boxClass: "border-diff-remove-foreground/50 bg-diff-remove-foreground/10",
-    };
-  }
-  if (s === "renamed" || s === "rename") {
-    return {
-      glyph: "R",
-      textClass: "text-info",
-      boxClass: "border-info/50 bg-info/10",
-    };
-  }
-  return {
-    glyph: "M",
-    textClass: "text-warning",
-    boxClass: "border-warning/50 bg-warning/10",
-  };
-}
-
-interface StableFileRowFlags {
-  readonly primaryGroup: "conflicts" | "staged" | "unstaged" | "untracked";
-  readonly isStagedOnly: boolean;
-  readonly showDiscard: boolean;
-  readonly glyph: string;
-  readonly textClass: string;
-  readonly boxClass: string;
-  readonly basename: string;
-  readonly depth: number;
-  readonly conflicted: boolean;
-}
-
-function serializeTreeEntries(entries: readonly TreeItem[]): string {
-  const parts: string[] = [];
-  const walk = (nodes: readonly TreeItem[]) => {
-    for (const node of nodes) {
-      parts.push(`${node.id}\0${node.label}`);
-      if (node.children && node.children.length > 0) {
-        parts.push("[");
-        walk(node.children);
-        parts.push("]");
-      }
-    }
-  };
-  walk(entries);
-  return parts.join("|");
-}
-
-function computeFolderStatsMap(
-  root: ChangedFilesTreeDirNode,
-  stats: ReadonlyMap<string, { additions: number; deletions: number }>,
-): Map<string, { additions: number; deletions: number }> {
-  const map = new Map<string, { additions: number; deletions: number }>();
-  const visit = (node: ChangedFilesTreeDirNode): { additions: number; deletions: number } => {
-    let additions = 0;
-    let deletions = 0;
-    for (const child of node.children) {
-      if (child.kind === "file") {
-        const s = stats.get(normalizeDiffPath(child.file.path));
-        if (s) {
-          additions += s.additions;
-          deletions += s.deletions;
-        }
-      } else {
-        const sub = visit(child);
-        additions += sub.additions;
-        deletions += sub.deletions;
-      }
-    }
-    const result = { additions, deletions };
-    if (node.dirPath) {
-      map.set(`dir:${node.dirPath}`, result);
-    }
-    return result;
-  };
-  visit(root);
-  return map;
-}
-
-function scopeFromCompareOverride(
-  override: ReturnType<typeof getDiffCompareOverride>,
-): ChangesCompareScope {
-  if (!override || override.mode === "working_tree") return "all";
-  if (override.mode === "unstaged") return "uncommitted";
-  if (override.mode === "staged") return "committed";
-  return "all";
-}
-
 /**
- * Compact Paseo-parity right side-pane **Changes** surface (`~300px`):
+ * Compact right side-pane **Changes** surface (`~300px`):
  * - Branch switcher dropdown
  * - Compare scope (`All changes` / `Uncommitted` / `Committed`) + colored `+N` `-M` diff stats
  * - Changed Files tree opening diffs in the center dock (`onOpenFileDiff` / `onOpenFullDiff`)
@@ -288,18 +183,7 @@ export function ChangesSidePane(props: ChangesSidePaneProps): JSX.Element {
     getGitDiff(props.serverId, props.cwd, activeCompareKey()) ??
     getGitDiff(props.serverId, props.cwd),
   );
-  const diffStatsByPath = computed(() => {
-    const map = new Map<string, { additions: number; deletions: number }>();
-    const snap = diffSnapshot();
-    if (!snap) return map;
-    for (const entry of snap.entries) {
-      map.set(normalizeDiffPath(entry.path), {
-        additions: entry.additions,
-        deletions: entry.deletions,
-      });
-    }
-    return map;
-  });
+  const diffStatsByPath = computed(() => buildDiffStatsByPath(diffSnapshot()));
 
   const changedFileInputs = computed<ChangedFileNodeInput[]>(() => {
     const st = checkoutStatus();
@@ -351,36 +235,11 @@ export function ChangesSidePane(props: ChangesSidePaneProps): JSX.Element {
   let prevFlagsSig = "";
   let prevFlagsMap = new Map<string, StableFileRowFlags>();
   const stableFileFlagsByPath = computed(() => {
-    const next = new Map<string, StableFileRowFlags>();
-    const sigParts: string[] = [];
-    for (const row of changeTreeIndex().values()) {
-      if (row.kind !== "file") continue;
-      const file = row.file;
-      const badge = statusGlyphMeta(file);
-      const isStagedOnly =
-        file.staged && !file.unstaged && !file.untracked && !file.conflicted;
-      const flags: StableFileRowFlags = {
-        primaryGroup: row.primaryGroup,
-        isStagedOnly,
-        showDiscard: !isStagedOnly && !file.conflicted,
-        glyph: badge.glyph,
-        textClass: badge.textClass,
-        boxClass: badge.boxClass,
-        basename: row.basename,
-        depth: row.depth,
-        conflicted: file.conflicted,
-      };
-      next.set(file.path, flags);
-      sigParts.push(
-        `${file.path}:${flags.primaryGroup}:${isStagedOnly ? 1 : 0}:${flags.showDiscard ? 1 : 0}:${flags.glyph}:${flags.depth}:${flags.conflicted ? 1 : 0}:${flags.basename}`,
-      );
-    }
-    sigParts.sort();
-    const sig = sigParts.join("|");
-    if (sig === prevFlagsSig) return prevFlagsMap;
-    prevFlagsSig = sig;
-    prevFlagsMap = next;
-    return next;
+    const { map, signature } = buildStableFileFlagsMap(changeTreeIndex().values());
+    if (signature === prevFlagsSig) return prevFlagsMap;
+    prevFlagsSig = signature;
+    prevFlagsMap = map;
+    return map;
   });
   const folderStatsByDirId = computed(() =>
     computeFolderStatsMap(compressedTree(), diffStatsByPath()),
@@ -406,12 +265,6 @@ export function ChangesSidePane(props: ChangesSidePaneProps): JSX.Element {
     }
     return { added: 0, deleted: 0, count: st.files.length };
   });
-
-  const diffCompareParam = (scope: ChangesCompareScope) => {
-    if (scope === "uncommitted") return { mode: "unstaged" };
-    if (scope === "committed") return { mode: "staged" };
-    return { mode: "working_tree" };
-  };
 
   const consumePendingRefresh = (): { includeStatic: boolean } | null => {
     const next = pendingRefresh;
@@ -709,7 +562,7 @@ export function ChangesSidePane(props: ChangesSidePaneProps): JSX.Element {
 
   const handleDiscard = async (relPath: string) => {
     const norm = normalizeGitRelPath(relPath);
-    const name = baseName(norm) || norm;
+    const name = changeFileBaseName(norm) || norm;
     const result = await AlertDialog.show({
       title: t("explorer.dialogs.discardTitle", { name }),
       description: t("explorer.dialogs.discardMessage", { path: norm }),
@@ -1305,111 +1158,20 @@ export function ChangesSidePane(props: ChangesSidePaneProps): JSX.Element {
         />
       </View>
 
-      {/* Collapsible bounded bottom `> Commits [N]` drawer */}
-      <View class="shrink-0 border-t border-border bg-card">
-        <Button
-          testID="side-pane-commit-toggle"
-          variant="ghost"
-          size="sm"
-          reducedMotion={reduced()}
-          class="w-full justify-between px-2.5 py-1.5"
-          onPress={() => commitsOpen.update((v) => !v)}
-        >
-          {() => (
-            <View class="flex-1 flex-row items-center justify-between">
-              <View class="flex-row items-center gap-1.5">
-                <Icon
-                  name={commitsOpen() ? "chevron-down" : "chevron-right"}
-                  size="xs"
-                  tone="muted-foreground"
-                />
-                <Text class="text-xs font-medium text-foreground">
-                  {t("workspace.git.diff.commits.title")}
-                </Text>
-                {commits().length > 0 ? (
-                  <Badge variant="secondary" size="sm">
-                    {String(commits().length)}
-                  </Badge>
-                ) : null}
-              </View>
-            </View>
-          )}
-        </Button>
-
-        {() => {
-          if (!commitsOpen()) return null;
-          return (
-            <View
-              testID="side-pane-commit-drawer"
-              class="max-h-72 border-t border-border bg-surface-1"
-            >
-              <Scroll class="max-h-72 p-2">
-                {props.renderCommitDrawer ? (
-                  props.renderCommitDrawer()
-                ) : (
-                  <View class="gap-2">
-                    <View class="flex-row items-center gap-1.5">
-                      <Input
-                        testID={`${rootId()}-commit-input`}
-                        size="sm"
-                        value={commitMessage()}
-                        placeholder={t("editorPanel.branchSwitcher.commitPlaceholder")}
-                        class="min-w-0 flex-1"
-                        onChange={({ value }) => commitMessage.set(value)}
-                      />
-                      <Button
-                        testID={`${rootId()}-commit-submit-btn`}
-                        variant="primary"
-                        size="sm"
-                        loading={busyOp() === "commit" || commitsLoading()}
-                        disabled={Boolean(busyOp()) || totals().count === 0}
-                        onPress={() => void handleQuickCommit()}
-                      >
-                        {t("workspace.git.actions.commit.label")}
-                      </Button>
-                    </View>
-                    {() =>
-                      commits().length === 0 ? (
-                        <Empty
-                          testID={`${rootId()}-commits-empty`}
-                          title={t("workspace.git.diff.commits.empty")}
-                        />
-                      ) : (
-                        <View class="gap-1">
-                          {commits().slice(0, 12).map((commit) => (
-                            <Button
-                              testID={`${rootId()}-commit-${commit.shortSha}`}
-                              variant="ghost"
-                              size="sm"
-                              class="w-full justify-start px-1.5 py-1"
-                              onPress={() => props.onOpenCommitDiff?.(commit)}
-                            >
-                              <View class="min-w-0 flex-1 flex-row items-center justify-between gap-2">
-                                <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-                                  <View class="size-2 shrink-0 rounded-full bg-primary" />
-                                  <Text class="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
-                                    {commit.shortSha}
-                                  </Text>
-                                  <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
-                                    {commit.subject}
-                                  </Text>
-                                </View>
-                                <Text class="shrink-0 text-xs text-muted-foreground tabular-nums">
-                                  {formatRelativeCommitTime(commit.committedAt)}
-                                </Text>
-                              </View>
-                            </Button>
-                          ))}
-                        </View>
-                      )
-                    }
-                  </View>
-                )}
-              </Scroll>
-            </View>
-          );
-        }}
-      </View>
+      <RecentCommitsDrawer
+        rootId={rootId}
+        open={commitsOpen}
+        commits={commits}
+        commitMessage={commitMessage}
+        commitBusy={() => busyOp() === "commit" || commitsLoading()}
+        commitDisabled={() => Boolean(busyOp()) || totals().count === 0}
+        reducedMotion={reduced}
+        onToggleOpen={() => commitsOpen.update((v) => !v)}
+        onCommitMessageChange={(value) => commitMessage.set(value)}
+        onQuickCommit={() => void handleQuickCommit()}
+        onOpenCommitDiff={props.onOpenCommitDiff}
+        renderCommitDrawer={props.renderCommitDrawer}
+      />
     </View>
   );
 }

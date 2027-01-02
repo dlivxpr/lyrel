@@ -1,4 +1,4 @@
-//! Black-box WebSocket + real temporary Git repository integration tests for Slice 2 Ticket 06:
+//! Black-box WebSocket + real temporary Git repository integration tests for worktree lifecycle:
 //! - Unified `git` CLI runner & decoupled `WorkspaceKind` vs `WorkspaceIsolation`
 //! - Managed worktrees under `$LYREL_HOME/worktrees/` with atomic `lyrel/worktree.json`
 //!   (read-compatible with `paseo/worktree.json`) and external worktree preservation
@@ -20,7 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use lyrel_daemon::http_server::{DaemonHttpServer, SharedDaemonState};
+use lyrel_daemon::context::SharedDaemonState;
+use lyrel_daemon::http::DaemonHttpServer;
 use lyrel_daemon::workspaces::{WorkspaceKind, WorkspaceRecord};
 use lyrel_daemon::worktree_include::apply_worktree_include;
 use lyrel_daemon::worktrees::{
@@ -33,8 +34,8 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 
 async fn start_server(home: &TempDir) -> (DaemonHttpServer, Arc<SharedDaemonState>) {
-    let state = crate::support::build_daemon_state(home.path(), "srv_ticket06_test", None, None);
-    let server = crate::support::start_http_server(Arc::clone(&state), "srv_ticket06_test").await;
+    let state = crate::support::build_daemon_state(home.path(), "srv_worktree_test", None, None);
+    let server = crate::support::start_http_server(Arc::clone(&state), "srv_worktree_test").await;
     (server, state)
 }
 
@@ -255,7 +256,7 @@ async fn worktree_isolation_decoupling_discovery_and_external_preservation() {
             "type": "validate_branch_request",
             "requestId": "req-val-ok",
             "cwd": repo_dir.path().to_string_lossy(),
-            "branch": "feat/new-slice"
+            "branch": "feat/new-branch"
         }),
     )
     .await;

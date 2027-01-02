@@ -1,4 +1,3 @@
-export { BranchSwitcher, type BranchSwitcherProps } from "./BranchSwitcher";
 export {
   openWithDefaultApplication,
   projectExternalTargets,

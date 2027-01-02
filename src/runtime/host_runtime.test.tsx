@@ -11,7 +11,7 @@ import { runWithClientErrorHandling } from "./errors";
 test("full E2E against isolated lyrel-daemon: connect, RPCs, binary upload, offline cache, non-replay, resume reconnect & subscription restore", async () => {
   const bin = daemonBinaryPath();
 
-  // All Slice 4 transport slots are active on desktop targets.
+  // All transport slots are active on desktop targets.
   expect(HostRuntime.checkTransportSlot("directWs")).toBe(true);
   expect(HostRuntime.checkTransportSlot("relay")).toBe(true);
   expect(HostRuntime.checkTransportSlot("sshTunnel")).toBe(true);

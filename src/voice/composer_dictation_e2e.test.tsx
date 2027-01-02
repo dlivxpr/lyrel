@@ -316,7 +316,7 @@ test("Paseo compact mode renders inline full-width DictationOverlay bar and rest
     storage: {
       [FIXTURE_DICTATION_KEY]: JSON.stringify({
         forceDesktop: true,
-        paseoCompact: true,
+        compact: true,
         initialMode: "toggle",
       }),
     },

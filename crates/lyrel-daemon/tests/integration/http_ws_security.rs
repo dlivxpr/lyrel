@@ -15,11 +15,12 @@ use lyrel_daemon::access::{
     SignInPluginHook, SignInPluginOutcome,
 };
 use lyrel_daemon::authorization::PermissionPreset;
+use lyrel_daemon::context::ServerTimingConfig;
+use lyrel_daemon::context::SharedDaemonState;
 use lyrel_daemon::database::DaemonDatabase;
-use lyrel_daemon::http_server::{DaemonHttpServer, HttpServerConfig, SharedDaemonState};
+use lyrel_daemon::http::{DaemonHttpServer, HttpServerConfig};
 use lyrel_daemon::owned_subscriptions::SessionDelivery;
 use lyrel_daemon::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
-use lyrel_daemon::ws_transport::ServerTimingConfig;
 use lyrel_protocol::frame_transport::{
     DeflateRawCodec, FRAME_TRANSPORT_OPCODE, FrameTransport, FrameTransportConfig, TransportFrame,
 };
@@ -669,7 +670,7 @@ async fn ws_frame_transport_large_payload_offloads_and_preserves_fifo_order() {
 
 #[tokio::test]
 async fn outbound_buffer_overflow_triggers_immediate_hard_disconnect() {
-    use lyrel_daemon::ws_transport::OutboundSender;
+    use lyrel_daemon::ws_rpc::OutboundSender;
     use tokio::sync::mpsc;
 
     let (tx, mut rx) = mpsc::unbounded_channel();

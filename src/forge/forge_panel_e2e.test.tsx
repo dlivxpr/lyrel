@@ -6,8 +6,8 @@ import { FORGE_FIXTURE_STORAGE_KEY } from "./ForgePanelFixture";
 
 test("Desktop 1280x800 E2E: Forge PR/MR switching, CI check disclosure, DiffView jump, Approve/Merge/Auto-merge, forge_checkout unlock, and archived-workspaces filter/undo/recovery", async () => {
   const daemon = await startIsolatedDaemon({
-    hostIdPrefix: "s3_t11_desk",
-    label: "Slice 3 T11 Daemon",
+    hostIdPrefix: "forge_panel_desk",
+    label: "Forge Panel Daemon",
   });
   const hostId = daemon.hostId;
   const serverId = daemon.serverId;

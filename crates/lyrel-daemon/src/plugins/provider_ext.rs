@@ -9,7 +9,7 @@
 //! - Rejects all 21 protected built-in module IDs and colliding built-in provider IDs.
 //! - Supports all 21 standard capabilities verbatim (`AgentProviderCapability::ALL`),
 //!   accurately mapping `session.launch_wrap` -> `AgentCapabilityFlags::supports_launch_wrap`
-//!   so Ticket 04's `launch_wrap_unsupported` fail-closed guard applies seamlessly.
+//!   so the `launch_wrap_unsupported` fail-closed guard applies seamlessly.
 //! - Enforces metadata-only tool descriptors across IPC (zero executable code/closures).
 
 use std::collections::{BTreeMap, HashMap};
@@ -29,7 +29,7 @@ use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::access::plugin_service_account;
-use crate::agent_types::{
+use crate::agents::{
     AgentCapabilityFlags, AgentModeDefinition, AgentModelDefinition, AgentPersistenceHandle,
     AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession, AgentSessionConfig,
     AgentSlashCommand, AgentStatus, AgentStreamEvent, BoxFuture, CatalogRefreshPolicy, LaunchWrap,
@@ -834,7 +834,7 @@ impl ProviderClient for PluginProviderAdapter {
                     message: format!("invalid slashCommands in catalog: {e}"),
                 })?
                 .unwrap_or_default();
-            let controls: Vec<crate::agent_types::ProviderControlDefinition> = val
+            let controls: Vec<crate::agents::ProviderControlDefinition> = val
                 .get("controls")
                 .cloned()
                 .map(serde_json::from_value)

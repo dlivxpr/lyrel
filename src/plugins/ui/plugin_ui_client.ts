@@ -23,7 +23,7 @@ import {
   type PluginSourceUpdatePreviewResultDto,
 } from "lyrel-native";
 import { redactSecretsInMessage } from "../../runtime/errors";
-import type { DeclarativeActionSchema, DeclarativeFieldSchema, DeclarativePluginSchema } from "../html_frame";
+import type { DeclarativeActionSchema, DeclarativeFieldSchema, DeclarativePluginSchema } from "../DeclarativeSchemaForm";
 
 /** Narrow typed adapter over `HostApi` for Plugin directory, governance, and logs UI. */
 export interface PluginsUiClient {

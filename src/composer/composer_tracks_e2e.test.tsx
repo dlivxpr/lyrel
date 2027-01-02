@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 import { HostRuntime } from "lyrel-native";
 import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
-const FIXTURE_11_KEY = "lyrel.fixture.11";
+const TRACKS_FIXTURE_KEY = "lyrel.fixture.tracks";
 
 async function pollUntil(
   check: () => Promise<boolean>,
@@ -36,7 +36,7 @@ async function createTrackAgent(
 test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capability gate, Mobile) sharing one isolated daemon", async () => {
   const daemon = await startIsolatedDaemon({
     hostIdPrefix: "t11_shared",
-    label: "Ticket 11 Test Daemon",
+    label: "Tracks Test Daemon",
   });
   const home = daemon.repoRoot!;
   const hostId = daemon.hostId;
@@ -45,14 +45,14 @@ test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capabi
   try {
     // 1. Desktop E2E: Queue track edit, reorder, promote, remove, Stop held state & Resume
     {
-      const agentId = await createTrackAgent(api, home, "Ticket 11 Queue");
+      const agentId = await createTrackAgent(api, home, "Tracks Test Queue");
       const app = await open("./TracksFixture.tsx", {
         platform: "windows",
         width: 1280,
         height: 800,
         locale: "en",
         storage: {
-          [FIXTURE_11_KEY]: JSON.stringify({
+          [TRACKS_FIXTURE_KEY]: JSON.stringify({
             mode: "desktop",
             hostId,
             agentId,
@@ -155,7 +155,7 @@ test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capabi
 
     // 2. Desktop E2E: Subagents track hides Background agents, opens Side pane, and Tasks track displays checklist
     {
-      const agentId = await createTrackAgent(api, home, "Ticket 11 Subagents");
+      const agentId = await createTrackAgent(api, home, "Tracks Test Subagents");
     // Create a hidden Background child agent that MUST NEVER appear in Subagents track!
     const bgChild = (await api.createAgent({
       provider: "mock",
@@ -173,7 +173,7 @@ test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capabi
       height: 800,
       locale: "en",
       storage: {
-        [FIXTURE_11_KEY]: JSON.stringify({
+        [TRACKS_FIXTURE_KEY]: JSON.stringify({
           mode: "desktop",
           hostId,
           agentId,
@@ -220,7 +220,7 @@ test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capabi
     expect(subId.length).toBeGreaterThan(0);
 
     await app.press(`id:subagent-open-${subId}`);
-    await app.waitFor("id:fixture-11-desktop-side-pane");
+    await app.waitFor("id:tracks-fixture-desktop-side-pane");
     await app.waitFor("Read-only subagent inspected the repository layout.");
 
     app.quit();
@@ -228,14 +228,14 @@ test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capabi
 
     // 3. Desktop E2E: Heartbeat pill CRUD (create, update cron, trigger, delete) scoped to current session
     {
-      const agentId = await createTrackAgent(api, home, "Ticket 11 Heartbeat");
+      const agentId = await createTrackAgent(api, home, "Tracks Test Heartbeat");
     const app = await open("./TracksFixture.tsx", {
       platform: "windows",
       width: 1280,
       height: 800,
       locale: "en",
       storage: {
-        [FIXTURE_11_KEY]: JSON.stringify({
+        [TRACKS_FIXTURE_KEY]: JSON.stringify({
           mode: "desktop",
           hostId,
           agentId,
@@ -299,14 +299,14 @@ test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capabi
 
     // 4. Desktop E2E: Permission-blocked auto-deny-then-steer notice, Escape interrupt, and retracted steer one-click refill
     {
-      const agentId = await createTrackAgent(api, home, "Ticket 11 Steer");
+      const agentId = await createTrackAgent(api, home, "Tracks Test Steer");
     const app = await open("./TracksFixture.tsx", {
       platform: "windows",
       width: 1280,
       height: 800,
       locale: "en",
       storage: {
-        [FIXTURE_11_KEY]: JSON.stringify({
+        [TRACKS_FIXTURE_KEY]: JSON.stringify({
           mode: "desktop",
           hostId,
           agentId,
@@ -352,7 +352,7 @@ test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capabi
     // Click one-click refill -> restores retracted steer text right back into composer input!
     await app.press("id:composer-refill-steer-btn");
     await app.waitUntil(() => !app.shows("id:composer-retracted-steer-banner"));
-    await app.press("id:fixture-11-read-editor-btn");
+    await app.press("id:tracks-fixture-read-editor-btn");
     await app.waitUntil(() => app.shows("Unread steer refill text"));
 
     app.quit();
@@ -360,14 +360,14 @@ test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capabi
 
     // 5. Desktop E2E: Steer button is capability-gated when provider lacks supportsSteer
     {
-      const agentId = await createTrackAgent(api, home, "Ticket 11 CapGate");
+      const agentId = await createTrackAgent(api, home, "Tracks Test CapGate");
     const app = await open("./TracksFixture.tsx", {
       platform: "windows",
       width: 1280,
       height: 800,
       locale: "en",
       storage: {
-        [FIXTURE_11_KEY]: JSON.stringify({
+        [TRACKS_FIXTURE_KEY]: JSON.stringify({
           mode: "desktop",
           hostId,
           agentId,
@@ -394,7 +394,7 @@ test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capabi
 
     // 6. Mobile E2E (390×844): Subagents track hides Background agents and opens transient Sheet tab
     {
-      const agentId = await createTrackAgent(api, home, "Ticket 11 Mobile");
+      const agentId = await createTrackAgent(api, home, "Tracks Test Mobile");
     await api.createAgent({
       provider: "mock",
       model: "e2e-fast-stream",
@@ -410,7 +410,7 @@ test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capabi
       height: 844,
       locale: "en",
       storage: {
-        [FIXTURE_11_KEY]: JSON.stringify({
+        [TRACKS_FIXTURE_KEY]: JSON.stringify({
           mode: "mobile",
           hostId,
           agentId,
@@ -420,7 +420,7 @@ test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capabi
     });
     await app.waitFor("id:agent-session-status-pill");
 
-    const beforeTabs = app.texts("id:fixture-11-persistent-tabs");
+    const beforeTabs = app.texts("id:tracks-fixture-persistent-tabs");
     await api.sendPrompt(agentId, { text: "[subagent]", attachments: [] });
 
     await app.waitFor("Idle");
@@ -440,7 +440,7 @@ test("Composer tracks E2E (Queue, Subagents, Heartbeat, Steer/Permission, capabi
     await app.press(`id:subagent-open-${subId}`);
     await app.waitFor(`id:mobile-sheet-content-subagent-${subId}`);
     await app.waitFor(`id:mobile-sheet-tab-badge-subagent-${subId}`);
-    expect(app.texts("id:fixture-11-persistent-tabs")).toEqual(beforeTabs);
+    expect(app.texts("id:tracks-fixture-persistent-tabs")).toEqual(beforeTabs);
 
     app.quit();
     }

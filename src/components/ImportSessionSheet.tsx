@@ -607,7 +607,7 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
             size="sm"
             onPress={() => props.onOpenChange(false)}
           >
-            {t("composerDeep.addProjectCancel")}
+            {t("composerControls.addProjectCancel")}
           </Button>
           <Button
             testID="import-session-manual-submit-btn"

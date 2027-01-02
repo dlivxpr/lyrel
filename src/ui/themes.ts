@@ -4,7 +4,7 @@ import { setColorScheme, setTheme, type Theme } from "nsh";
  * Exact 9 Paseo theme presets matching `paseo/packages/app/src/styles/theme.ts`:
  * `system`, `light`, `dark` (Paseo teal), `zinc`, `midnight`, `claude`, `ghostty`, `nikus`, `pureBlack`.
  */
-export type PaseoThemeId =
+export type PresetThemeId =
   | "system"
   | "light"
   | "dark"
@@ -15,7 +15,7 @@ export type PaseoThemeId =
   | "nikus"
   | "pureBlack";
 
-export interface PaseoThemePreview {
+export interface PresetThemePreview {
   readonly sidebar: string;
   readonly canvas: string;
   readonly line1: string;
@@ -24,12 +24,12 @@ export interface PaseoThemePreview {
   readonly isSplitSystem?: boolean;
 }
 
-export interface PaseoThemeOption {
-  readonly id: PaseoThemeId | string;
+export interface PresetThemeOption {
+  readonly id: PresetThemeId | string;
   readonly labelKey?: string;
   readonly label?: string;
   readonly scheme: "system" | "light" | "dark";
-  readonly preview: PaseoThemePreview;
+  readonly preview: PresetThemePreview;
   readonly pluginId?: string;
 }
 
@@ -40,7 +40,7 @@ export interface PluginThemeEntry {
   readonly scheme: "light" | "dark";
   readonly pluginId?: string;
   readonly vars: Record<string, string | number>;
-  readonly preview?: Partial<PaseoThemePreview>;
+  readonly preview?: Partial<PresetThemePreview>;
 }
 
 /** The Paseo chat/composer column width used when content is not full-bleed. */
@@ -549,7 +549,7 @@ function buildDarkVars(spec: DarkPaletteSpec): Record<string, string | number> {
   };
 }
 
-const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPaletteSpec> = {
+const DARK_PALETTES: Record<Exclude<PresetThemeId, "system" | "light">, DarkPaletteSpec> = {
   dark: {
     surface0: "#181b1a",
     surface1: "#1e2120",
@@ -664,7 +664,7 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
   },
 };
 
-export const PASEO_THEME_OPTIONS: readonly PaseoThemeOption[] = [
+export const PRESET_THEME_OPTIONS: readonly PresetThemeOption[] = [
   {
     id: "system",
     labelKey: "appearance.themes.system",
@@ -783,8 +783,8 @@ export function setRegisteredPluginThemes(themes: readonly PluginThemeEntry[]): 
   registeredPluginThemes = themes;
 }
 
-export function buildNshThemeForPreset(id: PaseoThemeId | string): Theme {
-  if (!isPaseoThemeId(id)) {
+export function buildNshThemeForPreset(id: PresetThemeId | string): Theme {
+  if (!isPresetThemeId(id)) {
     const plugin = registeredPluginThemes.find((p) => p.id === id);
     if (plugin) {
       const baseLight = withDerivedVars(LIGHT_VARS, false);
@@ -808,7 +808,7 @@ export function buildNshThemeForPreset(id: PaseoThemeId | string): Theme {
     }
   }
   const darkSpec =
-    !isPaseoThemeId(id) || id === "system"
+    !isPresetThemeId(id) || id === "system"
       ? DARK_PALETTES.pureBlack
       : id === "light"
         ? DARK_PALETTES.dark
@@ -823,14 +823,14 @@ export function buildNshThemeForPreset(id: PaseoThemeId | string): Theme {
 }
 
 /** Applies one of the 9 Paseo theme presets (or a plugin theme) live across the entire NSH app. */
-export function applyPaseoTheme(id: PaseoThemeId | string): void {
+export function applyPresetTheme(id: PresetThemeId | string): void {
   const themeDef = buildNshThemeForPreset(id);
   setTheme(themeDef);
   if (id === "system") {
     setColorScheme("system");
   } else if (id === "light") {
     setColorScheme("light");
-  } else if (!isPaseoThemeId(id)) {
+  } else if (!isPresetThemeId(id)) {
     const plugin = registeredPluginThemes.find((p) => p.id === id);
     setColorScheme(plugin?.scheme ?? "dark");
   } else {
@@ -838,9 +838,9 @@ export function applyPaseoTheme(id: PaseoThemeId | string): void {
   }
 }
 
-export function isPaseoThemeId(val: unknown): val is PaseoThemeId {
+export function isPresetThemeId(val: unknown): val is PresetThemeId {
   return (
     typeof val === "string" &&
-    PASEO_THEME_OPTIONS.some((option) => option.id === val)
+    PRESET_THEME_OPTIONS.some((option) => option.id === val)
   );
 }

@@ -22,8 +22,8 @@ use base64::engine::general_purpose::STANDARD;
 use nsh_core::prelude::*;
 use sha2::{Digest, Sha256};
 
+use crate::dto::plugins_auth::{CODE_BUNDLE_SHA256_MISMATCH, PluginBundleCacheEntryDto};
 use crate::error::{CODE_INVALID_ARGUMENT, coded_error};
-use crate::slice8_dto::{CODE_BUNDLE_SHA256_MISMATCH, PluginBundleCacheEntryDto};
 
 /// Current SQLite schema version recorded in `PRAGMA user_version`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -957,7 +957,13 @@ mod tests {
         assert!(Arc::ptr_eq(&cache_a1, &cache_a2));
         assert!(cache_a1.cached_client_bundles().unwrap().is_empty());
         cache_a1
-            .put("p-a", &digest_a, bytes_a.clone(), Some("1.0.0".to_owned()), 10)
+            .put(
+                "p-a",
+                &digest_a,
+                bytes_a.clone(),
+                Some("1.0.0".to_owned()),
+                10,
+            )
             .expect("put a");
         assert!(dir_a.path().join("lyrel-plugin-bundles.db").exists());
         drop(cache_a1);
@@ -967,7 +973,13 @@ mod tests {
         let cache_b = slot.get_for_dir(Some(dir_b.path()));
         assert!(cache_b.cached_client_bundles().unwrap().is_empty());
         cache_b
-            .put("p-b", &digest_b, bytes_b.clone(), Some("2.0.0".to_owned()), 20)
+            .put(
+                "p-b",
+                &digest_b,
+                bytes_b.clone(),
+                Some("2.0.0".to_owned()),
+                20,
+            )
             .expect("put b");
 
         // Cleanup dir_a safely without disturbing dir_b.

@@ -48,23 +48,24 @@ export {
 export {
   buildSandboxedFrameDocument,
   buildStrictFrameCsp,
-  DeclarativeSchemaForm,
   extractAllowNavigationHosts,
-  HtmlFrame,
   isFrameNavigationAllowed,
   MAX_FRAME_MESSAGE_BYTES,
   normalizeAllowedOrigin,
   sanitizeOriginAllowlist,
   validateFrameMessage,
+  type FrameMessageValidationResult,
+  type HtmlFrameCspPolicy,
+  type VerifiedPluginFrameMessage,
+} from "./iframe_security_policy";
+export { HtmlFrame, type HtmlFrameProps } from "./HtmlFrame";
+export {
+  DeclarativeSchemaForm,
   type DeclarativeActionSchema,
   type DeclarativeFieldSchema,
   type DeclarativePluginSchema,
   type DeclarativeSchemaFormProps,
-  type FrameMessageValidationResult,
-  type HtmlFrameCspPolicy,
-  type HtmlFrameProps,
-  type VerifiedPluginFrameMessage,
-} from "./html_frame";
+} from "./DeclarativeSchemaForm";
 export {
   acquireSharedAgentObserver,
   activeHostForPlugin,
@@ -151,15 +152,6 @@ export {
   type UninstallExtensionResult,
 } from "./extensions_runtime";
 export {
-  activatePanelExamplePlugin,
-  PANEL_EXAMPLE_FRAME_NONCE,
-  PANEL_EXAMPLE_PANEL_ID,
-  PANEL_EXAMPLE_PLUGIN_ID,
-  PANEL_EXAMPLE_SCREEN_ID,
-  PANEL_EXAMPLE_SETTINGS_ID,
-  PANEL_EXAMPLE_THEME_ID,
-} from "./examples/panel_example";
-export {
   applyPluginTimelineTransformers,
   contextToWhenPredicate,
   createControlledComposerDraftHandle,
@@ -244,7 +236,7 @@ export {
   type SafeRegExpValidationResult,
   type SerializableAttachmentIcon,
   type SerializedPluginAttachmentDescriptor,
-} from "./deep_slots";
+} from "./slots/index";
 export {
   TimelinePluginCard,
   type TimelinePluginCardProps,

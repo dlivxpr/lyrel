@@ -3,12 +3,12 @@ import { HostRuntime } from "lyrel-native";
 import { startIsolatedDaemon } from "../test_support/daemon_harness";
 import { SKIPPED_ONBOARDING_STORAGE } from "../test_support/ui_helpers";
 
-const FIXTURE_CONFIG_KEY = "lyrel.fixture.08";
+const FIXTURE_CONFIG_KEY = "lyrel.fixture.agent_timeline";
 
 test("perf trace: cold-start baseline and mock bursty-stream (1,024 lines) incremental updates", async () => {
   const daemon = await startIsolatedDaemon({
-    hostIdPrefix: "t12_perf",
-    label: "Ticket 12 Perf Daemon",
+    hostIdPrefix: "timeline_perf",
+    label: "Timeline Perf Daemon",
   });
   const home = daemon.repoRoot!;
   const hostId = daemon.hostId;

@@ -16,7 +16,7 @@ use lyrel_daemon::agent_timeline::{
     WHOLE_TURNS_SOFT_TARGET, derive_legacy_wire_epoch, json_serialized_bytes,
     limit_timeline_item_content, select_fork_context_rows, validate_plugin_timeline_data_size,
 };
-use lyrel_daemon::agent_types::{
+use lyrel_daemon::agents::{
     AgentStatus, ToolPolicy, ToolPolicyDecision, UnmatchedToolPolicy, convert_legacy_options,
 };
 use lyrel_daemon::database::DaemonDatabase;

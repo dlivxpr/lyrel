@@ -1,26 +1,7 @@
 /**
  * Host Settings → **Plugins** management surface.
- *
- * Covers:
- * - Global `pluginsEnabled` trust gate `Switch` gated by an explicit trusted-code
- *   confirmation `AlertDialog` before enabling.
- * - Installed **Plugin** list with Enable / Disable, atomic Reload (keeping the
- *   previous healthy instance on failure), fail-closed `required` `Switch`,
- *   bounded redacted Logs drawer/`Sheet`, declarative Settings form (reusing
- *   `DeclarativeSchemaForm` from `../html_frame`), and Remove confirmation
- *   `AlertDialog` explicitly stating `<LYREL_HOME>/plugin-data/<pluginId>` is
- *   permanently preserved.
- * - Local `directory` inspect → install flow and managed `git` (`:subdir` / `--ref`)
- *   install flow using `Field` with pending, duplicate-submit, and inline-error gating.
- * - Two-phase Git update `preview` → `apply` confirmation `Dialog` (desktop) /
- *   `Sheet` (mobile) showing version/ref transitions, diff summaries, and client
- *   bundle changes.
- * - Open Registry status list (auth status badge without exposing tokens,
- *   reachable/error state) and embedded **Plugins** Directory tab.
- * - Explicit loading, empty, error, and `permission_denied` states + `hostSeq`
- *   stale-response guard across Host switches.
  */
-import { cleanup, computed, effect, platform, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, computed, effect, platform, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type {
   PluginCatalogEntryDto,
@@ -29,40 +10,42 @@ import type {
   PluginSummaryDto,
   PluginUpdateProposalDto,
 } from "lyrel-native";
-import { hostsMirror } from "../../components/directory_state";
+import { hostsMirror } from "../../store/workspace_catalog_store";
 import {
   listManagedExtensionStatuses,
   type ManagedExtensionStatus,
 } from "../extensions_runtime";
 import { refreshPluginHostSync } from "../host_sync";
-import { DeclarativeSchemaForm, type DeclarativePluginSchema } from "../html_frame";
+import type { DeclarativePluginSchema } from "../DeclarativeSchemaForm";
 import {
   AdaptiveModalSheet,
   Alert,
-  AlertDialog,
   Badge,
   Button,
   currentDensity,
-  Dialog,
   Empty,
-  Field,
   Icon,
-  Input,
   Separator,
-  Sheet,
-  Spinner,
   StatusPill,
   Surface,
   Switch,
   Tab,
   Tabs,
-  TextView,
-  type StatusPillTone,
 } from "../../ui";
+import {
+  ClientExtensionsListSection,
+  InstalledPluginsTab,
+} from "./InstalledPluginsTab";
+import { LocalGitInstallSection } from "./LocalGitInstallSection";
 import { PluginDetailView } from "./PluginDetailView";
+import { PluginGitUpdateDialog } from "./PluginGitUpdateDialog";
 import { PluginLogsDrawer } from "./PluginLogsDrawer";
 import { PluginsDirectoryView } from "./PluginsDirectoryView";
-import { sanitizeOverviewMarkdown } from "./markdown_sanitize";
+import {
+  confirmEnablePluginsTrust,
+  confirmEnableSinglePlugin,
+  confirmRemovePlugin,
+} from "./PluginTrustDialogs";
 import {
   createHostPluginsUiClient,
   isPluginPermissionDeniedError,
@@ -75,7 +58,7 @@ import {
 } from "./plugin_ui_client";
 
 export interface PluginsSettingsSectionProps {
-  /** Optional explicit host ID selected in Settings (STD-04). When set and offline, never falls back to another host. */
+  /** Optional explicit host ID selected in Settings. When set and offline, never falls back to another host. */
   hostId?: string | null;
   /** Optional explicit client (defaults to the first connected Host in `hostsMirror()`). */
   client?: PluginsUiClient;
@@ -97,39 +80,6 @@ export interface PluginsSettingsSectionProps {
   platformOs?: string;
   /** Optional stable test identifier prefix. */
   testID?: string;
-}
-
-function clientExtensionStateMeta(state: ManagedExtensionStatus["state"]): {
-  tone: StatusPillTone;
-  label: string;
-} {
-  switch (state) {
-    case "running":
-      return { tone: "success", label: t("plugins.settings.stateRunning") };
-    case "trial":
-      return { tone: "info", label: t("plugins.clientExtensions.stateTrial") };
-    case "incompatible":
-      return { tone: "warning", label: t("plugins.settings.stateIncompatible") };
-    case "failed":
-      return { tone: "destructive", label: t("plugins.settings.stateFailed") };
-  }
-}
-
-function pluginStateMeta(state: string): { tone: StatusPillTone; label: string } {
-  switch (state.toLowerCase()) {
-    case "running":
-      return { tone: "success", label: t("plugins.settings.stateRunning") };
-    case "starting":
-      return { tone: "info", label: t("plugins.settings.stateStarting") };
-    case "stopping":
-      return { tone: "warning", label: t("plugins.settings.stateStopping") };
-    case "failed":
-      return { tone: "destructive", label: t("plugins.settings.stateFailed") };
-    case "incompatible":
-      return { tone: "warning", label: t("plugins.settings.stateIncompatible") };
-    default:
-      return { tone: "muted", label: t("plugins.settings.stateDisabled") };
-  }
 }
 
 /**
@@ -237,7 +187,6 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
     fn: (client: PluginsUiClient) => Promise<T>,
   ): Promise<T | null> => withClientForHost(activeHost()?.hostId ?? null, fn);
 
-  // Adapter passed to child drawers/directory views so they always target the current host.
   const childClient: PluginsUiClient = {
     listPlugins: async () => (await withClient((c) => c.listPlugins())) ?? { requestId: "", plugins: [], error: "No connected host" },
     getPluginCatalog: async () => (await withClient((c) => c.getPluginCatalog())) ?? { requestId: "", plugins: [], error: "No connected host" },
@@ -386,29 +335,17 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
     const capturedOpSeq = ++trustOpSeq;
     const isStale = () =>
       disposed || capturedOpSeq !== trustOpSeq || capturedHostKey !== resolvedHostKey();
-    // Lock BEFORE AlertDialog so re-entrant clicks cannot race while open (STD-09).
     trustBusy.set(true);
 
     if (nextChecked) {
-      let choice;
+      let confirmed: boolean;
       try {
-        // Mandatory explicit trusted-code confirmation AlertDialog before enabling.
-        choice = await AlertDialog.show({
-          title: t("plugins.settings.trustConfirmTitle"),
-          description: `${t("plugins.settings.trustConfirmDesc")} (${capturedHostLabel})`,
-          closeOnEscape: true,
-          closeOnBackdropPress: false,
-          actions: [
-            { id: "cancel", label: t("plugins.settings.trustConfirmCancel"), role: "cancel" },
-            { id: "confirm", label: t("plugins.settings.trustConfirmAction"), role: "destructive" },
-          ],
-        });
+        confirmed = await confirmEnablePluginsTrust(capturedHostLabel);
       } catch (err) {
         if (!isStale()) trustBusy.set(false);
         throw err;
       }
-      if (isStale() || choice.action !== "confirm") {
-        // Explicitly preserve `false` when cancelled, dismissed, or host switched.
+      if (isStale() || !confirmed) {
         if (!isStale()) {
           pluginsEnabled.set(false);
           trustBusy.set(false);
@@ -448,24 +385,14 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       disposed || capturedOpSeq !== rowOpSeq || capturedHostKey !== resolvedHostKey();
     rowBusyId.set(plugin.id);
     if (!plugin.enabled) {
-      let choice;
+      let confirmed: boolean;
       try {
-        // Explicit per-plugin trusted-code confirmation bound to captured host (STD-09).
-        choice = await AlertDialog.show({
-          title: t("plugins.settings.pluginEnableConfirmTitle", { pluginId: plugin.id }),
-          description: `${t("plugins.settings.pluginEnableConfirmDesc")} (${capturedHostLabel})`,
-          closeOnEscape: true,
-          closeOnBackdropPress: false,
-          actions: [
-            { id: "cancel", label: t("plugins.settings.trustConfirmCancel"), role: "cancel" },
-            { id: "confirm", label: t("plugins.settings.pluginEnableConfirmAction"), role: "destructive" },
-          ],
-        });
+        confirmed = await confirmEnableSinglePlugin(plugin.id, capturedHostLabel);
       } catch (err) {
         if (!isStale()) rowBusyId.set(null);
         throw err;
       }
-      if (isStale() || choice.action !== "confirm") {
+      if (isStale() || !confirmed) {
         if (!isStale()) rowBusyId.set(null);
         return;
       }
@@ -513,7 +440,6 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
         if (res.error && isPluginPermissionDeniedError(res.error)) {
           permissionDenied.set(true);
         }
-        // Keep previous healthy instance if daemon returned it.
         if (res.plugin) {
           plugins.update((prev) => prev.map((p) => (p.id === plugin.id ? res.plugin! : p)));
         }
@@ -585,23 +511,14 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       disposed || capturedOpSeq !== rowOpSeq || capturedHostKey !== resolvedHostKey();
     const dataDir = resolvePluginDataDirDisplay(plugin.id, plugin.dataDir);
     rowBusyId.set(plugin.id);
-    let choice;
+    let confirmed: boolean;
     try {
-      choice = await AlertDialog.show({
-        title: t("plugins.settings.removeConfirmTitle", { pluginId: plugin.id }),
-        description: `${t("plugins.settings.removeConfirmDesc", { dataDir })} (${capturedHostLabel})`,
-        closeOnEscape: true,
-        closeOnBackdropPress: false,
-        actions: [
-          { id: "cancel", label: t("plugins.settings.removeConfirmCancel"), role: "cancel" },
-          { id: "remove", label: t("plugins.settings.removeConfirmAction"), role: "destructive" },
-        ],
-      });
+      confirmed = await confirmRemovePlugin(plugin.id, dataDir, capturedHostLabel);
     } catch (err) {
       if (!isStale()) rowBusyId.set(null);
       throw err;
     }
-    if (isStale() || choice.action !== "remove") {
+    if (isStale() || !confirmed) {
       if (!isStale()) rowBusyId.set(null);
       return;
     }
@@ -835,166 +752,6 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
     }
   };
 
-  const renderClientExtensionsSection = (): JSX.Element => (
-    <View testID={`${testBase()}-client-extensions`} class="gap-2.5">
-      <View class="flex-row flex-wrap items-center justify-between gap-2">
-        <Text role="header" class="text-xs font-semibold text-foreground">
-          {t("plugins.clientExtensions.heading")}
-        </Text>
-        {() =>
-          isWebPlatform() ? (
-            <Badge
-              testID={`${testBase()}-client-extensions-readonly-badge`}
-              variant="info"
-              size="sm"
-            >
-              {t("plugins.clientExtensions.buildTimeManagedBadge")}
-            </Badge>
-          ) : null
-        }
-      </View>
-
-      {() =>
-        isWebPlatform() ? (
-          <Alert
-            testID={`${testBase()}-client-extensions-web-notice`}
-            variant="info"
-            title={t("plugins.clientExtensions.webNoticeTitle")}
-          >
-            {t("plugins.clientExtensions.webNoticeDesc")}
-          </Alert>
-        ) : null
-      }
-
-      {() =>
-        bundledExtensions().length === 0 ? (
-          <Text
-            testID={`${testBase()}-client-extensions-empty`}
-            class="text-xs text-muted-foreground"
-          >
-            {t("plugins.clientExtensions.empty")}
-          </Text>
-        ) : null
-      }
-
-      <Each of={bundledExtensions()} key={(ext) => ext.id}>
-        {(ext) => {
-          const meta = () => clientExtensionStateMeta(ext().state);
-          return (
-            <Surface
-              testID={`${testBase()}-client-extension-row-${ext().id}`}
-              variant="card"
-              bordered
-              radius="md"
-              class="gap-1.5 p-3"
-            >
-              <View class="flex-row flex-wrap items-center justify-between gap-2">
-                <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
-                  <Text class="text-sm font-semibold text-foreground">{ext().id}</Text>
-                  <Badge variant="outline" size="sm">{`v${ext().version}`}</Badge>
-                  <Badge variant="outline" size="sm">{`API ${ext().api}`}</Badge>
-                  <StatusPill size="sm" tone={meta().tone} dot>{meta().label}</StatusPill>
-                  {() =>
-                    isWebPlatform() ? (
-                      <Badge variant="secondary" size="sm">
-                        {t("plugins.clientExtensions.readOnlyBadge")}
-                      </Badge>
-                    ) : null
-                  }
-                </View>
-              </View>
-              {() =>
-                ext().errorMessage ? (
-                  <StatusPill
-                    size="sm"
-                    tone={ext().state === "incompatible" ? "warning" : "destructive"}
-                    dot
-                  >
-                    {ext().errorMessage}
-                  </StatusPill>
-                ) : null
-              }
-            </Surface>
-          );
-        }}
-      </Each>
-    </View>
-  );
-
-  const renderUpdateProposalsBody = (): JSX.Element => (
-    <View testID={`${testBase()}-update-dialog-body`} class="gap-3 p-4">
-      <View class="gap-1">
-        <Text role="header" class="text-sm font-semibold text-foreground">
-          {t("plugins.settings.updateDialogTitle")}
-        </Text>
-        <Text class="text-xs text-muted-foreground">
-          {t("plugins.settings.updateDialogDesc")}
-        </Text>
-      </View>
-
-      <Separator />
-
-      <Scroll class="max-h-72">
-        <View class="gap-2">
-          {() =>
-            updateProposals().map((proposal) => (
-              <Surface
-                testID={`${testBase()}-update-proposal-${proposal.pluginId}`}
-                variant="muted"
-                bordered
-                radius="md"
-                class="gap-1.5 p-3"
-              >
-                <View class="flex-row flex-wrap items-center justify-between gap-2">
-                  <Text class="text-sm font-semibold text-foreground">{proposal.pluginId}</Text>
-                  <Badge
-                    variant={proposal.clientBundleChanged ? "warning" : "outline"}
-                    size="sm"
-                  >
-                    {proposal.clientBundleChanged
-                      ? t("plugins.settings.updateClientBundleChanged")
-                      : t("plugins.settings.updateClientBundleUnchanged")}
-                  </Badge>
-                </View>
-                <Text class="font-mono text-xs text-muted-foreground">{proposal.source}</Text>
-                <Text class="text-xs text-foreground tabular-nums">
-                  {`${proposal.currentVersion ?? "—"} → ${proposal.targetVersion ?? "—"} · ${proposal.currentRef ?? "—"} → ${proposal.targetRef ?? "—"}`}
-                </Text>
-                {proposal.summary ? (
-                  <Text class="text-xs text-muted-foreground">{proposal.summary}</Text>
-                ) : null}
-              </Surface>
-            ))
-          }
-        </View>
-      </Scroll>
-
-      <View class="flex-row flex-wrap items-center justify-end gap-2 pt-1">
-        <Button
-          testID={`${testBase()}-update-cancel-btn`}
-          variant="outline"
-          size={btnSize()}
-          disabled={updateApplyBusy()}
-          onPress={handleCancelUpdatePreview}
-        >
-          {t("plugins.settings.updateCancelAction")}
-        </Button>
-        <Button
-          testID={`${testBase()}-update-apply-btn`}
-          variant="primary"
-          size={btnSize()}
-          loading={updateApplyBusy()}
-          disabled={updateApplyBusy() || updateProposals().length === 0}
-          onPress={() => void handleApplyUpdates()}
-        >
-          {updateApplyBusy()
-            ? t("plugins.settings.updateApplying")
-            : t("plugins.settings.updateApplyAction")}
-        </Button>
-      </View>
-    </View>
-  );
-
   return (
     <View testID={testBase()} class="gap-6">
       <View class="flex-row flex-wrap items-center justify-between gap-3">
@@ -1047,7 +804,11 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
                 description={t("plugins.settings.noHostDesc")}
               />
               <Separator />
-              {renderClientExtensionsSection()}
+              <ClientExtensionsListSection
+                testBase={testBase()}
+                isWebPlatform={isWebPlatform()}
+                extensions={bundledExtensions()}
+              />
             </View>
           );
         }
@@ -1143,409 +904,73 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
               }
             </Surface>
 
-            {/* Installed Plugins list */}
-            <View class="gap-2">
-              <Text role="header" class="text-xs font-semibold text-foreground">
-                {t("plugins.settings.installedHeading")}
-              </Text>
-              {() => {
-                if (loading() && plugins().length === 0) {
-                  return (
-                    <View testID={`${testBase()}-loading`} class="flex-row items-center justify-center gap-2 py-6">
-                      <Spinner size="sm" />
-                      <Text class="text-xs text-muted-foreground">{t("plugins.settings.loading")}</Text>
-                    </View>
-                  );
-                }
-                const list = plugins();
-                if (list.length === 0) {
-                  return (
-                    <Empty
-                      testID={`${testBase()}-installed-empty`}
-                      icon="sparkles"
-                      title={t("plugins.settings.installedEmptyTitle")}
-                      description={t("plugins.settings.installedEmptyDesc")}
-                    />
-                  );
-                }
-                return list.map((plugin) => {
-                  const meta = pluginStateMeta(plugin.state);
-                  const schema = () => resolvePluginSchema(plugin.id);
-                  const rowMsg = () => rowMessages()[plugin.id] ?? null;
-                  const busy = () => rowBusyId() === plugin.id;
-
-                  return (
-                    <Surface
-                      testID={`${testBase()}-plugin-row-${plugin.id}`}
-                      variant="card"
-                      bordered
-                      radius="md"
-                      class="gap-2.5 p-3"
-                    >
-                      <View class="flex-row flex-wrap items-start justify-between gap-2">
-                        <View class="min-w-0 flex-1 gap-1">
-                          <View class="flex-row flex-wrap items-center gap-2">
-                            <Text class="text-sm font-semibold text-foreground">
-                              {plugin.name?.trim() || plugin.id}
-                            </Text>
-                            <Badge variant="outline" size="sm">{`v${plugin.version}`}</Badge>
-                            <StatusPill size="sm" tone={meta.tone} dot>{meta.label}</StatusPill>
-                            {plugin.required ? (
-                              <Badge variant="warning" size="sm">
-                                {t("plugins.settings.requiredBadge")}
-                              </Badge>
-                            ) : null}
-                          </View>
-                          {plugin.description ? (
-                            <Text class="text-xs text-muted-foreground">{plugin.description}</Text>
-                          ) : null}
-                          <Text class="font-mono text-xs text-muted-foreground">
-                            {t("plugins.settings.dataDirLabel", {
-                              path: resolvePluginDataDirDisplay(plugin.id, plugin.dataDir),
-                            })}
-                          </Text>
-                        </View>
-
-                        <View class="flex-row flex-wrap items-center gap-1.5">
-                          <Button
-                            testID={`${testBase()}-toggle-btn-${plugin.id}`}
-                            variant="outline"
-                            size={btnSize()}
-                            disabled={busy() || permissionDenied()}
-                            onPress={() => void handleToggleEnabled(plugin)}
-                          >
-                            {plugin.enabled
-                              ? t("plugins.settings.disableAction")
-                              : t("plugins.settings.enableAction")}
-                          </Button>
-                          <Button
-                            testID={`${testBase()}-reload-btn-${plugin.id}`}
-                            variant="outline"
-                            size={btnSize()}
-                            loading={busy()}
-                            disabled={busy() || permissionDenied()}
-                            onPress={() => void handleReload(plugin)}
-                          >
-                            {t("plugins.settings.reloadAction")}
-                          </Button>
-                          <Button
-                            testID={`${testBase()}-logs-btn-${plugin.id}`}
-                            variant="outline"
-                            size={btnSize()}
-                            onPress={() => logsPluginId.set(plugin.id)}
-                          >
-                            {t("plugins.settings.logsAction")}
-                          </Button>
-                          <Button
-                            testID={`${testBase()}-inspect-btn-${plugin.id}`}
-                            variant="outline"
-                            size={btnSize()}
-                            onPress={() => inspectPluginId.set(plugin.id)}
-                          >
-                            {t("settings.plugins.gallery.page.tabs.details")}
-                          </Button>
-                          {() =>
-                            schema() ? (
-                              <Button
-                                testID={`${testBase()}-settings-btn-${plugin.id}`}
-                                variant={expandedSettingsId() === plugin.id ? "primary" : "outline"}
-                                size={btnSize()}
-                                onPress={() =>
-                                  expandedSettingsId.set(
-                                    expandedSettingsId() === plugin.id ? null : plugin.id,
-                                  )
-                                }
-                              >
-                                {t("plugins.settings.settingsAction")}
-                              </Button>
-                            ) : null
-                          }
-                          <Button
-                            testID={`${testBase()}-remove-btn-${plugin.id}`}
-                            variant="destructive"
-                            size={btnSize()}
-                            disabled={busy() || permissionDenied()}
-                            onPress={() => void handleRemove(plugin)}
-                          >
-                            {t("plugins.settings.removeAction")}
-                          </Button>
-                        </View>
-                      </View>
-
-                      <View class="flex-row flex-wrap items-center justify-between gap-2">
-                        <Switch
-                          testID={`${testBase()}-required-switch-${plugin.id}`}
-                          size="sm"
-                          checked={plugin.required}
-                          disabled={busy() || permissionDenied()}
-                          accessibilityLabel={`${plugin.id} ${t("plugins.settings.requiredToggleLabel")}`}
-                          onChange={({ checked }) => void handleToggleRequired(plugin, checked)}
-                        >
-                          {t("plugins.settings.requiredToggleLabel")}
-                        </Switch>
-                        {plugin.source ? (
-                          <Text class="font-mono text-xs text-muted-foreground">
-                            {t("plugins.settings.sourceLabel", { source: plugin.source })}
-                          </Text>
-                        ) : null}
-                      </View>
-
-                      {() =>
-                        rowMsg() ? (
-                          <StatusPill
-                            testID={`${testBase()}-plugin-msg-${plugin.id}`}
-                            size="sm"
-                            tone={rowMsg()!.tone}
-                            dot
-                          >
-                            {rowMsg()!.text}
-                          </StatusPill>
-                        ) : plugin.error ? (
-                          <StatusPill size="sm" tone="destructive" dot>
-                            {safePluginErrorText(plugin.error)}
-                          </StatusPill>
-                        ) : null
-                      }
-
-                      {() =>
-                        expandedSettingsId() === plugin.id && schema() ? (
-                          <DeclarativeSchemaForm
-                            testID={`${testBase()}-schema-form-${plugin.id}`}
-                            schema={schema()!}
-                            onAction={(actionId, values) =>
-                              props.onSchemaAction?.(plugin.id, actionId, values)
-                            }
-                          />
-                        ) : null
-                      }
-                    </Surface>
-                  );
-                });
-              }}
-            </View>
+            <InstalledPluginsTab
+              testBase={testBase()}
+              btnSize={btnSize()}
+              loading={loading()}
+              permissionDenied={permissionDenied()}
+              plugins={plugins()}
+              rowBusyId={rowBusyId()}
+              rowMessages={rowMessages()}
+              expandedSettingsId={expandedSettingsId()}
+              resolvePluginSchema={resolvePluginSchema}
+              onToggleEnabled={(plugin) => void handleToggleEnabled(plugin)}
+              onReload={(plugin) => void handleReload(plugin)}
+              onOpenLogs={(pluginId) => logsPluginId.set(pluginId)}
+              onInspect={(pluginId) => inspectPluginId.set(pluginId)}
+              onToggleSettings={(pluginId) =>
+                expandedSettingsId.set(expandedSettingsId() === pluginId ? null : pluginId)
+              }
+              onRemove={(plugin) => void handleRemove(plugin)}
+              onToggleRequired={(plugin, checked) => void handleToggleRequired(plugin, checked)}
+              onSchemaAction={props.onSchemaAction}
+            />
 
             <Separator />
 
-            {/* Local Directory Inspect -> Install */}
-            <View class="gap-2.5">
-              <Text role="header" class="text-xs font-semibold text-foreground">
-                {t("plugins.settings.dirInstallHeading")}
-              </Text>
-              <View class="flex-row flex-wrap items-center gap-1.5">
-                {[
-                  { id: "host-monitor", path: "plugin-examples/host-monitor" },
-                  { id: "git-status", path: "plugin-examples/git-status" },
-                ].map((example) => (
-                  <Button
-                    testID={`${testBase()}-dir-quickfill-${example.id}`}
-                    variant="outline"
-                    size="sm"
-                    disabled={dirInspectBusy() || dirInstallBusy() || permissionDenied()}
-                    onPress={() => {
-                      dirPath.set(example.path);
-                      dirPathError.set(null);
-                      dirStatus.set(null);
-                    }}
-                  >
-                    {example.path}
-                  </Button>
-                ))}
-              </View>
-              <View class="flex-row flex-wrap items-end gap-2">
-                <View class="min-w-60 flex-1">
-                  <Field
-                    label={t("plugins.settings.dirPathLabel")}
-                    error={dirPathError() ?? undefined}
-                    loading={dirInspectBusy() || dirInstallBusy()}
-                  >
-                    <Input
-                      testID={`${testBase()}-dir-path-input`}
-                      size={btnSize()}
-                      value={dirPath()}
-                      placeholder={t("plugins.settings.dirPathPlaceholder")}
-                      onChange={({ value }) => {
-                        dirPath.set(value);
-                        if (dirPathError()) dirPathError.set(null);
-                      }}
-                    />
-                  </Field>
-                </View>
-                <Button
-                  testID={`${testBase()}-dir-inspect-btn`}
-                  variant="outline"
-                  size={btnSize()}
-                  loading={dirInspectBusy()}
-                  disabled={dirInspectBusy() || dirInstallBusy() || permissionDenied()}
-                  onPress={() => void handleInspectDirectory()}
-                >
-                  {t("plugins.settings.dirInspectAction")}
-                </Button>
-                <Button
-                  testID={`${testBase()}-dir-install-btn`}
-                  variant="primary"
-                  size={btnSize()}
-                  loading={dirInstallBusy()}
-                  disabled={dirInstallBusy() || dirInspectBusy() || permissionDenied()}
-                  onPress={() => void handleInstallDirectory()}
-                >
-                  {t("plugins.settings.dirInstallAction")}
-                </Button>
-              </View>
-
-              {() => {
-                const info = dirInspection();
-                if (!info) return null;
-                const safeOverview = sanitizeOverviewMarkdown(info.overviewMarkdown);
-                return (
-                  <Surface
-                    testID={`${testBase()}-dir-inspection-card`}
-                    variant="muted"
-                    bordered
-                    radius="md"
-                    class="gap-2 p-3"
-                  >
-                    <Text class="text-xs font-semibold text-foreground">
-                      {t("plugins.settings.dirInspectTitle")}
-                    </Text>
-                    <Text class="text-xs text-foreground tabular-nums">
-                      {t("plugins.settings.dirInspectMeta", {
-                        id: info.id,
-                        version: info.version,
-                        lyrel: info.lyrel,
-                      })}
-                    </Text>
-                    <Text class="font-mono text-xs text-muted-foreground">
-                      {t("plugins.settings.dirInspectServer", { server: info.server })}
-                    </Text>
-                    <View class="flex-row flex-wrap gap-1.5">
-                      {info.hasClient ? (
-                        <Badge variant="info" size="sm">
-                          {t("plugins.settings.dirInspectClientFlag")}
-                        </Badge>
-                      ) : null}
-                      {info.hasBuild ? (
-                        <Badge variant="outline" size="sm">
-                          {t("plugins.settings.dirInspectBuildFlag")}
-                        </Badge>
-                      ) : null}
-                    </View>
-                    {info.permissions && info.permissions.length > 0 ? (
-                      <Text class="text-xs text-muted-foreground">
-                        {t("plugins.settings.dirInspectPermissions", {
-                          permissions: info.permissions.join(", "),
-                        })}
-                      </Text>
-                    ) : null}
-                    {info.warnings.length > 0 ? (
-                      <Text class="text-xs text-warning">
-                        {t("plugins.settings.dirInspectWarnings", {
-                          warnings: info.warnings.join("; "),
-                        })}
-                      </Text>
-                    ) : null}
-                    {safeOverview ? <TextView markdown={safeOverview} links="report" /> : null}
-                  </Surface>
-                );
+            <LocalGitInstallSection
+              testBase={testBase()}
+              btnSize={btnSize()}
+              permissionDenied={permissionDenied()}
+              dirPath={dirPath()}
+              dirPathError={dirPathError()}
+              dirInspectBusy={dirInspectBusy()}
+              dirInstallBusy={dirInstallBusy()}
+              dirInspection={dirInspection()}
+              dirStatus={dirStatus()}
+              onDirPathChange={(value) => {
+                dirPath.set(value);
+                if (dirPathError()) dirPathError.set(null);
               }}
-
-              {() =>
-                dirStatus() ? (
-                  <StatusPill
-                    testID={`${testBase()}-dir-status`}
-                    size="sm"
-                    tone={dirStatus()!.tone}
-                    dot
-                  >
-                    {dirStatus()!.text}
-                  </StatusPill>
-                ) : null
-              }
-            </View>
-
-            <Separator />
-
-            {/* Managed Git (:subdir / --ref) Install */}
-            <View class="gap-2.5">
-              <Text role="header" class="text-xs font-semibold text-foreground">
-                {t("plugins.settings.gitInstallHeading")}
-              </Text>
-              <View class="gap-2">
-                <Field
-                  label={t("plugins.settings.gitSourceLabel")}
-                  error={gitSourceError() ?? undefined}
-                  loading={gitInstallBusy()}
-                >
-                  <Input
-                    testID={`${testBase()}-git-source-input`}
-                    size={btnSize()}
-                    value={gitSource()}
-                    placeholder={t("plugins.settings.gitSourcePlaceholder")}
-                    onChange={({ value }) => {
-                      gitSource.set(value);
-                      if (gitSourceError()) gitSourceError.set(null);
-                    }}
-                  />
-                </Field>
-                <View class="flex-row flex-wrap items-end gap-2">
-                  <View class="min-w-44 flex-1">
-                    <Field
-                      label={t("plugins.settings.gitSubdirLabel")}
-                      error={gitSubdirError() ?? undefined}
-                    >
-                      <Input
-                        testID={`${testBase()}-git-subdir-input`}
-                        size={btnSize()}
-                        value={gitSubdir()}
-                        placeholder={t("plugins.settings.gitSubdirPlaceholder")}
-                        onChange={({ value }) => {
-                          gitSubdir.set(value);
-                          if (gitSubdirError()) gitSubdirError.set(null);
-                        }}
-                      />
-                    </Field>
-                  </View>
-                  <View class="min-w-40 flex-1">
-                    <Field
-                      label={t("plugins.settings.gitRefLabel")}
-                      error={gitRefError() ?? undefined}
-                    >
-                      <Input
-                        testID={`${testBase()}-git-ref-input`}
-                        size={btnSize()}
-                        value={gitRef()}
-                        placeholder={t("plugins.settings.gitRefPlaceholder")}
-                        onChange={({ value }) => {
-                          gitRef.set(value);
-                          if (gitRefError()) gitRefError.set(null);
-                        }}
-                      />
-                    </Field>
-                  </View>
-                  <Button
-                    testID={`${testBase()}-git-install-btn`}
-                    variant="primary"
-                    size={btnSize()}
-                    loading={gitInstallBusy()}
-                    disabled={gitInstallBusy() || permissionDenied()}
-                    onPress={() => void handleInstallGit()}
-                  >
-                    {t("plugins.settings.gitInstallAction")}
-                  </Button>
-                </View>
-              </View>
-              {() =>
-                gitStatus() ? (
-                  <StatusPill
-                    testID={`${testBase()}-git-status`}
-                    size="sm"
-                    tone={gitStatus()!.tone}
-                    dot
-                  >
-                    {gitStatus()!.text}
-                  </StatusPill>
-                ) : null
-              }
-            </View>
+              onDirQuickfill={(path) => {
+                dirPath.set(path);
+                dirPathError.set(null);
+                dirStatus.set(null);
+              }}
+              onInspectDirectory={() => void handleInspectDirectory()}
+              onInstallDirectory={() => void handleInstallDirectory()}
+              gitSource={gitSource()}
+              gitSubdir={gitSubdir()}
+              gitRef={gitRef()}
+              gitSourceError={gitSourceError()}
+              gitSubdirError={gitSubdirError()}
+              gitRefError={gitRefError()}
+              gitInstallBusy={gitInstallBusy()}
+              gitStatus={gitStatus()}
+              onGitSourceChange={(value) => {
+                gitSource.set(value);
+                if (gitSourceError()) gitSourceError.set(null);
+              }}
+              onGitSubdirChange={(value) => {
+                gitSubdir.set(value);
+                if (gitSubdirError()) gitSubdirError.set(null);
+              }}
+              onGitRefChange={(value) => {
+                gitRef.set(value);
+                if (gitRefError()) gitRefError.set(null);
+              }}
+              onInstallGit={() => void handleInstallGit()}
+            />
 
             <Separator />
 
@@ -1654,51 +1079,25 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
 
             <Separator />
 
-            {renderClientExtensionsSection()}
+            <ClientExtensionsListSection
+              testBase={testBase()}
+              isWebPlatform={isWebPlatform()}
+              extensions={bundledExtensions()}
+            />
           </View>
         );
       }}
 
-      {/* Two-phase Git update preview -> apply Dialog (desktop) / Sheet (mobile) */}
-      {() =>
-        isMobile() ? (
-          <Sheet
-            testID={`${testBase()}-update-dialog`}
-            open={updateDialogOpen()}
-            side="bottom"
-            detents={["medium", "large"]}
-            grabber
-            closeOnEscape={!updateApplyBusy()}
-            closeOnBackdropPress={!updateApplyBusy()}
-            closeOnSwipe={!updateApplyBusy()}
-            autoFocus
-            class="rounded-t-xl border border-border-accent bg-surface-0"
-            backdropClass="bg-overlay-backdrop"
-            accessibilityLabel={t("plugins.settings.updateDialogTitle")}
-            onOpenChange={({ open }) => {
-              if (!open) handleCancelUpdatePreview();
-            }}
-          >
-            {renderUpdateProposalsBody()}
-          </Sheet>
-        ) : (
-          <Dialog
-            testID={`${testBase()}-update-dialog`}
-            open={updateDialogOpen()}
-            closeOnEscape={!updateApplyBusy()}
-            closeOnBackdropPress={!updateApplyBusy()}
-            autoFocus
-            class="max-w-xl rounded-xl border border-border-accent bg-surface-0 shadow-lg"
-            backdropClass="bg-overlay-backdrop"
-            accessibilityLabel={t("plugins.settings.updateDialogTitle")}
-            onOpenChange={({ open }) => {
-              if (!open) handleCancelUpdatePreview();
-            }}
-          >
-            {renderUpdateProposalsBody()}
-          </Dialog>
-        )
-      }
+      <PluginGitUpdateDialog
+        testBase={testBase()}
+        isMobile={isMobile()}
+        btnSize={btnSize()}
+        open={updateDialogOpen()}
+        applyBusy={updateApplyBusy()}
+        proposals={updateProposals()}
+        onCancel={handleCancelUpdatePreview}
+        onApply={() => void handleApplyUpdates()}
+      />
 
       {/* 5-tab Installed Plugin Detail overlay */}
       <AdaptiveModalSheet

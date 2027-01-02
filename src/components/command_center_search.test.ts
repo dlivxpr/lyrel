@@ -5,17 +5,17 @@ import {
   mergeQuickOpenEntries,
   searchQuickOpenFiles,
 } from "./command_center_search";
-import type { DirectoryWorkspaceView } from "./directory_state";
+import type { DirectoryWorkspaceView } from "../store/workspace_catalog_store";
 import { normalizeShortcutOverride, shortcutConflicts } from "../store/shortcuts_store";
 import { cycleWorkspaceIndex, orderRecentWorkspaces } from "../store/workspace_mru_store";
 
-test("Ticket 05 fuzzy match prefers contiguous spans and rejects unmatched characters", () => {
+test("fuzzy match prefers contiguous spans and rejects unmatched characters", () => {
   expect(fuzzyMatch("wOrk workspace", "Workspace")).toEqual([5, 6, 7, 8, 9, 10, 11, 12, 13]);
   expect(fuzzyMatch("Release Notes", "rln")).toEqual([0, 2, 8]);
   expect(fuzzyMatch("Release Notes", "tr")).toBe(null);
 });
 
-test("Ticket 05 Forge query keeps PR and MR numbers distinct", () => {
+test("Forge query keeps PR and MR numbers distinct", () => {
   expect(changeRequestQuery("  #42 ")).toEqual({ prefix: "#", number: 42 });
   expect(changeRequestQuery("!42")).toEqual({ prefix: "!", number: 42 });
   expect(changeRequestQuery("patch #42")).toBe(null);
@@ -26,7 +26,7 @@ function workspace(hostId: string, workspaceId: string, updatedAt: string): Dire
   return { hostId, workspaceId, updatedAt, hostLabel: hostId, displayName: workspaceId, cwd: ".", labels: [], pinned: false, fromCache: false, serviceHealth: "idle" };
 }
 
-test("Ticket 05 MRU distinguishes hosts with identical workspace IDs and drops stale visits", () => {
+test("MRU distinguishes hosts with identical workspace IDs and drops stale visits", () => {
   const local = workspace("local", "alpha", "2026-03-03");
   const remote = workspace("remote", "alpha", "2026-03-01");
   const noVisit = workspace("remote", "beta", "2026-03-02");
@@ -37,7 +37,7 @@ test("Ticket 05 MRU distinguishes hosts with identical workspace IDs and drops s
   expect(cycleWorkspaceIndex(2, 1, 3)).toBe(0);
 });
 
-test("Ticket 05 shortcut conflicts include common aliases and proper chord prefixes", () => {
+test("shortcut conflicts include common aliases and proper chord prefixes", () => {
   expect(shortcutConflicts("Control+Option+K", "alt+ctrl+k")).toBe(true);
   expect(shortcutConflicts("control+k", "ctrl+k shift+r")).toBe(true);
   expect(shortcutConflicts("ctrl+k shift+r", "ctrl+k shift+s")).toBe(false);
@@ -46,7 +46,7 @@ test("Ticket 05 shortcut conflicts include common aliases and proper chord prefi
   expect(normalizeShortcutOverride("escape")).toBe(null);
 });
 
-test("Slice C Quick Open: searchQuickOpenFiles queries directorySuggestions for deep files, normalizes Windows paths, and merges openTabs + MRU", async () => {
+test("Quick Open: searchQuickOpenFiles queries directorySuggestions for deep files, normalizes Windows paths, and merges openTabs + MRU", async () => {
   const calls: Array<{ cwd: string; query: string }> = [];
   const results = await searchQuickOpenFiles({
     api: {
@@ -80,7 +80,7 @@ test("Slice C Quick Open: searchQuickOpenFiles queries directorySuggestions for 
   ]);
 });
 
-test("Slice C Quick Open: searchQuickOpenFiles gracefully falls back to fileExplorerList when directorySuggestions fails or is unavailable", async () => {
+test("Quick Open: searchQuickOpenFiles gracefully falls back to fileExplorerList when directorySuggestions fails or is unavailable", async () => {
   const fallback = await searchQuickOpenFiles({
     api: {
       async fileExplorerList(_cwd, rel) {

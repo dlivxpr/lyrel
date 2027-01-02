@@ -10,7 +10,7 @@ import { t } from "nsh/i18n";
 import { formatElapsedMs } from "./dictationStore";
 
 const BAR_WEIGHTS = [0.48, 0.82, 1.0, 0.72, 0.42] as const;
-const PASEO_BAR_WEIGHTS = [0.68, 1.0, 0.74] as const;
+const THREE_BAR_WEIGHTS = [0.68, 1.0, 0.74] as const;
 
 /** Props for the native-animated [`AudioLevelMeter`] indicator. */
 export interface AudioLevelMeterProps {
@@ -23,8 +23,8 @@ export interface AudioLevelMeterProps {
    * (zero per-frame TSX `signal.set()` calls).
    */
   levelAnim?: AnimatedValue;
-  /** Visual variant (`"default"` 5-bar meter, or `"paseo"` 3-bar Paseo VolumeMeter). */
-  variant?: "default" | "paseo";
+  /** Visual variant (`"default"` 5-bar meter, or `"threeBar"` 3-bar volume meter). */
+  variant?: "default" | "threeBar";
   /** Color tone (`"default"` semantic tokens, or `"on-accent"` for Paseo accent DictationOverlay). */
   tone?: "default" | "on-accent";
   /** Optional override for system `reduceMotion()` (used in previews and headless tests). */
@@ -46,7 +46,7 @@ export interface AudioLevelMeterProps {
 export function AudioLevelMeter(props: AudioLevelMeterProps): JSX.Element {
   const fallbackLevel = createAnimatedValue(0);
   const levelNode = props.levelAnim ?? fallbackLevel;
-  const isPaseo = () => props.variant === "paseo";
+  const isThreeBar = () => props.variant === "threeBar";
   const isOnAccent = () => props.tone === "on-accent";
 
   const defaultScales = BAR_WEIGHTS.map((weight) =>
@@ -55,7 +55,7 @@ export function AudioLevelMeter(props: AudioLevelMeterProps): JSX.Element {
       outputRange: [0.18, weight],
     }),
   );
-  const paseoScales = PASEO_BAR_WEIGHTS.map((weight) =>
+  const threeBarScales = THREE_BAR_WEIGHTS.map((weight) =>
     levelNode.interpolate({
       inputRange: [0, 1],
       outputRange: [0.35, weight],
@@ -74,7 +74,7 @@ export function AudioLevelMeter(props: AudioLevelMeterProps): JSX.Element {
           ? t("voice.dictation.levelMeterReducedLabel")
           : t("voice.dictation.levelMeterLabel")
       }
-      class={`flex-row items-center ${isPaseo() ? "gap-3" : "gap-2"} ${props.class ?? ""}`}
+      class={`flex-row items-center ${isThreeBar() ? "gap-3" : "gap-2"} ${props.class ?? ""}`}
     >
       {() => {
         if (isReduced()) {
@@ -89,13 +89,13 @@ export function AudioLevelMeter(props: AudioLevelMeterProps): JSX.Element {
           );
         }
 
-        if (isPaseo()) {
+        if (isThreeBar()) {
           return (
             <View
               testID="audio-level-meter-bars"
               class="h-6 w-10 flex-row items-center justify-center gap-1.5"
             >
-              {paseoScales.map((scaleY, idx) => (
+              {threeBarScales.map((scaleY, idx) => (
                 <View
                   testID={`audio-level-bar-${idx}`}
                   class={

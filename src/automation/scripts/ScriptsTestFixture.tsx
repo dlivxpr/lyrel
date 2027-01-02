@@ -8,7 +8,7 @@ import type {
   ScriptStatusUpdateDto,
   ScriptTunnelResultDto,
 } from "lyrel-native";
-import { WorkspaceServiceSlot } from "../../components/Sidebar";
+import { WorkspaceServiceSlot } from "../../sidebar/WorkspaceServiceSlot";
 import { Button, Surface } from "../../ui";
 import { WorkspaceScriptsButton } from "./WorkspaceScriptsButton";
 import { WorkspaceScriptsPanel } from "./WorkspaceScriptsPanel";

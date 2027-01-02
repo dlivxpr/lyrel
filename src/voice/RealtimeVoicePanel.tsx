@@ -674,7 +674,7 @@ export interface RealtimeVoiceOverlayProps {
 /**
  * Paseo-aligned compact inline `RealtimeVoiceOverlay` replacing the composer footer
  * while Realtime Voice is active for the current Agent session:
- * - Centered horizontal 3-bar `VolumeMeter` (`VoiceLevelBars` `"paseo"` variant) + thinking/speaking cue
+ * - Centered horizontal 3-bar `VolumeMeter` (`VoiceLevelBars` `"threeBar"` variant) + thinking/speaking cue
  * - Mute circle button (`mic` on `bg-surface-0 border-border` -> `mic-off` on `bg-destructive` when muted)
  * - Solid red Stop circle button (`square` in `primary-foreground` on `bg-status-danger`)
  */
@@ -703,7 +703,7 @@ export function RealtimeVoiceOverlay(props: RealtimeVoiceOverlayProps): JSX.Elem
     >
       <View class="min-w-0 flex-1 flex-row items-center justify-center gap-3">
         <VoiceLevelBars
-          variant="paseo"
+          variant="threeBar"
           showTimer={false}
           state={store().state()}
           muted={isMuted()}

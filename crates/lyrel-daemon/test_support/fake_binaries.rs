@@ -1,67 +1,67 @@
+#[path = "fakes/cloudflared.rs"]
+mod m_cloudflared;
+#[path = "fakes/fake_acp.rs"]
+mod m_fake_acp;
+#[path = "fakes/fake_acp_agent.rs"]
+mod m_fake_acp_agent;
+#[path = "fakes/fake_claude.rs"]
+mod m_fake_claude;
+#[path = "fakes/fake_cli.rs"]
+mod m_fake_cli;
+#[path = "fakes/fake_codex.rs"]
+mod m_fake_codex;
+#[path = "fakes/fake_muse.rs"]
+mod m_fake_muse;
+#[path = "fakes/fake_omp.rs"]
+mod m_fake_omp;
+#[path = "fakes/fake_omp_v19.rs"]
+mod m_fake_omp_v19;
+#[path = "fakes/fake_opencode.rs"]
+mod m_fake_opencode;
+#[path = "fakes/fake_opencode_v27.rs"]
+mod m_fake_opencode_v27;
+#[path = "fakes/fake_pi.rs"]
+mod m_fake_pi;
+#[path = "fakes/fake_pi_v1_12.rs"]
+mod m_fake_pi_v1_12;
+#[path = "fakes/fake_rpc_echo.rs"]
+mod m_fake_rpc_echo;
+#[path = "fakes/fake_wrapper.rs"]
+mod m_fake_wrapper;
 #[path = "fakes/gh.rs"]
 mod m_gh;
 #[path = "fakes/glab.rs"]
 mod m_glab;
-#[path = "fakes/tea.rs"]
-mod m_tea;
-#[path = "fakes/cloudflared.rs"]
-mod m_cloudflared;
-#[path = "fakes/tailscale.rs"]
-mod m_tailscale;
-#[path = "fakes/script.rs"]
-mod m_script;
-#[path = "fakes/script_cloudflared.rs"]
-mod m_script_cloudflared;
-#[path = "fakes/fake_claude.rs"]
-mod m_fake_claude;
-#[path = "fakes/fake_codex.rs"]
-mod m_fake_codex;
-#[path = "fakes/fake_wrapper.rs"]
-mod m_fake_wrapper;
-#[path = "fakes/fake_opencode.rs"]
-mod m_fake_opencode;
-#[path = "fakes/fake_rpc_echo.rs"]
-mod m_fake_rpc_echo;
-#[path = "fakes/fake_pi.rs"]
-mod m_fake_pi;
-#[path = "fakes/fake_omp.rs"]
-mod m_fake_omp;
-#[path = "fakes/fake_acp.rs"]
-mod m_fake_acp;
-#[path = "fakes/fake_muse.rs"]
-mod m_fake_muse;
-#[path = "fakes/fake_omp_v19.rs"]
-mod m_fake_omp_v19;
-#[path = "fakes/fake_pi_v1_12.rs"]
-mod m_fake_pi_v1_12;
-#[path = "fakes/fake_acp_parity.rs"]
-mod m_fake_acp_parity;
-#[path = "fakes/fake_opencode_v27.rs"]
-mod m_fake_opencode_v27;
-#[path = "fakes/fake_cli.rs"]
-mod m_fake_cli;
-#[path = "fakes/usage_omp.rs"]
-mod m_usage_omp;
-#[path = "fakes/usage_agy.rs"]
-mod m_usage_agy;
-#[path = "fakes/usage_muse.rs"]
-mod m_usage_muse;
-#[path = "fakes/voice_worker.rs"]
-mod m_voice_worker;
 #[path = "fakes/hello_plugin.rs"]
 mod m_hello_plugin;
+#[path = "fakes/hook_and_tool_plugin.rs"]
+mod m_hook_and_tool_plugin;
 #[path = "fakes/hook_plugin.rs"]
 mod m_hook_plugin;
 #[path = "fakes/provider_plugin.rs"]
 mod m_provider_plugin;
-#[path = "fakes/usage_omp_sleep.rs"]
-mod m_usage_omp_sleep;
-#[path = "fakes/usage_omp_overflow_hang.rs"]
-mod m_usage_omp_overflow_hang;
-#[path = "fakes/slice_b_hook_tool.rs"]
-mod m_slice_b_hook_tool;
+#[path = "fakes/script.rs"]
+mod m_script;
+#[path = "fakes/script_cloudflared.rs"]
+mod m_script_cloudflared;
 #[path = "fakes/speech_worker.rs"]
 mod m_speech_worker;
+#[path = "fakes/tailscale.rs"]
+mod m_tailscale;
+#[path = "fakes/tea.rs"]
+mod m_tea;
+#[path = "fakes/usage_agy.rs"]
+mod m_usage_agy;
+#[path = "fakes/usage_muse.rs"]
+mod m_usage_muse;
+#[path = "fakes/usage_omp.rs"]
+mod m_usage_omp;
+#[path = "fakes/usage_omp_overflow_hang.rs"]
+mod m_usage_omp_overflow_hang;
+#[path = "fakes/usage_omp_sleep.rs"]
+mod m_usage_omp_sleep;
+#[path = "fakes/voice_worker.rs"]
+mod m_voice_worker;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -69,7 +69,11 @@ fn main() {
         .windows(2)
         .find(|w| w[0] == "--lyrel-fake-mode")
         .map(|w| w[1].clone())
-        .or_else(|| std::env::var("LYREL_FAKE_MODE").ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            std::env::var("LYREL_FAKE_MODE")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| {
             let arg0 = std::env::args_os().next().unwrap_or_default();
             let path = std::path::Path::new(&arg0);
@@ -97,7 +101,7 @@ fn main() {
         "fake_muse" => m_fake_muse::run(),
         "fake_omp_v19" => m_fake_omp_v19::run(),
         "fake_pi_v1_12" => m_fake_pi_v1_12::run(),
-        "fake_acp_parity" => m_fake_acp_parity::run(),
+        "fake_acp_agent" => m_fake_acp_agent::run(),
         "fake_opencode_v27" => m_fake_opencode_v27::run(),
         "fake_cli" => m_fake_cli::run(),
         "usage_omp" => m_usage_omp::run(),
@@ -109,8 +113,11 @@ fn main() {
         "provider_plugin" => m_provider_plugin::run(),
         "usage_omp_sleep" => m_usage_omp_sleep::run(),
         "usage_omp_overflow_hang" => m_usage_omp_overflow_hang::run(),
-        "slice_b_hook_tool" => m_slice_b_hook_tool::run(),
+        "hook_and_tool_plugin" => m_hook_and_tool_plugin::run(),
         "speech_worker" => m_speech_worker::run(),
-        other => { eprintln!("lyrel-test-fake: unknown mode '{other}'"); std::process::exit(127); }
+        other => {
+            eprintln!("lyrel-test-fake: unknown mode '{other}'");
+            std::process::exit(127);
+        }
     }
 }

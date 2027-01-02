@@ -1,4 +1,4 @@
-//! Offline Fake Executable contract tests for Slice 2 Ticket 05:
+//! Offline Fake Executable contract tests for ACP and Muse providers:
 //! - Shared pure-Rust ndjson stdio `AcpClient` (bounded line reader, `session/new`, `session/load`,
 //!   `session/resume`, streaming updates, ACP client terminals, dynamic `configOptions`, ordered
 //!   permission options with **multiple `allow` NEVER auto-allowing**, `OnDemand` snapshot refresh
@@ -12,12 +12,12 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc};
+use std::sync::Arc;
 use std::time::Duration;
 
-use lyrel_daemon::agent_manager::{AgentManager, AgentManagerConfig, CreateAgentInput};
 use lyrel_daemon::agent_queue::AgentMessageQueueStore;
-use lyrel_daemon::agent_types::{
+use lyrel_daemon::agents::{AgentManager, AgentManagerConfig, CreateAgentInput};
+use lyrel_daemon::agents::{
     AgentPromptInput, AgentSessionConfig, AgentStreamEvent, CatalogRefreshPolicy,
     McpSessionEndpoint, PermissionOption, PermissionOptionKind, PermissionResponse, ProviderClient,
     ToolPolicy, UnmatchedToolPolicy,
@@ -29,7 +29,7 @@ use lyrel_daemon::managed_processes::{
     ProcessTerminator, TerminateRequest,
 };
 use lyrel_daemon::provider_snapshots::ProviderSnapshotManager;
-use lyrel_daemon::providers::acp_client::{
+use lyrel_daemon::providers::acp::{
     AcpPermissionDecision, AcpProvider, AcpProviderSpec, evaluate_acp_permission,
     parse_permission_options, select_unique_allow_option,
 };
@@ -416,7 +416,7 @@ async fn acp_resume_and_load_fallback_and_on_demand_disk_cache() {
         log_resume.to_string_lossy().into_owned(),
     );
     let resume_provider = AcpProvider::new(resume_spec, None);
-    let handle = lyrel_daemon::agent_types::AgentPersistenceHandle {
+    let handle = lyrel_daemon::agents::AgentPersistenceHandle {
         provider: "acp-resume".to_owned(),
         session_id: "sess_prev".to_owned(),
         is_session_id: true,
@@ -1120,7 +1120,7 @@ async fn agent_manager_does_not_auto_approve_multiple_allow_options() {
 
     let perm = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(lyrel_daemon::agent_manager::AgentManagerEvent::PermissionRequested {
+            if let Ok(lyrel_daemon::agents::AgentManagerEvent::PermissionRequested {
                 request,
                 ..
             }) = mgr_rx.recv().await

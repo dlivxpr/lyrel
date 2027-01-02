@@ -1,8 +1,8 @@
 /**
- * Packages workspace-scoped inline Review draft comments (`code_workflow_store`)
+ * Packages workspace-scoped inline Review draft comments (`code_review_store`)
  * into a structured `review_annotation` **Attachment** pushed into both
- * `code_workflow_store` (strictly keyed by `workspaceId`) and `draftStore`
- * (consumed by `RichComposer` and its `AttachmentTray`).
+ * `code_review_store` (strictly keyed by `workspaceId` review attachment mirror)
+ * and `draftStore` (consumed by `RichComposer` and its `AttachmentTray`).
  */
 import {
   registerAttachmentSourceExtension,
@@ -10,13 +10,13 @@ import {
 } from "../composer/attachments";
 import { draftStore, makeDraftKey } from "../composer/draft_store";
 import {
-  addComposerAttachment,
-  getComposerDraft,
+  addReviewAttachmentMirrorEntry,
+  getReviewAttachmentMirror,
   getReviewDrafts,
-  removeComposerAttachment,
-  type ComposerDraftAttachment,
+  removeReviewAttachmentMirrorEntry,
+  type ReviewAttachmentMirrorEntry,
   type ReviewDraftComment,
-} from "../store/code_workflow_store";
+} from "../store/code_review_store";
 import { detectLanguageFromPath, normalizeDiffPath } from "./diff_projection";
 
 export const REVIEW_ATTACHMENT_KIND = "review_annotation" as const;
@@ -159,7 +159,7 @@ export interface DiffComposerHandoff {
   readonly startLine?: number;
   readonly endLine?: number;
   readonly attachment: ComposerAttachment;
-  readonly draftAttachment: ComposerDraftAttachment;
+  readonly draftAttachment: ReviewAttachmentMirrorEntry;
 }
 
 export interface PackageDiffSnippetOptions {
@@ -224,7 +224,7 @@ export function packageDiffSnippetToComposer(
     metadata,
   };
 
-  const draftAttachment: ComposerDraftAttachment = {
+  const draftAttachment: ReviewAttachmentMirrorEntry = {
     id,
     kind: "text_snippet",
     label,
@@ -234,7 +234,7 @@ export function packageDiffSnippetToComposer(
     },
   };
 
-  addComposerAttachment(options.workspaceId, draftAttachment);
+  addReviewAttachmentMirrorEntry(options.workspaceId, draftAttachment);
 
   const key = makeDraftKey(options.workspaceId, targetId);
   const current = draftStore.getDraft(key).attachments;
@@ -319,7 +319,7 @@ export function formatReviewDraftsMarkdown(
 export interface PackagedReviewBundle {
   readonly workspaceId: string;
   readonly attachment: ComposerAttachment;
-  readonly draftAttachment: ComposerDraftAttachment;
+  readonly draftAttachment: ReviewAttachmentMirrorEntry;
   readonly commentCount: number;
   readonly fileCount: number;
   readonly filePaths: readonly string[];
@@ -376,7 +376,7 @@ export function buildReviewDraftAttachment(
     metadata,
   };
 
-  const draftAttachment: ComposerDraftAttachment = {
+  const draftAttachment: ReviewAttachmentMirrorEntry = {
     id,
     kind: REVIEW_ATTACHMENT_KIND,
     label,
@@ -427,19 +427,19 @@ export function packageReviewDraftsToComposer(
 
   const replacePrevious = options.replacePrevious ?? true;
 
-  // 1. Update Workspace-owned store (`code_workflow_store`), strictly per workspaceId.
+  // 1. Update Workspace-owned review attachment mirror (`code_review_store`), strictly per workspaceId.
   if (replacePrevious) {
-    const existing = getComposerDraft(options.workspaceId).attachments;
+    const existing = getReviewAttachmentMirror(options.workspaceId).attachments;
     for (const att of existing) {
       if (att.kind === REVIEW_ATTACHMENT_KIND) {
-        removeComposerAttachment(options.workspaceId, att.id);
+        removeReviewAttachmentMirrorEntry(options.workspaceId, att.id);
       }
     }
   }
-  addComposerAttachment(options.workspaceId, bundle.draftAttachment);
+  addReviewAttachmentMirrorEntry(options.workspaceId, bundle.draftAttachment);
 
   // 2. Require an explicit target Composer draft/agent ID so review drafts are never reported
-  // as delivered when no real Composer receives them (STD-06 / SPC-08).
+  // as delivered when no real Composer receives them.
   if (!options.agentOrDraftId || !options.agentOrDraftId.trim()) {
     return null;
   }

@@ -54,10 +54,8 @@ import {
   type PluginLocaleBundles,
   type PluginTranslator,
 } from "./i18n";
-import {
-  DeclarativeSchemaForm,
-  HtmlFrame,
-} from "./html_frame";
+import { DeclarativeSchemaForm } from "./DeclarativeSchemaForm";
+import { HtmlFrame } from "./HtmlFrame";
 import { EmbeddedAgentChat } from "./PluginPanelHost";
 import {
   registerPluginAction,
@@ -92,7 +90,7 @@ import {
   type PluginTimelineTransformerContribution,
   type PluginWorkspaceHeaderButtonContribution,
   type PluginWorkspaceHeaderButtonRegistration,
-} from "./deep_slots";
+} from "./slots/index";
 import {
   getActivePluginSidebarView,
   getPluginTabHandle,

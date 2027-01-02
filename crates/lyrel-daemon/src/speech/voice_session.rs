@@ -16,19 +16,19 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use lyrel_protocol::session::voice_speech::{
     AssistantChunkPayload, AudioOutputPayload, AudioPlayedRequest, SetVoiceModeRequest,
     SetVoiceModeResponsePayload, TranscriptionResultPayload, VoiceAudioChunkRequest,
-    VoiceInputStateKind, VoiceInputStatePayload, VoiceSpeechInbound, VoiceSpeechOutbound,
+    VoiceInputStateKind, VoiceInputStatePayload, VoiceSpeechOutbound,
 };
 
-use crate::agent_manager::{AgentManager, CreateAgentInput};
-use crate::agent_types::{ToolPolicy, UnmatchedToolPolicy};
-use crate::http_server::SharedDaemonState;
+use crate::agents::{AgentManager, CreateAgentInput};
+use crate::agents::{ToolPolicy, UnmatchedToolPolicy};
+use crate::context::SessionFrameSink;
 use crate::owned_subscriptions::SourceId;
 use crate::speech::SpeechService;
 use crate::speech::audio::{
@@ -38,7 +38,6 @@ use crate::speech::config::{Resolvable, SpeechProviderKind};
 use crate::speech::provider::{
     SpeechError, SttRequest, TtsRequest, TurnDetectionProvider, VadEvent, VadStepRequest,
 };
-use crate::ws_transport::OutboundSender;
 
 /// Outbound TTS PCM16LE mono chunk size (`3200` bytes = `100 ms` at `16 kHz`).
 pub const TTS_OUTPUT_CHUNK_BYTES: usize = 3_200;
@@ -247,7 +246,7 @@ impl VoiceSessionManager {
         speech: &SpeechService,
         agents: &Arc<AgentManager>,
         lyrel_home: &std::path::Path,
-        sender: &OutboundSender,
+        sender: &dyn SessionFrameSink,
     ) {
         let req_id = req.request_id.clone();
 
@@ -423,7 +422,7 @@ impl VoiceSessionManager {
         req: VoiceAudioChunkRequest,
         speech: &SpeechService,
         agents: &Arc<AgentManager>,
-        sender: &OutboundSender,
+        sender: &Arc<dyn SessionFrameSink>,
     ) -> Result<(), (&'static str, String)> {
         let vad_reset = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -503,7 +502,7 @@ impl VoiceSessionManager {
                 session.speech_buffer.clear();
                 session.state = VoiceInputStateKind::Interrupted;
                 emit_voice_state(
-                    sender,
+                    &**sender,
                     VoiceInputStateKind::Interrupted,
                     session.agent_id.clone(),
                     Some("barge_in".to_owned()),
@@ -541,7 +540,7 @@ impl VoiceSessionManager {
             let stt_provider = speech.active_voice_stt_provider();
             let tts_provider = speech.active_voice_tts_provider();
             let agents_clone = Arc::clone(agents);
-            let sender_clone = sender.clone();
+            let sender_clone = Arc::clone(sender);
             tokio::spawn(async move {
                 manager
                     .run_voice_turn(
@@ -569,7 +568,7 @@ impl VoiceSessionManager {
         &self,
         source_id: SourceId,
         req: AudioPlayedRequest,
-        sender: &OutboundSender,
+        sender: &dyn SessionFrameSink,
     ) {
         let transition_to_listening = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -596,7 +595,7 @@ impl VoiceSessionManager {
     }
 
     /// Immediately aborts any active voice turn/TTS output for `source_id`.
-    pub fn handle_abort(&self, source_id: SourceId, sender: &OutboundSender) {
+    pub fn handle_abort(&self, source_id: SourceId, sender: &dyn SessionFrameSink) {
         let interrupted_agent = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = guard.get_mut(&source_id) else {
@@ -638,13 +637,13 @@ impl VoiceSessionManager {
         stt_provider: Arc<dyn crate::speech::provider::SpeechProvider>,
         tts_provider: Arc<dyn crate::speech::provider::SpeechProvider>,
         agents: Arc<AgentManager>,
-        sender: OutboundSender,
+        sender: Arc<dyn SessionFrameSink>,
     ) {
         if cancel.is_cancelled() || !self.is_generation_active(source_id, generation) {
             return;
         }
         emit_voice_state(
-            &sender,
+            &*sender,
             VoiceInputStateKind::Thinking,
             agent_id.clone(),
             None,
@@ -665,7 +664,7 @@ impl VoiceSessionManager {
         let transcript = match stt_result {
             Ok(res) => res.text,
             Err(err) => {
-                self.finish_turn_to_listening(source_id, generation, &sender, Some(err));
+                self.finish_turn_to_listening(source_id, generation, &*sender, Some(err));
                 return;
             }
         };
@@ -675,7 +674,7 @@ impl VoiceSessionManager {
         }
 
         emit_voice(
-            &sender,
+            &*sender,
             &VoiceSpeechOutbound::TranscriptionResult {
                 payload: TranscriptionResultPayload {
                     text: transcript.clone(),
@@ -745,7 +744,7 @@ impl VoiceSessionManager {
         }
 
         emit_voice(
-            &sender,
+            &*sender,
             &VoiceSpeechOutbound::AssistantChunk {
                 payload: AssistantChunkPayload {
                     text: reply_text.clone(),
@@ -769,7 +768,7 @@ impl VoiceSessionManager {
         let tts = match tts_result {
             Ok(res) => res,
             Err(err) => {
-                self.finish_turn_to_listening(source_id, generation, &sender, Some(err));
+                self.finish_turn_to_listening(source_id, generation, &*sender, Some(err));
                 return;
             }
         };
@@ -780,7 +779,7 @@ impl VoiceSessionManager {
 
         let chunks = chunk_buffer(&tts.audio_pcm16le, TTS_OUTPUT_CHUNK_BYTES);
         if chunks.is_empty() {
-            self.finish_turn_to_listening(source_id, generation, &sender, None);
+            self.finish_turn_to_listening(source_id, generation, &*sender, None);
             return;
         }
 
@@ -809,7 +808,7 @@ impl VoiceSessionManager {
         }
 
         emit_voice_state(
-            &sender,
+            &*sender,
             VoiceInputStateKind::Speaking,
             agent_id.clone(),
             None,
@@ -822,7 +821,7 @@ impl VoiceSessionManager {
                 return;
             }
             emit_voice(
-                &sender,
+                &*sender,
                 &VoiceSpeechOutbound::AudioOutput {
                     payload: AudioOutputPayload {
                         id: chunk_id,
@@ -842,7 +841,7 @@ impl VoiceSessionManager {
         &self,
         source_id: SourceId,
         generation: u64,
-        sender: &OutboundSender,
+        sender: &dyn SessionFrameSink,
         err: Option<SpeechError>,
     ) {
         let transition = {
@@ -867,73 +866,16 @@ impl VoiceSessionManager {
     }
 }
 
-/// Dispatches Realtime Voice inbound messages (`SetVoiceMode`, `VoiceAudioChunk`, `AudioPlayed`,
-/// `AbortRequest`) from `ws_transport`. Returns `Err(msg)` for variants handled elsewhere.
-pub async fn handle_voice_inbound(
-    msg: VoiceSpeechInbound,
-    source_id: SourceId,
-    request_id: Option<&str>,
-    state: &Arc<SharedDaemonState>,
-    sender: &OutboundSender,
-) -> Result<(), VoiceSpeechInbound> {
-    match msg {
-        VoiceSpeechInbound::SetVoiceMode(req) => {
-            state
-                .speech
-                .voice
-                .set_voice_mode(
-                    source_id,
-                    req,
-                    &state.speech,
-                    &state.agents,
-                    &state.lyrel_home,
-                    sender,
-                )
-                .await;
-            Ok(())
-        }
-        VoiceSpeechInbound::VoiceAudioChunk(req) => {
-            if let Err((code, message)) = state
-                .speech
-                .voice
-                .handle_audio_chunk(source_id, req, &state.speech, &state.agents, sender)
-                .await
-            {
-                send_voice_rpc_error(
-                    sender,
-                    request_id.unwrap_or(""),
-                    "voice_audio_chunk",
-                    code,
-                    &message,
-                );
-            }
-            Ok(())
-        }
-        VoiceSpeechInbound::AudioPlayed(req) => {
-            state
-                .speech
-                .voice
-                .handle_audio_played(source_id, req, sender);
-            Ok(())
-        }
-        VoiceSpeechInbound::AbortRequest => {
-            state.speech.voice.handle_abort(source_id, sender);
-            Ok(())
-        }
-        other => Err(other),
-    }
-}
-
-fn emit_voice(sender: &OutboundSender, msg: &VoiceSpeechOutbound) {
+pub(crate) fn emit_voice(sender: &dyn SessionFrameSink, msg: &VoiceSpeechOutbound) {
     let envelope = json!({
         "type": "session",
         "message": msg,
     });
-    let _ = sender.send_json(&envelope);
+    let _ = crate::context::send_sink_json(sender, &envelope);
 }
 
-fn emit_voice_state(
-    sender: &OutboundSender,
+pub(crate) fn emit_voice_state(
+    sender: &dyn SessionFrameSink,
     state: VoiceInputStateKind,
     agent_id: Option<String>,
     reason: Option<String>,
@@ -948,26 +890,4 @@ fn emit_voice_state(
             },
         },
     );
-}
-
-fn send_voice_rpc_error(
-    sender: &OutboundSender,
-    request_id: &str,
-    request_type: &str,
-    code: &str,
-    message: &str,
-) {
-    let envelope: Value = json!({
-        "type": "session",
-        "message": {
-            "type": "rpc_error",
-            "payload": {
-                "requestId": request_id,
-                "requestType": request_type,
-                "code": code,
-                "error": message,
-            }
-        }
-    });
-    let _ = sender.send_json(&envelope);
 }

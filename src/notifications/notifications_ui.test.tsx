@@ -138,8 +138,8 @@ test("web degradation: denied browser permission shows recoverable notice withou
 
 test("windows desktop: Command Palette Ctrl+K, OS-accurate Ctrl+ keycaps, KeyboardShortcutsDialog, and Sidebar Mark as unread / clear attention", async () => {
   const daemon = await startIsolatedDaemon({
-    hostIdPrefix: "slice_e_host",
-    label: "Slice E Host",
+    hostIdPrefix: "notifications_host",
+    label: "Notifications Host",
   });
   const hostId = daemon.hostId;
   const repo = daemon.gitRepo!;
@@ -159,8 +159,8 @@ test("windows desktop: Command Palette Ctrl+K, OS-accurate Ctrl+ keycaps, Keyboa
       const wsRes = (await api.createDirectoryWorkspace(
         repo.repoRoot,
         projRes.payload.project.projectId,
-        "Slice E Alpha",
-        "idem-slice-e-alpha",
+        "Notifications Alpha",
+        "idem-notifications-alpha",
       )) as {
         payload: { workspace: { workspaceId: string } };
       };
@@ -231,7 +231,7 @@ test("windows desktop: Command Palette Ctrl+K, OS-accurate Ctrl+ keycaps, Keyboa
       await app.keyboard.press("escape");
       await app.waitUntil(() => app.count("id:command-center-command") === 0);
 
-      // 5. Verify registerV23ShellShortcuts bindings (`Ctrl+T`, `Shift+/`) fire cleanly on Windows.
+      // 5. Verify registerShellShortcuts bindings (`Ctrl+T`, `Shift+/`) fire cleanly on Windows.
       await app.keyboard.press("mod+t");
       await app.waitFor("id:workspace-new-tab-menu-content");
       await app.keyboard.press("escape");

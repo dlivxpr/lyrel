@@ -1,4 +1,4 @@
-import type { DirectoryProjectView, DirectoryWorkspaceView } from "../components/directory_state";
+import type { DirectoryProjectView, DirectoryWorkspaceView } from "./workspace_catalog_store";
 import type { SidebarDisplayPreferences, SidebarGroupMode, SidebarSortMode, SidebarTitleSource } from "./shell_store";
 import { sortWorkspaces } from "./shell_store";
 

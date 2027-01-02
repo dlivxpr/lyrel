@@ -101,7 +101,7 @@ export function CombinedModelSelector(props: CombinedModelSelectorProps): JSX.El
     const copied = applyProfileOneShot(profile, props.catalogs);
     props.onChangeSelection(copied);
     sheetOpen.set(false);
-    props.onNotice?.(t("composerDeep.profilesAppliedNotice", { name: profile.name }));
+    props.onNotice?.(t("composerControls.profilesAppliedNotice", { name: profile.name }));
   };
 
   return (
@@ -221,7 +221,7 @@ export function CombinedModelSelector(props: CombinedModelSelectorProps): JSX.El
                             <Text class="text-center text-xs text-muted-foreground">
                               {props.refreshingProvider === cat.provider
                                 ? t("ui.pending")
-                                : cat.error ?? cat.diagnostic ?? t("composerDeep.controlsProviderNoModels")}
+                                : cat.error ?? cat.diagnostic ?? t("composerControls.controlsProviderNoModels")}
                             </Text>
                             {props.onRefreshProvider &&
                             cat.enabled !== false &&
@@ -231,7 +231,7 @@ export function CombinedModelSelector(props: CombinedModelSelectorProps): JSX.El
                                 size="sm"
                                 onPress={() => props.onRefreshProvider?.(cat.provider)}
                               >
-                                {t("composerDeep.controlsRefresh")}
+                                {t("composerControls.controlsRefresh")}
                               </Button>
                             ) : null}
                           </View>

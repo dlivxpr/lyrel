@@ -10,10 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use lyrel_daemon::file_observer::{
-    FileObservationPrecision, SubscribeOptions,
-};
-use lyrel_daemon::http_server::{DaemonHttpServer, SharedDaemonState};
+use lyrel_daemon::context::SharedDaemonState;
+use lyrel_daemon::file_observer::{FileObservationPrecision, SubscribeOptions};
+use lyrel_daemon::http::DaemonHttpServer;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
@@ -147,7 +146,10 @@ async fn archive_worktree_releases_watchers_and_active_windows_terminal_cleanly(
         Duration::from_secs(15),
     )
     .await;
-    assert_eq!(create_ws["type"], "workspace.create.response", "{create_ws}");
+    assert_eq!(
+        create_ws["type"], "workspace.create.response",
+        "{create_ws}"
+    );
     let ws_id = create_ws["payload"]["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
@@ -313,8 +315,7 @@ async fn archive_worktree_releases_watchers_and_active_windows_terminal_cleanly(
     if !has_archived_update(&events_during_archive) {
         let update_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while tokio::time::Instant::now() < update_deadline {
-            let Ok(Some(Ok(frame))) =
-                tokio::time::timeout_at(update_deadline, ws.next()).await
+            let Ok(Some(Ok(frame))) = tokio::time::timeout_at(update_deadline, ws.next()).await
             else {
                 break;
             };

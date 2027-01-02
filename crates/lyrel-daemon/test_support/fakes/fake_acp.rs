@@ -54,9 +54,15 @@ fn read_json_id(line: &str) -> Option<String> {
         let end = s.find('"')?;
         return Some(format!("\"{}\"", &s[..end]));
     }
-    let end = rest.find(|c: char| !c.is_ascii_digit() && c != '-').unwrap_or(rest.len());
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '-')
+        .unwrap_or(rest.len());
     let tok = &rest[..end];
-    if tok.is_empty() { None } else { Some(tok.to_owned()) }
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_owned())
+    }
 }
 
 pub fn run() {
@@ -65,7 +71,10 @@ pub fn run() {
     let log_path = env::var("FAKE_ACP_LOG").unwrap_or_default();
     let term_prog = env::var("FAKE_TERM_PROG").unwrap_or_default();
     let term_arg = env::var("FAKE_TERM_ARG").unwrap_or_default();
-    let delay_ms: u64 = env::var("FAKE_TRAE_DELAY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let delay_ms: u64 = env::var("FAKE_TRAE_DELAY_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
 
     log_event(&log_path, &format!("ARGS:{}", args.join(" ")));
     if let Ok(cwd) = env::current_dir() {
@@ -95,7 +104,9 @@ pub fn run() {
             if let Some(pid) = waiting_perm_id.take() {
                 log_event(&log_path, &format!("PERM_REPLY:{line}"));
                 let prompt_id = active_prompt_id.take().unwrap_or(pid);
-                send(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"after-perm"}}}}"#);
+                send(
+                    r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"after-perm"}}}}"#,
+                );
                 send(&format!(
                     r#"{{"jsonrpc":"2.0","id":{prompt_id},"result":{{"stopReason":"end_turn"}}}}"#
                 ));
@@ -142,7 +153,9 @@ pub fn run() {
             continue;
         }
 
-        let Some(m) = method else { continue; };
+        let Some(m) = method else {
+            continue;
+        };
         let req_id = id.unwrap_or_else(|| "0".to_owned());
 
         match m.as_str() {
@@ -162,7 +175,8 @@ pub fn run() {
                 ));
             }
             "session/new" | "session/resume" | "session/load" => {
-                let sid = read_json_str(&line, "sessionId").unwrap_or_else(|| "sess_fake_1".to_owned());
+                let sid =
+                    read_json_str(&line, "sessionId").unwrap_or_else(|| "sess_fake_1".to_owned());
                 if mode == "copilot" {
                     send(&format!(
                         r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"sessionId":"{sid}","models":{{"currentModelId":"gpt-5","availableModels":[{{"modelId":"gpt-5","name":"GPT-5"}}]}},"modes":{{"currentModeId":"https://agentclientprotocol.com/protocol/session-modes#agent","availableModes":[{{"id":"https://agentclientprotocol.com/protocol/session-modes#agent","name":"Agent"}},{{"id":"https://agentclientprotocol.com/protocol/session-modes#plan","name":"Plan"}},{{"id":"allow-all","name":"Allow All"}}]}},"configOptions":[{{"id":"model","name":"Model","category":"model","currentValue":"gpt-5","options":[{{"value":"gpt-5","name":"GPT-5"}}]}},{{"id":"mode","name":"Mode","category":"mode","currentValue":"https://agentclientprotocol.com/protocol/session-modes#agent","options":[{{"value":"https://agentclientprotocol.com/protocol/session-modes#agent","name":"Agent"}},{{"value":"allow-all","name":"Allow All"}}]}}]}}}}"#
@@ -175,7 +189,9 @@ pub fn run() {
                     send(&format!(
                         r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"sessionId":"{sid}","models":{{"currentModelId":"kiro-default","availableModels":[{{"modelId":"kiro-default","name":"Kiro Default"}}]}}}}}}"#
                     ));
-                    send(r#"{"jsonrpc":"2.0","method":"_kiro.dev/commands/available","params":{"commands":[{"name":"/kiro-review","description":"Run Kiro review"}]}}"#);
+                    send(
+                        r#"{"jsonrpc":"2.0","method":"_kiro.dev/commands/available","params":{"commands":[{"name":"/kiro-review","description":"Run Kiro review"}]}}"#,
+                    );
                 } else if mode == "trae" {
                     send(&format!(
                         r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"sessionId":"{sid}","models":{{"currentModelId":"trae-1","availableModels":[{{"modelId":"trae-1","name":"Trae 1"}}]}}}}}}"#
@@ -183,7 +199,9 @@ pub fn run() {
                     if delay_ms > 0 {
                         thread::sleep(Duration::from_millis(delay_ms));
                     }
-                    send(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"/trae-init","description":"Trae initial command"}]}}}"#);
+                    send(
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"/trae-init","description":"Trae initial command"}]}}}"#,
+                    );
                 } else if mode == "trae_silent" {
                     send(&format!(
                         r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"sessionId":"{sid}","models":{{"currentModelId":"trae-1","availableModels":[{{"modelId":"trae-1","name":"Trae 1"}}]}}}}}}"#
@@ -217,23 +235,31 @@ pub fn run() {
             "session/set_model" => {
                 let model = read_json_str(&line, "modelId").unwrap_or_default();
                 log_event(&log_path, &format!("SET_MODEL:{model}"));
-                send(&format!(r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{}}}}"#));
+                send(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{}}}}"#
+                ));
             }
             "session/set_mode" => {
                 let mid = read_json_str(&line, "modeId").unwrap_or_default();
                 log_event(&log_path, &format!("SET_MODE:{mid}"));
-                send(&format!(r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{}}}}"#));
+                send(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{}}}}"#
+                ));
             }
             "session/prompt" => {
                 let text = read_json_str(&line, "text").unwrap_or_default();
                 if text.contains("[multi-allow]") {
                     active_prompt_id = Some(req_id.clone());
                     waiting_perm_id = Some(req_id);
-                    send(r#"{"jsonrpc":"2.0","id":8001,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"tc_multi","title":"Bash"},"options":[{"optionId":"opt_reject_first","name":"Reject once","kind":"reject_once"},{"optionId":"opt_allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"opt_allow_always","name":"Allow always","kind":"allow_always"},{"optionId":"opt_reject_always","name":"Reject always","kind":"reject_always"}]}}"#);
+                    send(
+                        r#"{"jsonrpc":"2.0","id":8001,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"tc_multi","title":"Bash"},"options":[{"optionId":"opt_reject_first","name":"Reject once","kind":"reject_once"},{"optionId":"opt_allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"opt_allow_always","name":"Allow always","kind":"allow_always"},{"optionId":"opt_reject_always","name":"Reject always","kind":"reject_always"}]}}"#,
+                    );
                 } else if text.contains("[single-allow]") {
                     active_prompt_id = Some(req_id.clone());
                     waiting_perm_id = Some(req_id);
-                    send(r#"{"jsonrpc":"2.0","id":8002,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"tc_single","title":"Read"},"options":[{"optionId":"opt_only_allow","name":"Allow once","kind":"allow_once"},{"optionId":"opt_deny","name":"Reject","kind":"reject_once"}]}}"#);
+                    send(
+                        r#"{"jsonrpc":"2.0","id":8002,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"tc_single","title":"Read"},"options":[{"optionId":"opt_only_allow","name":"Allow once","kind":"allow_once"},{"optionId":"opt_deny","name":"Reject","kind":"reject_once"}]}}"#,
+                    );
                 } else if text.contains("[terminal]") {
                     active_prompt_id = Some(req_id);
                     waiting_term_create = true;
@@ -249,23 +275,45 @@ pub fn run() {
                     ));
                 } else if text.contains("[overflow]") {
                     let big = "X".repeat(4096);
-                    send(&format!(r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"text":"{big}"}}}}"#));
+                    send(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"text":"{big}"}}}}"#
+                    ));
                 } else if text.contains("[stream]") {
-                    send(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking..."}}}}"#);
-                    send(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"tc1","kind":"read","title":"Read README","status":"completed","rawInput":{"path":"README.md"}}}}"#);
-                    send(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"plan","entries":[{"id":"p1","content":"Step 1","status":"in_progress"}]}}}"#);
-                    send(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello "}}}}"#);
-                    send(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp"}}}}"#);
-                    send(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","inputTokens":12,"outputTokens":34}}}"#);
-                    send(&format!(r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"stopReason":"end_turn"}}}}"#));
+                    send(
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking..."}}}}"#,
+                    );
+                    send(
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"tc1","kind":"read","title":"Read README","status":"completed","rawInput":{"path":"README.md"}}}}"#,
+                    );
+                    send(
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"plan","entries":[{"id":"p1","content":"Step 1","status":"in_progress"}]}}}"#,
+                    );
+                    send(
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello "}}}}"#,
+                    );
+                    send(
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp"}}}}"#,
+                    );
+                    send(
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","inputTokens":12,"outputTokens":34}}}"#,
+                    );
+                    send(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"stopReason":"end_turn"}}}}"#
+                    ));
                 } else {
-                    send(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}"#);
-                    send(&format!(r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"stopReason":"end_turn"}}}}"#));
+                    send(
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}"#,
+                    );
+                    send(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{"stopReason":"end_turn"}}}}"#
+                    ));
                 }
             }
             "session/cancel" => {}
             _ => {
-                send(&format!(r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{}}}}"#));
+                send(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{req_id},"result":{{}}}}"#
+                ));
             }
         }
     }

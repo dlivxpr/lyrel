@@ -2,11 +2,12 @@
  * Multi-**Forge** **Change request** (PR/MR) panel.
  *
  * Driven by the 3-place Forge registration architecture:
- * - Pure-logic registry (`src/forge/registry.ts`) for terminology (`PR #123` vs
+ * - Brand metadata registry (`src/forge/brand_registry.ts`) for terminology (`PR #123` vs
  *   `MR !123`), `forgeWeb` fork references, CI check trait mapping, and CLI
  *   sign-in hints.
+ * - Response normalizer (`src/forge/response_normalizer.ts`) for multi-Forge RPC payloads.
  * - View registry (`src/forge/view_registry.ts`) for semantic brand visuals.
- * - Directory-backed cache (`code_workflow_store`) keyed strictly by `(serverId, cwd)`.
+ * - Directory-backed cache (`repository_surface_store`) keyed strictly by `(serverId, cwd)`.
  *
  * Composes strictly from `src/ui/` controls (zero direct `nsh/base` imports,
  * zero raw colors or palette classes). Component body runs once.
@@ -18,31 +19,31 @@ import {
   getChangeRequestState,
   setChangeRequestStatus,
   setChangeRequestTimeline,
-} from "../store/code_workflow_store";
+} from "../store/repository_surface_store";
 import {
   AlertDialog,
   Badge,
   Button,
   Checkbox,
-  Collapsible,
-  Empty,
-  Field,
   Icon,
-  Input,
   Select,
-  Separator,
   Spinner,
   StatusPill,
   Surface,
   Switch,
-  Textarea,
 } from "../ui";
 import {
   formatForgeWebRef,
-  getCheckTraitMeta,
   getForgeLogic,
   getForgeSignInHint,
   hydrateForgeDefinitions,
+} from "./brand_registry";
+import {
+  ChecksDisclosureSection,
+  forgeCheckKeyOf,
+} from "./ChecksDisclosureSection";
+import { CreateChangeRequestForm } from "./CreateChangeRequestForm";
+import {
   parseForgeCheckDetails,
   parseForgeRpcError,
   parseForgeStatus,
@@ -52,11 +53,9 @@ import {
   type ForgeCiCheckView,
   type ForgeStatusView,
   type ForgeTimelineItem,
-} from "./registry";
-import { ChecksRing, summarizeChecks } from "./ChecksRing";
+} from "./response_normalizer";
 import {
   getChangeRequestStateBadgeVariant,
-  getCiCheckVisual,
   getForgeView,
 } from "./view_registry";
 
@@ -116,10 +115,6 @@ function safeKey(value: string): string {
   return value.replace(/[^a-zA-Z0-9_-]+/g, "_");
 }
 
-function checkKeyOf(check: ForgeCiCheckView, index: number): string {
-  return check.checkId || `${check.name}_${index}`;
-}
-
 function formatStateLabel(state: string): string {
   const norm = state.toLowerCase();
   if (norm === "merged") return t("forgePanel.state.merged");
@@ -128,29 +123,11 @@ function formatStateLabel(state: string): string {
   return t("forgePanel.state.open");
 }
 
-function formatCheckStateLabel(state: string): string {
-  const norm = state.toLowerCase();
-  if (norm === "success") return t("forgePanel.checks.stateSuccess");
-  if (norm === "failure" || norm === "error") return t("forgePanel.checks.stateFailure");
-  if (norm === "cancelled" || norm === "canceled") return t("forgePanel.checks.stateCancelled");
-  if (norm === "skipped") return t("forgePanel.checks.stateSkipped");
-  if (norm === "neutral") return t("forgePanel.checks.stateNeutral");
-  return t("forgePanel.checks.statePending");
-}
-
 function formatTimelineKindLabel(kind: ForgeTimelineItem["kind"]): string {
   if (kind === "review") return t("forgePanel.timeline.kindReview");
   if (kind === "commit") return t("forgePanel.timeline.kindCommit");
   if (kind === "comment") return t("forgePanel.timeline.kindComment");
   return t("forgePanel.timeline.kindEvent");
-}
-
-function resolveTraitLabel(rawTrait: string): string {
-  const meta = getCheckTraitMeta(rawTrait);
-  if (meta.labelKey === "forgePanel.traits.manual") return t("forgePanel.traits.manual");
-  if (meta.labelKey === "forgePanel.traits.actionRequired") return t("forgePanel.traits.actionRequired");
-  if (meta.labelKey === "forgePanel.traits.warning") return t("forgePanel.traits.warning");
-  return meta.fallbackLabel;
 }
 
 /**
@@ -339,7 +316,7 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
   };
 
   const toggleCheckDisclosure = async (check: ForgeCiCheckView, index: number, nextOpen: boolean) => {
-    const key = checkKeyOf(check, index);
+    const key = forgeCheckKeyOf(check, index);
     expandedChecks.update((prev) => ({ ...prev, [key]: nextOpen }));
     if (!nextOpen) return;
     if (checkDetailsByKey()[key] || checkLoadingByKey()[key]) return;
@@ -557,127 +534,6 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
     stopCheckoutSub = null;
   });
 
-  const renderCheckRow = (check: ForgeCiCheckView, index: number): JSX.Element => {
-    const key = checkKeyOf(check, index);
-    const idSlug = safeKey(key);
-    const visual = getCiCheckVisual(check.state);
-    const isExpanded = () => Boolean(expandedChecks()[key]);
-    const isLoading = () => Boolean(checkLoadingByKey()[key]);
-    const detail = () => checkDetailsByKey()[key] ?? null;
-    const err = () => checkErrorByKey()[key] ?? null;
-
-    return (
-      <Collapsible
-        testID={`forge-check-item-${idSlug}`}
-        open={isExpanded()}
-        reducedMotion={props.reducedMotion}
-        onOpenChange={({ open }) => void toggleCheckDisclosure(check, index, open)}
-        content={
-          <View testID={`forge-check-details-${idSlug}`} class="gap-1.5">
-            {() => {
-              if (isLoading()) {
-                return (
-                  <View class="flex-row items-center gap-2 py-1">
-                    <Spinner size="sm" />
-                    <Text class="text-xs text-muted-foreground">
-                      {t("forgePanel.checks.loading")}
-                    </Text>
-                  </View>
-                );
-              }
-              const errText = err();
-              if (errText) {
-                return (
-                  <View class="rounded-sm bg-destructive/10 px-2 py-1.5">
-                    <Text class="text-xs text-destructive">
-                      {t("forgePanel.checks.loadError", { error: errText })}
-                    </Text>
-                  </View>
-                );
-              }
-              const d = detail();
-              if (!d) {
-                return (
-                  <Text class="text-xs text-muted-foreground">
-                    {t("forgePanel.checks.noDetails")}
-                  </Text>
-                );
-              }
-              return (
-                <View class="gap-1">
-                  {d.title ? (
-                    <Text class="text-xs font-semibold text-foreground">{d.title}</Text>
-                  ) : null}
-                  {d.status ? (
-                    <Text class="text-xs text-muted-foreground">
-                      {t("forgePanel.checks.statusLabel", { value: d.status })}
-                    </Text>
-                  ) : null}
-                  {d.conclusion ? (
-                    <Text class="text-xs text-muted-foreground">
-                      {t("forgePanel.checks.conclusionLabel", { value: d.conclusion })}
-                    </Text>
-                  ) : null}
-                  {d.summary ? (
-                    <Text class="text-xs text-foreground">{d.summary}</Text>
-                  ) : null}
-                  {d.rawText ? (
-                    <View class="rounded-sm border border-border bg-muted p-2">
-                      <Text class="font-mono text-xs text-foreground">{d.rawText}</Text>
-                    </View>
-                  ) : null}
-                  {d.traits.length > 0 ? (
-                    <View class="flex-row flex-wrap gap-1 pt-0.5">
-                      {d.traits.map((tr) => {
-                        const meta = getCheckTraitMeta(tr);
-                        return (
-                          <Badge variant={meta.badgeVariant} size="sm">
-                            {resolveTraitLabel(tr)}
-                          </Badge>
-                        );
-                      })}
-                    </View>
-                  ) : null}
-                </View>
-              );
-            }}
-          </View>
-        }
-      >
-        <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-2">
-          <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-1.5">
-            <Icon name={visual.iconName} size="sm" tone={visual.iconTone} />
-            <Text class="text-xs font-medium text-foreground">{check.name}</Text>
-            <Badge variant={visual.badgeVariant} size="sm">
-              {formatCheckStateLabel(check.state)}
-            </Badge>
-            {check.traits.map((tr) => {
-              const meta = getCheckTraitMeta(tr);
-              return (
-                <Badge
-                  testID={`forge-check-trait-${idSlug}-${safeKey(tr)}`}
-                  variant={meta.badgeVariant}
-                  size="sm"
-                >
-                  {resolveTraitLabel(tr)}
-                </Badge>
-              );
-            })}
-          </View>
-          <Button
-            testID={`forge-check-toggle-${idSlug}`}
-            variant="ghost"
-            size="sm"
-            accessibilityLabel={`${isExpanded() ? t("forgePanel.checks.collapse") : t("forgePanel.checks.expand")} ${check.name}`}
-            onPress={() => void toggleCheckDisclosure(check, index, !isExpanded())}
-          >
-            {isExpanded() ? t("forgePanel.checks.collapse") : t("forgePanel.checks.expand")}
-          </Button>
-        </View>
-      </Collapsible>
-    );
-  };
-
   return (
     <View
       testID={props.testID ?? "forge-change-request-panel"}
@@ -876,75 +732,24 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
 
             if (!st || !st.pullRequest) {
               return (
-                <Surface testID="forge-create-panel" variant="card" class="gap-3 border border-border-accent bg-surface-1 p-4">
-                  <Empty
-                    icon="git-branch"
-                    title={t("forgePanel.panel.emptyTitle")}
-                    description={t("forgePanel.panel.emptyDesc", { abbrev: activeAbbrev() })}
-                  />
-                  <Separator />
-                  <Text role="header" class="text-xs font-semibold text-foreground">
-                    {t("forgePanel.create.heading", { abbrev: activeAbbrev() })}
-                  </Text>
-                  <Field
-                    label={t("forgePanel.create.titleLabel")}
-                    error={createError() ?? undefined}
-                    required
-                  >
-                    <Input
-                      testID="forge-create-title-input"
-                      size="sm"
-                      value={createTitle()}
-                      placeholder={t("forgePanel.create.titlePlaceholder", { noun: activeNoun() })}
-                      accessibilityLabel={t("forgePanel.create.titleLabel")}
-                      onChange={({ value }) => {
-                        createTitle.set(value);
-                        if (createError()) createError.set(null);
-                      }}
-                    />
-                  </Field>
-                  <Field label={t("forgePanel.create.bodyLabel")}>
-                    <Textarea
-                      testID="forge-create-body-input"
-                      value={createBody()}
-                      placeholder={t("forgePanel.create.bodyPlaceholder")}
-                      accessibilityLabel={t("forgePanel.create.bodyLabel")}
-                      onChange={({ value }) => createBody.set(value)}
-                    />
-                  </Field>
-                  <Field label={t("forgePanel.create.baseLabel")}>
-                    <Input
-                      testID="forge-create-base-input"
-                      size="sm"
-                      value={createBase()}
-                      placeholder={t("forgePanel.create.basePlaceholder")}
-                      accessibilityLabel={t("forgePanel.create.baseLabel")}
-                      onChange={({ value }) => createBase.set(value)}
-                    />
-                  </Field>
-                  <Checkbox
-                    testID="forge-create-draft-checkbox"
-                    checked={createDraft()}
-                    size="sm"
-                    onChange={({ checked }) => createDraft.set(checked)}
-                  >
-                    {t("forgePanel.create.draftLabel")}
-                  </Checkbox>
-                  <View class="flex-row justify-end">
-                    <Button
-                      testID="forge-create-submit-btn"
-                      variant="primary"
-                      size="sm"
-                      disabled={createBusy()}
-                      loading={createBusy()}
-                      onPress={() => void handleCreateCr()}
-                    >
-                      {createBusy()
-                        ? t("forgePanel.create.submitting")
-                        : t("forgePanel.create.submit", { abbrev: activeAbbrev() })}
-                    </Button>
-                  </View>
-                </Surface>
+                <CreateChangeRequestForm
+                  abbrev={activeAbbrev}
+                  noun={activeNoun}
+                  title={createTitle}
+                  body={createBody}
+                  base={createBase}
+                  draft={createDraft}
+                  error={createError}
+                  busy={createBusy}
+                  onTitleChange={(value) => {
+                    createTitle.set(value);
+                    if (createError()) createError.set(null);
+                  }}
+                  onBodyChange={(value) => createBody.set(value)}
+                  onBaseChange={(value) => createBase.set(value)}
+                  onDraftChange={(checked) => createDraft.set(checked)}
+                  onSubmit={() => void handleCreateCr()}
+                />
               );
             }
 
@@ -1087,69 +892,17 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
                 </Surface>
 
                 {/* CI Checks */}
-                <Surface testID="forge-checks-section" variant="card" class="gap-2 border border-border-accent bg-surface-1 p-3">
-                  <View class="flex-row items-center justify-between gap-2">
-                    <View class="flex-row items-center gap-2">
-                      <ChecksRing
-                        testID="forge-checks-ring"
-                        checks={cr.checks}
-                        size={20}
-                        reducedMotion={props.reducedMotion}
-                      />
-                      <View class="gap-0.5">
-                        <Text role="header" class="text-xs font-semibold text-foreground">
-                          {t("forgePanel.checks.heading")}
-                        </Text>
-                        <Text testID="forge-checks-headline" class="text-xs text-muted-foreground">
-                          {(() => {
-                            const summary = summarizeChecks(cr.checks);
-                            return t(`workspace.git.pr.checksOverview.headline.${summary.headline}`);
-                          })()}
-                        </Text>
-                      </View>
-                    </View>
-                    <Badge variant="outline" size="sm">
-                      {t("forgePanel.checks.count", { count: cr.checks.length })}
-                    </Badge>
-                  </View>
-                  {(() => {
-                    const summary = summarizeChecks(cr.checks);
-                    if (summary.parts.length === 0) return null;
-                    return (
-                      <View testID="forge-checks-breakdown" class="flex-row flex-wrap items-center gap-1.5">
-                        {summary.parts.map((part) => (
-                          <Badge
-                            variant={
-                              part.bucket === "failure"
-                                ? "destructive"
-                                : part.bucket === "success"
-                                  ? "success"
-                                  : part.bucket === "pending" ||
-                                      part.bucket === "warning" ||
-                                      part.bucket === "actionRequired"
-                                    ? "warning"
-                                    : "outline"
-                            }
-                            size="sm"
-                          >
-                            {t(`workspace.git.pr.checksOverview.count.${part.bucket}`, {
-                              count: part.count,
-                            })}
-                          </Badge>
-                        ))}
-                      </View>
-                    );
-                  })()}
-                  {cr.checks.length === 0 ? (
-                    <Text class="text-xs text-muted-foreground">
-                      {t("forgePanel.checks.empty")}
-                    </Text>
-                  ) : (
-                    <View class="gap-1.5">
-                      {cr.checks.map((c, idx) => renderCheckRow(c, idx))}
-                    </View>
-                  )}
-                </Surface>
+                <ChecksDisclosureSection
+                  checks={cr.checks}
+                  expandedChecks={expandedChecks}
+                  checkDetailsByKey={checkDetailsByKey}
+                  checkLoadingByKey={checkLoadingByKey}
+                  checkErrorByKey={checkErrorByKey}
+                  reducedMotion={props.reducedMotion}
+                  onToggleCheck={(check, index, nextOpen) =>
+                    void toggleCheckDisclosure(check, index, nextOpen)
+                  }
+                />
 
                 {/* Review Conversation Timeline */}
                 <Surface testID="forge-timeline-section" variant="card" class="gap-2 border border-border-accent bg-surface-1 p-3">

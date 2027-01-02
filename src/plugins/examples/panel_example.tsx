@@ -21,7 +21,7 @@ import {
   type LyrelPluginClientApi,
   type ManagedExtensionStatus,
 } from "../extensions_runtime";
-import type { DeclarativePluginSchema } from "../html_frame";
+import type { DeclarativePluginSchema } from "../DeclarativeSchemaForm";
 import { setPluginHosts, type PluginHostOption } from "../slots";
 
 export const PANEL_EXAMPLE_PLUGIN_ID = "lyrel.example.panel";

@@ -5,7 +5,7 @@ import {
   type LocalDaemonProbeDto,
   type VersionReplaceResultDto,
 } from "lyrel-native";
-import { refreshDirectoryMirror } from "../components/directory_state";
+import { refreshDirectoryMirror } from "../store/workspace_catalog_store";
 
 export const LOCAL_DAEMON_HOST_ID = "local";
 const SKIP_AUTO_DAEMON_KEY = "lyrel.bootstrap.skipAutoDaemon";

@@ -13,7 +13,7 @@ import {
   type PushTokenChangeEventDto,
   type PushTokenRecordDto,
 } from "lyrel-native";
-import { hostsMirror } from "../components/directory_state";
+import { hostsMirror } from "../store/workspace_catalog_store";
 import { toWirePushPreferences, type NotificationPreferences } from "./preferences";
 
 /** Narrow injectable adapter matching `PushBridgeModule` for deterministic tests. */

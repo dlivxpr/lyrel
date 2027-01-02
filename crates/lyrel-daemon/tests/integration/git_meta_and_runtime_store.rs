@@ -409,12 +409,13 @@ async fn daemon_ws_e2e_project_key_icons_and_git_root_watcher_lifecycle() {
     use lyrel_daemon::access::{
         AccessService, ActiveSessionRegistry, DaemonKeyPair, NoopSignInPluginHook,
     };
+    use lyrel_daemon::context::ServerTimingConfig;
+    use lyrel_daemon::context::SharedDaemonState;
     use lyrel_daemon::database::DaemonDatabase;
-    use lyrel_daemon::http_server::{DaemonHttpServer, HttpServerConfig, SharedDaemonState};
+    use lyrel_daemon::http::{DaemonHttpServer, HttpServerConfig};
     use lyrel_daemon::owned_subscriptions::SessionDelivery;
     use lyrel_daemon::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
     use lyrel_daemon::projects::project_icons_dir;
-    use lyrel_daemon::ws_transport::ServerTimingConfig;
     use lyrel_protocol::limits::WS_PROTOCOL_VERSION;
     use serde_json::{Value, json};
     use tokio_tungstenite::connect_async;
@@ -450,7 +451,7 @@ async fn daemon_ws_e2e_project_key_icons_and_git_root_watcher_lifecycle() {
     let access = Arc::new(AccessService::new(
         Arc::clone(&db),
         home.path().to_path_buf(),
-        "srv_s3_t01".to_owned(),
+        "srv_git_meta_test".to_owned(),
         keypair,
         limiter,
         Arc::new(NoopSignInPluginHook),
@@ -469,7 +470,7 @@ async fn daemon_ws_e2e_project_key_icons_and_git_root_watcher_lifecycle() {
         "127.0.0.1:0".parse().unwrap(),
         Arc::clone(&state),
         HttpServerConfig {
-            server_id: "srv_s3_t01".to_owned(),
+            server_id: "srv_git_meta_test".to_owned(),
             worker_pid: std::process::id(),
             allowed_hosts: HashSet::new(),
             allowed_origins: HashSet::new(),
@@ -490,7 +491,7 @@ async fn daemon_ws_e2e_project_key_icons_and_git_root_watcher_lifecycle() {
         json!({
             "type": "hello",
             "protocolVersion": WS_PROTOCOL_VERSION,
-            "clientId": "s3-t01-client",
+            "clientId": "git-meta-client",
             "clientType": "browser",
             "capabilities": { "ownedSubscriptions": true }
         })

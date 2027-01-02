@@ -3,7 +3,7 @@
  * for the cross-platform **Explorer sidebar** (`Files` & `Changes` dual trees).
  */
 import type { FsEntryDto } from "lyrel-native";
-import type { WorkspaceTabEntry } from "../store";
+import type { WorkspaceTabEntry } from "../store/editor_buffers_store";
 import type { TreeItem } from "../ui";
 
 /** Streaming binary upload chunk size matching `lyrel-protocol` `file-transfer` (`256 KiB`). */

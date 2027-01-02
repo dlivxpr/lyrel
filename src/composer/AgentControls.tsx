@@ -1,23 +1,21 @@
-import { cleanup, computed, Scroll, signal, Text, View, type JSX } from "nsh";
+import { computed, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
-import { commandBus } from "../actions";
 import {
   Badge,
   Button,
-  Dialog,
-  Field,
   Icon,
-  IconButton,
-  Input,
   Menu,
   MenuItem,
   Popover,
   ProviderIcon,
   Select,
-  Separator,
-  Surface,
   Switch,
 } from "../ui";
+import {
+  AgentProfileFormDialog,
+  formatThinkingOptionLabel,
+} from "./AgentProfileFormDialog";
+import { ComposerAddMenu } from "./ComposerAddMenu";
 import {
   projectComposerControlPresentation,
   type ComposerResponseDensity,
@@ -34,32 +32,29 @@ import {
   type DraftOptionSelection,
   type ProviderCatalogSnapshot,
 } from "./draft_options";
-import {
-  agentProfileStore,
-  applyProfileOneShot,
-  type AgentProfile,
-} from "./profiles";
 import { ModelBrowserPopover } from "./ModelBrowserPopover";
 
-function formatThinkingOptionLabel(raw: string): string {
-  const lower = raw.trim().toLowerCase();
-  if (lower === "xhigh" || lower === "extrahigh" || lower === "extra_high" || lower === "extra-high") {
-    return "Extra high";
-  }
-  if (!raw.trim()) return "";
-  const spaced = raw.replace(/[_-]+/g, " ").trim();
-  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
-}
-
-function resolveModeIcon(modeId: string): "bot" | "shield" | "shield-check" | "shield-alert" | "shield-off" {
+function resolveModeIcon(
+  modeId: string,
+): "bot" | "shield" | "shield-check" | "shield-alert" | "shield-off" {
   const lower = modeId.toLowerCase();
-  if (lower === "full" || lower.includes("unattended") || lower.includes("bypass") || lower.includes("yolo")) {
+  if (
+    lower === "full" ||
+    lower.includes("unattended") ||
+    lower.includes("bypass") ||
+    lower.includes("yolo")
+  ) {
     return "shield-off";
   }
   if (lower === "write" || lower.includes("auto")) {
     return "shield-alert";
   }
-  if (lower.includes("accept") || lower.includes("allow") || lower === "ask" || lower.includes("safe")) {
+  if (
+    lower.includes("accept") ||
+    lower.includes("allow") ||
+    lower === "ask" ||
+    lower.includes("safe")
+  ) {
     return "shield-check";
   }
   if (lower.includes("plan")) {
@@ -70,7 +65,12 @@ function resolveModeIcon(modeId: string): "bot" | "shield" | "shield-check" | "s
 
 function isUnattendedMode(modeId: string): boolean {
   const lower = modeId.toLowerCase();
-  return lower === "full" || lower.includes("unattended") || lower.includes("bypass") || lower.includes("yolo");
+  return (
+    lower === "full" ||
+    lower.includes("unattended") ||
+    lower.includes("bypass") ||
+    lower.includes("yolo")
+  );
 }
 
 export interface AgentControlsProps {
@@ -78,8 +78,8 @@ export interface AgentControlsProps {
   catalogs: readonly ProviderCatalogSnapshot[];
   /** Current draft option selection (owned by Composer / draft store). */
   selection: DraftOptionSelection;
-  /** Enables Paseo's minimal single-row inline pickers (`[+] [ProviderIcon Model v] [Brain Thinking v]`). */
-  paseoCompact?: boolean;
+  /** Enables the minimal single-row inline pickers (`[+] [ProviderIcon Model v] [Brain Thinking v]`). */
+  compact?: boolean;
   /** 5-level responsive density (`full` -> `condensed` -> `tight` -> `compact` -> `iconOnly`). */
   density?: ComposerResponseDensity;
   /** Whether controls are interactive. */
@@ -110,184 +110,27 @@ export interface AgentControlsProps {
 
 /**
  * Daemon-driven `AgentControls` bar (`Provider` / `Model` / `Mode` / `Thinking` /
- * provider-native `controls` & `options`) plus full **Agent Profile** CRUD with
- * one-shot unbound apply (`Dialog` + `Field` + `Input` — never `AlertDialog` input!).
+ * provider-native `controls` & `options`) plus extracted `ComposerAddMenu` and
+ * `AgentProfileFormDialog`.
  */
 export function AgentControls(props: AgentControlsProps): JSX.Element {
   const modelPickerOpen = signal(false);
   const optionsOpen = signal(false);
   const profilesDialogOpen = signal(false);
-  const profilesList = signal<AgentProfile[]>(agentProfileStore.list());
   const hasCatalogs = computed(() => props.catalogs.length > 0);
-  const isCompactMode = computed(() => Boolean(props.paseoCompact));
+  const isCompactMode = computed(() => Boolean(props.compact));
   const compactPres = computed(() =>
     projectComposerControlPresentation(props.density ?? "full"),
   );
 
-  // Profile editor sub-state inside the Dialog (no AlertDialog input!).
-  const editingProfileId = signal<string | null>(null);
-  const profileFormOpen = signal(false);
-  const profileNameDraft = signal("");
-  const profileDescDraft = signal("");
-  const profileSelDraft = signal<DraftOptionSelection>(props.selection);
-  const profileError = signal<string | null>(null);
-  let popOverlay: (() => void) | null = null;
-
-  const detachOverlay = () => {
-    popOverlay?.();
-    popOverlay = null;
-  };
-
-  const closeProfilesDialog = () => {
-    detachOverlay();
-    profilesDialogOpen.set(false);
-    profileFormOpen.set(false);
-    profileError.set(null);
-  };
-
-  cleanup(() => detachOverlay());
-
-  const syncProfiles = () => {
-    profilesList.set(agentProfileStore.list());
-    void agentProfileStore.persistToStorage();
-  };
-
-  const openProfilesDialog = () => {
-    void agentProfileStore.hydrateFromStorage().then(() => {
-      profilesList.set(agentProfileStore.list());
-    });
-    profileFormOpen.set(false);
-    profileError.set(null);
-    profilesDialogOpen.set(true);
-    if (!popOverlay) {
-      popOverlay = commandBus.pushOverlay({
-        id: "agent-profiles-dialog",
-        dismiss: closeProfilesDialog,
-      });
-    }
-  };
-
-  const startCreateProfile = () => {
-    editingProfileId.set(null);
-    profileNameDraft.set("");
-    profileDescDraft.set("");
-    profileSelDraft.set({ ...props.selection, options: { ...props.selection.options } });
-    profileError.set(null);
-    profileFormOpen.set(true);
-  };
-
-  const startEditProfile = (profile: AgentProfile) => {
-    editingProfileId.set(profile.id);
-    profileNameDraft.set(profile.name);
-    profileDescDraft.set(profile.description ?? "");
-    profileSelDraft.set({
-      provider: profile.provider,
-      model: profile.model,
-      mode: profile.mode,
-      thinking: profile.thinking,
-      options: { ...(profile.options ?? {}) },
-    });
-    profileError.set(null);
-    profileFormOpen.set(true);
-  };
-
-  const saveProfile = () => {
-    const name = profileNameDraft().trim();
-    if (!name) {
-      profileError.set(t("composerDeep.profilesNameRequired"));
-      return;
-    }
-    const sel = profileSelDraft();
-    const editId = editingProfileId();
-    if (editId) {
-      agentProfileStore.update(editId, {
-        name,
-        description: profileDescDraft().trim() || undefined,
-        provider: sel.provider,
-        model: sel.model,
-        mode: sel.mode,
-        thinking: sel.thinking,
-        options: sel.options,
-      });
-    } else {
-      agentProfileStore.create({
-        name,
-        description: profileDescDraft().trim() || undefined,
-        provider: sel.provider,
-        model: sel.model,
-        mode: sel.mode,
-        thinking: sel.thinking,
-        options: sel.options,
-      });
-    }
-    syncProfiles();
-    profileFormOpen.set(false);
-    editingProfileId.set(null);
-    profileError.set(null);
-  };
-
-  const deleteProfile = (id: string) => {
-    agentProfileStore.remove(id);
-    syncProfiles();
-  };
-
-  const applyProfile = (profile: AgentProfile) => {
-    const copied = applyProfileOneShot(profile, props.catalogs);
-    // One-shot copy — immediately unbound, NO profileId stored anywhere!
-    props.onChangeSelection(copied);
-    closeProfilesDialog();
-    props.onNotice?.(
-      t("composerDeep.profilesAppliedNotice", { name: profile.name }),
-    );
-  };
-
   const renderPlusMenu = () => (
-    <Menu
-      testID="composer-plus-menu"
-      placement="top"
-      align="start"
-      trigger={
-        <View
-          testID="composer-plus-menu-btn"
-          role="button"
-          focusable={!props.disabled}
-          accessibilityLabel={t("settingsProviders.moreComposerActions")}
-          class={`size-7 items-center justify-center rounded-full ${
-            props.disabled ? "opacity-50" : "hover:bg-surface-2"
-          }`}
-        >
-          <Icon name="plus" size="sm" tone="muted-foreground" />
-        </View>
-      }
-    >
-      <MenuItem
-        testID="composer-plus-add-photo"
-        icon="image"
-        disabled={props.disabled || !(props.onAttachPhoto ?? props.onAttachFile)}
-        onSelect={() => (props.onAttachPhoto ?? props.onAttachFile)?.()}
-      >
-        {t("composer.attachments.addImage")}
-      </MenuItem>
-      <MenuItem
-        testID="composer-plus-add-issue-pr"
-        icon="git-pull-request"
-        disabled={props.disabled}
-        onSelect={() =>
-          (props.onAttachIssueOrPr ??
-            (() => props.onNotice?.(t("composer.attachments.addIssueOrPr"))))()
-        }
-      >
-        {t("composer.attachments.addIssueOrPr")}
-      </MenuItem>
-      <MenuItem
-        testID="composer-plus-attach-file"
-        icon="paperclip"
-        disabled={props.disabled || !props.onAttachFile}
-        onSelect={() => props.onAttachFile?.()}
-      >
-        {t("composer.attachments.addFile")}
-      </MenuItem>
-    </Menu>
+    <ComposerAddMenu
+      disabled={props.disabled}
+      onAttachPhoto={props.onAttachPhoto}
+      onAttachFile={props.onAttachFile}
+      onAttachIssueOrPr={props.onAttachIssueOrPr}
+      onNotice={props.onNotice}
+    />
   );
 
   return (
@@ -297,8 +140,6 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
     >
       {() => {
         if (!hasCatalogs()) {
-          // NEVER degrade to static raw text (`pi · k3.2-flash · max   刷新目录`) while catalogs load!
-          // Always render Paseo's interactive pill buttons immediately.
           return (
             <View class="flex-row flex-wrap items-center gap-1">
               {renderPlusMenu()}
@@ -320,7 +161,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                         <Text class="max-w-44 truncate text-xs font-medium text-foreground">
                           {resolveModelLabel(cats, sel.provider, sel.model) ||
                             (sel.provider ? resolveProviderLabel(cats, sel.provider) : "") ||
-                            t("composerDeep.controlsNoProviders")}
+                            t("composerControls.controlsNoProviders")}
                         </Text>
                         <Icon name="chevron-down" size="xs" tone="muted-foreground" />
                       </View>
@@ -355,9 +196,6 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
             <View class="flex-row flex-wrap items-center gap-1">
               {renderPlusMenu()}
 
-              {/* Fixed Paseo order: Model -> Thinking -> Mode -> Provider Feature Controls.
-                  Keep ModelBrowserPopover mounted outside catalog/selection reactive closures
-                  so cold on_demand catalog refreshes never unmount/close an open popover. */}
               <ModelBrowserPopover
                 open={modelPickerOpen()}
                 onOpenChange={({ open }) => modelPickerOpen.set(open)}
@@ -367,7 +205,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                 showCaret={compactPres().showCarets}
                 showLabel={compactPres().showModelLabel}
                 onChangeSelection={props.onChangeSelection}
-                onOpenProfilesDialog={openProfilesDialog}
+                onOpenProfilesDialog={() => profilesDialogOpen.set(true)}
                 onNotice={props.onNotice}
                 registerToggle={props.registerModelPickerToggle}
                 onRefreshProvider={props.onRefreshProvider}
@@ -452,7 +290,11 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                             offset={6}
                             cover={false}
                             disabled={props.disabled}
-                            value={typeof sel.options[ctrl.key] === "string" ? String(sel.options[ctrl.key]) : null}
+                            value={
+                              typeof sel.options[ctrl.key] === "string"
+                                ? String(sel.options[ctrl.key])
+                                : null
+                            }
                             placeholder={ctrl.label}
                             accessibilityLabel={ctrl.label}
                             items={ctrl.options.map((o) => ({ value: o.value, title: o.label }))}
@@ -504,7 +346,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                               presentation="auto"
                               disabled={props.disabled}
                               value={sel.thinking}
-                              accessibilityLabel={t("composerDeep.controlsThinking")}
+                              accessibilityLabel={t("composerControls.controlsThinking")}
                               items={thinkingItems}
                               onChange={({ value }) => {
                                 if (value === sel.thinking) return;
@@ -524,7 +366,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                               presentation="auto"
                               disabled={props.disabled}
                               value={sel.mode}
-                              accessibilityLabel={t("composerDeep.controlsMode")}
+                              accessibilityLabel={t("composerControls.controlsMode")}
                               items={modeItems}
                               onChange={({ value }) => {
                                 if (!value || value === sel.mode) return;
@@ -586,19 +428,14 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                           offset={6}
                           cover={false}
                           disabled={props.disabled}
-                          leadingIcon={
-                            <Icon name="brain" size="sm" tone="muted-foreground" />
-                          }
+                          leadingIcon={<Icon name="brain" size="sm" tone="muted-foreground" />}
                           value={sel.thinking}
-                          placeholder={t("composerDeep.controlsThinking")}
-                          accessibilityLabel={t("composerDeep.controlsThinking")}
+                          placeholder={t("composerControls.controlsThinking")}
+                          accessibilityLabel={t("composerControls.controlsThinking")}
                           items={thinkingItems}
                           onChange={({ value }) => {
                             if (value === sel.thinking) return;
-                            props.onChangeSelection({
-                              ...sel,
-                              thinking: value,
-                            });
+                            props.onChangeSelection({ ...sel, thinking: value });
                           }}
                         />
                       ) : (
@@ -610,7 +447,9 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                             <View
                               testID="controls-thinking-select"
                               accessibilityLabel={t("agentControls.thinking.selectWithValue", {
-                                value: formatThinkingOptionLabel(sel.thinking ?? "") || t("agentControls.thinking.title"),
+                                value:
+                                  formatThinkingOptionLabel(sel.thinking ?? "") ||
+                                  t("agentControls.thinking.title"),
                               })}
                               class={
                                 pres.showThinkingLabel
@@ -657,19 +496,20 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                             <Icon
                               name={resolveModeIcon(activeMode?.id ?? sel.mode ?? "")}
                               size="sm"
-                              tone={isUnattendedMode(activeMode?.id ?? sel.mode ?? "") ? "warning" : "muted-foreground"}
+                              tone={
+                                isUnattendedMode(activeMode?.id ?? sel.mode ?? "")
+                                  ? "warning"
+                                  : "muted-foreground"
+                              }
                             />
                           }
                           value={sel.mode}
-                          placeholder={t("composerDeep.controlsMode")}
-                          accessibilityLabel={t("composerDeep.controlsMode")}
+                          placeholder={t("composerControls.controlsMode")}
+                          accessibilityLabel={t("composerControls.controlsMode")}
                           items={modeItems}
                           onChange={({ value }) => {
                             if (!value || value === sel.mode) return;
-                            props.onChangeSelection({
-                              ...sel,
-                              mode: value,
-                            });
+                            props.onChangeSelection({ ...sel, mode: value });
                           }}
                         />
                       ) : (
@@ -681,7 +521,8 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                             <View
                               testID="controls-mode-select"
                               accessibilityLabel={t("agentControls.mode.selectWithValue", {
-                                value: activeMode?.label ?? sel.mode ?? t("agentControls.mode.title"),
+                                value:
+                                  activeMode?.label ?? sel.mode ?? t("agentControls.mode.title"),
                               })}
                               class={
                                 pres.showModeLabel
@@ -692,7 +533,11 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                               <Icon
                                 name={resolveModeIcon(activeMode?.id ?? sel.mode ?? "")}
                                 size="sm"
-                                tone={isUnattendedMode(activeMode?.id ?? sel.mode ?? "") ? "warning" : "muted-foreground"}
+                                tone={
+                                  isUnattendedMode(activeMode?.id ?? sel.mode ?? "")
+                                    ? "warning"
+                                    : "muted-foreground"
+                                }
                               />
                               {pres.showModeLabel ? (
                                 <Text class="text-xs font-normal text-muted-foreground">
@@ -791,7 +636,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
           const base = c.displayName ? `${c.displayName} (${c.provider})` : c.provider;
           return {
             value: c.provider,
-            title: c.available ? base : `${base} — ${t("composerDeep.controlsUnavailableBadge")}`,
+            title: c.available ? base : `${base} — ${t("composerControls.controlsUnavailableBadge")}`,
           };
         });
         const activeCat = cats.find((c) => c.provider === sel.provider);
@@ -828,8 +673,8 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
               cover={false}
               disabled={props.disabled}
               value={sel.provider || null}
-              placeholder={t("composerDeep.controlsProvider")}
-              accessibilityLabel={t("composerDeep.controlsProvider")}
+              placeholder={t("composerControls.controlsProvider")}
+              accessibilityLabel={t("composerControls.controlsProvider")}
               items={providerItems}
               onChange={({ value }) => {
                 if (!value) return;
@@ -839,18 +684,18 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
 
             {activeCat?.extends ? (
               <Badge testID="controls-instance-badge" variant="outline" size="sm">
-                {t("composerDeep.controlsInstanceBadge", { parent: activeCat.extends })}
+                {t("composerControls.controlsInstanceBadge", { parent: activeCat.extends })}
               </Badge>
             ) : null}
 
             {activeCat && !activeCat.available ? (
               <Badge testID="controls-unavailable-badge" variant="warning" size="sm">
                 {activeCat.error
-                  ? t("composerDeep.controlsUnavailableReason", {
+                  ? t("composerControls.controlsUnavailableReason", {
                       provider: activeCat.provider,
                       reason: activeCat.error,
                     })
-                  : t("composerDeep.controlsUnavailableBadge")}
+                  : t("composerControls.controlsUnavailableBadge")}
               </Badge>
             ) : null}
 
@@ -865,8 +710,8 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                 cover={false}
                 disabled={props.disabled}
                 value={sel.model}
-                placeholder={t("composerDeep.controlsModel")}
-                accessibilityLabel={t("composerDeep.controlsModel")}
+                placeholder={t("composerControls.controlsModel")}
+                accessibilityLabel={t("composerControls.controlsModel")}
                 items={modelItems}
                 onChange={({ value }) => {
                   props.onChangeSelection(switchModel(cats, sel, value));
@@ -885,14 +730,11 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                 cover={false}
                 disabled={props.disabled}
                 value={sel.mode}
-                placeholder={t("composerDeep.controlsMode")}
-                accessibilityLabel={t("composerDeep.controlsMode")}
+                placeholder={t("composerControls.controlsMode")}
+                accessibilityLabel={t("composerControls.controlsMode")}
                 items={modeItems}
                 onChange={({ value }) => {
-                  props.onChangeSelection({
-                    ...sel,
-                    mode: value,
-                  });
+                  props.onChangeSelection({ ...sel, mode: value });
                 }}
               />
             ) : null}
@@ -908,14 +750,11 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                 cover={false}
                 disabled={props.disabled}
                 value={sel.thinking}
-                placeholder={t("composerDeep.controlsThinking")}
-                accessibilityLabel={t("composerDeep.controlsThinking")}
+                placeholder={t("composerControls.controlsThinking")}
+                accessibilityLabel={t("composerControls.controlsThinking")}
                 items={thinkingItems}
                 onChange={({ value }) => {
-                  props.onChangeSelection({
-                    ...sel,
-                    thinking: value,
-                  });
+                  props.onChangeSelection({ ...sel, thinking: value });
                 }}
               />
             ) : null}
@@ -936,13 +775,13 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                     hasPopup
                     expanded={optionsOpen()}
                   >
-                    {t("composerDeep.controlsOptionsButton")}
+                    {t("composerControls.controlsOptionsButton")}
                   </Button>
                 }
               >
                 <View class="w-60 gap-2.5 p-2">
                   <Text class="text-xs font-semibold text-foreground">
-                    {t("composerDeep.controlsNativeHeading")}
+                    {t("composerControls.controlsNativeHeading")}
                   </Text>
                   {nativeControls.map((ctrl) =>
                     ctrl.kind === "boolean" ? (
@@ -999,297 +838,38 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                 onPress={() => props.onRefreshCatalogs?.()}
               >
                 {props.refreshing
-                  ? t("composerDeep.controlsRefreshing")
-                  : t("composerDeep.controlsRefresh")}
+                  ? t("composerControls.controlsRefreshing")
+                  : t("composerControls.controlsRefresh")}
               </Button>
             ) : null}
           </View>
         );
       }}
 
-      {!props.paseoCompact ? (
+      {!props.compact ? (
         <Button
           testID="controls-profiles-btn"
           variant="ghost"
           size="sm"
-          onPress={openProfilesDialog}
+          onPress={() => profilesDialogOpen.set(true)}
         >
           <View class="flex-row items-center gap-1">
             <Icon name="sparkles" size="sm" tone="muted-foreground" />
             <Text class="text-xs font-medium text-foreground">
-              {t("composerDeep.profilesButton")}
+              {t("composerControls.profilesButton")}
             </Text>
           </View>
         </Button>
       ) : null}
 
-      <Dialog
-        testID="agent-profiles-dialog"
+      <AgentProfileFormDialog
         open={profilesDialogOpen()}
-        accessibilityLabel={t("composerDeep.profilesDialogTitle")}
-        onOpenChange={({ open }) => {
-          if (!open) {
-            closeProfilesDialog();
-          } else if (!popOverlay) {
-            profilesDialogOpen.set(true);
-            popOverlay = commandBus.pushOverlay({
-              id: "agent-profiles-dialog",
-              dismiss: closeProfilesDialog,
-            });
-          }
-        }}
-      >
-        <View class="gap-3 p-4">
-          <View class="flex-row items-start justify-between gap-2">
-            <View class="min-w-0 flex-1 gap-0.5">
-              <Text role="header" class="text-sm font-semibold text-foreground">
-                {t("composerDeep.profilesDialogTitle")}
-              </Text>
-              <Text class="text-xs text-muted-foreground">
-                {t("composerDeep.profilesDialogDesc")}
-              </Text>
-            </View>
-            <Button
-              testID="profiles-new-btn"
-              variant="primary"
-              size="sm"
-              onPress={startCreateProfile}
-            >
-              {t("composerDeep.profilesCreate")}
-            </Button>
-          </View>
-
-          {() =>
-            profileFormOpen() ? (
-              <Surface
-                testID="profiles-form"
-                variant="muted"
-                class="gap-2.5 border border-border p-3"
-              >
-                <Field
-                  label={t("composerDeep.profilesNameLabel")}
-                  error={profileError() ?? undefined}
-                  required
-                >
-                  <Input
-                    testID="profiles-name-input"
-                    size="sm"
-                    value={profileNameDraft()}
-                    placeholder={t("composerDeep.profilesNamePlaceholder")}
-                    accessibilityLabel={t("composerDeep.profilesNameLabel")}
-                    onChange={({ value }) => {
-                      profileNameDraft.set(value);
-                      if (profileError()) profileError.set(null);
-                    }}
-                  />
-                </Field>
-                <Field label={t("composerDeep.profilesDescLabel")}>
-                  <Input
-                    testID="profiles-desc-input"
-                    size="sm"
-                    value={profileDescDraft()}
-                    placeholder={t("composerDeep.profilesDescPlaceholder")}
-                    accessibilityLabel={t("composerDeep.profilesDescLabel")}
-                    onChange={({ value }) => profileDescDraft.set(value)}
-                  />
-                </Field>
-                {() => {
-                  const pSel = profileSelDraft();
-                  const cats = props.catalogs;
-                  if (cats.length === 0) {
-                    return (
-                      <View class="flex-row items-center gap-1.5">
-                        <Badge variant="outline" size="sm">
-                          {pSel.provider || "—"}
-                        </Badge>
-                        {pSel.model ? (
-                          <Badge variant="outline" size="sm">
-                            {pSel.model}
-                          </Badge>
-                        ) : null}
-                        {pSel.thinking ? (
-                          <Badge variant="outline" size="sm">
-                            {pSel.thinking}
-                          </Badge>
-                        ) : null}
-                      </View>
-                    );
-                  }
-                  const pModels = resolveAvailableModels(cats, pSel.provider);
-                  const pModes = resolveAvailableModes(cats, pSel.provider);
-                  const pThinking = resolveAvailableThinkingOptions(cats, pSel.provider, pSel.model);
-                  return (
-                    <View class="flex-row flex-wrap items-center gap-1.5">
-                      <Select
-                        testID="profiles-provider-select"
-                        size="sm"
-                        presentation="auto"
-                        value={pSel.provider || null}
-                        placeholder={t("composerDeep.controlsProvider")}
-                        accessibilityLabel={t("composerDeep.controlsProvider")}
-                        items={cats.map((c) => ({
-                          value: c.provider,
-                          title: c.displayName ?? c.provider,
-                        }))}
-                        onChange={({ value }) => {
-                          if (!value) return;
-                          profileSelDraft.set(switchProvider(cats, pSel, value));
-                        }}
-                      />
-                      {pModels.length > 0 ? (
-                        <Select
-                          testID="profiles-model-select"
-                          size="sm"
-                          presentation="auto"
-                          value={pSel.model}
-                          placeholder={t("composerDeep.controlsModel")}
-                          accessibilityLabel={t("composerDeep.controlsModel")}
-                          items={pModels.map((m) => ({ value: m.id, title: m.label }))}
-                          onChange={({ value }) => {
-                            profileSelDraft.set(switchModel(cats, pSel, value));
-                          }}
-                        />
-                      ) : null}
-                      {pModes.length > 0 ? (
-                        <Select
-                          testID="profiles-mode-select"
-                          size="sm"
-                          presentation="auto"
-                          value={pSel.mode}
-                          placeholder={t("composerDeep.controlsMode")}
-                          accessibilityLabel={t("composerDeep.controlsMode")}
-                          items={pModes.map((m) => ({ value: m.id, title: m.label }))}
-                          onChange={({ value }) =>
-                            profileSelDraft.set({ ...pSel, mode: value })
-                          }
-                        />
-                      ) : null}
-                      {pThinking.length > 0 ? (
-                        <Select
-                          testID="profiles-thinking-select"
-                          size="sm"
-                          presentation="auto"
-                          value={pSel.thinking}
-                          placeholder={t("composerDeep.controlsThinking")}
-                          accessibilityLabel={t("composerDeep.controlsThinking")}
-                          items={pThinking.map((opt) => ({
-                            value: opt.id,
-                            title: formatThinkingOptionLabel(opt.label || opt.id),
-                          }))}
-                          onChange={({ value }) =>
-                            profileSelDraft.set({ ...pSel, thinking: value })
-                          }
-                        />
-                      ) : null}
-                    </View>
-                  );
-                }}
-                <View class="flex-row justify-end gap-2">
-                  <Button
-                    testID="profiles-cancel-btn"
-                    variant="outline"
-                    size="sm"
-                    onPress={() => {
-                      profileFormOpen.set(false);
-                      profileError.set(null);
-                    }}
-                  >
-                    {t("composerDeep.profilesCancel")}
-                  </Button>
-                  <Button
-                    testID="profiles-save-btn"
-                    variant="primary"
-                    size="sm"
-                    onPress={saveProfile}
-                  >
-                    {t("composerDeep.profilesSave")}
-                  </Button>
-                </View>
-              </Surface>
-            ) : null
-          }
-
-          <Separator />
-
-          <Scroll class="max-h-60">
-            <View class="gap-2">
-              {() => {
-                const items = profilesList();
-                if (items.length === 0) {
-                  return (
-                    <Text
-                      testID="profiles-empty"
-                      class="py-4 text-center text-xs text-muted-foreground"
-                    >
-                      {t("composerDeep.profilesEmpty")}
-                    </Text>
-                  );
-                }
-                return items.map((prof) => (
-                  <Surface
-                    testID={`profile-row-${prof.id}`}
-                    variant="card"
-                    class="flex-row items-center justify-between gap-2 border border-border p-2.5"
-                  >
-                    <View class="min-w-0 flex-1 gap-0.5">
-                      <Text class="text-xs font-semibold text-foreground">
-                        {prof.name}
-                      </Text>
-                      <Text class="text-xs text-muted-foreground">
-                        {[prof.provider, prof.model, prof.mode, prof.thinking]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </Text>
-                      {prof.description ? (
-                        <Text class="text-xs text-muted-foreground">
-                          {prof.description}
-                        </Text>
-                      ) : null}
-                    </View>
-                    <View class="flex-row items-center gap-1">
-                      <Button
-                        testID={`profile-apply-${prof.id}`}
-                        variant="primary"
-                        size="sm"
-                        onPress={() => applyProfile(prof)}
-                      >
-                        {t("composerDeep.profilesApply")}
-                      </Button>
-                      <IconButton
-                        testID={`profile-edit-${prof.id}`}
-                        icon="settings"
-                        size="sm"
-                        variant="ghost"
-                        accessibilityLabel={`${t("composerDeep.profilesEdit")} ${prof.name}`}
-                        onPress={() => startEditProfile(prof)}
-                      />
-                      <IconButton
-                        testID={`profile-delete-${prof.id}`}
-                        icon="trash"
-                        size="sm"
-                        variant="ghost"
-                        accessibilityLabel={`${t("composerDeep.profilesDelete")} ${prof.name}`}
-                        onPress={() => deleteProfile(prof.id)}
-                      />
-                    </View>
-                  </Surface>
-                ));
-              }}
-            </View>
-          </Scroll>
-
-          <View class="flex-row justify-end">
-            <Button
-              testID="profiles-close-btn"
-              variant="outline"
-              size="sm"
-              onPress={closeProfilesDialog}
-            >
-              {t("composerDeep.profilesClose")}
-            </Button>
-          </View>
-        </View>
-      </Dialog>
+        catalogs={props.catalogs}
+        currentSelection={props.selection}
+        onOpenChange={(open) => profilesDialogOpen.set(open)}
+        onApplySelection={props.onChangeSelection}
+        onNotice={props.onNotice}
+      />
     </View>
   );
 }

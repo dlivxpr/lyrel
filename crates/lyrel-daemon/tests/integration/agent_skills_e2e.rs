@@ -7,7 +7,8 @@ use std::time::Duration;
 use lyrel_crypto::device_auth::ed25519_public_key_b64;
 use lyrel_daemon::access::AccessMode;
 use lyrel_daemon::authorization::PermissionPreset;
-use lyrel_daemon::http_server::{DaemonHttpServer, SharedDaemonState};
+use lyrel_daemon::context::SharedDaemonState;
+use lyrel_daemon::http::DaemonHttpServer;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 

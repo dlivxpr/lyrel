@@ -1,4 +1,4 @@
-//! Per-remote-host single loopback SOCKS5 proxy multiplexing over Slice 4 `network-tunnel`.
+//! Per-remote-host single loopback SOCKS5 proxy multiplexing over `network-tunnel`.
 //!
 //! Multiple browser profiles targeting the same remote host SHARE a single
 //! `127.0.0.1:<ephemeralPort>` listener and a single 16-byte binary frame WebSocket tunnel.

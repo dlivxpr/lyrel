@@ -31,7 +31,7 @@ import {
   Badge,
   Button,
   Input,
-  PASEO_THEME_OPTIONS,
+  PRESET_THEME_OPTIONS,
   SegmentedControl,
   Select,
   SettingsCard,
@@ -82,7 +82,7 @@ export function AppearanceSection(): JSX.Element {
   const contentSizeDraft = signal<string | null>(null);
   const codeSizeDraft = signal<string | null>(null);
 
-  const lightPreview = PASEO_THEME_OPTIONS.find((opt) => opt.id === "light")?.preview;
+  const lightPreview = PRESET_THEME_OPTIONS.find((opt) => opt.id === "light")?.preview;
 
   const activeUiSize = () => uiSizePreview() ?? uiFontSize();
   const activeContentSize = () => contentSizePreview() ?? contentFontSize();
@@ -94,7 +94,7 @@ export function AppearanceSection(): JSX.Element {
       <SettingsSection title={t("appearance.themeHeading")}>
         <SettingsCard>
           <View class="flex-row flex-wrap p-3">
-            {PASEO_THEME_OPTIONS.map((opt) => {
+            {PRESET_THEME_OPTIONS.map((opt) => {
               const isSelected = () => !activePluginTheme() && themePreset() === opt.id;
               return (
                 <View
@@ -221,7 +221,7 @@ export function AppearanceSection(): JSX.Element {
                         setThemePreset(themePreset());
                       }}
                     >
-                      {t("shortcutsV23.reset")}
+                      {t("shellShortcuts.reset")}
                     </Button>
                   ) : null}
                 </View>

@@ -45,7 +45,7 @@ async function createExplorerWorkspaces(
 test("Explorer E2E (Files CRUD, Changes/conflicts, Mobile sheets, Live watch, Editor jump/save) sharing one isolated daemon", async () => {
   const daemon = await startIsolatedDaemon({
     hostIdPrefix: "s3_t08_shared",
-    label: "Slice 3 T08 Daemon",
+    label: "Explorer Daemon",
   });
   const hostId = daemon.hostId;
   const serverId = daemon.serverId;

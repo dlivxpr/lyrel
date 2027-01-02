@@ -9,13 +9,15 @@ import {
   getForgeSignInHint,
   hydrateForgeDefinitions,
   listForgeLogic,
+  registerForgeLogic,
+} from "./brand_registry";
+import {
   parseForgeCheckDetails,
   parseForgeRpcError,
   parseForgeSearchResults,
   parseForgeStatus,
   parseForgeTimeline,
-  registerForgeLogic,
-} from "./registry";
+} from "./response_normalizer";
 
 test("pure Forge logic registry exposes all 5 brands with PR/MR terminology and CLI sign-in hints", () => {
   const all = listForgeLogic();

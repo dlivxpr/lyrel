@@ -6,9 +6,10 @@ use std::thread;
 
 fn log_line(path: &str, line: &str) {
     if !path.is_empty()
-        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{line}");
-        }
+        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 fn read_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
@@ -86,7 +87,9 @@ pub fn run() {
         let plugin_calls_clone = std::sync::Arc::clone(&plugin_calls);
         let prompt_signal_clone = std::sync::Arc::clone(&prompt_signal);
         thread::spawn(move || {
-            let Some(raw) = read_http_request(&mut stream) else { return };
+            let Some(raw) = read_http_request(&mut stream) else {
+                return;
+            };
             let first = raw.lines().next().unwrap_or("");
             log_line(&log_copy, first);
             let full_target = first.split_whitespace().nth(1).unwrap_or("/");
@@ -95,11 +98,21 @@ pub fn run() {
 
             // SPA HTML on non-/api paths like real opencode v2.7.0!
             if !path.starts_with("/api/") {
-                write_http(stream, "200 OK", "text/html", "<!doctype html><html><body>SPA</body></html>");
+                write_http(
+                    stream,
+                    "200 OK",
+                    "text/html",
+                    "<!doctype html><html><body>SPA</body></html>",
+                );
                 return;
             }
             if !raw.contains(expected_token) {
-                write_http(stream, "401 Unauthorized", "application/json", r#"{"error":"unauthorized"}"#);
+                write_http(
+                    stream,
+                    "401 Unauthorized",
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#,
+                );
                 return;
             }
 
@@ -110,7 +123,12 @@ pub fn run() {
                         // First hit returns empty data: [] (like opencode v2.7.0 t=0.0s before warmup)
                         write_http(stream, "200 OK", "application/json", r#"{"data":[]}"#);
                     } else {
-                        write_http(stream, "200 OK", "application/json", r#"{"data":[{"name":"builtin","status":"ready"}]}"#);
+                        write_http(
+                            stream,
+                            "200 OK",
+                            "application/json",
+                            r#"{"data":[{"name":"builtin","status":"ready"}]}"#,
+                        );
                     }
                 }
                 ("GET", "/api/model") => {
@@ -130,14 +148,29 @@ pub fn run() {
                     );
                 }
                 ("GET", "/api/command") => {
-                    write_http(stream, "200 OK", "application/json", r#"{"data":[{"name":"init","description":"Init project"}]}"#);
+                    write_http(
+                        stream,
+                        "200 OK",
+                        "application/json",
+                        r#"{"data":[{"name":"init","description":"Init project"}]}"#,
+                    );
                 }
                 ("GET", "/api/session") => {
-                    write_http(stream, "200 OK", "application/json", r#"{"data":[{"id":"oc-hist-1","directory":"/repo/oc","title":"OpenCode Prev","time":{"updated":1700000000000}}]}"#);
+                    write_http(
+                        stream,
+                        "200 OK",
+                        "application/json",
+                        r#"{"data":[{"id":"oc-hist-1","directory":"/repo/oc","title":"OpenCode Prev","time":{"updated":1700000000000}}]}"#,
+                    );
                 }
                 ("POST", "/api/session") => {
                     log_line(&log_copy, &format!("CREATE_BODY:{raw}"));
-                    write_http(stream, "200 OK", "application/json", r#"{"data":{"id":"oc-s1"}}"#);
+                    write_http(
+                        stream,
+                        "200 OK",
+                        "application/json",
+                        r#"{"data":{"id":"oc-s1"}}"#,
+                    );
                 }
                 ("GET", "/api/event") => {
                     let baseline_seq = prompt_signal_clone.0.lock().unwrap().0;
@@ -147,7 +180,8 @@ pub fn run() {
                     let prompt_snapshot = {
                         let (lock, cvar) = &*prompt_signal_clone;
                         let mut guard = lock.lock().unwrap();
-                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(2);
                         while guard.0 == baseline_seq {
                             let rem = deadline.saturating_duration_since(std::time::Instant::now());
                             if rem.is_zero() {
@@ -198,17 +232,32 @@ pub fn run() {
                 }
                 ("POST", p) if p.starts_with("/api/session/") && p.ends_with("/interrupt") => {
                     log_line(&log_copy, &format!("INTERRUPT:{p}"));
-                    write_http(stream, "200 OK", "application/json", r#"{"interrupted":true}"#);
+                    write_http(
+                        stream,
+                        "200 OK",
+                        "application/json",
+                        r#"{"interrupted":true}"#,
+                    );
                 }
                 ("GET", p) if p.starts_with("/api/session/") && p.ends_with("/message") => {
-                    write_http(stream, "200 OK", "application/json", r#"{"data":[{"info":{"role":"assistant","status":"completed"},"parts":[{"type":"text","text":"done v2.7"}]}]}"#);
+                    write_http(
+                        stream,
+                        "200 OK",
+                        "application/json",
+                        r#"{"data":[{"info":{"role":"assistant","status":"completed"},"parts":[{"type":"text","text":"done v2.7"}]}]}"#,
+                    );
                 }
                 ("POST", p) if p.starts_with("/api/permission/") && p.ends_with("/reply") => {
                     log_line(&log_copy, &format!("PERM_REPLY:{p}"));
                     write_http(stream, "200 OK", "application/json", r#"{"ok":true}"#);
                 }
                 _ => {
-                    write_http(stream, "404 Not Found", "application/json", r#"{"error":"not found"}"#);
+                    write_http(
+                        stream,
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"error":"not found"}"#,
+                    );
                 }
             }
         });

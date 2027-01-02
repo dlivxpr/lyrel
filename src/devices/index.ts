@@ -31,10 +31,18 @@ export {
   type SecurityRejectionInfo,
 } from "./permissions";
 export {
+  AccountsSessionsCard,
+  type AccountsSessionsCardProps,
+} from "./AccountsSessionsCard";
+export {
   DaemonPasswordDialog,
   type DaemonPasswordDialogProps,
 } from "./DaemonPasswordDialog";
 export { RelayRow, type RelayRowProps } from "./RelayRow";
+export {
+  RelayTailscaleCard,
+  type RelayTailscaleCardProps,
+} from "./RelayTailscaleCard";
 export { TailscaleRow, type TailscaleRowProps } from "./TailscaleRow";
 export {
   SecurityRejectionAlert,

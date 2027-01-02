@@ -20,7 +20,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::agent_types::{
+use crate::agents::{
     AgentCapabilityFlags, AgentModeDefinition, AgentModelDefinition, AgentPersistenceHandle,
     AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession, AgentSessionConfig,
     AgentSlashCommand, AgentStatus, AgentStreamEvent, BinaryFingerprint, BoxFuture,
@@ -31,7 +31,7 @@ use crate::agent_types::{
 };
 use crate::managed_processes::ManagedProcessLedger;
 use crate::provider_installation::CliProviderInstallationHooks;
-use crate::providers::acp_client::{
+use crate::providers::acp::{
     AcpPermissionDecision, DEFAULT_ACP_MAX_LINE_BYTES, DEFAULT_ACP_REQUEST_TIMEOUT,
     IncomingRpcMessage, NdjsonRpcTransport, evaluate_acp_permission, parse_permission_options,
 };
@@ -476,6 +476,22 @@ impl ProviderClient for MuseMspProvider {
 
     fn capabilities(&self) -> AgentCapabilityFlags {
         muse_capabilities()
+    }
+
+    fn import_session_history(
+        &self,
+        _requested_handle: &str,
+        _canonical: Option<&AgentPersistenceHandle>,
+        _credentials_dir: Option<&std::path::Path>,
+    ) -> crate::agents::ImportedSessionHistory {
+        crate::agents::ImportedSessionHistory::default()
+    }
+
+    fn reduce_initial_replay_items(
+        &self,
+        raw_items: &[Value],
+    ) -> crate::agents::ImportedSessionHistory {
+        crate::providers::history_common::reduce_session_initial_replay_items(raw_items)
     }
 
     fn catalog_refresh(&self) -> CatalogRefreshPolicy {

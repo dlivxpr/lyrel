@@ -1,114 +1,54 @@
-import { cleanup, effect, locale, Scroll, signal, Storage, Text, View, windowSize, type JSX } from "nsh";
-import { setLocale, t } from "nsh/i18n";
+import { cleanup, effect, Scroll, signal, Storage, Text, View, windowSize, type JSX } from "nsh";
+import { t } from "nsh/i18n";
 import { HostRuntime, type HostApi } from "lyrel-native";
 import { AboutSettingsSection } from "../about";
-import { COMMAND_IDS, commandBus, formatShortcutLabel } from "../actions";
-import { BrowserDataSettingsSection } from "../browser";
-import { lastNonSettingsRoute } from "../components/AppShell";
-import { ShortcutList } from "../components/KeyboardShortcutsDialog";
+import { lastNonSettingsRoute } from "../store/shell_navigation_store";
 import {
   hostsMirror,
   refreshDirectoryMirror,
-} from "../components/directory_state";
-import {
-  ToolsSettingsSection,
-  TerminalsSettingsSection,
-} from "../components/HostSettingsSections";
+} from "../store/workspace_catalog_store";
 import { ArchivedWorkspacesDialog } from "../components/WorkspaceArchiveFlow";
 import { DevicesGovernanceSection } from "../devices";
 import { ExternalMcpSettingsSection } from "../mcp-server";
 import { NotificationsSettingsSection } from "../notifications";
-import { reopenOnboarding } from "../onboarding";
 import {
   createScreenRenderContext,
-  dedupedSidebarEntries,
   findPluginScreen,
-  getActivePluginSidebarView,
-  listPluginCommands,
   listPluginKeybindings,
   listPluginScreens,
   PluginScreenHost,
   PluginsSettingsSection,
   resolvePluginTitle,
-  selectDefaultSidebarView,
-  selectPluginSidebarView,
   setPluginKeybindingOverride,
-  translatePlugin,
 } from "../plugins";
 import { currentRoute, navigate } from "../router";
 import { resetShortcutOverrides } from "../store/shortcuts_store";
 import {
-  autoExpandReasoning,
-  chatDisplay,
-  chatOutlineEnabled,
-  defaultSendBehavior,
-  sendShortcut,
-  setAutoExpandReasoning,
-  setChatDisplay,
-  setChatOutlineEnabled,
-  setDefaultSendBehavior,
-  setSendShortcut,
-  setShowHostBadges,
-  setSidebarGroupMode,
-  setSidebarSortMode,
-  setSidebarTitleSource,
-  setTerminalScrollback,
-  shiftSidebarFooterItem,
-  shiftSidebarHeaderItem,
-  setSidebarFooterItemVisible,
-  setSidebarHeaderItemVisible,
-  showHostBadges,
-  sidebarFooterItems,
-  sidebarGroupMode,
-  sidebarHeaderItems,
-  sidebarSortMode,
-  sidebarTitleSource,
-  terminalScrollback,
-  type ChatDisplayMode,
-  type SendBehavior,
-  type SendShortcut,
-  type SidebarGroupMode,
-  type SidebarSortMode,
-  type SidebarTitleSource,
-} from "../store";
-import {
-  AlertDialog,
   Button,
   DEFAULT_CONTENT_MAX_WIDTH,
   Icon,
-  IconButton,
-  Input,
-  SegmentedControl,
   Select,
-  SettingsCard,
   SettingsListAndItem,
-  SettingsRow,
-  SettingsSection,
-  SettingsSelect,
-  SettingsSwitch,
-  ShortcutInput,
-  Switch,
   WindowDragBar,
-  type IconName,
 } from "../ui";
-import { Shortcut } from "../ui/data";
-import { setUsageSidebarVisible, UsageSettingsSection } from "../usage";
+import { UsageSettingsSection } from "../usage";
 import { SpeechSettingsSection } from "../voice";
 import { AgentProfilesListAndItem } from "./settings/AgentProfilesPage";
 import { AppearanceSection } from "./settings/AppearanceSection";
+import { ChatAndPanesSettingsSection } from "./settings/ChatAndPanesSettingsSection";
 import { ClientHostDetailPage, ClientHostsSection } from "./settings/ClientHostsPage";
 import { CommunityLinks } from "./settings/CommunityLinks";
 import { DaemonSection } from "./settings/DaemonSection";
 import { DesktopPermissionsSection } from "./settings/DesktopPermissionsSection";
-import { EditorSection } from "./settings/EditorSection";
-import { ExternalAppLinksRow } from "./settings/ExternalAppLinksRow";
-import { FilesSection } from "./settings/FilesSection";
-import { IntegrationsSection } from "./settings/IntegrationsSection";
-import { MetadataGenerationPage } from "./settings/MetadataGenerationPage";
-import { OpenLocationSection } from "./settings/OpenLocationSection";
+import { GeneralSettingsSection } from "./settings/GeneralSettingsSection";
+import { TerminalsSettingsSection } from "./settings/HostTerminalsSettingsSection";
+import { ToolsSettingsSection } from "./settings/HostToolsSettingsSection";
 import { ProjectsScreen } from "./settings/ProjectsScreen";
 import { ProjectSettingsScreen } from "./settings/ProjectSettingsScreen";
-import { ProvidersListAndItem } from "./settings/ProviderSettings";
+import { ProvidersListAndItem } from "./settings/providers/ProvidersListAndItem";
+import { ShortcutsSettingsSection } from "./settings/ShortcutsSettingsSection";
+import { SidebarSettingsSection } from "./settings/SidebarSettingsSection";
+import { WorkspacesSettingsSection } from "./settings/WorkspacesSettingsSection";
 import {
   isMasterDetailSettingsSection,
   normalizeSettingsSection,
@@ -120,48 +60,8 @@ import {
 const DEVICE_SECTIONS = SETTINGS_NAV_GROUPS[0].items;
 const HOST_SECTIONS = SETTINGS_NAV_GROUPS[1].items;
 
-const SIDEBAR_ITEM_META: Readonly<
-  Record<string, { readonly labelKey: string; readonly icon: IconName; readonly commandId: string | null }>
-> = {
-  search: {
-    labelKey: "shell.sidebar.itemSearch",
-    icon: "search",
-    commandId: COMMAND_IDS.commandCenterOpen,
-  },
-  newWorkspace: {
-    labelKey: "shell.sidebar.itemNewWorkspace",
-    icon: "plus",
-    commandId: COMMAND_IDS.workspaceNew,
-  },
-  hostFilter: {
-    labelKey: "shell.sidebar.itemHostFilter",
-    icon: "list-filter",
-    commandId: null,
-  },
-  sort: {
-    labelKey: "shell.sidebar.itemSort",
-    icon: "arrow-down-up",
-    commandId: null,
-  },
-  usage: {
-    labelKey: "settingsNav.usage",
-    icon: "circle-gauge",
-    commandId: null,
-  },
-  settings: {
-    labelKey: "shell.sidebar.itemSettings",
-    icon: "settings",
-    commandId: COMMAND_IDS.navSettings,
-  },
-  connectionStatus: {
-    labelKey: "shell.sidebar.itemConnectionStatus",
-    icon: "activity",
-    commandId: null,
-  },
-};
-
 /**
- * Paseo-aligned responsive Settings screen:
+ * Responsive Settings screen:
  * - `< 720pt`: single-column list or detail with Back button
  * - `720..1279pt`: 2-column split (320pt sidebar + detail)
  * - `>= 1280pt`: 3-column `triple` layout (320pt sidebar + 320pt master list + detail)
@@ -177,7 +77,6 @@ export function SettingsPage(): JSX.Element {
     })
     .catch(() => {});
 
-  const scrollbackDraft = signal(String(terminalScrollback()));
   const daemonConfigLoaded = signal(false);
   const archiveMergedPrs = signal(false);
   const resumeOnStartup = signal(false);
@@ -223,13 +122,7 @@ export function SettingsPage(): JSX.Element {
 
   const selectSection = (id: SettingsSectionId) => {
     selectedPluginScreen.set(null);
-    const cur = activeSection();
-    if (cur === id) {
-      // Pressing an already-active master-detail or hosts item closes drill-down back to list
-      clearItemSelections();
-    } else {
-      clearItemSelections();
-    }
+    clearItemSelections();
     if (windowSize().width < 720) mobileDetail.set(true);
     navigate({ kind: "settings", section: id });
   };
@@ -342,89 +235,6 @@ export function SettingsPage(): JSX.Element {
     return t("shell.settings.title");
   };
 
-  // -------------------------------------------------------------------------
-  // Individual Section Renderers
-  // -------------------------------------------------------------------------
-
-  const renderGeneralSection = (): JSX.Element => (
-    <View class="gap-6">
-      <SettingsSection title={t("settings.general.title")}>
-        <SettingsCard>
-          <SettingsRow
-            label={t("settingsGeneral.languageTitle")}
-            description={t("settingsGeneral.languageDesc")}
-            control={
-              <Select
-                testID="settings-language-select"
-                size="sm"
-                presentation="auto"
-                value={locale().toLowerCase().startsWith("zh") ? "zh-CN" : "en"}
-                accessibilityLabel={t("settingsGeneral.languageTitle")}
-                items={[
-                  { value: "system", title: t("settingsGeneral.languageSystem") },
-                  { value: "zh-CN", title: t("gallery.controls.zhCN") },
-                  { value: "en", title: t("gallery.controls.en") },
-                ]}
-                onChange={({ value }) => {
-                  if (value === "zh-CN" || value === "en") setLocale(value);
-                  else if (value === "system") setLocale("en");
-                }}
-              />
-            }
-          />
-          <SettingsRow
-            label={t("settingsGeneral.setupTitle")}
-            description={t("settingsGeneral.setupDesc")}
-            control={
-              <Button
-                testID="settings-reopen-onboarding-btn"
-                variant="secondary"
-                size="sm"
-                onPress={() => reopenOnboarding()}
-              >
-                {t("settingsGeneral.showAction")}
-              </Button>
-            }
-          />
-          <SettingsSwitch
-            testID="settings-plugin-execution-bypass-row"
-            label={t("settingsGeneral.pluginsAutoRunTitle")}
-            description={t("settingsGeneral.pluginsAutoRunDesc")}
-            checked={pluginAutoRun()}
-            accessibilityLabel={t("settingsGeneral.pluginsAutoRunTitle")}
-            onChange={({ checked }) => {
-              if (checked) {
-                void AlertDialog.show({
-                  title: t("settings.general.pluginExecutionBypass.confirmTitle"),
-                  description: t("settings.general.pluginExecutionBypass.confirmMessage"),
-                  actions: [
-                    { id: "cancel", label: t("common.actions.cancel"), role: "cancel" },
-                    {
-                      id: "confirm",
-                      label: t("settings.general.pluginExecutionBypass.confirmAction"),
-                      role: "destructive",
-                    },
-                  ],
-                }).then((choice) => {
-                  if (choice.action === "confirm") {
-                    pluginAutoRun.set(true);
-                    void Storage.setItem("lyrel.plugins.bypassPrompts.v1", "true").catch(() => {});
-                  }
-                });
-                return;
-              }
-              pluginAutoRun.set(false);
-              void Storage.setItem("lyrel.plugins.bypassPrompts.v1", "false").catch(() => {});
-            }}
-          />
-          <ExternalAppLinksRow />
-        </SettingsCard>
-      </SettingsSection>
-
-      <IntegrationsSection />
-    </View>
-  );
-
   const renderHostsSection = (): JSX.Element => {
     const selectedId = openClientHostId();
     if (selectedId) {
@@ -444,587 +254,30 @@ export function SettingsPage(): JSX.Element {
     );
   };
 
-  const renderSidebarPrefsSection = (): JSX.Element => (
-    <View class="gap-6">
-      <SettingsSection
-        testID="sidebar-nav-section-view"
-        title={t("settings.appearance.sidebar.view.title")}
-      >
-        <SettingsCard>
-          <SettingsRow
-            label={t("settings.appearance.sidebar.view.label")}
-            control={() => {
-              const views = dedupedSidebarEntries("view");
-              const active = getActivePluginSidebarView();
-              const currentValue = active
-                ? `${active.pluginId}::${active.viewId}`
-                : "__default__";
-              const items = [
-                {
-                  value: "__default__",
-                  title: t("settings.appearance.sidebar.view.default"),
-                },
-                ...views.map((entry) => ({
-                  value: `${entry.pluginId}::${entry.id}`,
-                  title: resolvePluginTitle(
-                    entry.contribution.title,
-                    {
-                      hostIds: entry.hostIds,
-                      t: (k, p) => translatePlugin(entry.pluginId, k, p),
-                    },
-                    entry.id,
-                  ),
-                })),
-              ];
-              return (
-                <Select
-                  testID="settings-sidebar-view-select"
-                  size="sm"
-                  presentation="auto"
-                  value={
-                    items.some((it) => it.value === currentValue)
-                      ? currentValue
-                      : "__default__"
-                  }
-                  accessibilityLabel={t("settings.appearance.sidebar.view.label")}
-                  items={items}
-                  onChange={({ value }) => {
-                    if (!value || value === "__default__") {
-                      selectDefaultSidebarView();
-                      return;
-                    }
-                    const sep = value.indexOf("::");
-                    if (sep > 0) {
-                      selectPluginSidebarView(value.slice(0, sep), value.slice(sep + 2));
-                    }
-                  }}
-                />
-              );
-            }}
-          />
-          {() => {
-            const active = getActivePluginSidebarView();
-            const views = dedupedSidebarEntries("view");
-            const valid =
-              !active ||
-              views.some((v) => v.pluginId === active.pluginId && v.id === active.viewId);
-            if (valid) return null;
-            return (
-              <Text
-                testID="settings-sidebar-view-unavailable"
-                class="px-3.5 pb-2.5 text-xs text-muted-foreground"
-              >
-                {t("settings.appearance.sidebar.view.unavailable")}
-              </Text>
-            );
-          }}
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title={t("settingsNav.sidebar")}>
-        <SettingsCard>
-          <SettingsRow
-            label={t("shell.sidebar.itemSort")}
-            description={t("settingsSidebar.sortDesc")}
-            control={
-              <Select
-                testID="settings-sidebar-sort-select"
-                size="sm"
-                presentation="auto"
-                value={sidebarSortMode()}
-                accessibilityLabel={t("shell.sidebar.itemSort")}
-                items={[
-                  { value: "lastPrompt", title: t("shell.sidebar.sortLastPrompt") },
-                  { value: "updatedAt", title: t("shell.sidebar.sortUpdated") },
-                  { value: "created", title: t("shell.sidebar.sortCreated") },
-                  { value: "status", title: t("shell.sidebar.sortStatus") },
-                  { value: "statusChange", title: t("shell.sidebar.sortStatusChange") },
-                  { value: "manual", title: t("shell.sidebar.sortManual") },
-                ]}
-                onChange={({ value }) => {
-                  if (
-                    value === "lastPrompt" ||
-                    value === "updatedAt" ||
-                    value === "created" ||
-                    value === "status" ||
-                    value === "statusChange" ||
-                    value === "manual"
-                  ) {
-                    setSidebarSortMode(value as SidebarSortMode);
-                  }
-                }}
-              />
-            }
-          />
-          <SettingsRow
-            label={t("shell.sidebar.groupWorkspaces")}
-            control={
-              <Select
-                testID="settings-sidebar-group-select"
-                size="sm"
-                presentation="auto"
-                value={sidebarGroupMode()}
-                accessibilityLabel={t("shell.sidebar.groupWorkspaces")}
-                items={[
-                  { value: "project", title: t("shell.sidebar.groupProject") },
-                  { value: "status", title: t("shell.sidebar.groupStatus") },
-                  { value: "none", title: t("shell.sidebar.groupNone") },
-                ]}
-                onChange={({ value }) => {
-                  if (value === "project" || value === "status" || value === "none") {
-                    setSidebarGroupMode(value as SidebarGroupMode);
-                  }
-                }}
-              />
-            }
-          />
-          <SettingsRow
-            label={t("shell.sidebar.titleSource")}
-            control={
-              <Select
-                testID="settings-sidebar-title-source-select"
-                size="sm"
-                presentation="auto"
-                value={sidebarTitleSource()}
-                accessibilityLabel={t("shell.sidebar.titleSource")}
-                items={[
-                  { value: "title", title: t("shell.sidebar.titleSources.title") },
-                  { value: "branch", title: t("shell.sidebar.titleSources.branch") },
-                ]}
-                onChange={({ value }) => {
-                  if (value === "title" || value === "branch") {
-                    setSidebarTitleSource(value as SidebarTitleSource);
-                  }
-                }}
-              />
-            }
-          />
-          <SettingsSwitch
-            testID="settings-sidebar-host-badges-switch"
-            label={t("shell.sidebar.showHostBadges")}
-            description={t("settingsSidebar.hostBadgesDesc")}
-            checked={showHostBadges()}
-            onChange={({ checked }) => setShowHostBadges(checked)}
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection
-        testID="sidebar-nav-section-header"
-        title={t("settings.appearance.sidebar.header.title")}
-        info={t("settings.appearance.sidebar.header.description")}
-      >
-        <SettingsCard>
-          {() => {
-            const items = sidebarHeaderItems();
-            return items.map((item, idx) => {
-              const meta = SIDEBAR_ITEM_META[item.id];
-              const label = meta ? t(meta.labelKey as Parameters<typeof t>[0]) : item.id;
-              const def = meta?.commandId ? commandBus.getCommand(meta.commandId) : undefined;
-              const chord = def
-                ? formatShortcutLabel(commandBus.effectiveShortcut(def))
-                : undefined;
-              return (
-                <SettingsRow
-                  testID={`sidebar-nav-header-${item.id}`}
-                  leading={
-                    <Icon
-                      name={meta?.icon ?? "list"}
-                      size="sm"
-                      tone="muted-foreground"
-                    />
-                  }
-                  label={label}
-                  labelAccessory={chord ? <Shortcut chord={chord} /> : undefined}
-                  control={
-                    <View class="flex-row items-center gap-1">
-                      <IconButton
-                        icon="arrow-up"
-                        size="sm"
-                        variant="ghost"
-                        disabled={idx === 0}
-                        accessibilityLabel={t("settings.appearance.sidebar.moveUp")}
-                        onPress={() => shiftSidebarHeaderItem(item.id, -1)}
-                      />
-                      <IconButton
-                        icon="arrow-down"
-                        size="sm"
-                        variant="ghost"
-                        disabled={idx === items.length - 1}
-                        accessibilityLabel={t("settings.appearance.sidebar.moveDown")}
-                        onPress={() => shiftSidebarHeaderItem(item.id, 1)}
-                      />
-                      <Switch
-                        checked={item.visible}
-                        accessibilityLabel={label}
-                        onChange={({ checked }) => setSidebarHeaderItemVisible(item.id, checked)}
-                      />
-                    </View>
-                  }
-                />
-              );
-            });
-          }}
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection
-        testID="sidebar-nav-section-footer"
-        title={t("settings.appearance.sidebar.footer.title")}
-        info={t("settings.appearance.sidebar.footer.description")}
-      >
-        <SettingsCard>
-          {() => {
-            const items = sidebarFooterItems().filter((item) => item.id !== "gallery");
-            return items.map((item, idx) => {
-              const meta = SIDEBAR_ITEM_META[item.id];
-              const label = meta ? t(meta.labelKey as Parameters<typeof t>[0]) : item.id;
-              const def = meta?.commandId ? commandBus.getCommand(meta.commandId) : undefined;
-              const chord = def
-                ? formatShortcutLabel(commandBus.effectiveShortcut(def))
-                : undefined;
-              return (
-                <SettingsRow
-                  testID={`sidebar-nav-footer-${item.id}`}
-                  leading={
-                    <Icon
-                      name={meta?.icon ?? "list"}
-                      size="sm"
-                      tone="muted-foreground"
-                    />
-                  }
-                  label={label}
-                  labelAccessory={chord ? <Shortcut chord={chord} /> : undefined}
-                  control={
-                    <View class="flex-row items-center gap-1">
-                      <IconButton
-                        icon="arrow-up"
-                        size="sm"
-                        variant="ghost"
-                        disabled={idx === 0}
-                        accessibilityLabel={t("settings.appearance.sidebar.moveUp")}
-                        onPress={() => shiftSidebarFooterItem(item.id, -1)}
-                      />
-                      <IconButton
-                        icon="arrow-down"
-                        size="sm"
-                        variant="ghost"
-                        disabled={idx === items.length - 1}
-                        accessibilityLabel={t("settings.appearance.sidebar.moveDown")}
-                        onPress={() => shiftSidebarFooterItem(item.id, 1)}
-                      />
-                      <Switch
-                        checked={item.visible}
-                        accessibilityLabel={label}
-                        onChange={({ checked }) => {
-                          setSidebarFooterItemVisible(item.id, checked);
-                          if (item.id === "usage") {
-                            setUsageSidebarVisible(checked);
-                          }
-                        }}
-                      />
-                    </View>
-                  }
-                />
-              );
-            });
-          }}
-        </SettingsCard>
-      </SettingsSection>
-    </View>
-  );
-
-  const renderChatAndPanesSection = (): JSX.Element => (
-    <View class="gap-6">
-      <SettingsSection title={t("settingsChat.sendingHeading")}>
-        <SettingsCard>
-          <SettingsRow
-            label={t("settingsChat.sendShortcutTitle")}
-            description={t("settingsChat.sendShortcutDesc")}
-            control={
-              <SegmentedControl
-                testID="settings-send-shortcut-segmented"
-                size="sm"
-                value={sendShortcut()}
-                items={[
-                  { value: "enter", label: "Enter" },
-                  { value: "mod-enter", label: "Mod+Enter" },
-                ]}
-                onChange={({ value }) => {
-                  if (value === "enter" || value === "mod-enter") {
-                    setSendShortcut(value as SendShortcut);
-                  }
-                }}
-              />
-            }
-          />
-          <SettingsSelect
-            testID="settings-default-send-behavior"
-            size="sm"
-            presentation="auto"
-            label={t("settingsChat.defaultSendBehaviorTitle")}
-            description={t("settingsChat.defaultSendBehaviorDesc")}
-            value={defaultSendBehavior()}
-            accessibilityLabel={t("settingsChat.defaultSendBehaviorTitle")}
-            items={[
-              { value: "queue", title: t("settingsChat.behaviorQueue") },
-              { value: "steer", title: t("settingsChat.behaviorSteer") },
-              { value: "interrupt", title: t("settingsChat.behaviorInterrupt") },
-            ]}
-            onChange={({ value }) => {
-              if (value === "queue" || value === "steer" || value === "interrupt") {
-                setDefaultSendBehavior(value as SendBehavior);
-              }
-            }}
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title={t("settings.appearance.detailLevel.title")}>
-        <SettingsCard>
-          <SettingsSwitch
-            testID="settings-auto-expand-reasoning"
-            label={t("settingsChat.autoExpandReasoningTitle")}
-            description={t("settingsChat.autoExpandReasoningDesc")}
-            checked={autoExpandReasoning()}
-            accessibilityLabel={t("settingsChat.autoExpandReasoningTitle")}
-            onChange={({ checked }) => setAutoExpandReasoning(checked)}
-          />
-          <SettingsSelect
-            testID="settings-chat-display"
-            size="sm"
-            presentation="auto"
-            label={t("settingsChat.chatDisplayTitle")}
-            description={t("settingsChat.chatDisplayDesc")}
-            value={chatDisplay()}
-            accessibilityLabel={t("settingsChat.chatDisplayTitle")}
-            items={[
-              { value: "full", title: t("settingsChat.displayFull") },
-              { value: "collapseToolCalls", title: t("settingsChat.displayCollapseToolCalls") },
-              { value: "collapseTurns", title: t("settingsChat.displayCollapseTurns") },
-            ]}
-            onChange={({ value }) => {
-              if (
-                value === "full" ||
-                value === "collapseToolCalls" ||
-                value === "collapseTurns"
-              ) {
-                setChatDisplay(value as ChatDisplayMode);
-              }
-            }}
-          />
-          <SettingsSwitch
-            testID="settings-chat-outline"
-            label={t("settingsChat.chatOutlineTitle")}
-            description={t("settingsChat.chatOutlineDesc")}
-            checked={chatOutlineEnabled()}
-            accessibilityLabel={t("settingsChat.chatOutlineTitle")}
-            onChange={({ checked }) => setChatOutlineEnabled(checked)}
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      <OpenLocationSection />
-      <EditorSection />
-
-      <SettingsSection title={t("settings.sections.terminal")}>
-        <SettingsCard>
-          <SettingsRow
-            label={t("settingsChat.scrollbackTitle")}
-            description={t("settingsChat.scrollbackDesc")}
-            control={
-              <Input
-                testID="settings-terminal-scrollback"
-                size="sm"
-                class="w-28"
-                value={scrollbackDraft()}
-                accessibilityLabel={t("settingsChat.scrollbackTitle")}
-                onChange={({ value }) => {
-                  scrollbackDraft.set(value);
-                  const n = Number(value.trim());
-                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 0) {
-                    setTerminalScrollback(n);
-                  }
-                }}
-                onBlur={() => {
-                  const n = Number(scrollbackDraft().trim());
-                  if (Number.isFinite(n)) setTerminalScrollback(n);
-                  scrollbackDraft.set(String(terminalScrollback()));
-                }}
-              />
-            }
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      <FilesSection />
-      <BrowserDataSettingsSection />
-    </View>
-  );
-
-  const renderShortcutsSection = (): JSX.Element => (
-    <View testID="settings-shortcuts-section" class="gap-6">
-      <ShortcutList editable hideResetAll />
-      {() => {
-        const keybindings = listPluginKeybindings();
-        if (keybindings.length === 0) return null;
-        const commands = listPluginCommands();
-        return (
-          <SettingsSection
-            testID="settings-plugin-shortcuts-section"
-            title={t("shortcutsV23.groupPlugins")}
-          >
-            <SettingsCard>
-              {() =>
-                pluginShortcutError() ? (
-                  <Text
-                    testID="settings-plugin-shortcuts-error"
-                    class="px-3.5 pt-2.5 text-xs text-destructive"
-                  >
-                    {pluginShortcutError()}
-                  </Text>
-                ) : null
-              }
-              {keybindings.map((kb) => {
-                const cmd = commands.find((c) => c.canonicalId === kb.commandId);
-                const label = cmd?.label ?? kb.commandId;
-                return (
-                  <SettingsRow
-                    testID={`settings-plugin-shortcut-row-${kb.pluginId}-${kb.id}`}
-                    label={label}
-                    description={kb.pluginId}
-                    control={
-                      <View class="flex-row items-center gap-2">
-                        <ShortcutInput
-                          testID={`settings-plugin-shortcut-input-${kb.pluginId}-${kb.id}`}
-                          size="sm"
-                          class="w-40"
-                          value={kb.effectiveShortcut ?? ""}
-                          placeholder={t("shortcutsV23.unset")}
-                          accessibilityLabel={label}
-                          onChange={({ value }) => {
-                            try {
-                              pluginShortcutError.set(null);
-                              const trimmed = value.trim();
-                              setPluginKeybindingOverride(
-                                kb.commandId,
-                                trimmed.length > 0 ? trimmed : null,
-                              );
-                            } catch {
-                              pluginShortcutError.set(t("shortcutsV23.invalid"));
-                            }
-                          }}
-                        />
-                        {kb.overridden ? (
-                          <Button
-                            testID={`settings-plugin-shortcut-reset-${kb.pluginId}-${kb.id}`}
-                            variant="ghost"
-                            size="sm"
-                            onPress={() => {
-                              pluginShortcutError.set(null);
-                              setPluginKeybindingOverride(kb.commandId, null);
-                            }}
-                          >
-                            {t("shortcutsV23.reset")}
-                          </Button>
-                        ) : null}
-                      </View>
-                    }
-                  />
-                );
-              })}
-            </SettingsCard>
-          </SettingsSection>
-        );
-      }}
-    </View>
-  );
-
-  const renderDaemonSection = (): JSX.Element => (
-    <DaemonSection
-      host={resolvedHost()}
-      daemonConfigLoaded={daemonConfigLoaded()}
-      resumeOnStartup={resumeOnStartup()}
-      resumePrompt={resumePrompt()}
-      idleRuntimeCleanup={idleRuntimeCleanup()}
-      onConfigUpdated={(patch) => {
-        if (patch.resumeOnStartup !== undefined) {
-          resumeOnStartup.set(patch.resumeOnStartup);
-        }
-        if (patch.resumePrompt !== undefined) {
-          resumePrompt.set(patch.resumePrompt);
-        }
-        if (patch.idleRuntimeCleanup !== undefined) {
-          idleRuntimeCleanup.set(patch.idleRuntimeCleanup);
-        }
-      }}
-    />
-  );
-
-  const renderWorkspacesSection = (): JSX.Element => (
-    <View class="gap-6">
-      <SettingsSection title={t("settingsWorkspaces.automationHeading")}>
-        <SettingsCard testID="host-page-auto-archive-merged-workspaces-card">
-          <SettingsSwitch
-            testID="settings-archive-merged-switch"
-            label={t("settingsWorkspaces.archiveMergedTitle")}
-            description={t("settingsWorkspaces.archiveMergedDesc")}
-            checked={archiveMergedPrs()}
-            disabled={!activeHostId()}
-            accessibilityLabel={t("settingsWorkspaces.archiveMergedTitle")}
-            onChange={({ checked }) => {
-              const hid = activeHostId();
-              if (!hid) return;
-              archiveMergedPrs.set(checked);
-              const api = HostRuntime.getApi(hid);
-              void api
-                .setDaemonConfig({
-                  autoArchiveAfterMerge: checked,
-                  workspaces: { archiveMergedPrs: checked },
-                })
-                .finally(() => api.dispose());
-            }}
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      <MetadataGenerationPage hostId={activeHostId()} />
-
-      <SettingsSection title={t("settingsNav.workspaces")}>
-        <SettingsCard>
-          <SettingsRow
-            label={t("shell.archive.dialogTitle")}
-            description={t("shell.archive.dialogDesc")}
-            control={
-              <Button
-                testID="settings-open-archived-btn"
-                variant="outline"
-                size="sm"
-                onPress={() => archivedOpen.set(true)}
-              >
-                {t("shell.archive.buttonLabel")}
-              </Button>
-            }
-          />
-        </SettingsCard>
-      </SettingsSection>
-    </View>
-  );
-
   const renderStandardSectionContent = (sec: SettingsSectionId): JSX.Element => {
     switch (sec) {
       case "general":
-        return renderGeneralSection();
+        return (
+          <GeneralSettingsSection
+            pluginAutoRun={pluginAutoRun()}
+            onPluginAutoRunChange={(checked) => pluginAutoRun.set(checked)}
+          />
+        );
       case "hosts":
         return renderHostsSection();
       case "appearance":
         return <AppearanceSection />;
       case "sidebar":
-        return renderSidebarPrefsSection();
+        return <SidebarSettingsSection />;
       case "chat":
-        return renderChatAndPanesSection();
+        return <ChatAndPanesSettingsSection />;
       case "shortcuts":
-        return renderShortcutsSection();
+        return (
+          <ShortcutsSettingsSection
+            pluginShortcutError={pluginShortcutError()}
+            onPluginShortcutErrorChange={(msg) => pluginShortcutError.set(msg)}
+          />
+        );
       case "notifications":
         return (
           <View class="gap-6">
@@ -1040,7 +293,14 @@ export function SettingsPage(): JSX.Element {
           </View>
         );
       case "workspaces":
-        return renderWorkspacesSection();
+        return (
+          <WorkspacesSettingsSection
+            hostId={activeHostId()}
+            archiveMergedPrs={archiveMergedPrs()}
+            onArchiveMergedPrsChange={(checked) => archiveMergedPrs.set(checked)}
+            onOpenArchived={() => archivedOpen.set(true)}
+          />
+        );
       case "speech":
         return <SpeechSettingsSection hostId={activeHostId()} />;
       case "usage":
@@ -1052,7 +312,26 @@ export function SettingsPage(): JSX.Element {
       case "mcp-server":
         return <ExternalMcpSettingsSection hostId={activeHostId()} />;
       case "daemon":
-        return renderDaemonSection();
+        return (
+          <DaemonSection
+            host={resolvedHost()}
+            daemonConfigLoaded={daemonConfigLoaded()}
+            resumeOnStartup={resumeOnStartup()}
+            resumePrompt={resumePrompt()}
+            idleRuntimeCleanup={idleRuntimeCleanup()}
+            onConfigUpdated={(patch) => {
+              if (patch.resumeOnStartup !== undefined) {
+                resumeOnStartup.set(patch.resumeOnStartup);
+              }
+              if (patch.resumePrompt !== undefined) {
+                resumePrompt.set(patch.resumePrompt);
+              }
+              if (patch.idleRuntimeCleanup !== undefined) {
+                idleRuntimeCleanup.set(patch.idleRuntimeCleanup);
+              }
+            }}
+          />
+        );
       case "tools":
         return <ToolsSettingsSection hostId={activeHostId()} />;
       case "terminals":
@@ -1067,12 +346,10 @@ export function SettingsPage(): JSX.Element {
 
   const renderMasterDetailContent = (sec: SettingsSectionId): JSX.Element | null => {
     if (sec === "projects") {
-      const hid = activeHostId();
-      const selProj = openProjectId();
       return (
         <ProjectsListAndItemWrapper
-          hostId={hid}
-          selectedProjectId={selProj}
+          hostId={activeHostId()}
+          selectedProjectId={openProjectId()}
           onOpenProject={(pid) => openProjectId.set(pid)}
           onBack={() => {
             if (openProjectId()) openProjectId.set(null);
@@ -1132,14 +409,14 @@ export function SettingsPage(): JSX.Element {
       testID="settings-page"
       class="min-h-0 flex-1 flex-row bg-background text-foreground"
     >
-      {/* Left Settings Navigation Sidebar (320px width, Paseo-aligned) */}
+      {/* Left Settings Navigation Sidebar (320px width) */}
       {() =>
         responsive().showNavigation ? (
           <View
             testID="settings-sidebar"
             class="min-h-0 w-80 shrink-0 border-r border-sidebar-border bg-sidebar"
           >
-            <WindowDragBar safeLeft class="px-2.5" />
+            <WindowDragBar class="px-2.5" />
             <View class="border-b border-sidebar-border px-2 py-1.5">
               <Button
                 testID="settings-back-btn"
@@ -1380,7 +657,7 @@ export function SettingsPage(): JSX.Element {
         ) : null
       }
 
-      {/* Right Settings Detail Pane (either 3-column SettingsListAndItem or standard scrollable page) */}
+      {/* Right Settings Detail Pane */}
       {() =>
         responsive().showDetail ? (
           <View
@@ -1393,7 +670,7 @@ export function SettingsPage(): JSX.Element {
               if (!selPlugin && isMasterDetailSettingsSection(sec)) {
                 return (
                   <View class="min-h-0 flex-1">
-                    <WindowDragBar safeRight class="px-4" />
+                    <WindowDragBar class="px-4" />
                     {() => renderMasterDetailContent(sec)}
                   </View>
                 );
@@ -1418,7 +695,7 @@ export function SettingsPage(): JSX.Element {
                       </View>
                     ) : null
                   }
-                  <WindowDragBar safeRight class="px-4" />
+                  <WindowDragBar class="px-4" />
                   <Scroll
                     testID="settings-detail-scroll-body"
                     class="min-h-0 flex-1"
@@ -1454,7 +731,7 @@ export function SettingsPage(): JSX.Element {
                                     void resetShortcutOverrides();
                                   }}
                                 >
-                                  {t("shortcutsV23.resetAll")}
+                                  {t("shellShortcuts.resetAll")}
                                 </Button>
                               ) : null}
                             </View>

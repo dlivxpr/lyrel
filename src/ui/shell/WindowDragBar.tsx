@@ -4,10 +4,6 @@ import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { currentDensity } from "../density";
 
 export interface WindowDragBarProps {
-  /** @deprecated No-op compatibility prop; on desktop `0.12.0` `TitleBar` computes leading overlap insets automatically. */
-  safeLeft?: boolean;
-  /** @deprecated No-op compatibility prop; on desktop `0.12.0` `TitleBar` computes trailing overlap insets automatically. */
-  safeRight?: boolean;
   /** Leading app padding (px) before native window-control insets. Defaults to `16`. */
   minPaddingLeft?: number;
   /** Trailing app padding (px) before native window-control insets. Defaults to `12`. */

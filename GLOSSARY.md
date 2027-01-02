@@ -157,8 +157,12 @@ The row inside the **Composer** displaying currently selected **Attachments** ab
 _Avoid_: Attachment bar
 
 **Composer track**:
-A contextual lane anchored to the foot of an **Agent session** pane: **Queue track** (messages waiting for the current turn to end), **Subagents track** (child **Agent sessions**), or **Tasks track** (structured agent task checklist).
+A contextual lane anchored to the foot of an **Agent session** pane: **Queue track** (messages waiting for the current turn to end), **Subagents track** (child **Agent sessions**), **Tasks track** (structured agent task checklist), or **Background processes track** (host-reported background processes or monitors).
 _Avoid_: Dock bar, Tray
+
+**Background processes track**:
+The **Composer track** summarizing non-agent background processes or monitors reported for an **Agent session** by a **Host** when negotiated capabilities advertise process snapshots.
+_Avoid_: Background work, Background shell (when confused with **Background agent** or **Service**)
 
 **Attachment**:
 External or local context bound to a prompt, including files, images, text snippets, **Forge** issues or **Change requests**, review drafts, copied chat history for a **Fork**, or **Plugin**-provided context.

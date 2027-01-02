@@ -1,4 +1,5 @@
 import { HostRuntime, type BrowserProfileDto, type BrowserProxyStatusDto } from "lyrel-native";
+export { isRemoteHostUrl } from "../store/workspace_tabs_store";
 
 /** Supported runtime rendering modes for the cross-platform browser surface. */
 export type BrowserPlatformMode = "desktop" | "mobile" | "web";
@@ -48,37 +49,6 @@ export function resolveBrowserPlatformMode(os: string): BrowserPlatformMode {
   if (normalized === "ios" || normalized === "android") return "mobile";
   if (normalized === "web") return "web";
   return "desktop";
-}
-
-/**
- * Returns `true` when `rawUrl`'s authority hostname is NOT strictly a loopback address
- * (`localhost`, `127.0.0.1`, `::1`, or `[::1]`).
- * Rejects substring spoofs such as `https://evil-localhost.example` or `https://127.0.0.1.nip.io`.
- */
-export function isRemoteHostUrl(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return true;
-  const afterScheme = trimmed.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "");
-  const authority = afterScheme.split(/[/?#]/, 1)[0] ?? "";
-  const atIdx = authority.lastIndexOf("@");
-  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
-  let host = hostPort;
-  if (hostPort.startsWith("[")) {
-    const closeIdx = hostPort.indexOf("]");
-    host = closeIdx >= 0 ? hostPort.slice(0, closeIdx + 1) : hostPort;
-  } else {
-    const colonIdx = hostPort.lastIndexOf(":");
-    if (colonIdx >= 0 && hostPort.indexOf(":") === colonIdx) {
-      host = hostPort.slice(0, colonIdx);
-    }
-  }
-  const normalized = host.toLowerCase();
-  return (
-    normalized !== "localhost" &&
-    normalized !== "127.0.0.1" &&
-    normalized !== "::1" &&
-    normalized !== "[::1]"
-  );
 }
 
 /**

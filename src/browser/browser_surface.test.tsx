@@ -8,7 +8,7 @@ import {
   parseBrowserAutomationRequest,
   resolveBrowserPlatformMode,
 } from "./api";
-import { createColdNavigationController } from "./BrowserTabPane";
+import { createColdNavigationController } from "./cold_navigation";
 import { BROWSER_FIXTURE_MODE_KEY } from "./BrowserTestFixture";
 
 function textOf(app: App, selector: string): string {

@@ -1,4 +1,4 @@
-//! Two-stage Session RPC dispatcher covering all `18` Paseo `v0.22.4` domains (`288` in / `322` out).
+//! Two-stage Session RPC dispatcher covering all `19` Paseo `v0.22.4` domains (`288` in / `322` out).
 //!
 //! Stage 1 extracts `session.message` as an unbuffered [`Box<RawValue>`] via
 //! [`crate::envelope::decode_inbound_envelope`] / [`crate::envelope::decode_outbound_envelope`].
@@ -12,14 +12,15 @@ pub mod authentication;
 pub mod browser_automation;
 pub mod checkout_forge;
 pub mod daemon;
+pub mod deprecated_slash_compat;
 pub mod directory_watch;
 pub mod fs;
 pub mod hosts_hub;
-pub mod legacy_slash;
 pub mod mcp_server;
 pub mod plugins;
 pub mod projects;
 pub mod providers_usage;
+pub mod schedules;
 pub mod sync;
 pub mod terminals;
 pub mod tunnels;
@@ -34,7 +35,7 @@ use serde_json::value::RawValue;
 
 use crate::validation::WireDecodeError;
 
-/// Closed identifier for all `18` Paseo `v0.22.4` Session RPC domains.
+/// Closed identifier for all `19` Paseo `v0.22.4` Session RPC domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionDomain {
     /// Daemon lifecycle, status, updates, config, subscriptions, and session `ping`/`pong`.
@@ -71,8 +72,10 @@ pub enum SessionDomain {
     ProvidersUsage,
     /// Voice audio chunks, dictation streaming, abort, and local speech models.
     VoiceSpeech,
-    /// Legacy slash-named compatibility RPCs (`chat/*`, `schedule/*`, `loop/*`).
-    LegacySlash,
+    /// Active slash-named schedule RPCs (`schedule/*`).
+    Schedules,
+    /// Deprecated unimplemented slash-named compatibility RPCs (`chat/*`, `loop/*`).
+    DeprecatedSlashCompat,
 }
 
 /// All `171` exact Paseo `v0.22.4` inbound wire tags across the 8 core domains.
@@ -103,7 +106,7 @@ pub static ALL_CORE_OUTBOUND_TAGS: LazyLock<Vec<&'static str>> = LazyLock::new(|
     tags
 });
 
-/// All `288` exact Paseo `v0.22.4` inbound wire tags across all `18` domains.
+/// All `288` exact Paseo `v0.22.4` inbound wire tags across all `19` domains.
 pub static ALL_INBOUND_TAGS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     let mut tags = Vec::with_capacity(288);
     tags.extend_from_slice(&ALL_CORE_INBOUND_TAGS);
@@ -116,11 +119,12 @@ pub static ALL_INBOUND_TAGS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     tags.extend_from_slice(plugins::INBOUND_TAGS);
     tags.extend_from_slice(providers_usage::INBOUND_TAGS);
     tags.extend_from_slice(voice_speech::INBOUND_TAGS);
-    tags.extend_from_slice(legacy_slash::INBOUND_TAGS);
+    tags.extend_from_slice(schedules::INBOUND_TAGS);
+    tags.extend_from_slice(deprecated_slash_compat::INBOUND_TAGS);
     tags
 });
 
-/// All `322` exact Paseo `v0.22.4` outbound wire tags across all `18` domains.
+/// All `322` exact Paseo `v0.22.4` outbound wire tags across all `19` domains.
 pub static ALL_OUTBOUND_TAGS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     let mut tags = Vec::with_capacity(322);
     tags.extend_from_slice(&ALL_CORE_OUTBOUND_TAGS);
@@ -133,11 +137,12 @@ pub static ALL_OUTBOUND_TAGS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     tags.extend_from_slice(plugins::OUTBOUND_TAGS);
     tags.extend_from_slice(providers_usage::OUTBOUND_TAGS);
     tags.extend_from_slice(voice_speech::OUTBOUND_TAGS);
-    tags.extend_from_slice(legacy_slash::OUTBOUND_TAGS);
+    tags.extend_from_slice(schedules::OUTBOUND_TAGS);
+    tags.extend_from_slice(deprecated_slash_compat::OUTBOUND_TAGS);
     tags
 });
 
-/// Stage-2 inbound Session RPC message dispatched across all `18` Paseo `v0.22.4` domains.
+/// Stage-2 inbound Session RPC message dispatched across all `19` Paseo `v0.22.4` domains.
 ///
 /// Every domain payload is heap-allocated behind [`Box`] to keep the enum stack frame
 /// compact across native and `wasm32-unknown-unknown` targets.
@@ -177,8 +182,10 @@ pub enum SessionInboundMessage {
     ProvidersUsage(Box<providers_usage::ProvidersUsageInbound>),
     /// Voice & speech domain (`11` variants).
     VoiceSpeech(Box<voice_speech::VoiceSpeechInbound>),
-    /// Legacy slash domain (`21` variants).
-    LegacySlash(Box<legacy_slash::LegacySlashInbound>),
+    /// Active schedules domain (`9` variants).
+    Schedules(Box<schedules::SchedulesInbound>),
+    /// Deprecated slash compatibility domain (`12` variants).
+    DeprecatedSlashCompat(Box<deprecated_slash_compat::DeprecatedSlashCompatInbound>),
 }
 
 impl SessionInboundMessage {
@@ -202,7 +209,8 @@ impl SessionInboundMessage {
             Self::Plugins(_) => SessionDomain::Plugins,
             Self::ProvidersUsage(_) => SessionDomain::ProvidersUsage,
             Self::VoiceSpeech(_) => SessionDomain::VoiceSpeech,
-            Self::LegacySlash(_) => SessionDomain::LegacySlash,
+            Self::Schedules(_) => SessionDomain::Schedules,
+            Self::DeprecatedSlashCompat(_) => SessionDomain::DeprecatedSlashCompat,
         }
     }
 
@@ -226,7 +234,8 @@ impl SessionInboundMessage {
             Self::Plugins(inner) => inner.wire_type(),
             Self::ProvidersUsage(inner) => inner.wire_type(),
             Self::VoiceSpeech(inner) => inner.wire_type(),
-            Self::LegacySlash(inner) => inner.wire_type(),
+            Self::Schedules(inner) => inner.wire_type(),
+            Self::DeprecatedSlashCompat(inner) => inner.wire_type(),
         }
     }
 }
@@ -251,12 +260,13 @@ impl Serialize for SessionInboundMessage {
             Self::Plugins(inner) => inner.serialize(serializer),
             Self::ProvidersUsage(inner) => inner.serialize(serializer),
             Self::VoiceSpeech(inner) => inner.serialize(serializer),
-            Self::LegacySlash(inner) => inner.serialize(serializer),
+            Self::Schedules(inner) => inner.serialize(serializer),
+            Self::DeprecatedSlashCompat(inner) => inner.serialize(serializer),
         }
     }
 }
 
-/// Stage-2 outbound Session RPC message dispatched across all `18` Paseo `v0.22.4` domains.
+/// Stage-2 outbound Session RPC message dispatched across all `19` Paseo `v0.22.4` domains.
 ///
 /// Every domain payload is heap-allocated behind [`Box`] to keep the enum stack frame
 /// compact across native and `wasm32-unknown-unknown` targets.
@@ -296,8 +306,10 @@ pub enum SessionOutboundMessage {
     ProvidersUsage(Box<providers_usage::ProvidersUsageOutbound>),
     /// Voice & speech domain (`13` variants).
     VoiceSpeech(Box<voice_speech::VoiceSpeechOutbound>),
-    /// Legacy slash domain (`21` variants).
-    LegacySlash(Box<legacy_slash::LegacySlashOutbound>),
+    /// Active schedules domain (`9` variants).
+    Schedules(Box<schedules::SchedulesOutbound>),
+    /// Deprecated slash compatibility domain (`12` variants).
+    DeprecatedSlashCompat(Box<deprecated_slash_compat::DeprecatedSlashCompatOutbound>),
 }
 
 impl SessionOutboundMessage {
@@ -321,7 +333,8 @@ impl SessionOutboundMessage {
             Self::Plugins(_) => SessionDomain::Plugins,
             Self::ProvidersUsage(_) => SessionDomain::ProvidersUsage,
             Self::VoiceSpeech(_) => SessionDomain::VoiceSpeech,
-            Self::LegacySlash(_) => SessionDomain::LegacySlash,
+            Self::Schedules(_) => SessionDomain::Schedules,
+            Self::DeprecatedSlashCompat(_) => SessionDomain::DeprecatedSlashCompat,
         }
     }
 
@@ -345,7 +358,8 @@ impl SessionOutboundMessage {
             Self::Plugins(inner) => inner.wire_type(),
             Self::ProvidersUsage(inner) => inner.wire_type(),
             Self::VoiceSpeech(inner) => inner.wire_type(),
-            Self::LegacySlash(inner) => inner.wire_type(),
+            Self::Schedules(inner) => inner.wire_type(),
+            Self::DeprecatedSlashCompat(inner) => inner.wire_type(),
         }
     }
 }
@@ -370,7 +384,8 @@ impl Serialize for SessionOutboundMessage {
             Self::Plugins(inner) => inner.serialize(serializer),
             Self::ProvidersUsage(inner) => inner.serialize(serializer),
             Self::VoiceSpeech(inner) => inner.serialize(serializer),
-            Self::LegacySlash(inner) => inner.serialize(serializer),
+            Self::Schedules(inner) => inner.serialize(serializer),
+            Self::DeprecatedSlashCompat(inner) => inner.serialize(serializer),
         }
     }
 }
@@ -462,8 +477,11 @@ pub fn decode_session_inbound_json(
     if let Some(msg) = voice_speech::decode_inbound(tag, raw_json)? {
         return Ok(SessionInboundMessage::VoiceSpeech(Box::new(msg)));
     }
-    if let Some(msg) = legacy_slash::decode_inbound(tag, raw_json)? {
-        return Ok(SessionInboundMessage::LegacySlash(Box::new(msg)));
+    if let Some(msg) = schedules::decode_inbound(tag, raw_json)? {
+        return Ok(SessionInboundMessage::Schedules(Box::new(msg)));
+    }
+    if let Some(msg) = deprecated_slash_compat::decode_inbound(tag, raw_json)? {
+        return Ok(SessionInboundMessage::DeprecatedSlashCompat(Box::new(msg)));
     }
 
     Err(WireDecodeError::unknown_variant(tag))
@@ -527,8 +545,11 @@ pub fn decode_session_outbound_json(
     if let Some(msg) = voice_speech::decode_outbound(tag, raw_json)? {
         return Ok(SessionOutboundMessage::VoiceSpeech(Box::new(msg)));
     }
-    if let Some(msg) = legacy_slash::decode_outbound(tag, raw_json)? {
-        return Ok(SessionOutboundMessage::LegacySlash(Box::new(msg)));
+    if let Some(msg) = schedules::decode_outbound(tag, raw_json)? {
+        return Ok(SessionOutboundMessage::Schedules(Box::new(msg)));
+    }
+    if let Some(msg) = deprecated_slash_compat::decode_outbound(tag, raw_json)? {
+        return Ok(SessionOutboundMessage::DeprecatedSlashCompat(Box::new(msg)));
     }
 
     Err(WireDecodeError::unknown_variant(tag))

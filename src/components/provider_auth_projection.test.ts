@@ -1,24 +1,31 @@
 import { test, expect } from "nsh/test";
 import {
   authenticationAttemptMessage,
-  buildCustomAcpConfigJson,
   extractCustomModels,
   findAuthenticationSource,
   findProviderPreferenceOverride,
-  formatCustomArgsText,
-  formatCustomEnvText,
   isAuthenticationAttemptTerminal,
   moveProviderIdInOrder,
   normalizeAuthenticationAttemptState,
-  parseCustomAcpConfigJson,
-  parseCustomArgsText,
-  parseCustomEnvText,
   parseProviderPreferencesDto,
   resolveProviderStatus,
-  validateCustomAcpCommand,
   withCustomModelsInProviderOptions,
-} from "./provider_auth_projection";
-import { parseBackgroundWorkSnapshot, summarizeBackgroundWork } from "../composer/background_work";
+} from "../providers/auth_status_projection";
+import {
+  formatCustomArgsText,
+  formatCustomEnvText,
+  parseCustomArgsText,
+  parseCustomEnvText,
+} from "../providers/shell_argv_env_parser";
+import {
+  buildCustomAcpConfigJson,
+  parseCustomAcpConfigJson,
+  validateCustomAcpCommand,
+} from "../providers/custom_acp_codec";
+import {
+  parseBackgroundProcessesSnapshot,
+  summarizeBackgroundProcesses,
+} from "../composer/background_processes";
 
 test("provider auth projection matches source/plugin identity and terminal states", () => {
   const sources = [
@@ -152,8 +159,8 @@ test("resolveProviderStatus projects checking, disabled, notInstalled, requiresS
   ).toBe(2);
 });
 
-test("background work projection drops malformed rows and summarizes active work", () => {
-  const items = parseBackgroundWorkSnapshot({
+test("background processes projection drops malformed rows and summarizes active processes", () => {
+  const items = parseBackgroundProcessesSnapshot({
     tasks: [
       { id: "shell-1", command: "npm test", status: "running", startedAt: "2026-12-30T00:00:00Z" },
       { id: "monitor-1", summary: "watch logs", status: "succeeded", exitCode: 0 },
@@ -165,6 +172,6 @@ test("background work projection drops malformed rows and summarizes active work
     { id: "shell-1", summary: "npm test", status: "running", startedAt: "2026-12-30T00:00:00Z", exitCode: null },
     { id: "monitor-1", summary: "watch logs", status: "succeeded", startedAt: null, exitCode: 0 },
   ]);
-  expect(summarizeBackgroundWork(items)).toEqual({ total: 2, active: 1, finished: 1 });
-  expect(parseBackgroundWorkSnapshot(null)).toEqual([]);
+  expect(summarizeBackgroundProcesses(items)).toEqual({ total: 2, active: 1, finished: 1 });
+  expect(parseBackgroundProcessesSnapshot(null)).toEqual([]);
 });

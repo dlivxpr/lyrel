@@ -28,8 +28,8 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent_types::{AgentProviderError, ToolPolicy, ToolPolicyDecision};
-use crate::tool_catalog::{
+use crate::agents::{AgentProviderError, ToolPolicy, ToolPolicyDecision};
+use crate::mcp_tools::{
     AgentMcpBinding, LyrelToolCatalog, McpHttpReply, ToolCallError, ToolFilter, handle_mcp_json_rpc,
 };
 

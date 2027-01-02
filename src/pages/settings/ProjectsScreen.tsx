@@ -4,7 +4,7 @@ import {
   directoryLoading,
   projectsMirror,
   type DirectoryProjectView,
-} from "../../components/directory_state";
+} from "../../store/workspace_catalog_store";
 import {
   deriveIdentityColorId,
   identityColor,

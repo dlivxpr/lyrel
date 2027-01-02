@@ -1,4 +1,4 @@
-import { cleanup, effect, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import {
   HostRuntime,
@@ -11,67 +11,58 @@ import {
   type TunnelExposureDto,
   type TunnelProviderInfoDto,
 } from "lyrel-native";
-import { hostsMirror } from "../components/directory_state";
-import { redactSecretsInMessage } from "../runtime/errors";
+import { hostsMirror } from "../store/workspace_catalog_store";
 import {
   Alert,
   AlertDialog,
-  Badge,
   Button,
-  Checkbox,
   currentDensity,
-  Dialog,
-  Field,
   Icon,
-  Input,
-  SettingsAddRow,
   SettingsCard,
-  SettingsCollapsibleRow,
-  SettingsDetailRow,
   SettingsRow,
   SettingsSection,
-  Sheet,
   Spinner,
   StatusPill,
   Switch,
-  Tab,
-  Tabs,
-  type StatusPillTone,
 } from "../ui";
-import { ConnectAppSheet } from "./ConnectAppSheet";
-import { TunnelsProviderPicker } from "./TunnelsProviderPicker";
 import {
   createHostExternalMcpClient,
   defaultCopyText,
   type ExternalMcpClient,
 } from "./api";
 import {
-  buildConnectSnippet,
-  CONNECT_CLIENT_ORDER,
   resolveConnectAuthMode,
   validatePublicUrl,
   validateTokenLabel,
   type ConnectClientId,
-  type PublicUrlErrorReason,
-  type TokenLabelErrorReason,
 } from "./connect_apps";
+import { ConnectAppSheet } from "./ConnectAppSheet";
 import {
-  ALL_DAEMON_PERMISSIONS,
+  appendMcpPath,
+  isMcpServerAccessSnapshotDto,
+  isMcpServerStatusDto,
+  isPlainRecord,
+  isTunnelExposureDto,
+  NONE_TUNNEL_VALUE,
+  publicUrlErrorKey,
+  safeErrorText,
+  tokenLabelErrorKey,
+} from "./dto_guards";
+import { McpAuthGuardCard } from "./McpAuthGuardCard";
+import { McpConnectGuidesSection } from "./McpConnectGuidesSection";
+import { McpCredentialsCard } from "./McpCredentialsCard";
+import { McpEndpointTunnelCard } from "./McpEndpointTunnelCard";
+import { McpOauthApprovalsCard } from "./McpOauthApprovalsCard";
+import { McpTokenCreateCard, McpTokenCreateDialog } from "./McpTokenCreateDialog";
+import {
   expandMcpServerPreset,
-  matchMcpServerPermissionPreset,
-  MCP_SERVER_PERMISSION_PRESET_ORDER,
   normalizePermissions,
-  PERMISSION_I18N_KEYS,
-  togglePermission,
   type DaemonPermission,
-  type McpServerPermissionPreset,
 } from "./permissions";
-
-const NONE_TUNNEL_VALUE = "__none__";
 
 /** Props for [`ExternalMcpSettingsSection`]. */
 export interface ExternalMcpSettingsSectionProps {
-  /** Optional explicit host ID selected in Settings (STD-04). When set and offline, never falls back to another host. */
+  /** Optional explicit host ID selected in Settings. When set and offline, never falls back to another host. */
   hostId?: string | null;
   /** Optional explicit client (defaults to connected Host in `hostsMirror()`). */
   client?: ExternalMcpClient;
@@ -81,209 +72,8 @@ export interface ExternalMcpSettingsSectionProps {
   reducedMotion?: boolean;
 }
 
-function tunnelStateMeta(state: string): {
-  tone: StatusPillTone;
-  labelKey:
-    | "tunnels.stateConnecting"
-    | "tunnels.stateReady"
-    | "tunnels.stateReconnecting"
-    | "tunnels.stateError"
-    | "tunnels.stateClosed";
-} {
-  switch (state) {
-    case "ready":
-      return { tone: "success", labelKey: "tunnels.stateReady" };
-    case "connecting":
-      return { tone: "info", labelKey: "tunnels.stateConnecting" };
-    case "reconnecting":
-      return { tone: "warning", labelKey: "tunnels.stateReconnecting" };
-    case "error":
-      return { tone: "destructive", labelKey: "tunnels.stateError" };
-    default:
-      return { tone: "muted", labelKey: "tunnels.stateClosed" };
-  }
-}
-
-function presetLabelKey(
-  preset: McpServerPermissionPreset,
-):
-  | "mcpServer.permissions.presetRead"
-  | "mcpServer.permissions.presetOrchestrate"
-  | "mcpServer.permissions.presetFull" {
-  switch (preset) {
-    case "read":
-      return "mcpServer.permissions.presetRead";
-    case "orchestrate":
-      return "mcpServer.permissions.presetOrchestrate";
-    case "full":
-      return "mcpServer.permissions.presetFull";
-  }
-}
-
-function publicUrlErrorKey(
-  reason: PublicUrlErrorReason,
-):
-  | "mcpServer.publicUrl.errorEmpty"
-  | "mcpServer.publicUrl.errorTooLong"
-  | "mcpServer.publicUrl.errorControl"
-  | "mcpServer.publicUrl.errorScheme"
-  | "mcpServer.publicUrl.errorUserinfo"
-  | "mcpServer.publicUrl.errorPath"
-  | "mcpServer.publicUrl.errorHost"
-  | "mcpServer.publicUrl.errorPort"
-  | "mcpServer.publicUrl.errorHttpLoopback" {
-  switch (reason) {
-    case "empty":
-      return "mcpServer.publicUrl.errorEmpty";
-    case "too_long":
-      return "mcpServer.publicUrl.errorTooLong";
-    case "control_or_whitespace":
-      return "mcpServer.publicUrl.errorControl";
-    case "invalid_scheme":
-      return "mcpServer.publicUrl.errorScheme";
-    case "userinfo_forbidden":
-      return "mcpServer.publicUrl.errorUserinfo";
-    case "path_query_hash_forbidden":
-      return "mcpServer.publicUrl.errorPath";
-    case "invalid_host":
-      return "mcpServer.publicUrl.errorHost";
-    case "invalid_port":
-      return "mcpServer.publicUrl.errorPort";
-    case "http_requires_loopback":
-      return "mcpServer.publicUrl.errorHttpLoopback";
-  }
-}
-
-function tokenLabelErrorKey(
-  reason: TokenLabelErrorReason,
-):
-  | "mcpServer.tokens.labelRequired"
-  | "mcpServer.tokens.labelNul"
-  | "mcpServer.tokens.labelTooLong" {
-  switch (reason) {
-    case "empty":
-      return "mcpServer.tokens.labelRequired";
-    case "nul":
-      return "mcpServer.tokens.labelNul";
-    case "too_long":
-      return "mcpServer.tokens.labelTooLong";
-  }
-}
-
-function clientTabLabelKey(
-  clientId: ConnectClientId,
-):
-  | "mcpServer.connectGuides.clientClaudeCode"
-  | "mcpServer.connectGuides.clientCodex"
-  | "mcpServer.connectGuides.clientGenericHttp"
-  | "mcpServer.connectGuides.clientCursor"
-  | "mcpServer.connectGuides.clientOpenClaw"
-  | "mcpServer.connectGuides.clientHermes" {
-  switch (clientId) {
-    case "claude-code":
-      return "mcpServer.connectGuides.clientClaudeCode";
-    case "codex":
-      return "mcpServer.connectGuides.clientCodex";
-    case "generic-http":
-      return "mcpServer.connectGuides.clientGenericHttp";
-    case "cursor":
-      return "mcpServer.connectGuides.clientCursor";
-    case "openclaw":
-      return "mcpServer.connectGuides.clientOpenClaw";
-    case "hermes":
-      return "mcpServer.connectGuides.clientHermes";
-  }
-}
-
-function appendMcpPath(originOrUrl: string): string {
-  const trimmed = originOrUrl.trim().replace(/\/+$/, "");
-  if (trimmed.endsWith("/mcp")) return trimmed;
-  return `${trimmed}/mcp`;
-}
-
-function safeErrorText(err: unknown): string {
-  return redactSecretsInMessage(err instanceof Error ? err.message : String(err));
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === "string");
-}
-
-function isMcpServerStatusDto(value: unknown): value is McpServerStatusDto {
-  if (!isPlainRecord(value)) return false;
-  if (typeof value.enabled !== "boolean") return false;
-  if (!isStringArray(value.mcpUrls)) return false;
-  if (!isPlainRecord(value.auth)) return false;
-  if (typeof value.auth.bearerTokens !== "boolean") return false;
-  if (typeof value.auth.oauth !== "boolean") return false;
-  if (!isStringArray(value.auth.defaultPermissions)) return false;
-  if (value.tunnel !== null && value.tunnel !== undefined) {
-    if (!isPlainRecord(value.tunnel)) return false;
-    if (typeof value.tunnel.providerId !== "string" || typeof value.tunnel.state !== "string") {
-      return false;
-    }
-  }
-  return true;
-}
-
-function isMcpServerCredentialDto(value: unknown): value is McpServerCredentialDto {
-  return (
-    isPlainRecord(value) &&
-    typeof value.id === "string" &&
-    typeof value.label === "string" &&
-    isStringArray(value.permissions) &&
-    typeof value.createdAt === "string"
-  );
-}
-
-function isMcpServerApprovalDto(value: unknown): value is McpServerApprovalDto {
-  return (
-    isPlainRecord(value) &&
-    typeof value.id === "string" &&
-    typeof value.clientName === "string" &&
-    typeof value.redirectHost === "string" &&
-    typeof value.verificationCode === "string" &&
-    typeof value.createdAt === "string" &&
-    typeof value.expiresAt === "string"
-  );
-}
-
-function isMcpServerAccessSnapshotDto(value: unknown): value is McpServerAccessSnapshotDto {
-  return (
-    isPlainRecord(value) &&
-    Array.isArray(value.credentials) &&
-    value.credentials.every(isMcpServerCredentialDto) &&
-    Array.isArray(value.approvals) &&
-    value.approvals.every(isMcpServerApprovalDto)
-  );
-}
-
-function isTunnelExposureDto(value: unknown): value is TunnelExposureDto {
-  return (
-    isPlainRecord(value) &&
-    typeof value.id === "string" &&
-    typeof value.providerId === "string" &&
-    typeof value.state === "string" &&
-    isPlainRecord(value.target) &&
-    typeof value.target.host === "string" &&
-    typeof value.target.port === "number" &&
-    typeof value.createdAt === "string" &&
-    typeof value.updatedAt === "string"
-  );
-}
-
 /**
- * External MCP Server settings & client connect guides surface mounted inside
- * Settings. Covers master enable/disable, active `mcpUrls`, dual auth switches
- * with tunnel guard, built-in tunnel selection & retry, custom `publicUrl`
- * validation & tri-state clear, `pmcp_` token creation with single-reveal
- * dialog, live `ddd-ddd` OAuth approval queue, `XXXXX-XXXXX` pre-authorized
- * approval codes, `AlertDialog`-guarded credential revocation, and safely
- * escaped connect guides.
+ * External MCP Server settings & client connect guides surface mounted inside Settings.
  */
 export function ExternalMcpSettingsSection(
   props: ExternalMcpSettingsSectionProps,
@@ -293,7 +83,6 @@ export function ExternalMcpSettingsSection(
   const errorMsg = signal<string | null>(null);
   const copiedKey = signal<string | null>(null);
 
-  // Server capability & status mirror.
   const status = signal<McpServerStatusDto | null>(null);
   const access = signal<McpServerAccessSnapshotDto>({
     credentials: [],
@@ -306,30 +95,25 @@ export function ExternalMcpSettingsSection(
   const authGuardError = signal<string | null>(null);
   const tunnelRetrying = signal(false);
 
-  // Custom publicUrl draft state.
   const publicUrlDraft = signal("");
   const publicUrlError = signal<string | null>(null);
   const publicUrlSaving = signal(false);
   const publicUrlExpanded = signal(false);
 
-  // Create static token form & single-reveal state.
   const tokenLabelDraft = signal("");
   const tokenPermissions = signal<DaemonPermission[]>(expandMcpServerPreset("read"));
   const tokenFormError = signal<string | null>(null);
   const tokenCreating = signal(false);
   const revealedToken = signal<McpServerTokenCreateResultDto | null>(null);
 
-  // Pre-authorized approval code draft & single-display state.
   const approvalCodePermissions = signal<DaemonPermission[]>(expandMcpServerPreset("read"));
   const approvalCodeError = signal<string | null>(null);
   const approvalCodeCreating = signal(false);
   const generatedApprovalCode = signal<McpServerApprovalCodeCreateResultDto | null>(null);
 
-  // Per-approval selected permissions keyed by approval ID (never inside reusable rows).
   const approvalSelections = signal<Record<string, DaemonPermission[]>>({});
   const approvalBusyId = signal<string | null>(null);
 
-  // Connect guides tab & Paseo ConnectAppSheet state.
   const activeGuideClient = signal<ConnectClientId>("claude-code");
   const connectSheetOpen = signal(false);
 
@@ -429,14 +213,12 @@ export function ExternalMcpSettingsSection(
     disposed = true;
     loadSeq += 1;
     stopEventListener();
-    // Ensure plaintext secrets never linger past unmount.
     revealedToken.set(null);
     generatedApprovalCode.set(null);
   });
 
   const refreshAll = async () => {
-    if (!hasClientSource()) return;
-    if (!mcpSupported()) return;
+    if (!hasClientSource() || !mcpSupported()) return;
     const seq = ++loadSeq;
     loading.set(true);
     errorMsg.set(null);
@@ -564,7 +346,6 @@ export function ExternalMcpSettingsSection(
     const nextOauth = kind === "oauth" ? checked : current.auth.oauth;
     const hasTunnel = Boolean(current.tunnel?.providerId);
 
-    // Prevent disabling both auth toggles while a public tunnel is configured.
     if (hasTunnel && !nextBearer && !nextOauth) {
       authGuardError.set(t("mcpServer.auth.tunnelGuardError"));
       return;
@@ -836,147 +617,6 @@ export function ExternalMcpSettingsSection(
     return null;
   };
 
-  const renderPermissionMatrix = (
-    prefix: string,
-    getPerms: () => DaemonPermission[],
-    setPerms: (next: DaemonPermission[]) => void,
-    collapsible = false,
-  ): JSX.Element => {
-    const checkboxes = (
-      <View class="gap-1.5 rounded-(--radius) border border-border bg-muted/30 p-2.5">
-        {ALL_DAEMON_PERMISSIONS.map((perm) => (
-          <Checkbox
-            testID={`${prefix}-perm-${perm}`}
-            size="sm"
-            checked={getPerms().includes(perm)}
-            accessibilityLabel={perm}
-            onChange={({ checked }) => setPerms(togglePermission(getPerms(), perm, checked))}
-          >
-            <View class="flex-row flex-wrap items-center gap-1.5">
-              <Text class="text-xs font-medium text-foreground">
-                {t(PERMISSION_I18N_KEYS[perm])}
-              </Text>
-              <Text class="text-xs font-mono text-muted-foreground">{perm}</Text>
-            </View>
-          </Checkbox>
-        ))}
-      </View>
-    );
-
-    return (
-      <View class="gap-2">
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
-          <Text class="text-xs font-medium text-foreground">
-            {t("mcpServer.permissions.heading")}
-          </Text>
-          <Text
-            testID={`${prefix}-permission-count`}
-            class="text-xs text-muted-foreground tabular-nums"
-          >
-            {() => t("mcpServer.permissions.selectedCount", { count: String(getPerms().length) })}
-          </Text>
-        </View>
-
-        <View class="flex-row flex-wrap items-center gap-1.5">
-          <Text class="text-xs text-muted-foreground">
-            {t("mcpServer.permissions.presetLabel")}
-          </Text>
-          {MCP_SERVER_PERMISSION_PRESET_ORDER.map((preset) => (
-            <Button
-              testID={`${prefix}-preset-${preset}`}
-              variant="outline"
-              size="sm"
-              selected={matchMcpServerPermissionPreset(getPerms()) === preset}
-              onPress={() => setPerms(expandMcpServerPreset(preset))}
-            >
-              {t(presetLabelKey(preset))}
-            </Button>
-          ))}
-        </View>
-
-        <Text class="text-xs text-muted-foreground">{t("mcpServer.permissions.presetHint")}</Text>
-
-        {collapsible ? (
-          <SettingsCard>
-            <SettingsCollapsibleRow
-              testID={`${prefix}-permissions-disclosure`}
-              defaultExpanded={false}
-              label={t("mcpServer.permissions.heading")}
-            >
-              <View class="p-3">{checkboxes}</View>
-            </SettingsCollapsibleRow>
-          </SettingsCard>
-        ) : (
-          checkboxes
-        )}
-      </View>
-    );
-  };
-
-  const renderRevealContent = (): JSX.Element => {
-    const created = revealedToken();
-    if (!created) return <View />;
-    return (
-      <View testID="mcp-token-reveal-body" class="gap-3 p-4">
-        <View class="gap-1">
-          <Text role="header" class="text-base font-semibold text-foreground">
-            {t("mcpServer.tokens.revealTitle")}
-          </Text>
-          <Text class="text-xs text-muted-foreground">
-            {t("mcpServer.tokens.revealLabel", { label: created.credential.label })}
-          </Text>
-        </View>
-
-        <Alert variant="warning">{t("mcpServer.tokens.revealWarning")}</Alert>
-
-        <View class="gap-2 rounded-(--radius) border border-border bg-surface-1 p-3">
-          <Text
-            testID="mcp-token-reveal-value"
-            class="text-xs font-mono text-foreground"
-          >
-            {created.token}
-          </Text>
-          <View class="flex-row justify-end">
-            <Button
-              testID="mcp-token-reveal-copy-btn"
-              variant="outline"
-              size="sm"
-              onPress={() => void copyWithFeedback("revealed-token", created.token)}
-            >
-              {() => (
-                <View class="flex-row items-center gap-1">
-                  <Icon
-                    name={copiedKey() === "revealed-token" ? "check" : "copy"}
-                    size="sm"
-                    tone="foreground"
-                  />
-                  <Text class="text-xs text-foreground">
-                    {copiedKey() === "revealed-token"
-                      ? t("mcpServer.copied")
-                      : copiedKey() === "fail:revealed-token"
-                        ? t("mcpServer.copyFailed")
-                        : t("mcpServer.copy")}
-                  </Text>
-                </View>
-              )}
-            </Button>
-          </View>
-        </View>
-
-        <View class="flex-row justify-end">
-          <Button
-            testID="mcp-token-reveal-close-btn"
-            variant="primary"
-            size="sm"
-            onPress={closeRevealDialog}
-          >
-            {t("mcpServer.tokens.revealClose")}
-          </Button>
-        </View>
-      </View>
-    );
-  };
-
   return (
     <View testID="external-mcp-settings-section" class="gap-6">
       <View class="flex-row flex-wrap items-start justify-between gap-3">
@@ -1072,19 +712,11 @@ export function ExternalMcpSettingsSection(
         }
         if (!st) return null;
 
-        const bothAuthOff = !st.auth.bearerTokens && !st.auth.oauth;
-        const activeTunnel = st.tunnel ?? null;
         const guideUrl = guideEndpointUrl();
         const guideMode = resolveConnectAuthMode(st.auth.bearerTokens, st.auth.oauth);
-        const providerLoad = loading() && providers().length === 0
-          ? ({ status: "loading" } as const)
-          : ({ status: "ready", providers: providers() } as const);
-        const showCustomUrlEditor =
-          publicUrlExpanded() || Boolean(st.publicUrl) || Boolean(publicUrlDraft().trim());
 
         return (
           <View class="gap-6">
-            {/* --- 1. Master Enable/Disable --- */}
             <SettingsSection title={t("mcpServer.server.section")}>
               <SettingsCard>
                 <SettingsRow
@@ -1105,687 +737,94 @@ export function ExternalMcpSettingsSection(
               </SettingsCard>
             </SettingsSection>
 
-            {/* --- 2. URLs, Single Built-in Tunnel Picker & Custom URL --- */}
-            <SettingsSection
-              title={t("mcpServer.urls.section")}
-              trailing={
-                activeTunnel ? (
-                  (() => {
-                    const meta = tunnelStateMeta(activeTunnel.state);
-                    return (
-                      <StatusPill
-                        testID="mcp-tunnel-state-pill"
-                        size="sm"
-                        dot
-                        tone={meta.tone}
-                      >
-                        {t(meta.labelKey)}
-                      </StatusPill>
-                    );
-                  })()
-                ) : undefined
-              }
-            >
-              <SettingsCard>
-                {st.mcpUrls.length === 0 ? (
-                  <View class="border-b border-border px-4 py-3">
-                    <Text class="text-xs text-muted-foreground">{t("mcpServer.urls.empty")}</Text>
-                  </View>
-                ) : (
-                  <View class="gap-2 border-b border-border px-4 py-3">
-                    {st.mcpUrls.map((url, idx) => {
-                      const key = `url:${idx}`;
-                      return (
-                        <View
-                          testID={`mcp-url-row-${idx}`}
-                          class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-surface-0 px-3 py-2"
-                        >
-                          <Text class="min-w-0 flex-1 text-xs font-mono text-foreground">
-                            {url}
-                          </Text>
-                          <Button
-                            testID={`mcp-copy-url-${idx}`}
-                            variant="outline"
-                            size="sm"
-                            onPress={() => void copyWithFeedback(key, url)}
-                          >
-                            {() => (
-                              <View class="flex-row items-center gap-1">
-                                <Icon
-                                  name={copiedKey() === key ? "check" : "copy"}
-                                  size="sm"
-                                  tone="foreground"
-                                />
-                                <Text class="text-xs text-foreground">
-                                  {copiedKey() === key
-                                    ? t("mcpServer.copied")
-                                    : copiedKey() === `fail:${key}`
-                                      ? t("mcpServer.copyFailed")
-                                      : t("mcpServer.urls.copyUrl")}
-                                </Text>
-                              </View>
-                            )}
-                          </Button>
-                        </View>
-                      );
-                    })}
-                  </View>
-                )}
+            <McpEndpointTunnelCard
+              status={st}
+              providers={providers()}
+              loading={loading()}
+              tunnelsSupported={tunnelsSupported()}
+              configBusy={configBusy()}
+              tunnelRetrying={tunnelRetrying()}
+              copiedKey={copiedKey()}
+              publicUrlDraft={publicUrlDraft()}
+              publicUrlError={publicUrlError()}
+              publicUrlSaving={publicUrlSaving()}
+              publicUrlExpanded={publicUrlExpanded()}
+              onCopy={(key, val) => void copyWithFeedback(key, val)}
+              onRefresh={() => void refreshAll()}
+              onSelectTunnel={(val) => void handleSelectTunnel(val)}
+              onRetryTunnel={() => void handleRetryTunnel()}
+              onExpandPublicUrl={() => publicUrlExpanded.set(true)}
+              onPublicUrlDraftChange={(val) => {
+                publicUrlDraft.set(val);
+                publicUrlError.set(null);
+              }}
+              onSavePublicUrl={() => void handleSavePublicUrl()}
+              onClearPublicUrl={() => void handleClearPublicUrl()}
+            />
 
-                {!tunnelsSupported() ? (
-                  <View class="border-b border-border px-4 py-3">
-                    <Text testID="mcp-tunnels-unsupported-note" class="text-xs text-muted-foreground">
-                      {t("tunnels.unsupportedNote")}
-                    </Text>
-                  </View>
-                ) : null}
+            <McpAuthGuardCard
+              status={st}
+              oauthSupported={oauthSupported()}
+              configBusy={configBusy()}
+              authGuardError={authGuardError()}
+              onToggleAuth={(kind, checked) => void handleToggleAuth(kind, checked)}
+            />
 
-                <SettingsRow
-                  leading={<Icon name="waypoints" size="sm" tone="muted-foreground" />}
-                  label={t("mcpServer.urls.tunnel")}
-                  hint={
-                    activeTunnel?.providerId
-                      ? providers().find((p) => p.id === activeTunnel.providerId)?.label ??
-                        activeTunnel.providerId
-                      : t("mcpServer.urls.tunnelHint")
-                  }
-                  control={
-                    <View class="flex-row items-center gap-2">
-                      <TunnelsProviderPicker
-                        testID="mcp-server-tunnel-picker"
-                        label={
-                          activeTunnel?.providerId
-                            ? providers().find((p) => p.id === activeTunnel.providerId)?.label ??
-                              activeTunnel.providerId
-                            : t("mcpServer.urls.tunnelAdd")
-                        }
-                        load={providerLoad}
-                        disabled={configBusy()}
-                        onRetry={() => void refreshAll()}
-                        onSelect={(providerId) => void handleSelectTunnel(providerId)}
-                      />
-                      {activeTunnel ? (
-                        <Button
-                          testID="mcp-tunnel-stop-btn"
-                          variant="ghost"
-                          size="sm"
-                          disabled={configBusy()}
-                          onPress={() => void handleSelectTunnel(NONE_TUNNEL_VALUE)}
-                        >
-                          {t("mcpServer.urls.tunnelStop")}
-                        </Button>
-                      ) : null}
-                    </View>
-                  }
-                />
+            <McpTokenCreateCard
+              tokenLabelDraft={tokenLabelDraft()}
+              tokenPermissions={tokenPermissions()}
+              tokenFormError={tokenFormError()}
+              tokenCreating={tokenCreating()}
+              onLabelChange={(value) => {
+                tokenLabelDraft.set(value);
+                tokenFormError.set(null);
+              }}
+              onPermissionsChange={(next) => {
+                tokenPermissions.set(next);
+                tokenFormError.set(null);
+              }}
+              onCreateToken={() => void handleCreateToken()}
+            />
 
-                {activeTunnel ? (
-                  <View testID="mcp-active-tunnel-details" class="gap-2 border-b border-border bg-surface-0 px-4 py-3">
-                    {activeTunnel.url ? (
-                      <Text class="text-xs font-mono text-foreground">
-                        {t("tunnels.publicUrlLabel", { url: activeTunnel.url })}
-                      </Text>
-                    ) : null}
-                    {activeTunnel.stability ? (
-                      <Text
-                        testID="mcp-tunnel-stability-hint"
-                        class="text-xs text-muted-foreground"
-                      >
-                        {activeTunnel.stability === "stable"
-                          ? t("tunnels.stabilityStable")
-                          : t("tunnels.stabilityEphemeral")}
-                      </Text>
-                    ) : null}
-                    {activeTunnel.state === "error" ? (
-                      <View testID="mcp-tunnel-error-banner" class="gap-2">
-                        <Alert
-                          variant="error"
-                          title={t("tunnels.errorHeading")}
-                        >
-                          {safeErrorText(activeTunnel.error ?? t("tunnels.stateError"))}
-                        </Alert>
-                        <View class="flex-row justify-end">
-                          <Button
-                            testID="mcp-tunnel-retry-btn"
-                            variant="outline"
-                            size="sm"
-                            loading={tunnelRetrying()}
-                            disabled={tunnelRetrying()}
-                            onPress={() => void handleRetryTunnel()}
-                          >
-                            {tunnelRetrying()
-                              ? t("tunnels.retrying")
-                              : t("tunnels.retryAction")}
-                          </Button>
-                        </View>
-                      </View>
-                    ) : null}
-                  </View>
-                ) : null}
+            <McpOauthApprovalsCard
+              approvals={access().approvals}
+              approvalBusyId={approvalBusyId()}
+              getApprovalPermissions={permissionsForApproval}
+              setApprovalPermissions={setApprovalPermissions}
+              onDecideApproval={(approval, decision) => void handleDecideApproval(approval, decision)}
+              approvalCodePermissions={approvalCodePermissions()}
+              approvalCodeError={approvalCodeError()}
+              approvalCodeCreating={approvalCodeCreating()}
+              generatedApprovalCode={generatedApprovalCode()}
+              copiedKey={copiedKey()}
+              onApprovalCodePermissionsChange={(next) => {
+                approvalCodePermissions.set(next);
+                approvalCodeError.set(null);
+              }}
+              onCreateApprovalCode={() => void handleCreateApprovalCode()}
+              onCopy={(key, val) => void copyWithFeedback(key, val)}
+              onDismissApprovalCode={dismissApprovalCode}
+            />
 
-                {showCustomUrlEditor ? (
-                  <View class="gap-3 px-4 py-3.5">
-                    <Field
-                      label={t("mcpServer.publicUrl.label")}
-                      description={t("mcpServer.publicUrl.description")}
-                      error={publicUrlError() ?? undefined}
-                      loading={publicUrlSaving()}
-                      onSubmit={handleSavePublicUrl}
-                    >
-                      <Input
-                        testID="mcp-public-url-input"
-                        size="sm"
-                        value={publicUrlDraft()}
-                        placeholder={t("mcpServer.publicUrl.placeholder")}
-                        onChange={({ value }) => {
-                          publicUrlDraft.set(value);
-                          publicUrlError.set(null);
-                        }}
-                      />
-                    </Field>
-                    <View class="flex-row flex-wrap justify-end gap-2">
-                      <Button
-                        testID="mcp-public-url-clear-btn"
-                        variant="outline"
-                        size="sm"
-                        disabled={publicUrlSaving() || (!st.publicUrl && !publicUrlDraft())}
-                        onPress={() => void handleClearPublicUrl()}
-                      >
-                        {t("mcpServer.publicUrl.clearAction")}
-                      </Button>
-                      <Button
-                        testID="mcp-public-url-save-btn"
-                        variant="primary"
-                        size="sm"
-                        loading={publicUrlSaving()}
-                        disabled={publicUrlSaving()}
-                        onPress={() => void handleSavePublicUrl()}
-                      >
-                        {publicUrlSaving()
-                          ? t("mcpServer.publicUrl.saving")
-                          : t("mcpServer.publicUrl.saveAction")}
-                      </Button>
-                    </View>
-                  </View>
-                ) : (
-                  <SettingsAddRow
-                    testID="mcp-public-url-add-row"
-                    label={t("mcpServer.urls.customUrlAdd")}
-                    onPress={() => publicUrlExpanded.set(true)}
-                  />
-                )}
-              </SettingsCard>
-            </SettingsSection>
+            <McpCredentialsCard
+              credentials={access().credentials}
+              onRevokeCredential={(cred) => void handleRevokeCredential(cred)}
+            />
 
-            {/* --- 3. Dual Auth Toggles & Tunnel Guard --- */}
-            <SettingsSection title={t("mcpServer.auth.section")}>
-              <SettingsCard>
-                <SettingsRow
-                  leading={<Icon name="lock" size="sm" tone="muted-foreground" />}
-                  label={t("mcpServer.auth.bearerTokensLabel")}
-                  hint={t("mcpServer.auth.bearerTokensDesc")}
-                  control={
-                    <Switch
-                      testID="mcp-auth-bearer-switch"
-                      size="sm"
-                      checked={st.auth.bearerTokens}
-                      disabled={configBusy()}
-                      accessibilityLabel={t("mcpServer.auth.bearerTokensLabel")}
-                      onChange={({ checked }) => void handleToggleAuth("bearerTokens", checked)}
-                    />
-                  }
-                />
-
-                <SettingsRow
-                  leading={<Icon name="shield" size="sm" tone="muted-foreground" />}
-                  label={t("mcpServer.auth.oauthLabel")}
-                  hint={
-                    oauthSupported()
-                      ? t("mcpServer.auth.oauthDesc")
-                      : t("mcpServer.auth.oauthUnsupported")
-                  }
-                  control={
-                    <Switch
-                      testID="mcp-auth-oauth-switch"
-                      size="sm"
-                      checked={st.auth.oauth}
-                      disabled={configBusy() || !oauthSupported()}
-                      accessibilityLabel={t("mcpServer.auth.oauthLabel")}
-                      onChange={({ checked }) => void handleToggleAuth("oauth", checked)}
-                    />
-                  }
-                />
-
-                {() =>
-                  authGuardError() ? (
-                    <View class="border-t border-border px-4 py-3">
-                      <Alert testID="mcp-tunnel-guard-error" variant="error">
-                        {authGuardError()}
-                      </Alert>
-                    </View>
-                  ) : null
-                }
-
-                {bothAuthOff ? (
-                  <View class="border-t border-border px-4 py-3">
-                    <Alert testID="mcp-both-auth-off-warning" variant="warning">
-                      <View class="gap-1">
-                        <Text class="text-xs text-foreground">
-                          {t("mcpServer.auth.bothOffWarning")}
-                        </Text>
-                        <Text class="text-xs font-mono text-muted-foreground">
-                          {t("mcpServer.auth.defaultPermissionsLabel", {
-                            perms:
-                              st.auth.defaultPermissions.length > 0
-                                ? st.auth.defaultPermissions.join(", ")
-                                : t("mcpServer.auth.defaultPermissionsNone"),
-                          })}
-                        </Text>
-                      </View>
-                    </Alert>
-                  </View>
-                ) : null}
-              </SettingsCard>
-            </SettingsSection>
-
-            {/* --- 4. Create Static pmcp_ Token --- */}
-            <SettingsSection
-              title={t("mcpServer.tokens.heading")}
-              info={t("mcpServer.tokens.desc")}
-            >
-              <SettingsCard>
-                <View class="gap-3 px-4 py-3.5">
-                  <Field
-                    label={t("mcpServer.tokens.labelField")}
-                    required
-                    error={tokenFormError() ?? undefined}
-                    loading={tokenCreating()}
-                    onSubmit={handleCreateToken}
-                  >
-                    <Input
-                      testID="mcp-token-label-input"
-                      size="sm"
-                      value={tokenLabelDraft()}
-                      placeholder={t("mcpServer.tokens.labelPlaceholder")}
-                      onChange={({ value }) => {
-                        tokenLabelDraft.set(value);
-                        tokenFormError.set(null);
-                      }}
-                    />
-                  </Field>
-
-                  {renderPermissionMatrix(
-                    "mcp-token",
-                    () => tokenPermissions(),
-                    (next) => {
-                      tokenPermissions.set(next);
-                      tokenFormError.set(null);
-                    },
-                    true,
-                  )}
-
-                  <View class="flex-row justify-end">
-                    <Button
-                      testID="mcp-token-create-btn"
-                      variant="primary"
-                      size="sm"
-                      loading={tokenCreating()}
-                      disabled={tokenCreating()}
-                      onPress={() => void handleCreateToken()}
-                    >
-                      {tokenCreating()
-                        ? t("mcpServer.tokens.creating")
-                        : t("mcpServer.tokens.createAction")}
-                    </Button>
-                  </View>
-                </View>
-              </SettingsCard>
-            </SettingsSection>
-
-            {/* --- 5. Live OAuth Approval Queue --- */}
-            <SettingsSection
-              title={t("mcpServer.approvals.heading")}
-              info={t("mcpServer.approvals.desc")}
-            >
-              <SettingsCard>
-                {() => {
-                  const approvals = access().approvals;
-                  if (approvals.length === 0) {
-                    return (
-                      <View class="px-4 py-3.5">
-                        <Text testID="mcp-approvals-empty" class="text-xs text-muted-foreground">
-                          {t("mcpServer.approvals.empty")}
-                        </Text>
-                      </View>
-                    );
-                  }
-                  return approvals.map((approval) => (
-                    <View
-                      testID={`mcp-approval-row-${approval.id}`}
-                      class="gap-2.5 border-b border-border px-4 py-3.5 last:border-b-0"
-                    >
-                      <View class="flex-row flex-wrap items-center justify-between gap-2">
-                        <View class="min-w-0 flex-1 gap-0.5">
-                          <Text class="text-xs font-semibold text-foreground">
-                            {t("mcpServer.approvals.clientLabel", { name: approval.clientName })}
-                          </Text>
-                          <Text class="text-xs text-muted-foreground">
-                            {t("mcpServer.approvals.redirectLabel", {
-                              host: approval.redirectHost,
-                            })}
-                          </Text>
-                          <Text class="text-xs text-muted-foreground tabular-nums">
-                            {t("mcpServer.approvals.expiresAt", { time: approval.expiresAt })}
-                          </Text>
-                        </View>
-                        <Badge
-                          testID={`mcp-approval-code-${approval.id}`}
-                          variant="info"
-                          size="md"
-                        >
-                          {approval.verificationCode}
-                        </Badge>
-                      </View>
-
-                      {renderPermissionMatrix(
-                        `mcp-approval-${approval.id}`,
-                        () => permissionsForApproval(approval.id),
-                        (next) => setApprovalPermissions(approval.id, next),
-                      )}
-
-                      <View class="flex-row flex-wrap justify-end gap-2">
-                        <Button
-                          testID={`mcp-approval-deny-${approval.id}`}
-                          variant="outline"
-                          size="sm"
-                          disabled={approvalBusyId() === approval.id}
-                          onPress={() => void handleDecideApproval(approval, "deny")}
-                        >
-                          {t("mcpServer.approvals.denyAction")}
-                        </Button>
-                        <Button
-                          testID={`mcp-approval-approve-${approval.id}`}
-                          variant="primary"
-                          size="sm"
-                          loading={approvalBusyId() === approval.id}
-                          disabled={approvalBusyId() === approval.id}
-                          onPress={() => void handleDecideApproval(approval, "approve")}
-                        >
-                          {t("mcpServer.approvals.approveAction")}
-                        </Button>
-                      </View>
-                    </View>
-                  ));
-                }}
-              </SettingsCard>
-            </SettingsSection>
-
-            {/* --- 6. Pre-authorized Approval Code (XXXXX-XXXXX) --- */}
-            <SettingsSection
-              title={t("mcpServer.approvalCodes.heading")}
-              info={t("mcpServer.approvalCodes.desc")}
-            >
-              <SettingsCard>
-                <View class="gap-3 px-4 py-3.5">
-                  {renderPermissionMatrix(
-                    "mcp-code",
-                    () => approvalCodePermissions(),
-                    (next) => {
-                      approvalCodePermissions.set(next);
-                      approvalCodeError.set(null);
-                    },
-                  )}
-
-                  {() =>
-                    approvalCodeError() ? (
-                      <Text role="alert" class="text-xs text-destructive">
-                        {approvalCodeError()}
-                      </Text>
-                    ) : null
-                  }
-
-                  <View class="flex-row justify-end">
-                    <Button
-                      testID="mcp-approval-code-generate-btn"
-                      variant="outline"
-                      size="sm"
-                      loading={approvalCodeCreating()}
-                      disabled={approvalCodeCreating()}
-                      onPress={() => void handleCreateApprovalCode()}
-                    >
-                      {approvalCodeCreating()
-                        ? t("mcpServer.approvalCodes.generating")
-                        : t("mcpServer.approvalCodes.generateAction")}
-                    </Button>
-                  </View>
-
-                  {() => {
-                    const created = generatedApprovalCode();
-                    if (!created) return null;
-                    return (
-                      <View
-                        testID="mcp-approval-code-display"
-                        class="gap-2 rounded-(--radius) border border-info/50 bg-info/10 p-3"
-                      >
-                        <View class="flex-row flex-wrap items-center justify-between gap-2">
-                          <View class="gap-0.5">
-                            <Text class="text-xs font-medium text-foreground">
-                              {t("mcpServer.approvalCodes.codeLabel")}
-                            </Text>
-                            <Text
-                              testID="mcp-approval-code-value"
-                              class="text-base font-mono font-semibold text-foreground tabular-nums"
-                            >
-                              {created.code}
-                            </Text>
-                            <Text class="text-xs text-muted-foreground tabular-nums">
-                              {t("mcpServer.approvalCodes.expiresAt", { time: created.expiresAt })}
-                            </Text>
-                          </View>
-                          <View class="flex-row items-center gap-1.5">
-                            <Button
-                              testID="mcp-approval-code-copy-btn"
-                              variant="outline"
-                              size="sm"
-                              onPress={() => void copyWithFeedback("approval-code", created.code)}
-                            >
-                              {() =>
-                                copiedKey() === "approval-code"
-                                  ? t("mcpServer.copied")
-                                  : copiedKey() === "fail:approval-code"
-                                    ? t("mcpServer.copyFailed")
-                                    : t("mcpServer.copy")
-                              }
-                            </Button>
-                            <Button
-                              testID="mcp-approval-code-dismiss-btn"
-                              variant="ghost"
-                              size="sm"
-                              onPress={dismissApprovalCode}
-                            >
-                              {t("mcpServer.dismiss")}
-                            </Button>
-                          </View>
-                        </View>
-                        <Text class="text-xs text-muted-foreground">
-                          {t("mcpServer.approvalCodes.warning")}
-                        </Text>
-                      </View>
-                    );
-                  }}
-                </View>
-              </SettingsCard>
-            </SettingsSection>
-
-            {/* --- 7. Saved Credentials List --- */}
-            <SettingsSection title={t("mcpServer.credentials.heading")}>
-              <SettingsCard>
-                {() => {
-                  const creds = access().credentials;
-                  if (creds.length === 0) {
-                    return (
-                      <View class="px-4 py-3.5">
-                        <Text testID="mcp-credentials-empty" class="text-xs text-muted-foreground">
-                          {t("mcpServer.credentials.empty")}
-                        </Text>
-                      </View>
-                    );
-                  }
-                  return creds.map((cred) => (
-                    <View
-                      testID={`mcp-credential-row-${cred.id}`}
-                      class="gap-2 border-b border-border px-4 py-3.5 last:border-b-0"
-                    >
-                      <View class="flex-row flex-wrap items-center justify-between gap-2">
-                        <View class="min-w-0 flex-1 gap-0.5">
-                          <View class="flex-row flex-wrap items-center gap-2">
-                            <Text class="text-sm font-medium text-foreground">{cred.label}</Text>
-                            <Badge
-                              variant={cred.authKind === "oauth" ? "info" : "secondary"}
-                              size="sm"
-                            >
-                              {cred.authKind === "oauth"
-                                ? t("mcpServer.credentials.kindOauth")
-                                : t("mcpServer.credentials.kindToken")}
-                            </Badge>
-                          </View>
-                          {cred.authKind === "oauth" && cred.redirectHost ? (
-                            <Text class="text-xs text-muted-foreground">
-                              {t("mcpServer.credentials.redirectHost", {
-                                host: cred.redirectHost,
-                              })}
-                            </Text>
-                          ) : null}
-                          <Text class="text-xs text-muted-foreground tabular-nums">
-                            {t("mcpServer.credentials.lastUsed", {
-                              time: cred.lastUsedAt ?? t("mcpServer.credentials.neverUsed"),
-                            })}
-                          </Text>
-                        </View>
-                        <Button
-                          testID={`mcp-revoke-credential-${cred.id}`}
-                          variant="destructive"
-                          size="sm"
-                          onPress={() => void handleRevokeCredential(cred)}
-                        >
-                          {t("mcpServer.credentials.revokeAction")}
-                        </Button>
-                      </View>
-                      <View class="flex-row flex-wrap gap-1">
-                        {cred.permissions.map((perm) => (
-                          <Badge variant="outline" size="sm">
-                            {perm}
-                          </Badge>
-                        ))}
-                      </View>
-                    </View>
-                  ));
-                }}
-              </SettingsCard>
-            </SettingsSection>
-
-            {/* --- 8. Client Connect Guides & ConnectAppSheet --- */}
-            <SettingsSection
-              title={t("mcpServer.connectGuides.heading")}
-              info={t("mcpServer.connectGuides.desc")}
-            >
-              <SettingsCard>
-                {guideUrl ? (
-                  <SettingsDetailRow
-                    testID="mcp-server-connect-app"
-                    leading={<Icon name="plug" size="sm" tone="muted-foreground" />}
-                    label={t("mcpServer.guides.connect")}
-                    hint={t("mcpServer.guides.connectHint")}
-                    onPress={() => connectSheetOpen.set(true)}
-                  />
-                ) : null}
-
-                <View class="gap-3 px-4 py-3.5">
-                  {!guideUrl ? (
-                    <Text testID="mcp-guides-no-url" class="text-xs text-muted-foreground">
-                      {t("mcpServer.connectGuides.noUrl")}
-                    </Text>
-                  ) : (
-                    <View class="gap-2.5">
-                      <Text class="text-xs text-muted-foreground">
-                        {guideMode === "token"
-                          ? t("mcpServer.connectGuides.modeToken")
-                          : guideMode === "oauth"
-                            ? t("mcpServer.connectGuides.modeOauth")
-                            : t("mcpServer.connectGuides.modeNone")}
-                      </Text>
-
-                      <Scroll horizontal fadingEdgeLength={12}>
-                        <Tabs
-                          testID="mcp-guides-tabs"
-                          variant="pill"
-                          size="sm"
-                          value={activeGuideClient()}
-                          accessibilityLabel={t("mcpServer.connectGuides.heading")}
-                          onChange={({ value }) =>
-                            activeGuideClient.set(value as ConnectClientId)
-                          }
-                        >
-                          {CONNECT_CLIENT_ORDER.map((cid) => (
-                            <Tab testID={`mcp-guide-tab-${cid}`} value={cid}>
-                              {t(clientTabLabelKey(cid))}
-                            </Tab>
-                          ))}
-                        </Tabs>
-                      </Scroll>
-
-                      {() => {
-                        const guide = buildConnectSnippet(activeGuideClient(), {
-                          url: guideUrl,
-                          mode: guideMode,
-                        });
-                        const copyKey = `guide:${guide.clientId}`;
-                        return (
-                          <View class="gap-2 rounded-(--radius) border border-border bg-surface-0 p-3">
-                            <Text
-                              testID="mcp-guide-snippet"
-                              class="text-xs font-mono text-foreground"
-                            >
-                              {guide.snippet}
-                            </Text>
-                            <View class="flex-row justify-end">
-                              <Button
-                                testID="mcp-guide-copy-btn"
-                                variant="outline"
-                                size="sm"
-                                onPress={() => void copyWithFeedback(copyKey, guide.snippet)}
-                              >
-                                {() => (
-                                  <View class="flex-row items-center gap-1">
-                                    <Icon
-                                      name={copiedKey() === copyKey ? "check" : "copy"}
-                                      size="sm"
-                                      tone="foreground"
-                                    />
-                                    <Text class="text-xs text-foreground">
-                                      {copiedKey() === copyKey
-                                        ? t("mcpServer.copied")
-                                        : copiedKey() === `fail:${copyKey}`
-                                          ? t("mcpServer.copyFailed")
-                                          : t("mcpServer.copy")}
-                                    </Text>
-                                  </View>
-                                )}
-                              </Button>
-                            </View>
-                          </View>
-                        );
-                      }}
-                    </View>
-                  )}
-                </View>
-              </SettingsCard>
-            </SettingsSection>
+            <McpConnectGuidesSection
+              guideUrl={guideUrl}
+              guideMode={guideMode}
+              activeGuideClient={activeGuideClient()}
+              copiedKey={copiedKey()}
+              onActiveClientChange={(cid) => activeGuideClient.set(cid)}
+              onOpenConnectSheet={() => connectSheetOpen.set(true)}
+              onCopy={(key, val) => void copyWithFeedback(key, val)}
+            />
 
             <ConnectAppSheet
               open={connectSheetOpen() && Boolean(guideUrl)}
               url={guideUrl ?? ""}
-              publicUrl={st.publicUrl ?? activeTunnel?.url ?? null}
+              publicUrl={st.publicUrl ?? st.tunnel?.url ?? null}
               bearerTokens={st.auth.bearerTokens}
               oauth={st.auth.oauth}
               oauthSupported={oauthSupported()}
@@ -1799,40 +838,14 @@ export function ExternalMcpSettingsSection(
         );
       }}
 
-      {/* --- Single-Reveal Token Dialog (Desktop) / Sheet (Mobile) --- */}
-      {() =>
-        isMobile() ? (
-          <Sheet
-            testID="mcp-token-reveal-sheet"
-            open={revealedToken() !== null}
-            side="bottom"
-            detents={["medium", "large"]}
-            grabber
-            class="rounded-t-xl border border-border-accent bg-surface-0"
-            backdropClass="bg-overlay-backdrop"
-            accessibilityLabel={t("mcpServer.tokens.revealTitle")}
-            onOpenChange={({ open }) => {
-              if (!open) closeRevealDialog();
-            }}
-          >
-            {() => renderRevealContent()}
-          </Sheet>
-        ) : (
-          <Dialog
-            testID="mcp-token-reveal-dialog"
-            open={revealedToken() !== null}
-            reducedMotion={props.reducedMotion}
-            class="rounded-xl border border-border-accent bg-surface-0 shadow-lg"
-            backdropClass="bg-overlay-backdrop"
-            accessibilityLabel={t("mcpServer.tokens.revealTitle")}
-            onOpenChange={({ open }) => {
-              if (!open) closeRevealDialog();
-            }}
-          >
-            {() => renderRevealContent()}
-          </Dialog>
-        )
-      }
+      <McpTokenCreateDialog
+        isMobile={isMobile()}
+        revealedToken={revealedToken()}
+        copiedKey={copiedKey()}
+        reducedMotion={props.reducedMotion}
+        onCopy={(key, val) => void copyWithFeedback(key, val)}
+        onClose={closeRevealDialog}
+      />
     </View>
   );
 }

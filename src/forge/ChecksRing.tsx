@@ -1,7 +1,7 @@
 import { reduceMotion, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { Arc, Plot, type PlotColorToken } from "../ui";
-import type { ForgeCiCheckView } from "./registry";
+import type { ForgeCiCheckView } from "./response_normalizer";
 
 export type ChecksBucket =
   | "actionRequired"

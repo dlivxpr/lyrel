@@ -1,7 +1,7 @@
 import { cleanup, mount, signal, Storage, Text, View, type JSX } from "nsh";
 import { DesktopDaemon, HostRuntime, type HostApi, type TerminalInfoDto, type TerminalStreamEventDto } from "lyrel-native";
 import { COMMAND_IDS, commandBus, GLOBAL_NON_OVERLAY_WHEN } from "../actions";
-import { applyPaseoTheme, Button, DockArea, type DockAreaLayout } from "../ui";
+import { applyPresetTheme, Button, DockArea, type DockAreaLayout } from "../ui";
 import { TerminalPane } from "./TerminalPane";
 
 const FIXTURE_KEY = "lyrel.fixture.terminal.t11";
@@ -286,7 +286,7 @@ export default function TerminalPaneFixture(): JSX.Element {
           testID="fixture-dark-theme-btn"
           size="sm"
           variant="ghost"
-          onPress={() => applyPaseoTheme("dark")}
+          onPress={() => applyPresetTheme("dark")}
         >
           DarkTheme
         </Button>

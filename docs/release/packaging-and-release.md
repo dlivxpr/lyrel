@@ -137,7 +137,7 @@ Desktop updates integrate `nsh/updater` (`checkForUpdate`, `downloadUpdate`, `pr
 
 > **Historical NSH `0.11.0` Packaging Notes (2026-12-28; re-verify on `0.12.0` when `web` component is installed):**
 > - `nsh package --target web` outputs 220 files totaling ~31 MB on disk (including precompressed `.br`/`.gz` siblings alongside raw assets). `build.rs` embeds all non-symlink files verbatim; optional `.br`/`.gz` filtering or `Content-Encoding` negotiation is a future optimization.
-> - `.webmanifest` is mapped to `application/manifest+json` in `guess_content_type` (`crates/lyrel-daemon/src/http_server.rs`).
+> - `.webmanifest` is mapped to `application/manifest+json` in `guess_content_type` (`crates/lyrel-daemon/src/embedded_web.rs`).
 
 ### 4.1 Docker Deployment
 

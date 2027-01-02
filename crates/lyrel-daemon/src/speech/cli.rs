@@ -1,7 +1,7 @@
 //! Modular speech diagnostic CLI (`speech status`, `speech test-wav <file>`).
 //!
 //! Designed as a thin, reusable entrypoint hosted by `lyrel-daemon speech ...` today and ready
-//! for direct 1:1 re-export by Slice 9's standalone `lyrel-cli` with zero logic duplication.
+//! for direct 1:1 re-export by standalone `lyrel-cli` with zero logic duplication.
 //!
 //! Exit code contract:
 //! - `0`: success

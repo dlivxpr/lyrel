@@ -37,9 +37,9 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use crate::context::{SessionFrameSink, send_sink_json};
+use crate::mcp_tools::{ToolDefinition, ToolGroup};
 use crate::owned_subscriptions::{SessionDelivery, SourceId};
-use crate::tool_catalog::{ToolDefinition, ToolGroup};
-use crate::ws_transport::OutboundSender;
 
 /// Default timeout for a single `browser.automation.execute.request` reverse RPC.
 pub const DEFAULT_BROWSER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -150,7 +150,7 @@ pub struct BrowserHostEntry {
 struct RegisteredBrowserHost {
     source_id: SourceId,
     entry: BrowserHostEntry,
-    sender: OutboundSender,
+    sender: Arc<dyn SessionFrameSink>,
 }
 
 struct PendingExecuteCall {
@@ -255,7 +255,7 @@ impl BrowserHostRegistry {
         host_window: Option<String>,
         workspace_id: Option<String>,
         delivery: &SessionDelivery,
-        sender: OutboundSender,
+        sender: Arc<dyn SessionFrameSink>,
     ) -> Result<BrowserHostRegisterResponseEnvelope, BrowserToolError> {
         if req.request_id.trim().is_empty() {
             return Err(BrowserToolError::InvalidArguments(
@@ -538,8 +538,9 @@ impl BrowserHostRegistry {
             );
         }
 
-        let send_res =
-            target_sender.send_json(&lyrel_protocol::envelope::WsOutboundEnvelope::Session {
+        let send_res = send_sink_json(
+            &*target_sender,
+            &lyrel_protocol::envelope::WsOutboundEnvelope::Session {
                 message: match serde_json::to_string(&BrowserAutomationOutbound::ExecuteRequest(
                     validated,
                 ))
@@ -554,7 +555,8 @@ impl BrowserHostRegistry {
                         return Err(BrowserToolError::InvalidArguments(err.to_string()));
                     }
                 },
-            });
+            },
+        );
         if send_res.is_err() {
             self.pending
                 .lock()
@@ -613,7 +615,7 @@ impl BrowserHostRegistry {
         host_window: Option<&str>,
         workspace_id: Option<&str>,
         command_name: &str,
-    ) -> Result<(SourceId, String, OutboundSender), BrowserToolError> {
+    ) -> Result<(SourceId, String, Arc<dyn SessionFrameSink>), BrowserToolError> {
         let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
 
         let selected: &RegisteredBrowserHost = if let Some(target_id) = explicit_host {
@@ -1082,12 +1084,10 @@ fn decode_execute_response_payload(
             && let Some(obj) = result.as_object_mut()
         {
             if !obj.contains_key("dataBase64")
-                && let Some(raw_data) = obj
-                    .remove("data")
-                    .and_then(|v| match v {
-                        Value::String(s) if !s.trim().is_empty() => Some(s),
-                        _ => None,
-                    })
+                && let Some(raw_data) = obj.remove("data").and_then(|v| match v {
+                    Value::String(s) if !s.trim().is_empty() => Some(s),
+                    _ => None,
+                })
             {
                 obj.insert("dataBase64".to_owned(), Value::String(raw_data));
             }

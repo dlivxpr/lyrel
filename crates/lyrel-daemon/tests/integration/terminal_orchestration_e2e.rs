@@ -1,4 +1,4 @@
-//! Black-box integration tests for Slice 2 Ticket 09:
+//! Black-box integration tests for terminal orchestration:
 //! `lyrel-daemon` <-> real detached `lyrel-terminal-worker` orchestration,
 //! 10/9 Terminal Session RPCs, `0x01`–`0x08` binary frame multiplexing + chunked/legacy replay,
 //! dual-viewer `Resize (0x03)` `claim`/`update` ownership arbitration,
@@ -18,8 +18,10 @@ use futures_util::{SinkExt, StreamExt};
 use lyrel_daemon::access::{
     AccessService, ActiveSessionRegistry, DaemonKeyPair, NoopSignInPluginHook,
 };
+use lyrel_daemon::context::ServerTimingConfig;
+use lyrel_daemon::context::SharedDaemonState;
 use lyrel_daemon::database::DaemonDatabase;
-use lyrel_daemon::http_server::{DaemonHttpServer, HttpServerConfig, SharedDaemonState};
+use lyrel_daemon::http::{DaemonHttpServer, HttpServerConfig};
 use lyrel_daemon::owned_subscriptions::SessionDelivery;
 use lyrel_daemon::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
 use lyrel_daemon::terminal_hooks::{
@@ -27,7 +29,6 @@ use lyrel_daemon::terminal_hooks::{
     install_agent_hooks, install_shell_integration, run_fail_open_hook, uninstall_agent_hooks,
     uninstall_shell_integration,
 };
-use lyrel_daemon::ws_transport::ServerTimingConfig;
 use lyrel_protocol::binary::terminal::{
     TerminalResizeIntent, TerminalResizePayload, TerminalStreamFrame, TerminalStreamOpcode,
     decode_terminal_replay_metadata, decode_terminal_stream_frame, encode_terminal_resize_payload,
@@ -65,7 +66,7 @@ async fn start_daemon_server(home: &TempDir) -> (DaemonHttpServer, Arc<SharedDae
     let access = Arc::new(AccessService::new(
         Arc::clone(&db),
         home.path().to_path_buf(),
-        "srv_ticket09_test".to_owned(),
+        "srv_terminal_orch_test".to_owned(),
         keypair,
         limiter,
         Arc::new(NoopSignInPluginHook),
@@ -83,7 +84,7 @@ async fn start_daemon_server(home: &TempDir) -> (DaemonHttpServer, Arc<SharedDae
     state.terminals.set_worker_executable(daemon_bin());
 
     let config = HttpServerConfig {
-        server_id: "srv_ticket09_test".to_owned(),
+        server_id: "srv_terminal_orch_test".to_owned(),
         worker_pid: std::process::id(),
         allowed_hosts: HashSet::new(),
         allowed_origins: HashSet::new(),
@@ -104,7 +105,7 @@ async fn connect_ws(addr: SocketAddr, chunked_replay: bool) -> WsStream {
     let hello = json!({
         "type": "hello",
         "protocolVersion": WS_PROTOCOL_VERSION,
-        "clientId": format!("ticket09-test-{}", uuid::Uuid::new_v4().simple()),
+        "clientId": format!("terminal-orch-test-{}", uuid::Uuid::new_v4().simple()),
         "clientType": "browser",
         "capabilities": {
             "owned_subscriptions": true,
@@ -1476,12 +1477,8 @@ async fn terminal_keystroke_to_echo_latency_smoke() {
         }),
     )
     .await;
-    let created = recv_session_matching(
-        &mut ws,
-        "create_terminal_response",
-        Duration::from_secs(10),
-    )
-    .await;
+    let created =
+        recv_session_matching(&mut ws, "create_terminal_response", Duration::from_secs(10)).await;
     let terminal_id = created["payload"]["terminal"]["terminalId"]
         .as_str()
         .expect("terminal id")

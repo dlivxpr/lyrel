@@ -6,7 +6,7 @@
 import { platform, Text, View, type JSX, type NotificationPermission } from "nsh";
 import { t } from "nsh/i18n";
 import { HostRuntime } from "lyrel-native";
-import { hostsMirror } from "../components/directory_state";
+import { hostsMirror } from "../store/workspace_catalog_store";
 import { PermissionGuidance, type AppSettingsAdapter } from "../components/PermissionGuidance";
 import {
   Badge,

@@ -88,7 +88,7 @@ export function WelcomeScreen(props: WelcomeScreenProps): JSX.Element {
 
   return (
     <View testID="welcome-screen" class="min-h-0 flex-1 bg-background text-foreground">
-      <WindowDragBar safeLeft safeRight class="justify-between">
+      <WindowDragBar class="justify-between">
         <View
           desktop={desktopAvailable ? { windowDrag: false } : undefined}
           class="flex-row items-center gap-1"

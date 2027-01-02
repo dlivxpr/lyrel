@@ -1,10 +1,10 @@
 import { signal, Storage } from "nsh";
 import {
-  applyPaseoTheme,
+  applyPresetTheme,
   DEFAULT_CONTENT_MAX_WIDTH,
-  isPaseoThemeId,
+  isPresetThemeId,
   WIDE_CONTENT_MAX_WIDTH,
-  type PaseoThemeId,
+  type PresetThemeId,
 } from "../ui/themes";
 
 export type ContentWidthPreset = "default" | "wide" | "full";
@@ -40,7 +40,7 @@ export type SendBehavior = "interrupt" | "steer" | "queue";
 export type ChatDisplayMode = "full" | "collapseToolCalls" | "collapseTurns";
 
 export interface PersistedAppearanceConfig {
-  theme: PaseoThemeId | string;
+  theme: PresetThemeId | string;
   uiFontSize: number;
   contentFontSize: number;
   codeFontSize: number;
@@ -78,7 +78,7 @@ export const DEFAULT_APPEARANCE: PersistedAppearanceConfig = {
   terminalScrollback: 10000,
 };
 
-const themePresetSignal = signal<PaseoThemeId | string>(DEFAULT_APPEARANCE.theme);
+const themePresetSignal = signal<PresetThemeId | string>(DEFAULT_APPEARANCE.theme);
 const uiFontSizeSignal = signal<number>(DEFAULT_APPEARANCE.uiFontSize);
 const contentFontSizeSignal = signal<number>(DEFAULT_APPEARANCE.contentFontSize);
 const codeFontSizeSignal = signal<number>(DEFAULT_APPEARANCE.codeFontSize);
@@ -102,9 +102,9 @@ function normalizeSyntaxTheme(val: unknown): SyntaxThemeId | null {
   return null;
 }
 
-export function themePreset(): PaseoThemeId {
+export function themePreset(): PresetThemeId {
   const id = themePresetSignal();
-  return isPaseoThemeId(id) ? id : "dark";
+  return isPresetThemeId(id) ? id : "dark";
 }
 
 export function uiFontSize(): number {
@@ -201,9 +201,9 @@ function persistAppearance(): void {
   void Storage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(payload)).catch(() => {});
 }
 
-export function setThemePreset(id: PaseoThemeId | string): void {
+export function setThemePreset(id: PresetThemeId | string): void {
   themePresetSignal.set(id);
-  applyPaseoTheme(id);
+  applyPresetTheme(id);
   persistAppearance();
 }
 
@@ -286,7 +286,7 @@ export async function hydrateAppearanceConfig(): Promise<void> {
   try {
     const raw = await Storage.getItem(APPEARANCE_STORAGE_KEY);
     if (!raw) {
-      applyPaseoTheme(DEFAULT_APPEARANCE.theme);
+      applyPresetTheme(DEFAULT_APPEARANCE.theme);
       return;
     }
     const parsed = JSON.parse(raw) as Partial<PersistedAppearanceConfig>;
@@ -361,8 +361,8 @@ export async function hydrateAppearanceConfig(): Promise<void> {
     if (typeof parsed.terminalScrollback === "number" && Number.isFinite(parsed.terminalScrollback)) {
       terminalScrollbackSignal.set(Math.max(0, Math.min(1_000_000, Math.round(parsed.terminalScrollback))));
     }
-    applyPaseoTheme(nextTheme);
+    applyPresetTheme(nextTheme);
   } catch {
-    applyPaseoTheme(DEFAULT_APPEARANCE.theme);
+    applyPresetTheme(DEFAULT_APPEARANCE.theme);
   }
 }

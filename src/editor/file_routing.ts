@@ -1,9 +1,9 @@
 /**
  * Pure file routing, syntax language inference, image data URI formatting,
  * **Git merge conflict** marker parsing, and error classification helpers for
- * the Slice 3 multi-tab `Editor` panel.
+ * the multi-tab `Editor` panel.
  */
-import type { ComposerDraftAttachment } from "../store";
+import type { ReviewAttachmentMirrorEntry } from "../store/code_review_store";
 
 /** Preview surface route selected by MIME type and file extension. */
 export type PreviewRouteKind = "markdown" | "image" | "text" | "binary";
@@ -273,7 +273,7 @@ export function findMergeConflicts(text: string): MergeConflictBlock[] {
 export function buildMergeConflictAttachment(
   filePath: string,
   blocks: readonly MergeConflictBlock[],
-): ComposerDraftAttachment {
+): ReviewAttachmentMirrorEntry {
   const norm = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
   const count = blocks.length;
   const suffix = count > 0 ? ` (${count})` : "";

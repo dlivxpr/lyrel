@@ -5,7 +5,7 @@ import type {
   ScheduleRecordDto,
   ScheduleUpdateInputDto,
 } from "lyrel-native";
-import { projectsMirror } from "../../components/directory_state";
+import { projectsMirror } from "../../store/workspace_catalog_store";
 import {
   AdaptiveModalSheet,
   Alert,

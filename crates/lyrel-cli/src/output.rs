@@ -143,7 +143,9 @@ impl OutputContext {
         if rows.is_empty() {
             return;
         }
-        let col_count = headers.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        let col_count = headers
+            .len()
+            .max(rows.iter().map(Vec::len).max().unwrap_or(0));
         if col_count == 0 {
             return;
         }

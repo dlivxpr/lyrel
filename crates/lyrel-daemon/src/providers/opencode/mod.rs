@@ -5,6 +5,7 @@
 
 pub mod bridge;
 pub mod esm_assets;
+pub mod history_import;
 pub mod http_client;
 pub mod service;
 pub mod session;
@@ -20,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent_types::{
+use crate::agents::{
     AgentCapabilityFlags, AgentModeDefinition, AgentModelDefinition, AgentPersistenceHandle,
     AgentProviderError, AgentSession, AgentSessionConfig, AgentSlashCommand, AgentThinkingOption,
     BinaryFingerprint, BoxFuture, CatalogRefreshPolicy, ImportableProviderSession, LaunchWrap,
@@ -28,9 +29,10 @@ use crate::agent_types::{
     resolve_binary_on_path, stat_binary_fingerprint,
 };
 use crate::managed_processes::ManagedProcessLedger;
+use crate::mcp_tools::{LyrelToolCatalog, ToolFilter};
 use crate::provider_installation::CliProviderInstallationHooks;
-use crate::tool_catalog::{LyrelToolCatalog, ToolFilter};
 
+use crate::providers::omp::merge_session_custom_env_and_args;
 pub use bridge::{
     OPENCODE_BRIDGE_MAX_BODY_BYTES, OPENCODE_BRIDGE_PREFIX, OPENCODE_BRIDGE_TOKEN_BYTES,
     OpenCodeLoopbackBridge,
@@ -39,6 +41,7 @@ pub use esm_assets::{
     BRIDGE_INDEX_JS, BRIDGE_PACKAGE_JSON, DeployedEsmBridge, OPENCODE_BRIDGE_DIR_NAME,
     deploy_esm_bridge_package,
 };
+use service::encode_directory_query;
 pub use service::{
     ExternalOpenCodeServiceEntry, MANAGED_IDLE_GRACE, MANAGED_SSE_READY_TIMEOUT,
     MANAGED_START_TIMEOUT, OpenCodeServiceConfig, OpenCodeServiceManager, OpenCodeServiceSource,
@@ -47,8 +50,6 @@ pub use service::{
     wait_for_plugin_warmup, wait_for_sse_ready,
 };
 pub use session::{CancelSettlementGate, OpenCodeSession};
-use service::encode_directory_query;
-use crate::providers::omp::merge_session_custom_env_and_args;
 pub use version::{
     ERR_OPENCODE_PERMISSION_ASSERT_UNSUPPORTED, ERR_OPENCODE_VERSION_UNSUPPORTED,
     MIN_OPENCODE_PERMISSION_ASSERT_VERSION, MIN_OPENCODE_V2_VERSION, OpenCodeRuntimeKind,
@@ -184,13 +185,7 @@ impl OpenCodeProviderClient {
         let dir_hint = (!config.cwd.trim().is_empty()).then_some(config.cwd.as_str());
         let service = self
             .service_manager
-            .acquire_service_with_custom(
-                bridge_env,
-                &custom_env,
-                &custom_args,
-                dir_hint,
-                &cancel,
-            )
+            .acquire_service_with_custom(bridge_env, &custom_env, &custom_args, dir_hint, &cancel)
             .await?;
 
         // Enforce 2.0.29+ permission.assert gate before creating scoped session-mcp tools.
@@ -211,28 +206,29 @@ impl OpenCodeProviderClient {
                 } else {
                     String::new()
                 };
-                let create_url =
-                    http_client::join_url(service.source.url(), &format!("{prefix}/session{dir_q}"));
-                let mut payload = if prefix == "/api" {
-                    let mut p = json!({
-                        "directory": config.cwd,
-                        "location": { "directory": config.cwd },
-                        "agent": config.mode.as_deref().unwrap_or("build"),
-                    });
-                    if let Some(mref) = config
-                        .model
-                        .as_deref()
-                        .and_then(|m| session::build_v2_model_ref(m, config.thinking.as_deref()))
-                        && let Some(obj) = p.as_object_mut()
-                    {
-                        obj.insert("model".to_owned(), mref);
-                    }
-                    p
-                } else {
-                    json!({
-                        "directory": config.cwd,
-                    })
-                };
+                let create_url = http_client::join_url(
+                    service.source.url(),
+                    &format!("{prefix}/session{dir_q}"),
+                );
+                let mut payload =
+                    if prefix == "/api" {
+                        let mut p = json!({
+                            "directory": config.cwd,
+                            "location": { "directory": config.cwd },
+                            "agent": config.mode.as_deref().unwrap_or("build"),
+                        });
+                        if let Some(mref) = config.model.as_deref().and_then(|m| {
+                            session::build_v2_model_ref(m, config.thinking.as_deref())
+                        }) && let Some(obj) = p.as_object_mut()
+                        {
+                            obj.insert("model".to_owned(), mref);
+                        }
+                        p
+                    } else {
+                        json!({
+                            "directory": config.cwd,
+                        })
+                    };
                 if enable_mcp
                     && let Some(ref b) = bridge
                     && let Some(obj) = payload.as_object_mut()
@@ -352,6 +348,13 @@ impl ProviderClient for OpenCodeProviderClient {
         Some("build")
     }
 
+    fn reduce_initial_replay_items(
+        &self,
+        raw_items: &[Value],
+    ) -> crate::agents::ImportedSessionHistory {
+        history_import::reduce_opencode_initial_replay_items(raw_items)
+    }
+
     fn list_importable_sessions(
         &self,
         cwd: Option<&str>,
@@ -376,7 +379,10 @@ impl ProviderClient for OpenCodeProviderClient {
                     if !(has_explicit || has_external || self.effective_binary().is_some()) {
                         return Ok(Vec::new());
                     }
-                    (self.service_manager.acquire_service(None, &cancel).await?, true)
+                    (
+                        self.service_manager.acquire_service(None, &cancel).await?,
+                        true,
+                    )
                 }
             };
             let url = svc.source.url().to_owned();
@@ -571,7 +577,9 @@ impl ProviderClient for OpenCodeProviderClient {
                     default_value: Some(Value::Bool(false)),
                     choices: Vec::new(),
                     icon: Some("shield-check".to_owned()),
-                    tooltip: Some("Automatically approve OpenCode tool permission requests".to_owned()),
+                    tooltip: Some(
+                        "Automatically approve OpenCode tool permission requests".to_owned(),
+                    ),
                     desktop_trigger: Some("icon".to_owned()),
                 }],
             })
@@ -632,9 +640,9 @@ async fn fetch_models_from_service(
     };
 
     let mut out = Vec::new();
-    let cfg_url =
-        http_client::join_url(base_url, &format!("{api_prefix}/config/providers{dir_q}"));
-    if let Ok(resp) = http_client::get_http(&cfg_url, &headers, Duration::from_secs(5), cancel).await
+    let cfg_url = http_client::join_url(base_url, &format!("{api_prefix}/config/providers{dir_q}"));
+    if let Ok(resp) =
+        http_client::get_http(&cfg_url, &headers, Duration::from_secs(5), cancel).await
         && resp.is_success()
         && let Ok(body) = resp.json()
     {
@@ -740,10 +748,7 @@ fn build_opencode_model_def(pid: &str, mid: &str, mval: &Value) -> AgentModelDef
         }
     } else if let Some(variants) = mval.get("variants").and_then(Value::as_array) {
         for v in variants {
-            if let Some(vid) = v
-                .as_str()
-                .or_else(|| v.get("id").and_then(Value::as_str))
-            {
+            if let Some(vid) = v.as_str().or_else(|| v.get("id").and_then(Value::as_str)) {
                 let vlabel = v
                     .get("label")
                     .or_else(|| v.get("name"))
@@ -818,7 +823,10 @@ async fn fetch_modes_from_service(
                 if hidden {
                     continue;
                 }
-                let kind = item.get("mode").and_then(Value::as_str).unwrap_or("primary");
+                let kind = item
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("primary");
                 if kind != "primary" && kind != "all" {
                     continue;
                 }
@@ -978,11 +986,8 @@ async fn fetch_opencode_sessions_list(
         if let Some(q) = query_filter
             && !q.is_empty()
         {
-            let hay = format!(
-                "{sid} {} {dir}",
-                title.as_deref().unwrap_or_default()
-            )
-            .to_ascii_lowercase();
+            let hay = format!("{sid} {} {dir}", title.as_deref().unwrap_or_default())
+                .to_ascii_lowercase();
             if !hay.contains(q) {
                 continue;
             }

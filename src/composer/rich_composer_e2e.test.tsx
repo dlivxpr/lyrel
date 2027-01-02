@@ -4,7 +4,7 @@ import { HostRuntime } from "lyrel-native";
 import { DRAFTS_STORAGE_KEY, makeDraftKey } from "./draft_store";
 import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
-const FIXTURE_10_KEY = "lyrel.fixture.10";
+const COMPOSER_FIXTURE_KEY = "lyrel.fixture.composer";
 
 const TWO_PROVIDER_SNAPSHOT = {
   payload: {
@@ -105,7 +105,7 @@ const TWO_PROVIDER_SNAPSHOT = {
 test("RichComposer live daemon E2E (desktop, mobile iOS, add-project dialogs, paste/drop draft restore) sharing one daemon", async () => {
   const daemon = await startIsolatedDaemon({
     hostIdPrefix: "e2e_t10_shared",
-    label: "Ticket 10 Daemon",
+    label: "Composer Test Daemon",
   });
   const hostId = daemon.hostId;
   const projDir = path.resolve(".");
@@ -121,7 +121,7 @@ test("RichComposer live daemon E2E (desktop, mobile iOS, add-project dialogs, pa
     const wsRes = (await api.createDirectoryWorkspace(
       projDir,
       projRes.payload.project.projectId,
-      "Ticket 10 WS",
+      "Composer Test WS",
       "idem-t10-ws",
     )) as {
       payload: { workspace: { workspaceId: string } };
@@ -151,7 +151,7 @@ test("RichComposer live daemon E2E (desktop, mobile iOS, add-project dialogs, pa
       width: 1280,
       height: 800,
       storage: {
-        [FIXTURE_10_KEY]: JSON.stringify({
+        [COMPOSER_FIXTURE_KEY]: JSON.stringify({
           mode: "composer-live",
           hostId,
           workspaceId,
@@ -290,7 +290,7 @@ test("RichComposer live daemon E2E (desktop, mobile iOS, add-project dialogs, pa
       width: 390,
       height: 844,
       storage: {
-        [FIXTURE_10_KEY]: JSON.stringify({
+        [COMPOSER_FIXTURE_KEY]: JSON.stringify({
           mode: "composer-live",
           hostId,
           workspaceId: wsRes.payload.workspace.workspaceId,
@@ -325,7 +325,7 @@ test("RichComposer live daemon E2E (desktop, mobile iOS, add-project dialogs, pa
       width: 1280,
       height: 800,
       storage: {
-        [FIXTURE_10_KEY]: JSON.stringify({
+        [COMPOSER_FIXTURE_KEY]: JSON.stringify({
           mode: "dialogs-live",
           hostId,
           cwd: projParent,
@@ -379,8 +379,8 @@ test("RichComposer live daemon E2E (desktop, mobile iOS, add-project dialogs, pa
     const wsRes = (await api.createDirectoryWorkspace(
       projDir,
       projRes.payload.project.projectId,
-      "Slice E WS",
-      "idem-slice-e-ws",
+      "Composer WS",
+      "idem-composer-ws",
     )) as {
       payload: { workspace: { workspaceId: string } };
     };
@@ -428,7 +428,7 @@ test("RichComposer live daemon E2E (desktop, mobile iOS, add-project dialogs, pa
           thinking: null,
           options: {},
         },
-        idempotencyKey: "cmsg_seeded_slice_e",
+        idempotencyKey: "cmsg_seeded_composer",
         sendStatus: "idle",
         lastError: null,
         updatedAt: Date.now(),
@@ -441,7 +441,7 @@ test("RichComposer live daemon E2E (desktop, mobile iOS, add-project dialogs, pa
       height: 800,
       storage: {
         [DRAFTS_STORAGE_KEY]: JSON.stringify(seededDrafts),
-        [FIXTURE_10_KEY]: JSON.stringify({
+        [COMPOSER_FIXTURE_KEY]: JSON.stringify({
           mode: "composer-live",
           hostId,
           workspaceId,
@@ -494,7 +494,7 @@ test("DraftOptionsModel provider switch resets incompatible options and AgentPro
     width: 1280,
     height: 800,
     storage: {
-      [FIXTURE_10_KEY]: JSON.stringify({
+      [COMPOSER_FIXTURE_KEY]: JSON.stringify({
         mode: "controls-provider-switch",
         snapshotPayload: TWO_PROVIDER_SNAPSHOT,
       }),
@@ -550,7 +550,7 @@ test("Desktop 1280x800 E2E: Ctrl+L focus hint visibility and Shift+Enter newline
     height: 800,
     locale: "en",
     storage: {
-      [FIXTURE_10_KEY]: JSON.stringify({
+      [COMPOSER_FIXTURE_KEY]: JSON.stringify({
         mode: "desktop",
         draftId: "focus-hint-check",
       }),

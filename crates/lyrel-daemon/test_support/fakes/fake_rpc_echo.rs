@@ -20,18 +20,28 @@ pub fn run() {
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let t = line.trim();
-        if t.is_empty() { continue; }
+        if t.is_empty() {
+            continue;
+        }
         if t.contains("\"type\":\"echo\"") || t.contains("\"type\": \"echo\"") {
             let id = extract_id(t).unwrap_or_else(|| "0".into());
-            let _ = writeln!(out, "{{\"type\":\"response\",\"id\":\"{id}\",\"success\":true,\"data\":{{\"argsCount\":{}}}}}", args.len());
+            let _ = writeln!(
+                out,
+                "{{\"type\":\"response\",\"id\":\"{id}\",\"success\":true,\"data\":{{\"argsCount\":{}}}}}",
+                args.len()
+            );
             let _ = out.flush();
-        } else if t.contains("\"type\":\"stall_forever\"") || t.contains("\"type\": \"stall_forever\"") {
+        } else if t.contains("\"type\":\"stall_forever\"")
+            || t.contains("\"type\": \"stall_forever\"")
+        {
             // Intentionally never respond so control timeout fires.
         } else if t.contains("\"type\":\"long_turn\"") || t.contains("\"type\": \"long_turn\"") {
             thread::sleep(Duration::from_millis(260));
             let _ = writeln!(out, "{{\"type\":\"agent_end\",\"interrupted\":false}}");
             let _ = out.flush();
-        } else if t.contains("\"type\":\"ignore_eof_sleep\"") || t.contains("\"type\": \"ignore_eof_sleep\"") {
+        } else if t.contains("\"type\":\"ignore_eof_sleep\"")
+            || t.contains("\"type\": \"ignore_eof_sleep\"")
+        {
             thread::sleep(Duration::from_secs(30));
         }
     }

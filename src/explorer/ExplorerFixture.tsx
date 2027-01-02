@@ -2,15 +2,18 @@ import { effect, mount, signal, Storage, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { COMMAND_IDS, commandBus } from "../actions";
 import { MobileSheetStack } from "../components/MobileSheetStack";
-import { EditorPanel, requestActiveEditorSave } from "../editor/EditorPanel";
+import { EditorPanel } from "../editor/EditorPanel";
+import { requestActiveEditorSave } from "../store/editor_buffers_store";
 import {
   getEditorJumpTarget,
   getExplorerTreeState,
-  getWorkspaceTabs,
+  setEditorJumpTarget,
+} from "../store/code_review_store";
+import { getWorkspaceTabs } from "../store/editor_buffers_store";
+import {
   listPersistentDockPanelIds,
   mobileSheetTabCount,
   pushMobileSheetTab,
-  setEditorJumpTarget,
 } from "../store";
 import { Button } from "../ui";
 import { ExplorerSidebar, type ExplorerTabMode } from "./ExplorerSidebar";

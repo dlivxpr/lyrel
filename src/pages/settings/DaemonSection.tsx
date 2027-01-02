@@ -17,7 +17,7 @@ import {
   type HostSummaryDto,
   type LocalDaemonProbeDto,
 } from "lyrel-native";
-import { refreshDirectoryMirror } from "../../components/directory_state";
+import { refreshDirectoryMirror } from "../../store/workspace_catalog_store";
 import {
   hydrateDesktopDaemonPrefs,
   keepRunningAfterQuit,

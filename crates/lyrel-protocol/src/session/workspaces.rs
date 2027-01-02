@@ -1212,10 +1212,8 @@ pub const SCRIPT_OUTPUT_INBOUND_TAGS: &[&str] = &["lyrel.script.output.request"]
 ///
 /// Intentionally excluded from [`OUTBOUND_TAGS`] / [`super::ALL_OUTBOUND_TAGS`] so exact
 /// Paseo `v0.22.4` parity (`32` / `37` in `Workspaces`, `288` / `322` total) remains unchanged.
-pub const SCRIPT_OUTPUT_OUTBOUND_TAGS: &[&str] = &[
-    "lyrel.script.output.response",
-    "lyrel.script.output.update",
-];
+pub const SCRIPT_OUTPUT_OUTBOUND_TAGS: &[&str] =
+    &["lyrel.script.output.response", "lyrel.script.output.update"];
 
 /// Request payload for `lyrel.script.output.request` (and legacy alias `workspace.script.output.request`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1320,11 +1318,9 @@ pub fn decode_script_output_inbound(
     raw_json: &str,
 ) -> Result<Option<ScriptOutputInbound>, WireDecodeError> {
     match tag {
-        "lyrel.script.output.request" | "workspace.script.output.request" => {
-            Ok(Some(ScriptOutputInbound::WorkspaceScriptOutputRequest(
-                parse(raw_json)?,
-            )))
-        }
+        "lyrel.script.output.request" | "workspace.script.output.request" => Ok(Some(
+            ScriptOutputInbound::WorkspaceScriptOutputRequest(parse(raw_json)?),
+        )),
         _ => Ok(None),
     }
 }
@@ -1352,7 +1348,7 @@ pub fn decode_script_output_outbound(
 #[cfg(test)]
 mod script_output_tests {
     use super::*;
-    use crate::compat::validate_lyrel_extension_tag;
+    use crate::extension_tags::validate_lyrel_extension_tag;
     use crate::session::{ALL_INBOUND_TAGS, ALL_OUTBOUND_TAGS};
 
     #[test]

@@ -6,7 +6,7 @@
 import { cleanup, effect, mount, signal, Storage, View, type JSX } from "nsh";
 import { setLocale } from "nsh/i18n";
 import { HostRuntime } from "lyrel-native";
-import { refreshDirectoryMirror } from "../components/directory_state";
+import { refreshDirectoryMirror } from "../store/workspace_catalog_store";
 import { navigate } from "../router";
 import { SettingsPage } from "./SettingsPage";
 

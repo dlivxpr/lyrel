@@ -1,4 +1,4 @@
+mod cli_admin_and_automation_blackbox;
 mod cli_blackbox;
-mod cli_extended_blackbox;
-mod cli_paseo_parity;
+mod cli_command_contracts_blackbox;
 mod cli_workflow_blackbox;

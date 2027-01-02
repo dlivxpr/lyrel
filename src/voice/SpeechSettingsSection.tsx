@@ -15,7 +15,7 @@ import {
   type SpeechConfigPatchInputDto,
   type VoiceCapabilitiesDto,
 } from "lyrel-native";
-import { hostsMirror } from "../components/directory_state";
+import { hostsMirror } from "../store/workspace_catalog_store";
 import { redactSecretsInMessage } from "../runtime/errors";
 import {
   Alert,
@@ -87,7 +87,7 @@ export function createHostSpeechSettingsClient(hostId: string): {
 
 /** Props for [`SpeechSettingsSection`]. */
 export interface SpeechSettingsSectionProps {
-  /** Optional explicit host ID selected in Settings (STD-04). When set and offline, never falls back to another host. */
+  /** Optional explicit host ID selected in Settings. When set and offline, never falls back to another host. */
   hostId?: string | null;
   /** Optional explicit client (defaults to the first connected Host in `hostsMirror()`). */
   client?: SpeechSettingsClient;

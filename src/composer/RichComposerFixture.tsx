@@ -7,14 +7,14 @@ import {
   type DraftOptionSelection,
   type ProviderCatalogSnapshot,
 } from "./draft_options";
+import { AddProjectDialog } from "../projects/AddProjectDialog";
 import {
-  AddProjectDialog,
   NewWorkspaceDialog,
   type ProjectOptionItem,
-} from "./ProjectWorkspaceDialogs";
+} from "../workspace/NewWorkspaceDialog";
 import { RichComposer, type RichComposerHandle } from "./RichComposer";
 
-export const FIXTURE_10_KEY = "lyrel.fixture.10";
+export const COMPOSER_FIXTURE_KEY = "lyrel.fixture.composer";
 
 export interface RichComposerFixtureConfig {
   mode: "composer-live" | "dialogs-live" | "controls-provider-switch";
@@ -40,10 +40,10 @@ const LONG_PASTE_SAMPLE = Array.from(
 ).join("\n");
 
 /**
- * Dedicated E2E fixture for Ticket 10 (`RichComposer`, `@`/`/` suggestions,
- * draft switching + idempotency key reuse/rotate, long-paste folding, binary
- * upload, `AgentControls` provider reset, `AgentProfile` CRUD & one-shot unbind,
- * and Add Project / New Workspace Isolation dialogs).
+ * Dedicated E2E fixture for `RichComposer`, `@`/`/` suggestions, draft switching
+ * + idempotency key reuse/rotate, long-paste folding, binary upload, `AgentControls`
+ * provider reset, `AgentProfile` CRUD & one-shot unbind, and Add Project / New
+ * Workspace Isolation dialogs.
  */
 export function RichComposerFixture(): JSX.Element {
   const config = signal<RichComposerFixtureConfig | null>(null);
@@ -83,7 +83,7 @@ export function RichComposerFixture(): JSX.Element {
   effect(() => {
     void (async () => {
       try {
-        const raw = await Storage.getItem(FIXTURE_10_KEY);
+        const raw = await Storage.getItem(COMPOSER_FIXTURE_KEY);
         if (raw) {
           const parsed = JSON.parse(raw) as RichComposerFixtureConfig;
           if (parsed.agentId) activeAgentId.set(parsed.agentId);
@@ -101,7 +101,7 @@ export function RichComposerFixture(): JSX.Element {
   });
 
   return (
-    <View testID="fixture-10-root" class="flex-1 bg-background p-3 text-foreground">
+    <View testID="composer-fixture-root" class="flex-1 bg-background p-3 text-foreground">
       {() => {
         const cfg = config();
         if (!cfg) {

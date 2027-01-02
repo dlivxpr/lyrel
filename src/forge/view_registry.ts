@@ -4,7 +4,7 @@
  * direct `nsh/base` imports, zero raw colors or palette classes.
  */
 import type { BadgeVariant, IconName, IconTone } from "../ui";
-import { getForgeLogic } from "./registry";
+import { getForgeLogic } from "./brand_registry";
 
 export type ForgePanelSectionId = "summary" | "checks" | "timeline" | "actions";
 

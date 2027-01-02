@@ -35,7 +35,7 @@ const GALLERY_PROVIDER_ITEMS = [
 ];
 
 /**
- * Interactive showcase of all 12 Slice 0 action, input, form-field, and
+ * Interactive showcase of all 12 action, input, form-field, and
  * selection controls across variants, sizes, and states.
  */
 export function ControlsSection(): JSX.Element {

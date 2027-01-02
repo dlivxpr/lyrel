@@ -6,7 +6,7 @@ import type {
   PluginRegistrySummaryDto,
   PluginSummaryDto,
 } from "lyrel-native";
-import { hostsMirror } from "../../components/directory_state";
+import { hostsMirror } from "../../store/workspace_catalog_store";
 import {
   Alert,
   AlertDialog,

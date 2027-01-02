@@ -240,7 +240,6 @@ impl UsageDiscoveryScope {
     pub fn cli_override(&self, name: &str) -> Option<&Path> {
         self.cli_overrides.get(name).map(PathBuf::as_path)
     }
-
 }
 
 /// Shared execution context passed to [`UsageSource::fetch`].

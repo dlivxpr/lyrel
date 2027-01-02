@@ -14,7 +14,8 @@ test("Desktop Windows gallery renders tokens, toggles dark appearance, switches 
   expect(app.texts()).toContain("Desktop");
   expect(app.texts()).toContain("28 / 32 / 36 pt");
   expect(app.texts()).toContain("14–20 pt");
-  await app.waitFor("Paseo v0.23 primitives");
+  await app.waitFor("id:gallery-primitives");
+  await app.waitFor("Foundation & settings primitives");
   await app.press("id:gallery-segment-track-advanced");
   expect(app.accessibility("id:gallery-segment-track-advanced")?.pressed).toBe("true");
   await app.press("label:Move first down");
@@ -22,7 +23,8 @@ test("Desktop Windows gallery renders tokens, toggles dark appearance, switches 
   await app.press("role:button[Open adaptive modal]");
   await app.waitFor("Adaptive modal");
   await app.press("role:button[Done]");
-  await app.waitFor("Paseo v0.23 primitives");
+  await app.waitFor("id:gallery-primitives");
+  await app.waitFor("Foundation & settings primitives");
   expect(app.texts()).toContain("28–36 pt");
   expect(app.texts()).toContain("12 pt");
   expect(app.texts()).toContain("14 lines changed");
@@ -84,7 +86,7 @@ test("Desktop Windows gallery renders tokens, toggles dark appearance, switches 
   await app.press("role:button[Preview motion]");
   await app.waitFor("Motion state: Reduced");
 
-  // Wave 0 Foundation parity assertions: SteppedSlider, SettingsListAndItem 3-column split, and 9 theme presets.
+  // Foundation primitive assertions: SteppedSlider, SettingsListAndItem 3-column split, and 9 theme presets.
   await app.waitFor("id:gallery-stepped-slider");
   await app.waitFor("id:gallery-settings-list-and-item");
   await app.waitFor("id:settings-list-column");

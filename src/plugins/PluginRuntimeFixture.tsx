@@ -2,13 +2,9 @@ import { cleanup, mount, Scroll, signal, Text, View, type JSX } from "nsh";
 import { setLocale } from "nsh/i18n";
 import {
   activeHostForPlugin,
-  activatePanelExamplePlugin,
   dedupedSidebarEntries,
   EmbeddedAgentChat,
   HtmlFrame,
-  PANEL_EXAMPLE_PANEL_ID,
-  PANEL_EXAMPLE_PLUGIN_ID,
-  PANEL_EXAMPLE_SCREEN_ID,
   PluginPanelHost,
   PluginScreenHost,
   resetExtensionsRuntime,
@@ -21,6 +17,12 @@ import {
   translatePlugin,
   type VerifiedPluginFrameMessage,
 } from "./index";
+import {
+  activatePanelExamplePlugin,
+  PANEL_EXAMPLE_PANEL_ID,
+  PANEL_EXAMPLE_PLUGIN_ID,
+  PANEL_EXAMPLE_SCREEN_ID,
+} from "./examples/panel_example";
 import { Badge, Button, Surface } from "../ui";
 
 /**

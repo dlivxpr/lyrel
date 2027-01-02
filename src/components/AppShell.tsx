@@ -3,7 +3,6 @@ import {
   computed,
   effect,
   lifecycle,
-  locale,
   platform,
   signal,
   Text,
@@ -12,53 +11,34 @@ import {
   type JSX,
   type Point,
 } from "nsh";
-import { currentWindow, FileDialog, focusedWindow, isAvailable as desktopAvailable, Window } from "nsh/desktop";
-import { setLocale, t } from "nsh/i18n";
+import { currentWindow, focusedWindow, isAvailable as desktopAvailable } from "nsh/desktop";
+import { t } from "nsh/i18n";
 import { HostRuntime, type HostApi } from "lyrel-native";
-import {
-  COMMAND_IDS,
-  commandBus,
-  GLOBAL_NON_OVERLAY_WHEN,
-} from "../actions";
+import { COMMAND_IDS, commandBus } from "../actions";
+import type { ShellShortcutActions } from "../actions/shell_shortcuts";
 import { SchedulesPage } from "../automation/schedules";
-import {
-  AddProjectDialog,
-  focusActiveComposer,
-  NewWorkspaceDialog,
-} from "../composer";
-import { requestActiveEditorSave } from "../editor/EditorPanel";
+import { AddProjectDialog } from "../projects/AddProjectDialog";
+import { NewWorkspaceDialog } from "../workspace/NewWorkspaceDialog";
 import { PluginScreenHost, PluginsGalleryScreen } from "../plugins";
 import {
   consumePendingExternalAction,
   currentRoute,
   formatDeepLink,
-  formatRoutePath,
-  formatRouteTitle,
-  isMultiWindowSupported,
   navigate,
   pendingExternalAction,
-  windowIdForRoute,
   type AppRoute,
 } from "../router";
 import {
   lastPopOutNotice,
-  commandCenterOpen,
   focusMode,
   setFocusMode,
   manualWorkspaceOrder,
   sidebarSortMode,
   sortSidebarWorkspaces,
-  themePreset,
   setLastPopOutNotice,
   setShellStatusBanner,
-  setShowHostBadges,
   setSidebarOpen,
-  setSidebarSortMode,
-  clearWorkspaceSelection,
-  selectedWorkspaceIds,
-  setThemePreset,
   shellStatusBanner,
-  showHostBadges,
   sidebarOpen,
   sidebarWidth,
   setSidebarWidth,
@@ -70,7 +50,6 @@ import {
   deriveIdentityColorId,
   Icon,
   IconButton,
-  PASEO_THEME_OPTIONS,
   ResizablePanel,
   ResizablePanelGroup,
   Toast,
@@ -80,38 +59,44 @@ import {
 } from "../ui";
 import { hydrateUsagePrefs, UsageModal } from "../usage";
 import { DesktopRealtimeVoiceHost, voiceSessionStore } from "../voice";
+import { createWorkspaceArchiveUndoController } from "../workspace/workspace_archive_undo";
 import { CommandCenter } from "./CommandCenter";
-import { closeCommandCenter, openCommandCenter, registerOverlayFocusCapture } from "./command_center_state";
 import { KeyboardShortcutsDialog } from "./KeyboardShortcutsDialog";
-import { registerV23ShellShortcuts, type ShellShortcutActions } from "./shell_shortcuts";
 import { createWorkspaceSwitcher, WorkspaceSwitcherHud } from "./WorkspaceSwitcherHud";
 import { recordWorkspaceVisit, workspaceKey } from "../store/workspace_mru_store";
 import {
   clearWorkspaceAttention,
+  workspaceAttentionSignal,
+} from "../store/workspace_attention_store";
+import {
   findWorkspaceByIds,
   hostsMirror,
-  markWorkspaceUnread,
   projectsMirror,
   refreshDirectoryMirror,
   selectedWorkspaceKey,
   setSelectedWorkspaceKey,
-  workspaceAttentionSignal,
   workspacesMirror,
   type DirectoryProjectView,
   type DirectoryWorkspaceView,
-} from "./directory_state";
+} from "../store/workspace_catalog_store";
+import {
+  importSessionOpen,
+  lastNonSettingsRoute,
+  launchedAgentHint,
+  newWorkspaceHostId,
+  newWorkspaceProjectId,
+  setImportSessionOpen,
+  setLaunchedAgentHint,
+  setNewWorkspaceHostId,
+  setNewWorkspaceProjectId,
+} from "../store/shell_navigation_store";
+import type { WorkspaceShortcutActions } from "../store/workspace_tabs_store";
 import { ImportSessionSheet } from "./ImportSessionSheet";
 import { NewWorkspaceScreen, type NewWorkspaceLaunchedEvent } from "./NewWorkspaceScreen";
 import { ProjectEditSheet } from "./ProjectEditSheet";
 import { Sidebar } from "./Sidebar";
 import { WelcomeScreen } from "./WelcomeScreen";
-import { runSafeArchiveWorkspaceFlow } from "./WorkspaceArchiveFlow";
-import {
-  openWorkspaceSidePaneTab,
-  toggleWorkspaceSidePane,
-  WorkspaceScreen,
-  type WorkspaceShortcutActions,
-} from "./WorkspaceScreen";
+import { WorkspaceScreen } from "./WorkspaceScreen";
 
 export interface AppShellProps {
   /** Render the Settings view (full-window 2-column Paseo Settings screen). */
@@ -125,442 +110,6 @@ export interface AppShellProps {
   ) => void;
   /** Optional window route for secondary land-on windows. */
   windowRoute?: AppRoute;
-}
-
-const importSessionOpenSignal = signal(false);
-const newWorkspaceProjectIdSignal = signal<string | null>(null);
-
-/** Opens the dedicated Import Session sheet (`DIV-005`). */
-export function openImportSessionSheet(): void {
-  importSessionOpenSignal.set(true);
-}
-const newWorkspaceHostIdSignal = signal<string | null>(null);
-const launchedAgentHintSignal = signal<{
-  workspaceKey: string;
-  agentId: string | null;
-  provider?: string;
-  model?: string;
-  thinking?: string;
-  tabKind?: "agent" | "terminal";
-} | null>(null);
-const lastNonSettingsRouteSignal = signal<AppRoute>({ kind: "home" });
-
-export function lastNonSettingsRoute(): AppRoute {
-  return lastNonSettingsRouteSignal();
-}
-
-export function registerShellCommands(deps: {
-  dockRef: () => DockAreaRef | null;
-  openWindowRoute: (route: AppRoute) => void;
-}): () => void {
-  const stops: Array<() => void> = [];
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.commandCenterOpen,
-      label: () => t("shell.menu.commandCenter"),
-      group: () => t("shell.commandCenter.groupNavigation"),
-      shortcut: "mod+k",
-      when: "!terminal && !browser_guest",
-      run: (_payload, source) => {
-        if (source === "shortcut" && commandCenterOpen()) {
-          closeCommandCenter(true);
-          return;
-        }
-        openCommandCenter();
-      },
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.composerFocus,
-      label: () => t("shortcutsV23.focusComposer"),
-      group: () => t("shell.commandCenter.groupNavigation"),
-      shortcut: "mod+l",
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      disabled: () => !activeWorkspaceActions()?.activeComposer(),
-      run: () => activeWorkspaceActions()?.activeComposer()?.focus(),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.sidebarToggle,
-      label: () => t("shell.menu.toggleSidebar"),
-      group: () => t("shell.commandCenter.groupLayout"),
-      shortcut: "mod+b",
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => {
-        if (commandCenterOpen()) return;
-        toggleSidebar();
-      },
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.focusModeToggle,
-      label: () => t("shell.menu.focusMode"),
-      group: () => t("shell.commandCenter.groupLayout"),
-      shortcut: "mod+shift+f",
-      when: "!overlay",
-      checked: () => focusMode(),
-      run: () => setFocusMode(!focusMode()),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.sidebarToggleHostBadges,
-      label: () => t("shell.menu.toggleHostBadges"),
-      group: () => t("shell.commandCenter.groupLayout"),
-      checked: () => showHostBadges(),
-      run: () => setShowHostBadges(!showHostBadges()),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.sidebarSortLastPrompt,
-      label: () => t("shell.menu.sortLastPrompt"),
-      group: () => t("shell.commandCenter.groupWorkspace"),
-      run: () => setSidebarSortMode("lastPrompt"),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.workspaceSelectionClear,
-      label: () => t("shell.sidebar.clearSelection"),
-      group: () => t("shell.commandCenter.groupWorkspace"),
-      shortcut: "escape",
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      disabled: () => selectedWorkspaceIds().length === 0,
-      run: () => clearWorkspaceSelection(),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.sidebarSortUpdated,
-      label: () => t("shell.menu.sortUpdated"),
-      group: () => t("shell.commandCenter.groupWorkspace"),
-      run: () => setSidebarSortMode("updatedAt"),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.workspaceScriptsToggle,
-      label: () => t("scripts.title"),
-      group: () => t("shell.commandCenter.groupWorkspace"),
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => openWorkspaceSidePaneTab("scripts"),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.explorerToggle,
-      label: () => t("explorer.title"),
-      group: () => t("shell.commandCenter.groupLayout"),
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => openWorkspaceSidePaneTab("files"),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.explorerPopOutSidePane,
-      label: () => t("explorer.popOutSidePane"),
-      group: () => t("shell.commandCenter.groupLayout"),
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => {
-        const ref = getActiveDockRef();
-        if (ref) {
-          ref.splitAt(1, "explorer:files", "right");
-        } else {
-          openWorkspaceSidePaneTab("files");
-        }
-      },
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.workflowsOpen,
-      label: () => t("workflows.panel.openPanel"),
-      group: () => t("shell.commandCenter.groupWorkspace"),
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => openWorkspaceSidePaneTab("workflows"),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.dockSplitSide,
-      label: () => t("shell.menu.splitSidePane"),
-      group: () => t("shell.commandCenter.groupLayout"),
-      shortcut: "mod+\\",
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => {
-        const actions = activeWorkspaceActions();
-        if (actions) {
-          actions.splitActiveSide();
-        } else {
-          toggleWorkspaceSidePane();
-        }
-      },
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.terminalNewTab,
-      label: () => t("terminal.openTab"),
-      group: () => t("shell.commandCenter.groupWorkspace"),
-      shortcut: platform.os === "macos" ? "ctrl+shift+`" : "mod+j",
-      when: "!overlay && !browser_guest",
-      disabled: () => !activeWorkspaceActions(),
-      run: () => activeWorkspaceActions()?.openTerminal(),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.terminalNewSidePane,
-      label: () => t("terminal.openSidePane"),
-      group: () => t("shell.commandCenter.groupWorkspace"),
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => {
-        const actions = activeWorkspaceActions();
-        if (actions) {
-          actions.splitTerminalSide();
-        } else {
-          toggleWorkspaceSidePane();
-        }
-      },
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.dockToggleZoom,
-      label: () => t("shell.menu.toggleZoom"),
-      group: () => t("shell.commandCenter.groupLayout"),
-      shortcut: "mod+shift+enter",
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      disabled: () => !activeWorkspaceActions(),
-      run: () => {
-        const ref = getActiveDockRef();
-        if (ref) {
-          ref.toggleZoom();
-        }
-      },
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.workspaceNew,
-      label: () => t("shell.menu.newWorkspace"),
-      group: () => t("shell.commandCenter.groupWorkspace"),
-      shortcut: "mod+n",
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => {
-        newWorkspaceProjectIdSignal.set(null);
-        setSelectedWorkspaceKey(null);
-        navigate({ kind: "home" });
-      },
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.workspaceOpenFolder,
-      label: () => t("shell.menu.openFolder"),
-      group: () => t("shell.commandCenter.groupWorkspace"),
-      shortcut: "mod+o",
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      disabled: () => !isMultiWindowSupported(),
-      run: async () => {
-        if (!isMultiWindowSupported()) return;
-        try {
-          const picked = await FileDialog.openFolder({
-            title: t("shell.menu.openFolder"),
-          });
-          if (picked) {
-            shellAddProjectInitialPath.set(picked);
-            shellAddProjectOpen.set(true);
-          }
-        } catch {
-          shellAddProjectOpen.set(true);
-        }
-      },
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.windowNew,
-      label: () => t("shell.menu.newWindow"),
-      group: () => t("shell.commandCenter.groupNavigation"),
-      shortcut: "mod+shift+n",
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => deps.openWindowRoute({ kind: "home" }),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.navHome,
-      label: () => t("shell.dock.homeTab"),
-      group: () => t("shell.commandCenter.groupNavigation"),
-      run: () => {
-        setSelectedWorkspaceKey(null);
-        navigate({ kind: "home" });
-      },
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.navSettings,
-      label: () => t("shell.menu.settings"),
-      group: () => t("shell.commandCenter.groupNavigation"),
-      shortcut: "mod+,",
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => {
-        const cur = currentRoute();
-        if (cur.kind === "settings") {
-          navigate(lastNonSettingsRoute());
-          return;
-        }
-        lastNonSettingsRouteSignal.set(cur);
-        navigate({ kind: "settings", section: "general" });
-      },
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.navSchedules,
-      label: () => t("schedules.navLabel"),
-      group: () => t("shell.commandCenter.groupNavigation"),
-      run: () => navigate({ kind: "schedules" }),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: "nav.plugins",
-      label: () => t("sidebar.plugins.title"),
-      group: () => t("shell.commandCenter.groupNavigation"),
-      run: () => navigate({ kind: "plugins" }),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.navGallery,
-      label: () => t("shell.menu.gallery"),
-      group: () => t("shell.commandCenter.groupNavigation"),
-      run: () => navigate({ kind: "gallery" }),
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.themeToggle,
-      label: () => t("shortcutsV23.themes"),
-      group: () => t("shell.commandCenter.groupAppearance"),
-      shortcut: "mod+alt+t",
-      when: GLOBAL_NON_OVERLAY_WHEN,
-      showInPalette: false,
-      run: () => {
-        const index = PASEO_THEME_OPTIONS.findIndex((theme) => theme.id === themePreset());
-        setThemePreset(PASEO_THEME_OPTIONS[(index + 1) % PASEO_THEME_OPTIONS.length].id);
-      },
-    }),
-  );
-
-  stops.push(
-    commandBus.registerCommand({
-      id: COMMAND_IDS.localeToggle,
-      label: () => t("gallery.controls.language"),
-      group: () => t("shell.commandCenter.groupAppearance"),
-      run: () =>
-        setLocale(locale().toLowerCase().startsWith("zh") ? "en" : "zh-CN"),
-    }),
-  );
-
-  stops.push(registerV23ShellShortcuts({
-    workspace: () => shellShortcutTarget()?.workspace() ?? null,
-    tabs: activeWorkspaceActions,
-    workspaceAt: (index, relative) => shellShortcutTarget()?.workspaceAt(index, relative),
-    openWorkspace: (workspace) => shellShortcutTarget()?.openWorkspace(workspace),
-    archive: async (workspace) => { await shellShortcutTarget()?.archive(workspace); },
-    pin: async (workspace) => { await shellShortcutTarget()?.pin(workspace); },
-    hasUndoArchive: () => shellShortcutTarget()?.hasUndoArchive() ?? false,
-    undoArchive: async () => { await shellShortcutTarget()?.undoArchive(); },
-    switcher: () => shellShortcutTarget()?.switcher() ?? null,
-    saveEditor: async () => { await requestActiveEditorSave(); },
-    markWorkspaceUnread: async (workspace) => {
-      await markWorkspaceUnread(workspace.hostId, workspace.workspaceId);
-    },
-  }));
-  stops.push(
-    registerOverlayFocusCapture(() => {
-      const ctx = commandBus.context();
-      if (ctx.composer_focused || ctx.composer) {
-        return () => {
-          const activeComposer = activeWorkspaceActions()?.activeComposer();
-          if (activeComposer) {
-            activeComposer.focus();
-          } else {
-            focusActiveComposer();
-          }
-        };
-      }
-      return null;
-    }),
-  );
-  stops.push(commandBus.bindKeymap());
-
-  commandBus.setBlockedListener((_rec, when) => {
-    setShellStatusBanner(
-      t("shell.actions.commandBlocked", { context: when ?? "guarded" }),
-    );
-  });
-
-  return () => {
-    for (const stop of stops) stop();
-    commandBus.setBlockedListener(undefined);
-  };
-}
-
-export function openDesktopRouteWindow(
-  route: AppRoute,
-  renderContent: (targetRoute: AppRoute) => JSX.Element,
-  placement?: { origin?: Point; defaultPosition?: "center" },
-): boolean {
-  if (!isMultiWindowSupported()) return false;
-  const winId = windowIdForRoute(route);
-  const title = formatRouteTitle(route);
-  Window.open(() => renderContent(route), {
-    id: winId,
-    title,
-    titleBar: { style: "hidden" },
-    defaultSize: { width: 1200, height: 800 },
-    defaultPosition: placement?.origin ?? placement?.defaultPosition ?? "center",
-    restoreBounds: true,
-    smoothWheel: true,
-  });
-  setShellStatusBanner(
-    t("shell.actions.windowOpened", { route: formatRoutePath(route) }),
-  );
-  return true;
 }
 
 interface WorkspaceRouteSlotProps {
@@ -682,12 +231,43 @@ export function AppShell(props: AppShellProps): JSX.Element {
   const addProjectOpen = shellAddProjectOpen;
   const newWorkspaceOpen = shellNewWorkspaceOpen;
   const forceNewWorkspaceOnEmptyHosts = signal(false);
-  const undoArchiveBusy = signal(false);
+  const resolveActiveWorkspace = (
+    route: AppRoute,
+  ): DirectoryWorkspaceView | null => {
+    if (route.kind === "workspace") {
+      return findWorkspaceByIds(route.hostId, route.workspaceId) ?? null;
+    }
+    if (route.kind === "agent" || route.kind === "terminal") {
+      if (route.workspaceId) {
+        return findWorkspaceByIds(route.hostId, route.workspaceId) ?? null;
+      }
+      return workspacesMirror().find((w) => w.hostId === route.hostId) ?? null;
+    }
+    return null;
+  };
+  const archiveUndo = createWorkspaceArchiveUndoController({
+    isViewingWorkspace: (hostId, workspaceId) => {
+      const targetKey = `${hostId}:${workspaceId}`;
+      const activeWs = resolveActiveWorkspace(activeRoute());
+      return Boolean(
+        (activeWs && `${activeWs.hostId}:${activeWs.workspaceId}` === targetKey) ||
+        selectedWorkspaceKey() === targetKey,
+      );
+    },
+    leaveWorkspace: () => {
+      setSelectedWorkspaceKey(null);
+      if (props.windowRoute) {
+        localRoute.set({ kind: "home" });
+      } else {
+        navigate({ kind: "home" });
+      }
+    },
+  });
   const toastQueue = createToastQueue({ limit: 4, defaultTimeout: 4500 });
   effect(() => {
     const notice = lastPopOutNotice() ?? shellStatusBanner();
     if (!notice) return;
-    const hasUndo = Boolean(lastUndoArchive());
+    const hasUndo = Boolean(archiveUndo.lastUndoArchive());
     let cancelled = false;
     cleanup(() => {
       cancelled = true;
@@ -712,11 +292,6 @@ export function AppShell(props: AppShellProps): JSX.Element {
       }
     });
   });
-  const lastUndoArchive = signal<{
-    hostId: string;
-    workspaceId: string;
-    name: string;
-  } | null>(null);
   const projectEdit = signal<DirectoryProjectView | null>(null);
 
   const resolveTargetHost = (preferredHostId?: string | null) => {
@@ -754,7 +329,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
       localRoute.set(route);
     } else {
       setSelectedWorkspaceKey(workspaceKey(ws));
-      launchedAgentHintSignal.set(null);
+      setLaunchedAgentHint(null);
       navigate(route);
     }
   };
@@ -780,7 +355,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
     }
   });
 
-  // Consume validated `open-project` actions from CLI wake-up / `secondInstance` / `openFiles` (SPC-05).
+  // Consume validated `open-project` actions from CLI wake-up / `secondInstance` / `openFiles`.
   effect(() => {
     const pending = pendingExternalAction();
     if (!pending || pending.kind !== "open-project") return;
@@ -808,7 +383,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
 
   const handleNewWorkspaceFromSidebar = (projectId?: string | null) => {
     forceNewWorkspaceOnEmptyHosts.set(true);
-    newWorkspaceProjectIdSignal.set(projectId ?? null);
+    setNewWorkspaceProjectId(projectId ?? null);
     setSelectedWorkspaceKey(null);
     navigate({ kind: "home" });
   };
@@ -817,7 +392,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
     const ws = event.workspace;
     const key = `${ws.hostId}:${ws.workspaceId}`;
     setSelectedWorkspaceKey(key);
-    launchedAgentHintSignal.set({
+    setLaunchedAgentHint({
       workspaceKey: key,
       agentId: event.agentId ?? null,
       provider: event.provider,
@@ -830,93 +405,6 @@ export function AppShell(props: AppShellProps): JSX.Element {
       hostId: ws.hostId,
       workspaceId: ws.workspaceId,
     });
-  };
-
-  const handleArchiveWorkspace = async (ws: DirectoryWorkspaceView) => {
-    const targetKey = `${ws.hostId}:${ws.workspaceId}`;
-    const activeWs = resolveActiveWorkspace(activeRoute());
-    const viewingTarget =
-      (activeWs && `${activeWs.hostId}:${activeWs.workspaceId}` === targetKey) ||
-      selectedWorkspaceKey() === targetKey;
-    if (viewingTarget) {
-      setSelectedWorkspaceKey(null);
-      if (props.windowRoute) {
-        localRoute.set({ kind: "home" });
-      } else {
-        navigate({ kind: "home" });
-      }
-      // Allow WorkspaceScreen to unmount and release Windows file/watcher handles before archiving.
-      await new Promise((r) => setTimeout(r, 180));
-    }
-    const res = await runSafeArchiveWorkspaceFlow({
-      hostId: ws.hostId,
-      workspaceId: ws.workspaceId,
-      workspaceName: ws.title ?? ws.displayName,
-      onNotice: (notice) => {
-        if (notice.undoWorkspace) {
-          lastUndoArchive.set(notice.undoWorkspace);
-        }
-        setShellStatusBanner(notice.message);
-      },
-    });
-    if (res.archived) {
-      const stillActiveWs = resolveActiveWorkspace(activeRoute());
-      const stillViewingTarget =
-        (stillActiveWs && `${stillActiveWs.hostId}:${stillActiveWs.workspaceId}` === targetKey) ||
-        selectedWorkspaceKey() === targetKey;
-      if (stillViewingTarget) {
-        setSelectedWorkspaceKey(null);
-        if (props.windowRoute) {
-          localRoute.set({ kind: "home" });
-        } else {
-          navigate({ kind: "home" });
-        }
-      }
-      if (lastUndoArchive()?.workspaceId !== ws.workspaceId) {
-        lastUndoArchive.set({
-          hostId: ws.hostId,
-          workspaceId: ws.workspaceId,
-          name: ws.title ?? ws.displayName,
-        });
-      }
-      await refreshDirectoryMirror();
-    }
-  };
-
-  const handleUndoLastArchive = async () => {
-    const pending = lastUndoArchive();
-    if (!pending || undoArchiveBusy()) return;
-    undoArchiveBusy.set(true);
-    let api: HostApi | null = null;
-    try {
-      api = HostRuntime.getApi(pending.hostId);
-      await api.unarchiveWorkspace(pending.workspaceId);
-      if (lastUndoArchive() === pending) lastUndoArchive.set(null);
-      setShellStatusBanner(
-        t("shell.archive.undoSuccess", { name: pending.name }),
-      );
-      await refreshDirectoryMirror();
-    } catch (err) {
-      setShellStatusBanner(String(err));
-    } finally {
-      api?.dispose();
-      undoArchiveBusy.set(false);
-    }
-  };
-
-  const resolveActiveWorkspace = (
-    route: AppRoute,
-  ): DirectoryWorkspaceView | null => {
-    if (route.kind === "workspace") {
-      return findWorkspaceByIds(route.hostId, route.workspaceId) ?? null;
-    }
-    if (route.kind === "agent" || route.kind === "terminal") {
-      if (route.workspaceId) {
-        return findWorkspaceByIds(route.hostId, route.workspaceId) ?? null;
-      }
-      return workspacesMirror().find((w) => w.hostId === route.hostId) ?? null;
-    }
-    return null;
   };
 
   const switcher = createWorkspaceSwitcher(() => {
@@ -938,7 +426,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
       return rows[current < 0 ? (index > 0 ? 0 : rows.length - 1) : (current + index + rows.length) % rows.length];
     },
     openWorkspace,
-    archive: handleArchiveWorkspace,
+    archive: (ws) => archiveUndo.archiveWorkspace(ws),
     pin: async (workspace) => {
       let api: HostApi | undefined;
       try {
@@ -951,8 +439,8 @@ export function AppShell(props: AppShellProps): JSX.Element {
         api?.dispose();
       }
     },
-    hasUndoArchive: () => lastUndoArchive() !== null && !undoArchiveBusy(),
-    undoArchive: handleUndoLastArchive,
+    hasUndoArchive: () => archiveUndo.hasUndoArchive(),
+    undoArchive: () => archiveUndo.undoLastArchive(),
     switcher: () => switcher,
   };
   const dock = { ref: null as DockAreaRef | null };
@@ -1018,8 +506,6 @@ export function AppShell(props: AppShellProps): JSX.Element {
           return (
             <View class="min-h-0 flex-1 bg-background">
               <WindowDragBar
-                safeLeft
-                safeRight
                 class="justify-between border-b border-border bg-sidebar"
               >
                 <View desktop={desktopAvailable ? { windowDrag: false } : undefined}>
@@ -1065,7 +551,6 @@ export function AppShell(props: AppShellProps): JSX.Element {
               class="min-h-0 bg-sidebar"
             >
               <Sidebar
-                safeLeft
                 activeWorkspace={() => resolveActiveWorkspace(activeRoute())}
                 onOpenWorkspace={openWorkspace}
                 onOpenWorkspaceInNewWindow={(ws) =>
@@ -1085,7 +570,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
                     `${t("shell.actions.deepLinkCopied")}: ${link}`,
                   );
                 }}
-                onArchiveWorkspace={(ws) => void handleArchiveWorkspace(ws)}
+                onArchiveWorkspace={(ws) => void archiveUndo.archiveWorkspace(ws)}
                 onNewWorkspace={handleNewWorkspaceFromSidebar}
                 onAddProject={() => {
                   shellAddProjectInitialPath.set(undefined);
@@ -1108,8 +593,6 @@ export function AppShell(props: AppShellProps): JSX.Element {
                   focusMode() && !mainRouteSlotKey().startsWith("ws:") ? (
                     <WindowDragBar
                       testID="focus-mode-bar"
-                      safeLeft
-                      safeRight
                       class="justify-end border-b border-border bg-sidebar"
                     >
                       <View desktop={desktopAvailable ? { windowDrag: false } : undefined}>
@@ -1158,7 +641,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
                           : null;
                       return (
                         <View class="min-h-0 flex-1 bg-background">
-                          <WindowDragBar safeLeft safeRight class="justify-between">
+                          <WindowDragBar class="justify-between">
                             <View
                               desktop={desktopAvailable ? { windowDrag: false } : undefined}
                               class="flex-row items-center gap-1"
@@ -1224,7 +707,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
                           getFocusMode={() => focusMode()}
                           getActiveRoute={() => activeRoute()}
                           resolveActiveWorkspace={resolveActiveWorkspace}
-                          getMatchedHint={() => launchedAgentHintSignal()}
+                          getMatchedHint={() => launchedAgentHint()}
                           allocateMountToken={() => ++activeWorkspaceMountToken}
                           onDockRefChange={(mountToken, ref, actions) => {
                             if (ref === null && actions == null && mountToken !== activeWorkspaceMountToken) {
@@ -1239,7 +722,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
                           }
                           onOpenInNewWindow={props.onOpenWindowRoute}
                           onArchiveWorkspace={(ws) =>
-                            void handleArchiveWorkspace(ws)
+                            void archiveUndo.archiveWorkspace(ws)
                           }
                         />
                       );
@@ -1257,15 +740,15 @@ export function AppShell(props: AppShellProps): JSX.Element {
                     return (
                       <NewWorkspaceScreen
                         sidebarOpen={sidebarOpen()}
-                        initialProjectId={newWorkspaceProjectIdSignal()}
+                        initialProjectId={newWorkspaceProjectId()}
                         onToggleSidebar={() => toggleSidebar()}
                         onAddProject={() => {
                           shellAddProjectInitialPath.set(undefined);
                           addProjectOpen.set(true);
                         }}
                         onOpenWorktreeDialog={(projectId, hostId) => {
-                          newWorkspaceProjectIdSignal.set(projectId);
-                          newWorkspaceHostIdSignal.set(hostId ?? null);
+                          setNewWorkspaceProjectId(projectId);
+                          setNewWorkspaceHostId(hostId ?? null);
                           newWorkspaceOpen.set(true);
                         }}
                         onLaunched={handleNewWorkspaceLaunched}
@@ -1285,8 +768,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
         onOpenFile={(path) => workspaceActions()?.openEditor(path)}
         modelChoices={() => workspaceActions()?.activeComposer()?.modelChoices() ?? []}
         onRestored={(hostId, workspaceId) => {
-          const pending = lastUndoArchive();
-          if (pending?.hostId === hostId && pending.workspaceId === workspaceId) lastUndoArchive.set(null);
+          archiveUndo.clearIfMatch(hostId, workspaceId);
         }}
       />
       <KeyboardShortcutsDialog />
@@ -1317,10 +799,10 @@ export function AppShell(props: AppShellProps): JSX.Element {
         onProjectAdded={({ projectId, displayName, cwd }) => {
           addProjectOpen.set(false);
           if (projectId) {
-            newWorkspaceProjectIdSignal.set(projectId);
+            setNewWorkspaceProjectId(projectId);
           }
           setShellStatusBanner(
-            t("composerDeep.addProjectSuccess", { name: displayName ?? cwd }),
+            t("composerControls.addProjectSuccess", { name: displayName ?? cwd }),
           );
           void refreshDirectoryMirror();
         }}
@@ -1348,12 +830,12 @@ export function AppShell(props: AppShellProps): JSX.Element {
       }}
 
       <ImportSessionSheet
-        open={importSessionOpenSignal()}
+        open={importSessionOpen()}
         getApi={resolveActiveHostApi}
         disposeApi
-        onOpenChange={(open) => importSessionOpenSignal.set(open)}
+        onOpenChange={(open) => setImportSessionOpen(open)}
         onImported={({ workspaceId, provider, sessionId }) => {
-          importSessionOpenSignal.set(false);
+          setImportSessionOpen(false);
           setShellStatusBanner(`Imported ${provider} session (${sessionId})`);
           void refreshDirectoryMirror();
           const host = resolveTargetHost(null);
@@ -1370,9 +852,9 @@ export function AppShell(props: AppShellProps): JSX.Element {
 
       <NewWorkspaceDialog
         open={newWorkspaceOpen()}
-        initialProjectId={newWorkspaceProjectIdSignal()}
-        projects={activeProjectsForHost(newWorkspaceHostIdSignal())}
-        getApi={() => resolveActiveHostApi(newWorkspaceHostIdSignal())}
+        initialProjectId={newWorkspaceProjectId()}
+        projects={activeProjectsForHost(newWorkspaceHostId())}
+        getApi={() => resolveActiveHostApi(newWorkspaceHostId())}
         disposeApi
         onOpenChange={(open) => newWorkspaceOpen.set(open)}
         onRequestAddProject={() => {
@@ -1380,7 +862,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
           addProjectOpen.set(true);
         }}
         onWorkspaceCreated={({ workspaceId, title, cwd, options, metadata }) => {
-          const targetHost = resolveTargetHost(newWorkspaceHostIdSignal());
+          const targetHost = resolveTargetHost(newWorkspaceHostId());
           newWorkspaceOpen.set(false);
           const customBanner =
             typeof metadata?.statusBanner === "string" && metadata.statusBanner.trim()
@@ -1390,13 +872,13 @@ export function AppShell(props: AppShellProps): JSX.Element {
                 : null;
           setShellStatusBanner(
             customBanner ??
-              t("composerDeep.newWorkspaceProgressCreated", {
+              t("composerControls.newWorkspaceProgressCreated", {
                 name: title ?? cwd,
               }),
           );
           if (targetHost && workspaceId && options?.autoNavigate !== false) {
             setSelectedWorkspaceKey(`${targetHost.hostId}:${workspaceId}`);
-            launchedAgentHintSignal.set(
+            setLaunchedAgentHint(
               options?.initialTabKind === "terminal"
                 ? {
                     workspaceKey: `${targetHost.hostId}:${workspaceId}`,
@@ -1433,7 +915,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
               transitionStatus={item.status}
               onDismissRequest={() => {
                 if (item.id === "shell-archive-undo") {
-                  lastUndoArchive.set(null);
+                  archiveUndo.clear();
                   setLastPopOutNotice(null);
                   setShellStatusBanner(null);
                 }
@@ -1456,8 +938,16 @@ const shellNewWorkspaceOpen = signal(false);
 const shellShortcutTargets = signal<ReadonlyMap<string, ShellShortcutActions>>(new Map());
 const shellShortcutTarget = () =>
   shellShortcutTargets().get(activeWindowId()) ?? shellShortcutTargets().get("main");
-const activeWorkspaceActions = () => shellShortcutTarget()?.tabs() ?? null;
 
 export function getActiveDockRef(): DockAreaRef | null {
   return shellDocks.get(activeWindowId())?.ref ?? null;
+}
+
+export function getActiveShellShortcutTarget(): ShellShortcutActions | null {
+  return shellShortcutTarget() ?? null;
+}
+
+export function openShellAddProjectDialog(initialPath?: string): void {
+  shellAddProjectInitialPath.set(initialPath);
+  shellAddProjectOpen.set(true);
 }

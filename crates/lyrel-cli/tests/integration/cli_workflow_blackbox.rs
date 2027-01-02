@@ -1,4 +1,4 @@
-//! Real compiled `lyrel` binary black-box tests for Slice 9 Ticket 02:
+//! Real compiled `lyrel` binary black-box tests for CLI workflow commands:
 //! - `agent` (all 16 subcommands) + 11 top-level aliases
 //! - `workspace` (`setup`, `create`, `ls`, `rename`, `archive`) + hidden COMPAT `worktree`
 //! - `project` (`create`, `ls`, `rename`, `delete`)
@@ -114,10 +114,15 @@ fn resolved_git() -> &'static str {
             {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
                     let p = Path::new(line.trim());
-                    if p.to_string_lossy().to_ascii_lowercase().contains("scoop\\shims")
+                    if p.to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("scoop\\shims")
                         && let Some(scoop_root) = p.parent().and_then(Path::parent)
                     {
-                        for rel in ["apps\\git\\current\\ucrt64\\bin\\git.exe", "apps\\git\\current\\mingw64\\bin\\git.exe"] {
+                        for rel in [
+                            "apps\\git\\current\\ucrt64\\bin\\git.exe",
+                            "apps\\git\\current\\mingw64\\bin\\git.exe",
+                        ] {
                             let cand = scoop_root.join(rel);
                             if cand.is_file() {
                                 return cand.to_string_lossy().into_owned();

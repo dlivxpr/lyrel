@@ -3,7 +3,7 @@ import os from "os";
 import { HostRuntime, TestGitFixture } from "lyrel-native";
 import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
-const FIXTURE_STORAGE_KEY = "lyrel.fixture.slice4.t10";
+const FIXTURE_STORAGE_KEY = "lyrel.fixture.hosts_hub";
 
 function sep(): string {
   return os.platform() === "windows" ? "\\" : "/";

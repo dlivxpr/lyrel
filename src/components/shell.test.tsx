@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 import { HostRuntime } from "lyrel-native";
 import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
-const ticket05Storage = {
+const shellFixtureStorage = {
   "lyrel.bootstrap.skipAutoDaemon": "1",
   "lyrel.onboarding.state.v1": JSON.stringify({ status: "skipped", currentStep: 0, updatedAtMs: 0 }),
 };
@@ -13,7 +13,7 @@ test("Desktop shell (windows 1280x800): layout, Command Center, Display Preferen
     platform: "windows",
     width: 1280,
     height: 800,
-    storage: ticket05Storage,
+    storage: shellFixtureStorage,
     locale: "en-US",
     modules: {
       "nsh/desktop": {
@@ -59,7 +59,7 @@ test("Desktop shell (windows 1280x800): layout, Command Center, Display Preferen
   await app.waitUntil(() => !app.shows("id:command-center-command"));
   await app.waitFor("id:sidebar-panel");
 
-  // Ticket 05 Command Center roots, nested Escape, Archived entry and shortcut help.
+  // Command Center roots, nested Escape, Archived entry and shortcut help.
   await app.waitFor("id:sidebar-archived-btn");
   await app.keyboard.press("mod+k");
   for (const root of ["all", "workspaces", "archived", "actions"]) await app.waitFor(`id:command-center-tabs-${root}`);
@@ -129,11 +129,11 @@ test("Desktop shell (windows 1280x800): layout, Command Center, Display Preferen
   expect(appMenuLabels[appMenuLabels.length - 1]).not.toEqual(appMenuLabels[0]);
 });
 
-test("Ticket 05 Settings displays stored shortcut overrides and persists clear and reset", async () => {
+test("Settings displays stored shortcut overrides and persists clear and reset", async () => {
   const desktop = { platform: "web" as const, width: 1280, height: 800, locale: "en-US" };
   const key = "lyrel.shortcuts.v1";
   const id = "commandCenter.archived";
-  const app = await open("../../App.tsx", { ...desktop, storage: { ...ticket05Storage, [key]: JSON.stringify({ [id]: "mod+u" }) } });
+  const app = await open("../../App.tsx", { ...desktop, storage: { ...shellFixtureStorage, [key]: JSON.stringify({ [id]: "mod+u" }) } });
   const editArchived = async (target: typeof app) => {
     await target.press("id:sidebar-settings-btn");
     await target.waitFor("id:settings-nav-shortcuts");
@@ -166,7 +166,7 @@ test("Ticket 05 Settings displays stored shortcut overrides and persists clear a
   await restored.waitFor("No archived Workspaces");
 });
 
-test("Ticket 05 workspace switcher & Configurable Sidebar Service slot/LabelChip/Host badge gate sharing one daemon", async () => {
+test("workspace switcher & Configurable Sidebar Service slot/LabelChip/Host badge gate sharing one daemon", async () => {
   const daemon = await startIsolatedDaemon({
     hostIdPrefix: "shell_shared",
     label: "Local Lab",
@@ -188,8 +188,8 @@ test("Ticket 05 workspace switcher & Configurable Sidebar Service slot/LabelChip
     let alpha: string;
     let beta: string;
     try {
-      alpha = await createWorkspace("Ticket 05 Alpha");
-      beta = await createWorkspace("Ticket 05 Beta");
+      alpha = await createWorkspace("Workspace Alpha");
+      beta = await createWorkspace("Workspace Beta");
       expect(beta).not.toBe(alpha);
       await api.setWorkspaceLabelAssignment(alpha, "shell", true);
       await api.updateWorkspaceLabel("shell", null, "green");
@@ -200,7 +200,7 @@ test("Ticket 05 workspace switcher & Configurable Sidebar Service slot/LabelChip
       platform: "windows",
       width: 1280,
       height: 800,
-      storage: ticket05Storage,
+      storage: shellFixtureStorage,
       locale: "en-US",
     });
     const rowId = `sidebar-ws-${hostId}-${alpha}`;
@@ -221,15 +221,15 @@ test("Ticket 05 workspace switcher & Configurable Sidebar Service slot/LabelChip
     await app.waitFor("id:workspace-switcher-row-2");
     await app.keyboard.press("escape");
     await app.waitUntil(() => app.count("id:workspace-switcher-row-1") === 0);
-    await app.waitFor("id:workspace-header-bar >> text:Ticket 05 Alpha");
+    await app.waitFor("id:workspace-header-bar >> text:Workspace Alpha");
     await app.keyboard.press("ctrl+tab");
     await app.waitFor("id:workspace-switcher-row-2");
     await app.keyboard.press("2");
-    await app.waitFor("id:workspace-header-bar >> text:Ticket 05 Beta");
+    await app.waitFor("id:workspace-header-bar >> text:Workspace Beta");
     await app.keyboard.press("ctrl+tab");
     await app.waitFor("id:workspace-switcher-row-2");
     await app.press("id:workspace-switcher-row-2");
-    await app.waitFor("id:workspace-header-bar >> text:Ticket 05 Alpha");
+    await app.waitFor("id:workspace-header-bar >> text:Workspace Alpha");
 
     // Sidebar Display Preferences toggles, side pane, focus mode & mod+t retention.
     await app.press("label:Display preferences");
@@ -304,7 +304,7 @@ test("WindowDragBar delegates desktop safe insets to native TitleBar without dou
     platform: "macos",
     width: 1280,
     height: 800,
-    storage: ticket05Storage,
+    storage: shellFixtureStorage,
     modules: {
       "nsh/desktop": {
         titleBar: { height: 28, left: 78, right: 0 },

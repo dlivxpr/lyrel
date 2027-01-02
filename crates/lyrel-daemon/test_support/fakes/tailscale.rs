@@ -24,17 +24,22 @@ pub fn run() {
 
     if args.as_slice() == ["status", "--json"] {
         if !status_file.is_empty()
-            && let Ok(content) = fs::read_to_string(&status_file) {
-                println!("{content}");
-                return;
-            }
+            && let Ok(content) = fs::read_to_string(&status_file)
+        {
+            println!("{content}");
+            return;
+        }
         match mode.as_str() {
             "stopped" => {
-                println!(r#"{{"BackendState":"Stopped","Self":{{"DNSName":"node.ts.net.","CapMap":{{"funnel":true}}}}}}"#);
+                println!(
+                    r#"{{"BackendState":"Stopped","Self":{{"DNSName":"node.ts.net.","CapMap":{{"funnel":true}}}}}}"#
+                );
                 return;
             }
             "no_cap" => {
-                println!(r#"{{"BackendState":"Running","Self":{{"DNSName":"node.ts.net.","CapMap":{{}}}}}}"#);
+                println!(
+                    r#"{{"BackendState":"Running","Self":{{"DNSName":"node.ts.net.","CapMap":{{}}}}}}"#
+                );
                 return;
             }
             "bad_status_json" => {
@@ -42,7 +47,9 @@ pub fn run() {
                 return;
             }
             _ => {
-                println!(r#"{{"BackendState":"Running","Self":{{"DNSName":"dev-box.tail123.ts.net.","Capabilities":["https://tailscale.com/cap/funnel"]}}}}"#);
+                println!(
+                    r#"{{"BackendState":"Running","Self":{{"DNSName":"dev-box.tail123.ts.net.","Capabilities":["https://tailscale.com/cap/funnel"]}}}}"#
+                );
                 return;
             }
         }
@@ -50,10 +57,11 @@ pub fn run() {
 
     if args.as_slice() == ["funnel", "status", "--json"] {
         if !funnel_status_file.is_empty()
-            && let Ok(content) = fs::read_to_string(&funnel_status_file) {
-                println!("{content}");
-                return;
-            }
+            && let Ok(content) = fs::read_to_string(&funnel_status_file)
+        {
+            println!("{content}");
+            return;
+        }
         match mode.as_str() {
             "funnel_status_fail" => {
                 eprintln!("failed to query funnel status");
@@ -64,11 +72,15 @@ pub fn run() {
                 return;
             }
             "port_443_busy" => {
-                println!(r#"{{"TCP":{{"443":{{"HTTPS":true}}}},"Web":{{"dev-box.tail123.ts.net:8443":{{}}}},"AllowFunnel":{{"dev-box.tail123.ts.net:443":true}}}}"#);
+                println!(
+                    r#"{{"TCP":{{"443":{{"HTTPS":true}}}},"Web":{{"dev-box.tail123.ts.net:8443":{{}}}},"AllowFunnel":{{"dev-box.tail123.ts.net:443":true}}}}"#
+                );
                 return;
             }
             "all_ports_busy" => {
-                println!(r#"{{"TCP":{{"443":{{}},"8443":{{}}}},"AllowFunnel":{{"dev-box.tail123.ts.net:10000":true}}}}"#);
+                println!(
+                    r#"{{"TCP":{{"443":{{}},"8443":{{}}}},"AllowFunnel":{{"dev-box.tail123.ts.net:10000":true}}}}"#
+                );
                 return;
             }
             _ => {

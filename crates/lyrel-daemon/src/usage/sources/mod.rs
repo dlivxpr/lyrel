@@ -1,4 +1,4 @@
-//! Registry of built-in standalone and provider-embedded pure-Rust **Usage sources** (Slice 5).
+//! Registry of built-in standalone and provider-embedded pure-Rust **Usage sources**.
 
 pub mod antigravity;
 pub mod claude;

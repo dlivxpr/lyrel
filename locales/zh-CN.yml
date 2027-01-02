@@ -70,8 +70,8 @@ gallery:
     plot: "语义图表与用量可视化（nsh/base/plot）"
     icons: "图标体系（Lucide / 文件 / Provider）"
     glossary: "权威术语表"
-  ticket01:
-    title: "Paseo v0.23 原语"
+  primitives:
+    title: "基础与设置原语"
     general: "通用"
     advanced: "高级"
     generalTooltip: "通用设置"
@@ -1052,7 +1052,7 @@ composer:
   dictationTranscribing: "正在转写..."
   dictationCancel: "取消听写"
   dictationStop: "停止听写"
-timelineDeep:
+timelineActions:
   toolGroupTitle: "%{count} 次 %{kind} 调用"
   toolGroupShow: "展开分组"
   toolGroupHide: "收起分组"
@@ -1128,7 +1128,7 @@ timelineDeep:
   findNextLabel: "下一个匹配"
   findCloseLabel: "关闭查找栏"
   findLimitNote: "提示：NSH 0.12 TextView 仅高亮纯文本范围，会跳过代码块、公式与图片。"
-composerDeep:
+composerControls:
   hintDesktop: "Enter 发送 · Shift+Enter 换行 · @ 引用文件 · / 命令"
   hintMobile: "点击发送按钮提交 · @ 引用文件 · / 命令"
   mentionTitle: "文件与目录"
@@ -1283,8 +1283,6 @@ composerDeep:
   worktreeNoRepoError: "所选 Project 不是 Git 仓库。"
   isolationForge: "Forge PR / MR 检出"
   isolationForgeDesc: "检出 PR/MR 评审工作区。"
-  isolationSliceHint2: "工作树"
-  isolationSliceHint3: "代码托管"
   newWorkspaceSubmit: "创建工作区"
   newWorkspaceCancel: "取消"
   newWorkspaceProjectRequired: "请先选择或添加 Project。"
@@ -3768,7 +3766,7 @@ plugins:
     pluginEnableConfirmTitle: "启用插件 %{pluginId}？"
     pluginEnableConfirmDesc: "启用此服务端插件后，其代码将作为受信任代码在主机权限下运行。请仅启用你完全信任来源的插件。"
     pluginEnableConfirmAction: "启用插件"
-  deepSlots:
+  interactionSlots:
     cardOversizedTitle: "插件卡片超出大小上限"
     cardOversizedDesc: "卡片数据为 %{bytes} UTF-8 字节，超出 %{limit} 字节上限。"
     cardMissingRendererTitle: "未找到插件卡片渲染器"
@@ -4320,7 +4318,7 @@ workspaceHeader:
   openInDefaultApp: "使用默认应用打开"
   showInFileManager: "在文件管理器中显示"
   externalTargetsUnavailable: "当前无法探测外部编辑器；可使用默认应用或内置编辑器。"
-shortcutsV23:
+shellShortcuts:
   all: "全部"
   workspaces: "工作区"
   archived: "已归档"
@@ -4900,7 +4898,7 @@ workspace:
     copyBranchName: "复制分支名称"
     copied: "已复制"
   linkActions:
-    openInPaseo: "在 Lyrel 中打开"
+    openInApp: "在 Lyrel 中打开"
     openInDefaultBrowser: "在默认浏览器中打开"
     openInExternalApp: "在外部应用中打开"
     copyLink: "复制链接"
@@ -6376,7 +6374,7 @@ diffViewer:
 serviceUrl:
   title: "打开服务 URL"
   message: "打开 %{url}？"
-  inPaseo: "在 Lyrel 中"
+  inApp: "在 Lyrel 中"
   externalBrowser: "外部浏览器"
   dontAskAgain: "不再询问"
 downloads:
@@ -6509,7 +6507,7 @@ toolCallGroup:
   otherTools:
     one: "使用了 %{count} 个其他工具"
     other: "使用了 %{count} 个其他工具"
-  paseoCalls:
+  builtinToolCalls:
     one: "调用了 Lyrel %{count} 次"
     other: "调用了 Lyrel %{count} 次"
   and: "并"

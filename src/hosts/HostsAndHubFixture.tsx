@@ -6,7 +6,7 @@ import type {
   HubStatusDto,
 } from "lyrel-native";
 import { ClientHostDetailPage, ClientHostsSection } from "../pages/settings/ClientHostsPage";
-import { refreshDirectoryMirror } from "../components/directory_state";
+import { refreshDirectoryMirror } from "../store/workspace_catalog_store";
 import { Button } from "../ui";
 import {
   AddConnectionModal,
@@ -16,7 +16,7 @@ import {
   type HubAndTriggersClient,
 } from "./index";
 
-export const FIXTURE_STORAGE_KEY = "lyrel.fixture.slice4.t10";
+export const FIXTURE_STORAGE_KEY = "lyrel.fixture.hosts_hub";
 
 export interface HostsAndHubFixtureConfig {
   scenario: "real" | "conflict" | "hub_mismatch" | "hub_revoked" | "add_modal" | "client_hosts";

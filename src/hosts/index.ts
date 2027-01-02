@@ -22,6 +22,15 @@ export {
   type HubAndTriggersPanelProps,
 } from "./HubAndTriggersPanel";
 export {
+  HubEnrollmentPanel,
+  type HubEnrollmentClient,
+  type HubEnrollmentPanelProps,
+} from "./HubEnrollmentPanel";
+export {
+  ProjectTriggersValidatorPanel,
+  type ProjectTriggersValidatorPanelProps,
+} from "./ProjectTriggersValidatorPanel";
+export {
   classifyConnectedHostStatus,
   classifyHubStatus,
   extractRouteProvenance,

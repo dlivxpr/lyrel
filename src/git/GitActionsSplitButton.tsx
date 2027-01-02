@@ -1,7 +1,7 @@
 import { cleanup, effect, reduceMotion, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
-import { subscribeCheckoutChanges } from "../components/directory_state";
-import { normalizeSurfaceCwd } from "../store";
+import { subscribeCheckoutChanges } from "../store/workspace_catalog_store";
+import { normalizeSurfaceCwd } from "../store/repository_surface_store";
 import {
   Button,
   Icon,

@@ -1,5 +1,5 @@
-//! Offline black-box WebSocket + real temporary Git repository integration tests for Slice 3
-//! Ticket 04: Checkout/Git Session RPCs, single-commit diff, binary `diff` (`0x40`–`0x42`)
+//! Offline black-box WebSocket + real temporary Git repository integration tests for
+//! Checkout/Git Session RPCs, single-commit diff, binary `diff` (`0x40`–`0x42`)
 //! subscriptions, `compare`-key aggregation, `RecordCache`, `FileObserverService` recomputation,
 //! UTF-16 syntax highlighting, and `256 KiB` batching.
 
@@ -10,13 +10,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use lyrel_daemon::context::SharedDaemonState;
 use lyrel_daemon::diff_service::{
     CompareSpec, DiffServiceConfig, compute_diff_revision, encode_revision_frames,
     highlight_line_utf16,
 };
 use lyrel_daemon::file_guard::DaemonStateGuard;
 use lyrel_daemon::git_cli::{GitRunOptions, run_git_checked};
-use lyrel_daemon::http_server::{DaemonHttpServer, SharedDaemonState};
+use lyrel_daemon::http::DaemonHttpServer;
 use lyrel_protocol::binary::diff::{
     DiffContentKind, DiffFrame, DiffHighlightStyle, decode_diff_frame,
 };

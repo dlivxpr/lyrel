@@ -34,6 +34,10 @@ export {
   type BrowserTabPaneProps,
 } from "./BrowserTabPane";
 export {
+  createColdNavigationController,
+  type ColdNavigationController,
+} from "./cold_navigation";
+export {
   clearBrowserProfileData,
   closeBrowserRemoteProxy,
   createBrowserProfile,

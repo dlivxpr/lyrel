@@ -27,7 +27,7 @@ import {
   type ProviderCatalogSnapshot,
 } from "../composer";
 import { defaultModeFor } from "../composer/draft_options";
-import { openImportSessionSheet } from "./AppShell";
+import { openImportSessionSheet } from "../store/shell_navigation_store";
 import { localDaemonBootstrapError, localDaemonBootstrapPhase } from "../runtime/localDaemonBootstrap";
 import { navigate } from "../router";
 import {
@@ -35,7 +35,7 @@ import {
   projectsMirror,
   refreshDirectoryMirror,
   type DirectoryWorkspaceView,
-} from "./directory_state";
+} from "../store/workspace_catalog_store";
 import {
   Button,
   deriveIdentityColorId,
@@ -49,6 +49,16 @@ import {
   Textarea,
   WindowDragBar,
 } from "../ui";
+import {
+  attachExistingWorktreeWorkspace,
+  createNewWorktreeWorkspace,
+  detectLocalBranchCollision,
+  discoverBranchSuggestions,
+  discoverWorktrees,
+  filterExternalWorktrees,
+  generateWorkspaceIdempotencyKey,
+  validateBranchName,
+} from "../workspace/workspace_creation_model";
 import { projectInitials } from "./ProjectEditSheet";
 
 export interface NewWorkspaceLaunchedEvent {
@@ -70,7 +80,7 @@ export interface NewWorkspaceScreenProps {
   onToggleSidebar: () => void;
   /** Called when the user clicks Add Project from the project dropdown. */
   onAddProject: () => void;
-  /** Called when the user chooses New worktree / Existing worktree / Forge checkout isolation (SPC-02 / UI-02). */
+  /** Called when the user chooses New worktree / Existing worktree / Forge checkout isolation. */
   onOpenWorktreeDialog?: (projectId: string | null, hostId?: string | null) => void;
   /** Called once the new workspace (and optional initial agent) is created. */
   onLaunched: (event: NewWorkspaceLaunchedEvent) => void;
@@ -241,7 +251,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     if (activeAttempt && activeAttempt.fingerprint === fingerprint) {
       return activeAttempt;
     }
-    const nonce = `${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+    const nonce = generateWorkspaceIdempotencyKey("attempt").replace(/^attempt_/, "");
     activeAttempt = {
       fingerprint,
       workspaceIdemKey: `ws_new_${nonce}`,
@@ -394,22 +404,20 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
         value: p.projectId,
         title: p.customName ?? p.displayName,
       })),
-      { value: "__add_project__", title: `+ ${t("composerDeep.addProjectButton")}` },
+      { value: "__add_project__", title: `+ ${t("composerControls.addProjectButton")}` },
     ];
   });
 
   const isolationItems = computed(() => {
-    const externalWorktrees = worktreeOptions().filter(
-      (entry) => !entry.isMain && !entry.managed,
-    );
+    const externalWorktrees = filterExternalWorktrees(worktreeOptions());
     return [
-      { value: "project_directory", title: t("composerDeep.isolationProjectDir") },
-      { value: "new_worktree", title: t("composerDeep.worktreeSubModeNew") },
+      { value: "project_directory", title: t("composerControls.isolationProjectDir") },
+      { value: "new_worktree", title: t("composerControls.worktreeSubModeNew") },
       ...(externalWorktrees.length > 0
         ? [
             {
               value: "existing_worktree",
-              title: t("composerDeep.worktreeSubModeExisting"),
+              title: t("composerControls.worktreeSubModeExisting"),
             },
           ]
         : []),
@@ -438,14 +446,14 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     try {
       api = HostRuntime.getApi(host.hostId);
       const [branches, worktrees] = await Promise.all([
-        api.listBranchSuggestions(project.rootPath, null),
-        api.listWorktrees(project.rootPath),
+        discoverBranchSuggestions(api, project.rootPath),
+        discoverWorktrees(api, project.rootPath),
       ]);
       if (seq !== isolationFetchSeq) return;
-      branchOptions.set(branches.branches ?? []);
+      branchOptions.set(branches);
       worktreeOptions.set(worktrees);
-      if (!baseRef() && branches.branches.length > 0) baseRef.set(branches.branches[0]);
-      const external = worktrees.find((entry) => !entry.isMain && !entry.managed);
+      if (!baseRef() && branches.length > 0) baseRef.set(branches[0]);
+      const external = filterExternalWorktrees(worktrees)[0];
       if (external && !existingWorktreePath()) existingWorktreePath.set(external.path);
     } catch {
       if (seq === isolationFetchSeq) {
@@ -494,11 +502,12 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
       return;
     }
 
-    const checkedOutInWorktree = worktreeOptions().some((entry) => entry.branch === trimmed);
-    const localCollision = branchOptions().some(
-      (b) => b === trimmed || b === `refs/heads/${trimmed}`,
+    const hasCollision = detectLocalBranchCollision(
+      trimmed,
+      branchOptions(),
+      worktreeOptions(),
     );
-    if (checkedOutInWorktree || localCollision) {
+    if (hasCollision) {
       branchCollisionWarning.set(
         t("newWorkspace.baseRefCheckedOutWarning", { ref: trimmed }),
       );
@@ -516,15 +525,12 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
       try {
         api = HostRuntime.getApi(host.hostId);
         const apiRef = api;
-        void apiRef
-          .validateBranch(proj.rootPath, trimmed)
-          .then((res) => {
+        void validateBranchName(apiRef, proj.rootPath, trimmed)
+          .then((valid) => {
             if (disposed || seq !== branchValidationSeq) return;
-            branchValid.set(Boolean(res.valid));
-            if (!res.valid) {
-              branchValidationError.set(t("composerDeep.worktreeBranchInvalid"));
-            } else if (checkedOutInWorktree || localCollision) {
-              branchValidationError.set(null);
+            branchValid.set(valid);
+            if (!valid) {
+              branchValidationError.set(t("composerControls.worktreeBranchInvalid"));
             } else {
               branchValidationError.set(null);
             }
@@ -587,7 +593,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
       const candidateBranch = newBranchName().trim();
       if (candidateBranch && branchValid() === false) {
         errorText.set(
-          branchValidationError() ?? t("composerDeep.worktreeBranchInvalid"),
+          branchValidationError() ?? t("composerControls.worktreeBranchInvalid"),
         );
         return;
       }
@@ -609,15 +615,18 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
       if (isolation() === "new_worktree" && branchAction() === "branchOff" && proj) {
         const candidateBranch = newBranchName().trim();
         if (candidateBranch) {
-          const check = await api.validateBranch(proj.rootPath, candidateBranch);
-          if (!check.valid) {
+          const valid = await validateBranchName(api, proj.rootPath, candidateBranch);
+          if (!valid) {
             branchValid.set(false);
-            branchValidationError.set(t("composerDeep.worktreeBranchInvalid"));
-            throw new Error(t("composerDeep.worktreeBranchInvalid"));
+            branchValidationError.set(t("composerControls.worktreeBranchInvalid"));
+            throw new Error(t("composerControls.worktreeBranchInvalid"));
           }
           if (
-            worktreeOptions().some((entry) => entry.branch === candidateBranch) ||
-            branchOptions().includes(candidateBranch)
+            detectLocalBranchCollision(
+              candidateBranch,
+              branchOptions(),
+              worktreeOptions(),
+            )
           ) {
             const msg = t("newWorkspace.baseRefCheckedOutWarning", {
               ref: candidateBranch,
@@ -695,19 +704,19 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
       if (!wsView) {
         let wsResp: unknown;
         if (isolation() === "new_worktree" && proj) {
-          wsResp = await api.createWorktreeWorkspace({
+          wsResp = await createNewWorktreeWorkspace(api, {
             repoRoot: proj.rootPath,
             projectId: proj.projectId,
             title,
-            baseRef: baseRef().trim() || "HEAD",
+            baseRef: baseRef(),
             branchAction: branchAction(),
-            branchName: branchAction() === "branchOff" && newBranchName().trim() ? newBranchName().trim() : undefined,
+            branchName: newBranchName(),
             idempotencyKey: attempt.workspaceIdemKey,
           });
         } else if (isolation() === "existing_worktree" && proj) {
           const worktreePath = existingWorktreePath().trim();
           if (!worktreePath) throw new Error(t("newWorkspace.existingWorktreeRequired"));
-          wsResp = await api.attachExistingWorktree({
+          wsResp = await attachExistingWorktreeWorkspace(api, {
             repoRoot: proj.rootPath,
             projectId: proj.projectId,
             worktreePath,
@@ -803,7 +812,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
         attempt.createdAgentId = agentId;
       }
 
-      // Send the initial prompt with a stable clientMessageId across retries (SPC-03).
+      // Send the initial prompt with a stable clientMessageId across retries.
       await api.sendPrompt(agentId, {
         text,
         clientMessageId: clientMessageId ?? attempt.firstClientMessageId,
@@ -840,8 +849,6 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
       {/* Top 36pt draggable window bar (shows sidebar reopen icons only when sidebar collapsed) */}
       <WindowDragBar
         testID="new-workspace-top-bar"
-        safeLeft={!props.sidebarOpen}
-        safeRight
         minPaddingLeft={16}
         class="justify-between"
       >
@@ -1010,7 +1017,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                         />
                       }
                       value={isolation()}
-                      accessibilityLabel={t("composerDeep.newWorkspaceIsolationLabel")}
+                      accessibilityLabel={t("composerControls.newWorkspaceIsolationLabel")}
                       items={isolationItems()}
                       onChange={({ value }) => {
                         if (value === "project_directory" || value === "new_worktree" || value === "existing_worktree") {
@@ -1064,7 +1071,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                           size="sm"
                           presentation="auto"
                           value={baseRef() || branchOptions()[0]}
-                          accessibilityLabel={t("composerDeep.worktreeBaseBranchLabel")}
+                          accessibilityLabel={t("composerControls.worktreeBaseBranchLabel")}
                           items={branchOptions().map((branch) => ({ value: branch, title: branch }))}
                           onChange={({ value }) => { if (value) baseRef.set(value); }}
                         />
@@ -1097,10 +1104,10 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                         size="sm"
                         presentation="auto"
                         value={branchAction()}
-                        accessibilityLabel={t("composerDeep.worktreeBranchActionLabel")}
+                        accessibilityLabel={t("composerControls.worktreeBranchActionLabel")}
                         items={[
-                          { value: "branchOff", title: t("composerDeep.worktreeBranchOff") },
-                          { value: "checkOut", title: t("composerDeep.worktreeCheckOut") },
+                          { value: "branchOff", title: t("composerControls.worktreeBranchOff") },
+                          { value: "checkOut", title: t("composerControls.worktreeCheckOut") },
                         ]}
                         onChange={({ value }) => { if (value === "branchOff" || value === "checkOut") branchAction.set(value); }}
                       />
@@ -1110,8 +1117,8 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                           size="sm"
                           invalid={branchValid() === false}
                           value={newBranchName()}
-                          placeholder={t("composerDeep.worktreeBranchNamePlaceholder")}
-                          accessibilityLabel={t("composerDeep.worktreeBranchNameLabel")}
+                          placeholder={t("composerControls.worktreeBranchNamePlaceholder")}
+                          accessibilityLabel={t("composerControls.worktreeBranchNameLabel")}
                           onChange={({ value }) => {
                             newBranchName.set(value);
                             validateNewBranchLive(value);
@@ -1137,7 +1144,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                             class="text-xs text-destructive"
                           >
                             {branchValidationError() ??
-                              t("composerDeep.worktreeBranchInvalid")}
+                              t("composerControls.worktreeBranchInvalid")}
                           </Text>
                         ) : branchCollisionWarning() ? (
                           <Text
@@ -1152,7 +1159,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                             testID="new-workspace-branch-validation"
                             class="text-xs text-success"
                           >
-                            {t("composerDeep.worktreeBranchValid")}
+                            {t("composerControls.worktreeBranchValid")}
                           </Text>
                         ) : null
                       }
@@ -1160,14 +1167,14 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                   ) : null}
                   {() => {
                     if (isolation() !== "existing_worktree") return null;
-                    const externalWorktrees = worktreeOptions().filter((entry) => !entry.isMain && !entry.managed);
+                    const externalWorktrees = filterExternalWorktrees(worktreeOptions());
                     return (
                       <Select
                         testID="new-workspace-existing-worktree-select"
                         size="sm"
                         presentation="auto"
                         value={existingWorktreePath() || externalWorktrees[0]?.path || null}
-                        accessibilityLabel={t("composerDeep.worktreeExistingPathLabel")}
+                        accessibilityLabel={t("composerControls.worktreeExistingPathLabel")}
                         items={externalWorktrees.map((entry) => ({ value: entry.path, title: entry.branch ?? entry.path }))}
                         onChange={({ value }) => { if (value) existingWorktreePath.set(value); }}
                       />
@@ -1221,7 +1228,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                 <RichComposer
                   testID="new-workspace-rich-composer"
                   draftId="new-workspace"
-                  paseoCompact
+                  compact
                   flush
                   autoFocus
                   submitIcon="return"

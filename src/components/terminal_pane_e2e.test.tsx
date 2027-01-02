@@ -610,7 +610,7 @@ async function waitUntilAsync(
   throw new Error(`Timed out after ${timeoutMs}ms waiting for terminal condition`);
 }
 
-test("Desktop Windows R4 parity: window resize (1284x802 -> 960x640), Dark theme + DockArea remount, and right-click on terminal-view", async () => {
+test("Desktop Windows terminal resize (1284x802 -> 960x640), Dark theme + DockArea remount, and right-click on terminal-view", async () => {
   const lines = Array.from(
     { length: 9 },
     (_, i) => `\x1b[32mLINE_${i + 1}\x1b[0m \x1b[37mWHITE_${i + 1}\x1b[0m \x1b[90mGRAY_${i + 1}\x1b[0m`,
@@ -671,7 +671,7 @@ test("Desktop Windows R4 parity: window resize (1284x802 -> 960x640), Dark theme
   await app.keyboard.press("escape");
 });
 
-test("Desktop Windows R4 parity F3.1-F3.3: no Empty flash on attach, size owner preserved on resize, Light replay contrast, and multi-pane Ctrl+Shift+C/V", async () => {
+test("Desktop Windows terminal attach: no Empty flash, size owner preserved on resize, Light replay contrast, and multi-pane Ctrl+Shift+C/V", async () => {
   const replay =
     "\x1b[32mLINE_1\x1b[0m \x1b[37mCOPY_TOKEN_R4 COPY_TOKEN_R4\x1b[0m\r\n" +
     "\x1b[97mBRIGHT_LIGHT_CONTRAST\x1b[0m\r\n";
@@ -703,12 +703,12 @@ test("Desktop Windows R4 parity F3.1-F3.3: no Empty flash on attach, size owner 
     },
   });
 
-  // F3.2: terminal-view mounts immediately during async recovery (zero Empty flash).
+  // terminal-view mounts immediately during async recovery (zero Empty flash).
   await app.waitFor("id:terminal-pane");
   expect(app.shows("id:fixture-primary-pane-host >> id:terminal-view")).toBe(true);
   expect(app.shows("id:fixture-primary-pane-host >> id:terminal-empty-create-btn")).toBe(false);
 
-  // F3.1: Light-mode replayed rows render into the tree cleanly.
+  // Light-mode replayed rows render into the tree cleanly.
   await app.waitUntil(() => app.texts().some((s) => s.includes("COPY_TOKEN_R4")), {
     timeout: 5_000,
   });
@@ -716,7 +716,7 @@ test("Desktop Windows R4 parity F3.1-F3.3: no Empty flash on attach, size owner 
     timeout: 5_000,
   });
 
-  // F3.2: Claim size ownership and verify resize preserves Size owner (not reverted to Passive viewer).
+  // Claim size ownership and verify resize preserves Size owner (not reverted to Passive viewer).
   await app.press("id:terminal-claim-size-btn");
   await app.waitUntil(
     () => app.texts().some((s) => s === "Size owner" || s === "尺寸主控"),
@@ -727,7 +727,7 @@ test("Desktop Windows R4 parity F3.1-F3.3: no Empty flash on attach, size owner 
   expect(app.texts().some((s) => s === "Size owner" || s === "尺寸主控")).toBe(true);
   expect(app.texts().some((s) => s === "Passive viewer" || s === "被动查看")).toBe(false);
 
-  // F3.3: Even with a second TerminalPane mounted, Ctrl+Shift+V pastes into the focused terminal.
+  // Even with a second TerminalPane mounted, Ctrl+Shift+V pastes into the focused terminal.
   await app.press("id:terminal-view");
   await app.waitUntil(
     () => app.texts().some((s) => s === "Terminal keys active" || s === "终端按键独占"),
@@ -739,7 +739,7 @@ test("Desktop Windows R4 parity F3.1-F3.3: no Empty flash on attach, size owner 
     { timeout: 5_000 },
   );
 
-  // F3.3: Selecting text inside terminal-view and pressing Ctrl+Shift+C copies selection to clipboard.
+  // Selecting text inside terminal-view and pressing Ctrl+Shift+C copies selection to clipboard.
   let hasRealDisplay = false;
   try {
     hasRealDisplay = (await app.screenshot()).length > 0;
@@ -762,7 +762,7 @@ test("Desktop Windows R4 parity F3.1-F3.3: no Empty flash on attach, size owner 
     );
   }
 
-  // F3.3 leak guard: once focus leaves the terminal (or an overlay menu is open),
+  // Focus/overlay leak guard: once focus leaves the terminal (or an overlay menu is open),
   // Ctrl+Shift+C / Ctrl+Shift+V must NOT leak into the unfocused background terminal.
   const inputsBeforeBlur = app.texts("id:fixture-inputs-log")[0] ?? "";
   await app.press("id:fixture-blur-terminal-btn");

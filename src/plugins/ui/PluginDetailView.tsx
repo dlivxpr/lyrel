@@ -1,7 +1,7 @@
 import { Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type { PluginUpdateProposalDto } from "lyrel-native";
-import { DeclarativeSchemaForm, type DeclarativePluginSchema } from "../html_frame";
+import { DeclarativeSchemaForm, type DeclarativePluginSchema } from "../DeclarativeSchemaForm";
 import {
   Alert,
   Badge,

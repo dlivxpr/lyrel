@@ -4,7 +4,7 @@ import { currentWindow } from "nsh/desktop";
 import { HostRuntime, type ArchivedWorkspaceSummaryDto, type FsEntryDto, type HostApi } from "lyrel-native";
 import { COMMAND_IDS, commandBus, formatShortcutLabel } from "../actions";
 import type { ComposerModelChoice } from "../composer/RichComposer";
-import { parseForgeStatus } from "../forge/registry";
+import { parseForgeStatus } from "../forge/response_normalizer";
 import {
   activePluginTheme,
   applyPluginTheme,
@@ -14,22 +14,20 @@ import {
 } from "../plugins";
 import {
   commandCenterOpen,
-  getChangeRequestState,
-  getEditorDirtyPaths,
-  getEditorJumpTarget,
-  getExplorerTreeState,
-  getWorkspaceTabs,
   setShellStatusBanner,
   setThemePreset,
   themePreset,
 } from "../store";
+import { getEditorJumpTarget, getExplorerTreeState } from "../store/code_review_store";
+import { getEditorDirtyPaths, getWorkspaceTabs } from "../store/editor_buffers_store";
+import { getChangeRequestState } from "../store/repository_surface_store";
 import { orderRecentWorkspaces, workspaceKey, workspaceVisits } from "../store/workspace_mru_store";
-import { Button, Command, deriveIdentityColorId, Dialog, Icon, IconButton, identityForeground, identityTint, Input, PASEO_THEME_OPTIONS, ProviderIcon, SegmentedControl, type CommandItem, type IconName } from "../ui";
+import { Button, Command, deriveIdentityColorId, Dialog, Icon, IconButton, identityForeground, identityTint, Input, PRESET_THEME_OPTIONS, ProviderIcon, SegmentedControl, type CommandItem, type IconName } from "../ui";
 import { Shortcut } from "../ui/data";
 import { projectInitials } from "./ProjectEditSheet";
 import { COMMAND_CENTER_TABS, clearOverlayFocusRestore, closeCommandCenter, paletteRequest, takeOverlayFocusRestore, type CommandCenterChild, type CommandCenterTab } from "./command_center_state";
 import { changeRequestQuery, fuzzyMatch, searchQuickOpenFiles } from "./command_center_search";
-import { hostsMirror, projectsMirror, refreshDirectoryMirror, workspacesMirror, type DirectoryWorkspaceView } from "./directory_state";
+import { hostsMirror, projectsMirror, refreshDirectoryMirror, workspacesMirror, type DirectoryWorkspaceView } from "../store/workspace_catalog_store";
 
 interface ArchiveRow {
   hostId: string;
@@ -351,8 +349,8 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
     if (detail) {
       const id = workspaceKey({ hostId: detail.hostId, workspaceId: detail.workspace.workspaceId });
       return [
-        { id: "archive:restore", label: t("shortcutsV23.restore", { name: detail.workspace.title ?? detail.workspace.displayName }), disabled: restoring() !== null, icon: "archive", keepOpen: true, run: () => restore(detail) },
-        ...(agents().get(id) ?? []).filter((agent) => agent.archived && matches(agent.name)).map((agent, index) => ({ id: `agent:archive:${index}`, label: agent.name, provider: agent.provider, group: t("shortcutsV23.agents"), disabled: true })),
+        { id: "archive:restore", label: t("shellShortcuts.restore", { name: detail.workspace.title ?? detail.workspace.displayName }), disabled: restoring() !== null, icon: "archive", keepOpen: true, run: () => restore(detail) },
+        ...(agents().get(id) ?? []).filter((agent) => agent.archived && matches(agent.name)).map((agent, index) => ({ id: `agent:archive:${index}`, label: agent.name, provider: agent.provider, group: t("shellShortcuts.agents"), disabled: true })),
       ];
     }
     if (pane === "files") return files().filter((file) => !needle.trim() || matches(file.path)).map((file) => ({
@@ -368,7 +366,7 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
     }));
     if (pane === "themes") {
       const activePlugin = activePluginTheme();
-      const builtins: PaletteItem[] = PASEO_THEME_OPTIONS.map((theme) => ({
+      const builtins: PaletteItem[] = PRESET_THEME_OPTIONS.map((theme) => ({
         id: theme.id,
         label: t(theme.labelKey as Parameters<typeof t>[0]),
         checked: !activePlugin && theme.id === themePreset(),
@@ -389,7 +387,7 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
           id: `plugin-theme:${key}`,
           label: pt.label,
           detail: pt.pluginId,
-          group: t("shortcutsV23.groupPlugins"),
+          group: t("shellShortcuts.groupPlugins"),
           checked: activePlugin === key,
           themeAccent,
           run: () => {
@@ -445,7 +443,7 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
         const foundRequest = request && forge?.pullRequest?.number === request.number && forge.changeRequestNumberPrefix === request.prefix ? forge.pullRequest : null;
         if (request ? !foundRequest : !empty && !agent && !matches(name, project, ws.hostLabel, ws.branch, ws.cwd)) continue;
         result.push({
-          id: `workspace:${id}`, label: name, group: all && empty ? t("shortcutsV23.recentWorkspaces") : t("shortcutsV23.workspaces"),
+          id: `workspace:${id}`, label: name, group: all && empty ? t("shellShortcuts.recentWorkspaces") : t("shellShortcuts.workspaces"),
           detail: [agent?.name ?? foundRequest?.reference ?? project, ws.branch, ws.hostLabel].filter(Boolean).join(" · "),
           projectTile: ws.projectId ? { hostId: ws.hostId, projectId: ws.projectId, name: project ?? name } : null,
           icon: ws.pinned ? "pin" : ws.branch ? "git-branch" : "folder-dashed",
@@ -456,7 +454,7 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
     }
     if (all || root === "archived") {
       const sorted = [...archives()].sort((a, b) => (b.workspace.archivedAt ?? "").localeCompare(a.workspace.archivedAt ?? ""));
-      const group = all && empty ? t("shortcutsV23.recentArchives") : t("shortcutsV23.archived");
+      const group = all && empty ? t("shellShortcuts.recentArchives") : t("shellShortcuts.archived");
       for (const row of all && empty ? sorted.slice(0, 2) : sorted) {
         const name = row.workspace.title ?? row.workspace.displayName;
         const id = workspaceKey({ hostId: row.hostId, workspaceId: row.workspace.workspaceId });
@@ -467,7 +465,7 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
       if (all && empty) {
         result.push({
           id: "archives:all",
-          label: t("shortcutsV23.allArchives"),
+          label: t("shellShortcuts.allArchives"),
           group,
           icon: "archive",
           shortcutLabel: formatShortcutLabel("mod+y"),
@@ -481,7 +479,7 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
       const workspaceActions: PaletteItem[] = [];
       const generalActions: PaletteItem[] = [];
       for (const [view, icon] of [["files", "file"], ["models", "brain"], ["themes", "palette"], ["plugins", "blocks"]] as const) {
-        const label = t(`shortcutsV23.${view}`);
+        const label = t(`shellShortcuts.${view}`);
         if ((!empty && !matches(label)) || (view === "files" && (!props.activeWorkspace?.() || !props.onOpenFile)) || (view === "models" && !props.modelChoices?.().length) || (view === "plugins" && !pluginCommands.length)) continue;
         const id = view === "files" ? COMMAND_IDS.commandCenterFiles : view === "models" ? COMMAND_IDS.composerModel : undefined;
         const def = id ? commandBus.getCommand(id) : undefined;
@@ -492,7 +490,7 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
           icon,
           hasChildren: view === "files",
           shortcutLabel: def && formatShortcutLabel(commandBus.effectiveShortcut(def)),
-          group: t(scoped ? "shortcutsV23.workspaceActions" : "shortcutsV23.actions"),
+          group: t(scoped ? "shellShortcuts.workspaceActions" : "shellShortcuts.actions"),
           keepOpen: true,
           run: () => enterChild(view),
         });
@@ -522,8 +520,8 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
                     ? "pin"
                     : "command",
           group: pluginMeta
-            ? t("shortcutsV23.groupPlugins")
-            : t(scoped ? "shortcutsV23.workspaceActions" : "shortcutsV23.actions"),
+            ? t("shellShortcuts.groupPlugins")
+            : t(scoped ? "shellShortcuts.workspaceActions" : "shellShortcuts.actions"),
           shortcutLabel: formatShortcutLabel(commandBus.effectiveShortcut(def)),
           checked: def.checked?.(),
         });
@@ -550,16 +548,16 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
 
   const loading = () => child() === "files" ? loadingFiles() : !child() && !archiveDetail() && (tab() === "all" || tab() === "archived") && loadingArchives();
   const root = () => !child() && !archiveDetail();
-  const placeholder = () => child() ? t(`shortcutsV23.${child()!}`) : t("shell.commandCenter.placeholder");
-  const emptyLabel = () => fileError() && child() === "files" ? t("shortcutsV23.fileLoadError") : tab() === "archived" && !query() ? t("shortcutsV23.noArchives") : t("shell.commandCenter.empty");
-  const tabs = () => <SegmentedControl testID="command-center-tabs" variant="pills" value={tab()} items={COMMAND_CENTER_TABS.map((value) => ({ value, label: t(`shortcutsV23.${value}`) }))} onChange={({ value }) => selectTab(value as CommandCenterTab)} />;
+  const placeholder = () => child() ? t(`shellShortcuts.${child()!}`) : t("shell.commandCenter.placeholder");
+  const emptyLabel = () => fileError() && child() === "files" ? t("shellShortcuts.fileLoadError") : tab() === "archived" && !query() ? t("shellShortcuts.noArchives") : t("shell.commandCenter.empty");
+  const tabs = () => <SegmentedControl testID="command-center-tabs" variant="pills" value={tab()} items={COMMAND_CENTER_TABS.map((value) => ({ value, label: t(`shellShortcuts.${value}`) }))} onChange={({ value }) => selectTab(value as CommandCenterTab)} />;
   const header = () => (
     <View class="flex-row items-center gap-2 px-2 py-2">
-      <IconButton testID="command-center-back" icon="arrow-left" variant="ghost" size="sm" accessibilityLabel={t("shortcutsV23.back")} onPress={back} />
-      <Text class="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{path() || (child() ? t(`shortcutsV23.${child()!}`) : archiveDetail()?.workspace.title ?? archiveDetail()?.workspace.displayName)}</Text>
+      <IconButton testID="command-center-back" icon="arrow-left" variant="ghost" size="sm" accessibilityLabel={t("shellShortcuts.back")} onPress={back} />
+      <Text class="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{path() || (child() ? t(`shellShortcuts.${child()!}`) : archiveDetail()?.workspace.title ?? archiveDetail()?.workspace.displayName)}</Text>
     </View>
   );
-  const status = () => notice() || (archiveErrors().length && !child() ? t("shortcutsV23.archiveLoadError", { hosts: archiveErrors().join(", ") }) : "");
+  const status = () => notice() || (archiveErrors().length && !child() ? t("shellShortcuts.archiveLoadError", { hosts: archiveErrors().join(", ") }) : "");
   const run = (row: PaletteItem | undefined) => {
     if (!row || row.disabled) return;
     if (!row.keepOpen) {
@@ -612,7 +610,7 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
       size="sm"
       variant="outline"
       disabled={restoring() !== null}
-      accessibilityLabel={t("shortcutsV23.restore", { name: row.label })}
+      accessibilityLabel={t("shellShortcuts.restore", { name: row.label })}
       class="shrink-0 px-2 py-0.5"
       onPress={() => void restore(row.archive!)}
     >
@@ -643,7 +641,7 @@ export function CommandCenter(props: CommandCenterProps): JSX.Element {
         const rows = items();
         if (!platform.desktop) return (
           <View class="min-h-0 flex-1">
-            {root() ? <View class="flex-row justify-end p-2"><IconButton icon="x" variant="ghost" accessibilityLabel={t("shortcutsV23.close")} onPress={close} /></View> : header()}
+            {root() ? <View class="flex-row justify-end p-2"><IconButton icon="x" variant="ghost" accessibilityLabel={t("shellShortcuts.close")} onPress={close} /></View> : header()}
             <List
               testID="command-center-mobile-results"
               inverted

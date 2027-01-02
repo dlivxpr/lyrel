@@ -8,7 +8,7 @@ import {
   Separator,
   type IconName,
 } from "../ui";
-import type { DirectoryWorkspaceView } from "./directory_state";
+import type { DirectoryWorkspaceView } from "../store/workspace_catalog_store";
 
 export interface WorkspaceHoverCardProps {
   readonly workspace: DirectoryWorkspaceView;

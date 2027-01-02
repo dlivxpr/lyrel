@@ -49,7 +49,7 @@ export function ProjectEditSheet(props: ProjectEditSheetProps): JSX.Element {
     if (saving()) return;
     const api = props.getApi();
     if (!api) {
-      error.set(t("composerDeep.projectEditOffline"));
+      error.set(t("composerControls.projectEditOffline"));
       return;
     }
     saving.set(true);
@@ -71,8 +71,8 @@ export function ProjectEditSheet(props: ProjectEditSheetProps): JSX.Element {
     <AdaptiveModalSheet
       testID="project-edit-sheet"
       open={props.open}
-      title={t("composerDeep.projectEditTitle")}
-      description={t("composerDeep.projectEditDescription")}
+      title={t("composerControls.projectEditTitle")}
+      description={t("composerControls.projectEditDescription")}
       maxWidth={440}
       onOpenChange={({ open }) => {
         if (!saving()) props.onOpenChange(open);
@@ -86,7 +86,7 @@ export function ProjectEditSheet(props: ProjectEditSheetProps): JSX.Element {
             disabled={saving()}
             onPress={() => props.onOpenChange(false)}
           >
-            {t("composerDeep.projectEditCancel")}
+            {t("composerControls.projectEditCancel")}
           </Button>
           <Button
             testID="project-edit-save"
@@ -96,7 +96,7 @@ export function ProjectEditSheet(props: ProjectEditSheetProps): JSX.Element {
             loading={saving()}
             onPress={() => void save()}
           >
-            {t("composerDeep.projectEditSave")}
+            {t("composerControls.projectEditSave")}
           </Button>
         </View>
       }
@@ -115,14 +115,14 @@ export function ProjectEditSheet(props: ProjectEditSheetProps): JSX.Element {
             </Text>
           </View>
           <View class="min-w-0 flex-1">
-            <Field label={t("composerDeep.projectEditNameLabel")}>
+            <Field label={t("composerControls.projectEditNameLabel")}>
               <Input
                 testID="project-edit-name"
                 autoFocus
                 size="sm"
                 value={name()}
                 readonly={saving()}
-                accessibilityLabel={t("composerDeep.projectEditNameLabel")}
+                accessibilityLabel={t("composerControls.projectEditNameLabel")}
                 onChange={({ value }) => name.set(value)}
                 onSubmit={() => {
                   if (isDirty()) void save();
@@ -132,11 +132,11 @@ export function ProjectEditSheet(props: ProjectEditSheetProps): JSX.Element {
           </View>
         </View>
 
-        <Field label={t("composerDeep.projectEditColorLabel")}>
+        <Field label={t("composerControls.projectEditColorLabel")}>
           <View
             testID="project-edit-color-group"
             role="radiogroup"
-            accessibilityLabel={t("composerDeep.projectEditColorLabel")}
+            accessibilityLabel={t("composerControls.projectEditColorLabel")}
             class="flex-row flex-wrap items-center gap-1.5"
           >
             {IDENTITY_COLORS.map((entry) => {
@@ -147,7 +147,7 @@ export function ProjectEditSheet(props: ProjectEditSheetProps): JSX.Element {
                   role="radio"
                   focusable
                   accessibilityState={{ checked: selected() }}
-                  accessibilityLabel={t("composerDeep.projectEditColorOption", {
+                  accessibilityLabel={t("composerControls.projectEditColorOption", {
                     color: identityColorLabel(entry.id),
                   })}
                   onPress={() => color.set(entry.id)}

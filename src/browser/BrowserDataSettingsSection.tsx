@@ -1,7 +1,7 @@
 import { cleanup, platform, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type { BrowserProfileDto } from "lyrel-native";
-import { hostsMirror } from "../components/directory_state";
+import { hostsMirror } from "../store/workspace_catalog_store";
 import {
   AdaptiveModalSheet,
   AlertDialog,

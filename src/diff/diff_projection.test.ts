@@ -3,12 +3,12 @@ import type { DiffSnapshotDto } from "lyrel-native";
 import { toDaemonAttachments } from "../composer/attachments";
 import { draftStore, makeDraftKey } from "../composer/draft_store";
 import {
-  addComposerAttachment,
+  addReviewAttachmentMirrorEntry,
   addReviewDraft,
-  getComposerDraft,
+  getReviewAttachmentMirror,
   getReviewDrafts,
-  resetCodeWorkflowStore,
-} from "../store/code_workflow_store";
+  resetCodeReviewStore,
+} from "../store/code_review_store";
 import {
   classifyDiffEntry,
   computeSnapshotTotals,
@@ -287,7 +287,7 @@ describe("diff_projection", () => {
 
 describe("review_handoff", () => {
   beforeEach(() => {
-    resetCodeWorkflowStore();
+    resetCodeReviewStore();
     draftStore.reset();
     ensureReviewAnnotationExtension();
   });
@@ -341,7 +341,7 @@ describe("review_handoff", () => {
       updatedAt: 10,
     });
     // Pre-existing unrelated attachment in ws_alpha must remain intact.
-    addComposerAttachment("ws_alpha", {
+    addReviewAttachmentMirrorEntry("ws_alpha", {
       id: "file_keep_1",
       kind: "file",
       label: "spec.md",
@@ -358,10 +358,10 @@ describe("review_handoff", () => {
     expect(packed!.attachment.kind).toBe("review_annotation");
 
     // code_workflow_store isolation
-    const alphaWsDraft = getComposerDraft("ws_alpha");
+    const alphaWsDraft = getReviewAttachmentMirror("ws_alpha");
     expect(alphaWsDraft.attachments.length).toBe(2);
     expect(alphaWsDraft.attachments.some((a) => a.kind === "review_annotation")).toBe(true);
-    expect(getComposerDraft("ws_beta").attachments.length).toBe(0);
+    expect(getReviewAttachmentMirror("ws_beta").attachments.length).toBe(0);
     expect(getReviewDrafts("ws_beta").length).toBe(0);
 
     // RichComposer draftStore isolation + daemon serialization via extension registry
@@ -392,7 +392,7 @@ describe("review_handoff", () => {
     });
     expect(packed2!.commentCount).toBe(2);
     expect(
-      getComposerDraft("ws_alpha").attachments.filter((a) => a.kind === "review_annotation")
+      getReviewAttachmentMirror("ws_alpha").attachments.filter((a) => a.kind === "review_annotation")
         .length,
     ).toBe(1);
     expect(draftStore.getDraft(keyAlpha).attachments.length).toBe(1);
@@ -456,8 +456,8 @@ describe("review_handoff", () => {
     const daemonAtts = toDaemonAttachments(draftAtts);
     expect(daemonAtts[0].type).toBe("text_snippet");
     expect(String(daemonAtts[0].text)).toContain("### `src/app.ts` (new L10-12)");
-    expect(getComposerDraft("ws_draft_only").attachments.length).toBe(1);
-    expect(getComposerDraft("ws_other").attachments.length).toBe(0);
+    expect(getReviewAttachmentMirror("ws_draft_only").attachments.length).toBe(1);
+    expect(getReviewAttachmentMirror("ws_other").attachments.length).toBe(0);
   });
 });
 

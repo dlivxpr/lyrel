@@ -70,8 +70,8 @@ gallery:
     plot: "Charts & usage plots (nsh/base/plot)"
     icons: "Icons (Lucide / File / Provider)"
     glossary: "Canonical glossary"
-  ticket01:
-    title: "Paseo v0.23 primitives"
+  primitives:
+    title: "Foundation & settings primitives"
     general: "General"
     advanced: "Advanced"
     generalTooltip: "General settings"
@@ -1052,7 +1052,7 @@ composer:
   dictationTranscribing: "Transcribing..."
   dictationCancel: "Cancel dictation"
   dictationStop: "Stop dictation"
-timelineDeep:
+timelineActions:
   toolGroupTitle: "%{count} %{kind} calls"
   toolGroupShow: "Expand group"
   toolGroupHide: "Collapse group"
@@ -1128,7 +1128,7 @@ timelineDeep:
   findNextLabel: "Next match"
   findCloseLabel: "Close find bar"
   findLimitNote: "Note: NSH 0.12 TextView highlights plain-text ranges only and skips code blocks, formulas, and images."
-composerDeep:
+composerControls:
   hintDesktop: "Enter to send · Shift+Enter for newline · @ files · / commands"
   hintMobile: "Use Send button to submit · @ files · / commands"
   mentionTitle: "Files & Directories"
@@ -1283,8 +1283,6 @@ composerDeep:
   worktreeNoRepoError: "Selected Project is not a Git repository."
   isolationForge: "Forge PR / MR checkout"
   isolationForgeDesc: "Checkout pull/merge request reviews."
-  isolationSliceHint2: "Worktree"
-  isolationSliceHint3: "Forge"
   newWorkspaceSubmit: "Create Workspace"
   newWorkspaceCancel: "Cancel"
   newWorkspaceProjectRequired: "Select or add a Project first."
@@ -3768,7 +3766,7 @@ plugins:
     pluginEnableConfirmTitle: "Enable Plugin %{pluginId}?"
     pluginEnableConfirmDesc: "Enabling this server Plugin executes its code as trusted code with Host privileges. Only enable Plugins from sources you trust."
     pluginEnableConfirmAction: "Enable Plugin"
-  deepSlots:
+  interactionSlots:
     cardOversizedTitle: "Plugin card exceeded size limit"
     cardOversizedDesc: "Card payload is %{bytes} UTF-8 bytes, exceeding the %{limit}-byte budget."
     cardMissingRendererTitle: "No renderer for Plugin card"
@@ -4320,7 +4318,7 @@ workspaceHeader:
   openInDefaultApp: "Open with default app"
   showInFileManager: "Show in file manager"
   externalTargetsUnavailable: "External editor detection is unavailable; use the default app or in-app Editor."
-shortcutsV23:
+shellShortcuts:
   all: "All"
   workspaces: "Workspaces"
   archived: "Archived"
@@ -4900,7 +4898,7 @@ workspace:
     copyBranchName: "Copy branch name"
     copied: "Copied"
   linkActions:
-    openInPaseo: "Open in Lyrel"
+    openInApp: "Open in Lyrel"
     openInDefaultBrowser: "Open in default browser"
     openInExternalApp: "Open in external app"
     copyLink: "Copy link"
@@ -6376,7 +6374,7 @@ diffViewer:
 serviceUrl:
   title: "Open service URL"
   message: "Open %{url}?"
-  inPaseo: "In Lyrel"
+  inApp: "In Lyrel"
   externalBrowser: "External browser"
   dontAskAgain: "Don't ask again"
 downloads:
@@ -6509,7 +6507,7 @@ toolCallGroup:
   otherTools:
     one: "used %{count} other tool"
     other: "used %{count} other tools"
-  paseoCalls:
+  builtinToolCalls:
     one: "called Lyrel %{count} time"
     other: "called Lyrel %{count} times"
   and: "and"

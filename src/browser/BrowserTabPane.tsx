@@ -6,7 +6,6 @@ import {
   linkedSignal,
   openUrl,
   platform,
-  Scroll,
   signal,
   Text,
   View,
@@ -17,41 +16,34 @@ import {
   type WebViewRef,
 } from "nsh";
 import { t } from "nsh/i18n";
-import { HostRuntime, type BrowserProfileDto, type HostApi } from "lyrel-native";
+import type { BrowserProfileDto } from "lyrel-native";
 import { redactSecretsInMessage } from "../runtime/errors";
 import {
   Alert,
-  Badge,
   Button,
-  Empty,
-  Field,
-  Icon,
   IconButton,
-  IDENTITY_COLOR_IDS,
-  identityColor,
-  identityColorLabel,
-  identityTint,
   Input,
-  Popover,
-  Separator,
-  Spinner,
-  StatusPill,
   Surface,
-  Tooltip,
-  type IconTone,
   type IdentityColorId,
 } from "../ui";
 import {
   createHostBrowserClient,
   extractScreenshotPayload,
-  formatBrowserAutomationResponse,
   normalizeBrowserUrl,
-  parseBrowserAutomationRequest,
   resolveBrowserPlatformMode,
   type BrowserClient,
   type BrowserShellShortcut,
 } from "./api";
+import {
+  acquireAutomationCoordinator,
+  forwardAutomationCommandResult,
+} from "./automation_coordinator";
 import { BrowserNativeView } from "./BrowserNativeView";
+import { BrowserProfilePopover } from "./BrowserProfilePopover";
+import { BrowserToolbar } from "./BrowserToolbar";
+import { BrowserUnsupportedCard } from "./BrowserUnsupportedCard";
+import { BrowserViewportPopover } from "./BrowserViewportPopover";
+import { createColdNavigationController } from "./cold_navigation";
 import {
   closeBrowserRemoteProxy,
   createBrowserProfile,
@@ -63,7 +55,6 @@ import {
   getBrowserProfiles,
   getBrowserProxyStatus,
   getBrowserTab,
-  getBrowserTabs,
   pickNextBrowserProfileColor,
   refreshBrowserProfiles,
   refreshBrowserProxyStatus,
@@ -77,12 +68,9 @@ import {
   updateBrowserTab,
 } from "./store";
 import {
-  BROWSER_VIEWPORT_PRESETS,
-  BROWSER_ZOOM_LEVELS,
   getBrowserViewportPreset,
   parseBrowserCustomDimension,
   resolveBrowserFeatureCapabilities,
-  resolveBrowserViewportIcon,
   resolveViewportFrameDimensions,
   type BrowserZoomLevel,
 } from "./viewport";
@@ -140,386 +128,17 @@ function isHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test(url.trim());
 }
 
-export interface ColdNavigationController {
-  queueOrSend(
-    tabId: string,
-    url: string,
-    surfaceReady: boolean,
-  ): { action: "queue" | "dispatch"; url: string };
-  onReady(
-    tabId: string,
-    currentUrl: string,
-  ): { flushUrl: string | null; needsColdFallbackCheck: boolean };
-  checkColdFallback(
-    tabId: string,
-    currentUrl: string,
-    loading: boolean,
-    hasError: boolean,
-  ): string | null;
-  onNavigationEvent(
-    tabId: string,
-    eventUrl: string | undefined,
-    currentTabUrl: string,
-  ): { ignoreUrlChange: boolean };
-  onBlocked(tabId: string): void;
-  onProfileReset(tabId: string): void;
-}
-
-/**
- * Coordinates cold WebView2/WebView initialization navigation so pending or initial URLs
- * flush once when ready without double-loading, looping, or letting transient `about:blank`
- * startup events overwrite an `http(s)://` target URL.
- */
-export function createColdNavigationController(): ColdNavigationController {
-  const pendingByTab = new Map<string, string>();
-  const observedByTab = new Map<string, string>();
-  const dispatchedByTab = new Map<string, string>();
-
-  return {
-    queueOrSend(tabId, url, surfaceReady) {
-      if (!surfaceReady) {
-        pendingByTab.set(tabId, url);
-        return { action: "queue", url };
-      }
-      pendingByTab.delete(tabId);
-      dispatchedByTab.set(tabId, url);
-      return { action: "dispatch", url };
-    },
-    onReady(tabId, currentUrl) {
-      const queued = pendingByTab.get(tabId);
-      if (queued) {
-        pendingByTab.delete(tabId);
-        if (observedByTab.get(tabId) !== queued && dispatchedByTab.get(tabId) !== queued) {
-          dispatchedByTab.set(tabId, queued);
-          return { flushUrl: queued, needsColdFallbackCheck: false };
-        }
-        return { flushUrl: null, needsColdFallbackCheck: false };
-      }
-      if (
-        isHttpUrl(currentUrl) &&
-        observedByTab.get(tabId) !== currentUrl &&
-        dispatchedByTab.get(tabId) !== currentUrl
-      ) {
-        return { flushUrl: null, needsColdFallbackCheck: true };
-      }
-      return { flushUrl: null, needsColdFallbackCheck: false };
-    },
-    checkColdFallback(tabId, currentUrl, loading, hasError) {
-      if (loading || hasError || !isHttpUrl(currentUrl)) {
-        return null;
-      }
-      if (
-        observedByTab.get(tabId) === currentUrl ||
-        dispatchedByTab.get(tabId) === currentUrl
-      ) {
-        return null;
-      }
-      dispatchedByTab.set(tabId, currentUrl);
-      return currentUrl;
-    },
-    onNavigationEvent(tabId, eventUrl, currentTabUrl) {
-      const isTransientBlank = eventUrl === "about:blank" && isHttpUrl(currentTabUrl);
-      if (!isTransientBlank && eventUrl && eventUrl !== "about:blank") {
-        observedByTab.set(tabId, eventUrl);
-        if (pendingByTab.get(tabId) === eventUrl) {
-          pendingByTab.delete(tabId);
-        }
-      }
-      return { ignoreUrlChange: isTransientBlank };
-    },
-    onBlocked(tabId) {
-      pendingByTab.delete(tabId);
-      dispatchedByTab.delete(tabId);
-    },
-    onProfileReset(tabId) {
-      observedByTab.delete(tabId);
-      dispatchedByTab.delete(tabId);
-    },
-  };
-}
-
 function sanitizeBannerText(raw: string): string {
   return redactSecretsInMessage(raw.replace(/((?:https?|wss?):\/\/)[^/@\s]+@/gi, "$1***@"));
 }
 
-function identityIconTone(colorId: IdentityColorId): IconTone {
-  return `identity-${colorId}` as IconTone;
-}
-
-const IMPLEMENTED_WEBVIEW_COMMANDS = [
-  "list_tabs",
-  "new_tab",
-  "snapshot",
-  "click",
-  "fill",
-  "wait",
-  "type",
-  "keypress",
-  "navigate",
-  "back",
-  "forward",
-  "reload",
-  "screenshot",
-  "select",
-  "hover",
-  "logs",
-  "evaluate",
-  "scroll",
-  "resize",
-];
-
-interface AutomationPaneEntry {
-  tabId: string;
-  workspaceId: string;
-  profileId: () => string;
-  dispatchNative: (command: string, args: Record<string, unknown>) => boolean;
-  openNewTab: (url: string) => string;
-}
-
-interface AutomationHostCoordinator {
-  api: HostApi;
-  subId: string | null;
-  unsub: (() => void) | null;
-  panes: Map<string, AutomationPaneEntry>;
-  handledRequests: Set<string>;
-}
-
-const automationCoordinators = new Map<string, AutomationHostCoordinator>();
-
-function recordHandledRequest(coord: AutomationHostCoordinator, requestId: string): boolean {
-  if (coord.handledRequests.has(requestId)) {
-    return false;
-  }
-  coord.handledRequests.add(requestId);
-  if (coord.handledRequests.size > 256) {
-    const oldest = coord.handledRequests.values().next().value;
-    if (oldest) coord.handledRequests.delete(oldest);
-  }
-  return true;
-}
-
-function sendCoordResponse(
-  coord: AutomationHostCoordinator,
-  input: Parameters<typeof formatBrowserAutomationResponse>[0],
-): void {
-  try {
-    coord.api.sendBrowserAutomationResponse(formatBrowserAutomationResponse(input));
-  } catch {
-    // Ignore disconnected response channel.
-  }
-}
-
-function acquireAutomationCoordinator(
-  hostId: string,
-  workspaceId: string,
-  pane: AutomationPaneEntry,
-): () => void {
-  const key = `${hostId}\0${workspaceId}`;
-  let coord = automationCoordinators.get(key);
-  if (!coord) {
-    const api = HostRuntime.getApi(hostId);
-    coord = {
-      api,
-      subId: null,
-      unsub: null,
-      panes: new Map(),
-      handledRequests: new Set(),
-    };
-    automationCoordinators.set(key, coord);
-    const activeCoord = coord;
-
-    void api
-      .registerBrowserHost(
-        "desktop_webview",
-        "Lyrel Desktop Browser",
-        pane.tabId,
-        "main",
-        workspaceId || null,
-        IMPLEMENTED_WEBVIEW_COMMANDS,
-      )
-      .then((res) => {
-        if (automationCoordinators.get(key) !== activeCoord) {
-          if (res?.subscriptionId) {
-            void api.unregisterBrowserHost(res.subscriptionId).catch(() => {});
-          }
-          return;
-        }
-        activeCoord.subId = res?.subscriptionId ?? null;
-      })
-      .catch(() => {});
-
-    activeCoord.unsub = api.onBrowserAutomationRequest((evt) => {
-      const parsed = parseBrowserAutomationRequest(evt);
-      if (!parsed || !recordHandledRequest(activeCoord, parsed.requestId)) {
-        return;
-      }
-      const { requestId, command, args } = parsed;
-      if (!IMPLEMENTED_WEBVIEW_COMMANDS.includes(command)) {
-        sendCoordResponse(activeCoord, {
-          requestId,
-          ok: false,
-          error: {
-            code: "browser_command_not_supported",
-            message: `Unsupported WebView command: ${command}`,
-          },
-        });
-        return;
-      }
-
-      if (command === "list_tabs") {
-        const tabs = getBrowserTabs()
-          .filter((t) => !workspaceId || t.workspaceId === workspaceId)
-          .map((t, index) => ({
-            browserId: t.tabId,
-            workspaceId: t.workspaceId,
-            url: t.url,
-            title: t.url,
-            isActive: index === 0,
-            isLoading: t.loading,
-            canGoBack: t.canGoBack,
-            canGoForward: t.canGoForward,
-          }));
-        sendCoordResponse(activeCoord, {
-          requestId,
-          ok: true,
-          result: { command: "list_tabs", tabs },
-        });
-        return;
-      }
-
-      if (command === "new_tab") {
-        const rawUrl = typeof args.url === "string" ? args.url : "about:blank";
-        const normalized = normalizeBrowserUrl(rawUrl);
-        if (!normalized.ok) {
-          sendCoordResponse(activeCoord, {
-            requestId,
-            ok: false,
-            error: { code: "invalid_browser_url", message: "URL must use http or https" },
-          });
-          return;
-        }
-        const firstPane = activeCoord.panes.values().next().value;
-        const newTabId = firstPane ? firstPane.openNewTab(normalized.url) : `browser:${Date.now()}`;
-        sendCoordResponse(activeCoord, {
-          requestId,
-          ok: true,
-          result: {
-            command: "new_tab",
-            browserId: newTabId,
-            workspaceId,
-            url: normalized.url,
-          },
-        });
-        return;
-      }
-
-      const browserId = typeof args.browserId === "string" ? args.browserId.trim() : "";
-      if (command === "resize") {
-        const width = typeof args.width === "number" ? Math.round(args.width) : 0;
-        const height = typeof args.height === "number" ? Math.round(args.height) : 0;
-        if (!browserId || !getBrowserTab(browserId)) {
-          sendCoordResponse(activeCoord, {
-            requestId,
-            ok: false,
-            error: { code: "browser_tab_not_found", message: `No browser tab found for ID: ${browserId}` },
-          });
-          return;
-        }
-        if (width < 240 || width > 3840 || height < 240 || height > 3840) {
-          sendCoordResponse(activeCoord, {
-            requestId,
-            ok: false,
-            error: { code: "invalid_browser_arguments", message: "width and height must be 240..3840" },
-          });
-          return;
-        }
-        setBrowserTabCustomViewport(browserId, width, height);
-        sendCoordResponse(activeCoord, {
-          requestId,
-          ok: true,
-          result: { command: "resize", browserId, width, height },
-        });
-        return;
-      }
-
-      const targetPane = activeCoord.panes.get(browserId);
-      if (!targetPane) {
-        sendCoordResponse(activeCoord, {
-          requestId,
-          ok: false,
-          error: {
-            code: "browser_tab_not_found",
-            message: `No active WebView tab found for ID: ${browserId}`,
-          },
-        });
-        return;
-      }
-
-      const ok = targetPane.dispatchNative(command, {
-        requestId,
-        ...args,
-      });
-      if (!ok) {
-        sendCoordResponse(activeCoord, {
-          requestId,
-          ok: false,
-          error: {
-            code: "browser_tab_not_ready",
-            message: `WebView surface is not ready for tab: ${browserId}`,
-          },
-        });
-      }
-    });
-  }
-
-  coord.panes.set(pane.tabId, pane);
-
-  return () => {
-    const current = automationCoordinators.get(key);
-    if (!current) return;
-    current.panes.delete(pane.tabId);
-    if (current.panes.size === 0) {
-      automationCoordinators.delete(key);
-      current.unsub?.();
-      current.unsub = null;
-      if (current.subId) {
-        void current.api.unregisterBrowserHost(current.subId).catch(() => {});
-      }
-      current.api.dispose();
-    }
-  };
-}
-
-function ProfileIdentityBadge(props: {
-  color: IdentityColorId | null;
-  size?: "sm" | "md";
-}): JSX.Element {
-  const dimClass = props.size === "md" ? "size-6 rounded-md" : "size-5 rounded-md";
-  return (
-    <View
-      class={`${dimClass} shrink-0 items-center justify-center ${props.color ? "" : "bg-surface-2"}`}
-      style={props.color ? { backgroundColor: identityTint(props.color) } : undefined}
-    >
-      <Icon
-        name="user-round"
-        size="xs"
-        tone={props.color ? identityIconTone(props.color) : "muted-foreground"}
-      />
-    </View>
-  );
-}
+export {
+  createColdNavigationController,
+  type ColdNavigationController,
+} from "./cold_navigation";
 
 /**
- * Cross-platform in-app browser **Tab**:
- * - **Desktop**: native `lyrel/browser-webview`, URL address bar (focus select-all,
- *   Enter navigation, scheme validation, loading indicator), Back/Forward/Reload,
- *   14 viewport presets + custom dimensions + zoom popover, colored multi-profile
- *   switcher `Popover`, shared remote SOCKS5 proxy status pill, capability-gated
- *   DevTools / Element Annotation / Screenshot controls, controlled OAuth popup &
- *   blocked-scheme banners, and `Cmd/Ctrl+T/L/R` shell shortcuts.
- * - **Mobile (`ios`/`android`)**: honest fallback with read-only NSH `<WebView>` preview
- *   (when `WebView.available()` resolves `true`) or system browser `openUrl` action.
- * - **Web**: honest fallback card offering `openUrl` in a new browser tab.
+ * Cross-platform in-app browser **Tab**.
  */
 export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   const mode = resolveBrowserPlatformMode(platform.os);
@@ -567,116 +186,30 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
 
   if (mode === "web") {
     return (
-      <View testID={props.testID ?? "browser-web-fallback"} class="flex-1 items-center justify-center p-6">
-        <Surface variant="card" class="max-w-lg gap-4 p-6">
-          <Empty
-            icon="globe"
-            title={t("browser.fallback.webHeading")}
-            description={t("browser.fallback.webDesc")}
-            action={
-              <View class="items-center gap-2">
-                {() =>
-                  isHttpUrl(currentUrl()) ? (
-                    <Text class="text-xs text-muted-foreground tabular-nums">{currentUrl()}</Text>
-                  ) : null
-                }
-                <Button
-                  testID="browser-web-open-url-btn"
-                  variant="primary"
-                  size="md"
-                  loading={externalOpening()}
-                  onPress={() => void handleOpenExternal(currentUrl())}
-                >
-                  {t("browser.fallback.openNewBrowserTab")}
-                </Button>
-                {() =>
-                  externalOpenError() ? (
-                    <Text class="text-xs text-destructive">{externalOpenError()}</Text>
-                  ) : null
-                }
-              </View>
-            }
-          />
-        </Surface>
-      </View>
+      <BrowserUnsupportedCard
+        mode="web"
+        currentUrl={currentUrl()}
+        externalOpening={externalOpening()}
+        externalOpenError={externalOpenError()}
+        onOpenExternal={(url) => void handleOpenExternal(url)}
+        testID={props.testID}
+      />
     );
   }
 
   if (mode === "mobile") {
-    const webViewReady = signal<boolean | null>(null);
-
-    effect(() => {
-      let cancelled = false;
-      const check = props.checkWebViewAvailable ?? (() => WebView.available());
-      void check()
-        .then((ok) => {
-          if (!cancelled) webViewReady.set(Boolean(ok));
-        })
-        .catch(() => {
-          if (!cancelled) webViewReady.set(false);
-        });
-      return () => {
-        cancelled = true;
-      };
-    });
-
     return (
-      <View testID={props.testID ?? "browser-mobile-fallback"} class="flex-1 gap-3 p-4">
-        <Surface variant="card" class="gap-3 p-4">
-          <View class="flex-row items-center gap-2">
-            <Icon name="globe" size="md" tone="primary" />
-            <Text role="header" class="text-base font-semibold text-foreground">
-              {t("browser.fallback.mobileHeading")}
-            </Text>
-          </View>
-          <Text class="text-sm text-muted-foreground">
-            {() =>
-              webViewReady() === true
-                ? t("browser.fallback.mobileDesc")
-                : t("browser.fallback.mobileUnavailableDesc")
-            }
-          </Text>
-          <View class="flex-row flex-wrap items-center justify-between gap-2">
-            <Text class="min-w-0 flex-1 text-xs text-muted-foreground tabular-nums">
-              {currentUrl()}
-            </Text>
-            <Button
-              testID="browser-mobile-open-url-btn"
-              variant="primary"
-              size="md"
-              loading={externalOpening()}
-              onPress={() => void handleOpenExternal(currentUrl())}
-            >
-              {t("browser.fallback.openSystemBrowser")}
-            </Button>
-          </View>
-          {() =>
-            externalOpenError() ? (
-              <Text class="text-xs text-destructive">{externalOpenError()}</Text>
-            ) : null
-          }
-        </Surface>
-
-        {() =>
-          webViewReady() === true && isHttpUrl(currentUrl()) ? (
-            <View
-              testID="browser-mobile-webview-preview"
-              class="min-h-60 flex-1 overflow-hidden rounded-(--radius) border border-border bg-card"
-            >
-              <WebView
-                src={currentUrl()}
-                class="flex-1"
-              />
-            </View>
-          ) : null
-        }
-      </View>
+      <BrowserUnsupportedCard
+        mode="mobile"
+        currentUrl={currentUrl()}
+        externalOpening={externalOpening()}
+        externalOpenError={externalOpenError()}
+        checkWebViewAvailable={props.checkWebViewAvailable}
+        onOpenExternal={(url) => void handleOpenExternal(url)}
+        testID={props.testID}
+      />
     );
   }
-
-  // ---------------------------------------------------------------------------
-  // Desktop surface (Windows WebView2 native component + profiles + SOCKS5)
-  // ---------------------------------------------------------------------------
 
   const baseCapabilities = resolveBrowserFeatureCapabilities(platform.os);
   const featureCapabilities: BrowserFeatureCapabilities = {
@@ -689,15 +222,14 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
 
   if (mode !== "desktop" || !featureCapabilities.nativeSurface) {
     return (
-      <View testID={props.testID ?? "browser-desktop-unavailable"} class="flex-1 items-center justify-center p-6">
-        <Surface variant="card" class="max-w-lg gap-3 p-6">
-          <Empty
-            icon="globe"
-            title={t("browser.fallback.desktopUnavailableHeading")}
-            description={t("browser.fallback.desktopUnavailableDesc")}
-          />
-        </Surface>
-      </View>
+      <BrowserUnsupportedCard
+        mode="desktop-unavailable"
+        currentUrl={currentUrl()}
+        externalOpening={false}
+        externalOpenError={null}
+        onOpenExternal={() => {}}
+        testID={props.testID}
+      />
     );
   }
 
@@ -813,6 +345,10 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   };
   const proxyStatus = () => (hostId ? getBrowserProxyStatus(hostId) : null);
 
+  const triggerNewTab = (targetUrl = "about:blank") => {
+    props.onOpenNewTab?.({ url: targetUrl, profileId: activeProfileId() });
+  };
+
   if (useWindowsNativeView && hostId && !props.client) {
     let releaseCoordinator: (() => void) | null = null;
     queueMicrotask(() => {
@@ -851,7 +387,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
       try {
         webViewRef?.load({ src: url });
       } catch {
-        // Ignore command dispatch when WebView ref is unmounted (e.g. headless test).
+        // Ignore when WebView ref is unmounted.
       }
       return;
     }
@@ -862,7 +398,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
         url,
       });
     } catch {
-      // Ignore command dispatch when native view is unmounted (e.g. headless test).
+      // Ignore when native view is unmounted.
     }
   };
 
@@ -898,7 +434,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
             return;
         }
       } catch {
-        // Ignore command dispatch when WebView ref is unmounted (e.g. headless test).
+        // Ignore when WebView ref is unmounted.
       }
       return;
     }
@@ -908,7 +444,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
         ...(args ?? {}),
       });
     } catch {
-      // Ignore command dispatch when native view is unmounted (e.g. headless test).
+      // Ignore when native view is unmounted.
     }
   };
 
@@ -937,7 +473,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
         })()`,
       });
     } catch {
-      // Ignore when WebView2 is not mounted (e.g. headless test).
+      // Ignore when WebView2 is not mounted.
     }
   };
 
@@ -970,10 +506,6 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
     }
     updateBrowserTab(props.tabId, { loading: true, error: null });
     sendCommand("reload");
-  };
-
-  const triggerNewTab = (targetUrl = "about:blank") => {
-    props.onOpenNewTab?.({ url: targetUrl, profileId: activeProfileId() });
   };
 
   const handleShellShortcut = (raw: string | undefined) => {
@@ -1096,554 +628,123 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
     }
   };
 
+  const submitAnnotation = () => {
+    const ctx = annotateContext();
+    const userNote = annotateComment().trim();
+    const contextLines = [
+      ctx?.title ? `title: ${ctx.title}` : null,
+      ctx?.element ? `element: ${ctx.element}` : null,
+      userNote || null,
+    ].filter((line): line is string => Boolean(line));
+    props.onAnnotateElement?.({
+      url: currentUrl(),
+      comment: contextLines.join("\n"),
+    });
+    annotateComment.set("");
+    annotateContext.set(null);
+    annotateCardOpen.set(false);
+  };
+
   return (
     <View testID={props.testID ?? "browser-tab-pane"} class="flex-1 bg-surface-0">
-      {/* Secondary browser toolbar aligned with Paseo ChromeRow */}
-      <View class="flex-row items-center gap-1.5 border-b border-border bg-surface-0 px-2 py-1.5" style={{ minHeight: 38 }}>
-        <View class="shrink-0 flex-row items-center gap-0.5">
-          <View tooltip={<Tooltip placement="bottom">{t("browser.toolbar.back")}</Tooltip>}>
-            <IconButton
-              testID="browser-back-btn"
-              icon="arrow-left"
-              size="sm"
-              variant="ghost"
-              disabled={!tab()?.canGoBack}
-              accessibilityLabel={t("browser.toolbar.back")}
-              onPress={() => sendCommand("back")}
-            />
-          </View>
-          <View tooltip={<Tooltip placement="bottom">{t("browser.toolbar.forward")}</Tooltip>}>
-            <IconButton
-              testID="browser-forward-btn"
-              icon="arrow-right"
-              size="sm"
-              variant="ghost"
-              disabled={!tab()?.canGoForward}
-              accessibilityLabel={t("browser.toolbar.forward")}
-              onPress={() => sendCommand("forward")}
-            />
-          </View>
-          <View
-            tooltip={
-              <Tooltip placement="bottom">
-                {() => (tab()?.loading ? t("browser.banners.dismiss") : t("browser.toolbar.reload"))}
-              </Tooltip>
-            }
-          >
-            <IconButton
-              testID="browser-reload-btn"
-              icon={tab()?.loading ? "x" : "rotate-cw"}
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={tab()?.loading ? t("browser.toolbar.stopLoading") : t("browser.toolbar.reload")}
-              onPress={triggerReloadOrStop}
-            />
-          </View>
-        </View>
-
-        {() => {
-          const status = proxyStatus();
-          if (!props.isRemoteHost && !status?.active) return null;
-          if (status?.active && status.proxyUrl) {
-            return (
-              <Button
-                testID="browser-proxy-pill"
-                variant="ghost"
-                size="sm"
-                loading={proxyBusy()}
-                accessibilityLabel={t("browser.proxy.disconnect")}
-                onPress={() => void handleToggleProxy()}
-              >
-                <StatusPill size="sm" dot tone="success">
-                  {t("browser.proxy.active", { url: status.proxyUrl })}
-                </StatusPill>
-              </Button>
-            );
-          }
-          return (
-            <Button
-              testID="browser-proxy-pill"
-              variant="ghost"
-              size="sm"
-              loading={proxyBusy()}
-              accessibilityLabel={t("browser.proxy.connect")}
-              onPress={() => void handleToggleProxy()}
-            >
-              <StatusPill size="sm" dot tone={status?.error ? "destructive" : "muted"}>
-                {status?.error
-                  ? t("browser.proxy.error", { error: status.error })
-                  : t("browser.proxy.inactive")}
-              </StatusPill>
-            </Button>
-          );
-        }}
-
-        {/* Address bar */}
-        <View class="min-w-0 flex-1 flex-row items-center gap-1">
-          <View class="min-w-0 flex-1 flex-row items-center gap-1.5 rounded-md border border-border bg-surface-1 px-1.5 focus-within:border-border-focus">
-            <View class="min-w-0 flex-1">
-              <Input
-                ref={(node) => {
-                  urlInputRef = node;
-                }}
-                testID="browser-url-input"
-                size="sm"
-                value={urlDraft()}
-                placeholder={t("browser.toolbar.urlPlaceholder")}
-                accessibilityLabel={t("browser.toolbar.urlLabel")}
-                autoCapitalize="none"
-                autoCorrect={false}
-                returnKeyType="go"
-                class="border-0 bg-transparent px-1 focus:ring-0"
-                onFocus={selectAllUrlBar}
-                onChange={({ value }) => {
-                  urlDraft.set(value);
-                  setBrowserUrlDraft(props.tabId, value);
-                }}
-                onSubmit={handleNavigateSubmit}
-              />
-            </View>
-            {() =>
-              tab()?.loading ? (
-                <View testID="browser-url-loading" class="shrink-0 pr-1">
-                  <Spinner size="sm" accessibilityLabel={t("ui.loading")} />
-                </View>
-              ) : null
-            }
-          </View>
-          <Button
-            testID="browser-go-btn"
-            variant="outline"
-            size="sm"
-            onPress={handleNavigateSubmit}
-          >
-            {t("browser.toolbar.go")}
-          </Button>
-        </View>
-
-        {/* Colored Profile Switcher */}
-        <Popover
-          open={profilePopoverOpen()}
-          placement="bottom"
-          align="end"
-          offset={4}
-          onOpenChange={({ open }) => {
-            profilePopoverOpen.set(open);
-            if (open) {
-              newProfileColor.set(pickNextBrowserProfileColor(routeKey));
-              loadDesktopState();
-            }
-          }}
-          trigger={
-            <Button
-              testID="browser-profile-trigger"
-              variant="outline"
-              size="sm"
-              hasPopup
-              expanded={profilePopoverOpen()}
-              accessibilityLabel={t("browser.profile.switcherLabel", {
-                name: activeProfileLabel(),
-              })}
-            >
-              <View class="flex-row items-center gap-1.5">
-                {() => <ProfileIdentityBadge color={activeProfileColor()} size="sm" />}
-                <Text class="max-w-24 truncate text-xs font-medium text-foreground">
-                  {activeProfileLabel()}
-                </Text>
-                <Icon name="chevron-down" size="xs" tone="muted-foreground" />
-              </View>
-            </Button>
-          }
-        >
-          <View testID="browser-profile-popover-content" class="w-72 gap-2.5">
-            <Text role="header" class="text-xs font-semibold text-foreground">
-              {t("browser.profile.heading")}
-            </Text>
-
-            <View class="gap-1">
-              {() =>
-                profiles().map((profile) => {
-                  const selected = profile.id === activeProfileId();
-                  const label = getBrowserProfileDisplayLabel(
-                    routeKey,
-                    profile,
-                    t("browser.profile.defaultLabel"),
-                  );
-                  const color = profile.isDefault
-                    ? null
-                    : getBrowserProfileColor(routeKey, profile.id);
-                  return (
-                    <Button
-                      testID={`browser-profile-option-${profile.id}`}
-                      variant="ghost"
-                      size="sm"
-                      selected={selected}
-                      onPress={() => handleSelectProfile(profile.id)}
-                      class="w-full justify-between rounded-md px-2"
-                    >
-                      <View class="w-full flex-row items-center justify-between gap-2">
-                        <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                          <ProfileIdentityBadge color={color} size="sm" />
-                          <Text class="min-w-0 truncate text-xs font-medium text-foreground">
-                            {label}
-                          </Text>
-                          {profile.isDefault ? (
-                            <Badge size="sm" variant="secondary">
-                              {t("browser.settings.defaultBadge")}
-                            </Badge>
-                          ) : null}
-                        </View>
-                        {selected ? <Icon name="check" size="sm" tone="primary" /> : null}
-                      </View>
-                    </Button>
-                  );
-                })
+      <BrowserToolbar
+        canGoBack={Boolean(tab()?.canGoBack)}
+        canGoForward={Boolean(tab()?.canGoForward)}
+        loading={Boolean(tab()?.loading)}
+        isRemoteHost={Boolean(props.isRemoteHost)}
+        proxyStatus={proxyStatus()}
+        proxyBusy={proxyBusy()}
+        urlDraft={urlDraft()}
+        devtoolsEnabled={featureCapabilities.devtools}
+        elementAnnotationEnabled={featureCapabilities.elementAnnotation}
+        screenshotEnabled={featureCapabilities.screenshot}
+        annotateCardOpen={annotateCardOpen()}
+        screenshotState={screenshotState()}
+        profilePopover={
+          <BrowserProfilePopover
+            open={profilePopoverOpen()}
+            routeKey={routeKey}
+            profiles={profiles()}
+            activeProfileId={activeProfileId()}
+            activeProfileLabel={activeProfileLabel()}
+            activeProfileColor={activeProfileColor()}
+            newProfileDraft={newProfileDraft()}
+            newProfileColor={newProfileColor()}
+            profileError={profileError()}
+            onOpenChange={(open) => {
+              profilePopoverOpen.set(open);
+              if (open) {
+                newProfileColor.set(pickNextBrowserProfileColor(routeKey));
+                loadDesktopState();
               }
-            </View>
-
-            <Separator />
-
-            <Field
-              label={t("browser.profile.createPlaceholder")}
-              description={t("browser.profile.idHint")}
-              error={profileError() ?? undefined}
-            >
-              <View class="gap-2">
-                <View class="flex-row items-center gap-1.5">
-                  <View class="min-w-0 flex-1">
-                    <Input
-                      testID="browser-profile-create-input"
-                      size="sm"
-                      value={newProfileDraft()}
-                      placeholder={t("browser.profile.createPlaceholder")}
-                      onChange={({ value }) => {
-                        newProfileDraft.set(value);
-                        if (profileError()) profileError.set(null);
-                      }}
-                      onSubmit={handleCreateProfile}
-                    />
-                  </View>
-                  <IconButton
-                    testID="browser-profile-create-btn"
-                    icon="plus"
-                    size="sm"
-                    variant="primary"
-                    accessibilityLabel={t("browser.profile.createAction")}
-                    disabled={!newProfileDraft().trim()}
-                    onPress={handleCreateProfile}
-                  />
-                </View>
-
-                <View testID="browser-profile-color-swatches" class="flex-row flex-wrap items-center gap-1.5">
-                  {IDENTITY_COLOR_IDS.map((colorId) => {
-                    const isPicked = () => newProfileColor() === colorId;
-                    return (
-                      <Button
-                        testID={`browser-profile-color-${colorId}`}
-                        variant="ghost"
-                        size="sm"
-                        accessibilityLabel={identityColorLabel(colorId)}
-                        accessibilityState={{ selected: isPicked() }}
-                        class="size-6 min-h-0 rounded-full p-0"
-                        onPress={() => newProfileColor.set(colorId)}
-                      >
-                        <View
-                          class={`size-4 items-center justify-center rounded-full ${isPicked() ? "ring-2 ring-ring" : ""}`}
-                          style={{ backgroundColor: identityColor(colorId) }}
-                        >
-                          {() =>
-                            isPicked() ? (
-                              <Icon name="check" size="xs" tone="primary-foreground" />
-                            ) : null
-                          }
-                        </View>
-                      </Button>
-                    );
-                  })}
-                </View>
-              </View>
-            </Field>
-          </View>
-        </Popover>
-
-        {/* Right toolbar controls: Viewport/Zoom + DevTools + Annotate + Screenshot + New Tab */}
-        <View class="shrink-0 flex-row items-center gap-1">
-          <Popover
+            }}
+            onSelectProfile={handleSelectProfile}
+            onNewProfileDraftChange={(value) => {
+              newProfileDraft.set(value);
+              if (profileError()) profileError.set(null);
+            }}
+            onNewProfileColorChange={(color) => newProfileColor.set(color)}
+            onCreateProfile={handleCreateProfile}
+          />
+        }
+        viewportPopover={
+          <BrowserViewportPopover
             open={viewportPopoverOpen()}
-            placement="bottom"
-            align="end"
-            offset={4}
-            onOpenChange={({ open }) => viewportPopoverOpen.set(open)}
-            trigger={
-              <Button
-                testID="browser-viewport-trigger"
-                variant="outline"
-                size="sm"
-                hasPopup
-                expanded={viewportPopoverOpen()}
-                accessibilityLabel={t("browser.viewport.switcherLabel", {
-                  name: activeViewportLabel(),
-                })}
-              >
-                <View class="flex-row items-center gap-1.5">
-                  <Icon
-                    name={resolveBrowserViewportIcon(activeViewportMode())}
-                    size="sm"
-                    tone="muted-foreground"
-                  />
-                  <Text class="max-w-28 truncate text-xs font-medium text-foreground">
-                    {activeViewportLabel()}
-                  </Text>
-                  {() =>
-                    activeZoom() !== 1 ? (
-                      <Badge size="sm" variant="secondary">
-                        <Text class="text-[11px] tabular-nums">
-                          {`${Math.round(activeZoom() * 100)}%`}
-                        </Text>
-                      </Badge>
-                    ) : null
-                  }
-                  <Icon name="chevron-down" size="xs" tone="muted-foreground" />
-                </View>
-              </Button>
-            }
-          >
-            <View testID="browser-viewport-popover-content" class="w-80 gap-2">
-              <View class="flex-row items-center justify-between gap-2 px-1">
-                <Text role="header" class="text-xs font-semibold text-foreground">
-                  {t("browser.viewport.heading")}
-                </Text>
-                <Text class="text-xs tabular-nums text-muted-foreground">
-                  {() => `${Math.round(activeZoom() * 100)}%`}
-                </Text>
-              </View>
-
-              <Scroll fadingEdgeLength={12} style={{ maxHeight: 240 }}>
-                <View class="gap-0.5 pr-1">
-                  {() =>
-                    BROWSER_VIEWPORT_PRESETS.map((preset) => {
-                      const selected =
-                        activeViewportMode() !== "custom" && preset.id === activeViewportPreset().id;
-                      const dimensions =
-                        preset.width && preset.height
-                          ? `${preset.width} × ${preset.height}`
-                          : t("browser.viewport.responsiveDimensions");
-                      return (
-                        <Button
-                          testID={`browser-viewport-option-${preset.id}`}
-                          variant="ghost"
-                          size="sm"
-                          selected={selected}
-                          onPress={() => {
-                            setBrowserTabViewport(props.tabId, preset.id);
-                            customViewportError.set(null);
-                            viewportPopoverOpen.set(false);
-                          }}
-                          class="w-full justify-between rounded-md px-2"
-                        >
-                          <View class="min-w-0 flex-1 flex-row items-center justify-between gap-2">
-                            <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                              <Icon
-                                name={resolveBrowserViewportIcon(preset.id)}
-                                size="sm"
-                                tone={selected ? "primary" : "muted-foreground"}
-                              />
-                              <Text class="truncate text-xs text-foreground">
-                                {t(preset.labelKey as Parameters<typeof t>[0])}
-                              </Text>
-                            </View>
-                            <View class="shrink-0 flex-row items-center gap-1.5">
-                              <Text class="text-xs tabular-nums text-muted-foreground">
-                                {dimensions}
-                              </Text>
-                              {selected ? <Icon name="check" size="xs" tone="primary" /> : null}
-                            </View>
-                          </View>
-                        </Button>
-                      );
-                    })
-                  }
-                </View>
-              </Scroll>
-
-              <Separator />
-
-              {/* Custom dimensions */}
-              <View class="gap-1.5 px-1">
-                <Text class="text-xs font-medium text-muted-foreground">
-                  {t("browser.viewport.custom")}
-                </Text>
-                <View class="flex-row items-center gap-1.5">
-                  <View class="flex-1">
-                    <Input
-                      testID="browser-viewport-custom-width"
-                      size="sm"
-                      value={customWidthDraft()}
-                      placeholder={t("browser.viewport.widthPlaceholder")}
-                      accessibilityLabel={t("browser.viewport.customWidthLabel")}
-                      onChange={({ value }) => {
-                        customWidthDraft.set(value);
-                        if (customViewportError()) customViewportError.set(null);
-                      }}
-                      onSubmit={handleApplyCustomViewport}
-                    />
-                  </View>
-                  <Text class="text-xs text-muted-foreground">×</Text>
-                  <View class="flex-1">
-                    <Input
-                      testID="browser-viewport-custom-height"
-                      size="sm"
-                      value={customHeightDraft()}
-                      placeholder={t("browser.viewport.heightPlaceholder")}
-                      accessibilityLabel={t("browser.viewport.customHeightLabel")}
-                      onChange={({ value }) => {
-                        customHeightDraft.set(value);
-                        if (customViewportError()) customViewportError.set(null);
-                      }}
-                      onSubmit={handleApplyCustomViewport}
-                    />
-                  </View>
-                  <Button
-                    testID="browser-viewport-custom-apply"
-                    variant="outline"
-                    size="sm"
-                    onPress={handleApplyCustomViewport}
-                  >
-                    {t("browser.viewport.applyCustom")}
-                  </Button>
-                </View>
-                {() =>
-                  customViewportError() ? (
-                    <Text testID="browser-viewport-custom-error" class="text-xs text-destructive">
-                      {customViewportError()}
-                    </Text>
-                  ) : null
-                }
-              </View>
-
-              <Separator />
-
-              {/* Zoom selector */}
-              <View class="gap-1.5 px-1">
-                <Text class="text-xs font-medium text-muted-foreground">
-                  {t("browser.viewport.zoomLabel")}
-                </Text>
-                <View class="flex-row flex-wrap items-center gap-1">
-                  {BROWSER_ZOOM_LEVELS.map((level) => {
-                    const pct = Math.round(level * 100);
-                    const active = () => activeZoom() === level;
-                    return (
-                      <Button
-                        testID={`browser-viewport-zoom-${pct}`}
-                        variant={active() ? "secondary" : "ghost"}
-                        selected={active()}
-                        size="sm"
-                        onPress={() => setBrowserTabZoom(props.tabId, level)}
-                      >
-                        <Text class="text-xs tabular-nums">
-                          {t("browser.viewport.zoomOption", { zoom: pct })}
-                        </Text>
-                      </Button>
-                    );
-                  })}
-                </View>
-              </View>
-            </View>
-          </Popover>
-
-          <View
-            tooltip={
-              <Tooltip placement="bottom">
-                {featureCapabilities.devtools
-                  ? t("browser.toolbar.devtools")
-                  : t("browser.toolbar.devtoolsUnavailable")}
-              </Tooltip>
-            }
-          >
-            <IconButton
-              testID="browser-devtools-btn"
-              icon="wrench"
-              size="sm"
-              variant="ghost"
-              disabled={!featureCapabilities.devtools}
-              accessibilityLabel={t("browser.toolbar.devtools")}
-              onPress={() => {
-                if (!featureCapabilities.devtools) return;
-                props.onOpenDevTools?.();
-                sendCommand("openDevTools");
-              }}
-            />
-          </View>
-
-          <View
-            tooltip={
-              <Tooltip placement="bottom">
-                {featureCapabilities.elementAnnotation
-                  ? t("browser.toolbar.annotate")
-                  : t("browser.toolbar.annotateUnavailable")}
-              </Tooltip>
-            }
-          >
-            <IconButton
-              testID="browser-annotate-btn"
-              icon="mouse-pointer-2"
-              size="sm"
-              variant="ghost"
-              selected={annotateCardOpen()}
-              disabled={!featureCapabilities.elementAnnotation}
-              accessibilityLabel={t("browser.toolbar.annotate")}
-              onPress={() => {
-                if (!featureCapabilities.elementAnnotation) return;
-                const next = !annotateCardOpen();
-                annotateCardOpen.set(next);
-                if (next) {
-                  annotateContext.set(null);
-                  triggerAnnotateContextCapture();
-                }
-              }}
-            />
-          </View>
-
-          {() =>
-            featureCapabilities.screenshot ? (
-              <View tooltip={<Tooltip placement="bottom">{t("browser.toolbar.screenshot")}</Tooltip>}>
-                <Button
-                  testID="browser-screenshot-btn"
-                  variant="outline"
-                  size="sm"
-                  loading={screenshotState() === "pending"}
-                  accessibilityLabel={t("browser.toolbar.screenshot")}
-                  onPress={triggerScreenshot}
-                >
-                  <View class="flex-row items-center gap-1.5">
-                    <Icon name="camera" size="sm" tone="muted-foreground" />
-                    <Text class="text-xs text-foreground">
-                      {() =>
-                        screenshotState() === "captured"
-                          ? t("browser.toolbar.screenshotCaptured")
-                          : screenshotState() === "failed"
-                            ? t("browser.toolbar.screenshotFailed")
-                            : t("browser.toolbar.screenshot")
-                      }
-                    </Text>
-                  </View>
-                </Button>
-              </View>
-            ) : null
+            activeViewportMode={activeViewportMode()}
+            activeViewportPreset={activeViewportPreset()}
+            activeViewportLabel={activeViewportLabel()}
+            activeZoom={activeZoom()}
+            customWidthDraft={customWidthDraft()}
+            customHeightDraft={customHeightDraft()}
+            customViewportError={customViewportError()}
+            onOpenChange={(open) => viewportPopoverOpen.set(open)}
+            onSelectPreset={(presetId) => {
+              setBrowserTabViewport(props.tabId, presetId);
+              customViewportError.set(null);
+              viewportPopoverOpen.set(false);
+            }}
+            onCustomWidthChange={(value) => {
+              customWidthDraft.set(value);
+              if (customViewportError()) customViewportError.set(null);
+            }}
+            onCustomHeightChange={(value) => {
+              customHeightDraft.set(value);
+              if (customViewportError()) customViewportError.set(null);
+            }}
+            onApplyCustomViewport={handleApplyCustomViewport}
+            onSelectZoom={(level) => setBrowserTabZoom(props.tabId, level)}
+          />
+        }
+        onUrlInputRef={(node) => {
+          urlInputRef = node;
+        }}
+        onUrlFocus={selectAllUrlBar}
+        onUrlChange={(value) => {
+          urlDraft.set(value);
+          setBrowserUrlDraft(props.tabId, value);
+        }}
+        onNavigateSubmit={handleNavigateSubmit}
+        onBack={() => sendCommand("back")}
+        onForward={() => sendCommand("forward")}
+        onReloadOrStop={triggerReloadOrStop}
+        onToggleProxy={() => void handleToggleProxy()}
+        onOpenDevTools={() => {
+          if (!featureCapabilities.devtools) return;
+          props.onOpenDevTools?.();
+          sendCommand("openDevTools");
+        }}
+        onToggleAnnotate={() => {
+          if (!featureCapabilities.elementAnnotation) return;
+          const next = !annotateCardOpen();
+          annotateCardOpen.set(next);
+          if (next) {
+            annotateContext.set(null);
+            triggerAnnotateContextCapture();
           }
-
-          <View tooltip={<Tooltip placement="bottom">{t("browser.toolbar.newTab")}</Tooltip>}>
-            <IconButton
-              testID="browser-new-tab-btn"
-              icon="plus"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("browser.toolbar.newTab")}
-              onPress={() => triggerNewTab("about:blank")}
-            />
-          </View>
-        </View>
-      </View>
+        }}
+        onTriggerScreenshot={triggerScreenshot}
+        onNewTab={() => triggerNewTab("about:blank")}
+      />
 
       {/* Banners */}
       {() => {
@@ -1746,22 +847,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
               value={annotateComment()}
               placeholder={t("workspace.browser.annotate.placeholder")}
               onChange={({ value }) => annotateComment.set(value)}
-              onSubmit={() => {
-                const ctx = annotateContext();
-                const userNote = annotateComment().trim();
-                const contextLines = [
-                  ctx?.title ? `title: ${ctx.title}` : null,
-                  ctx?.element ? `element: ${ctx.element}` : null,
-                  userNote || null,
-                ].filter((line): line is string => Boolean(line));
-                props.onAnnotateElement?.({
-                  url: currentUrl(),
-                  comment: contextLines.join("\n"),
-                });
-                annotateComment.set("");
-                annotateContext.set(null);
-                annotateCardOpen.set(false);
-              }}
+              onSubmit={submitAnnotation}
             />
             <View class="flex-row justify-end gap-1.5">
               <Button
@@ -1780,22 +866,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
                 testID="browser-annotate-submit"
                 variant="primary"
                 size="sm"
-                onPress={() => {
-                  const ctx = annotateContext();
-                  const userNote = annotateComment().trim();
-                  const contextLines = [
-                    ctx?.title ? `title: ${ctx.title}` : null,
-                    ctx?.element ? `element: ${ctx.element}` : null,
-                    userNote || null,
-                  ].filter((line): line is string => Boolean(line));
-                  props.onAnnotateElement?.({
-                    url: currentUrl(),
-                    comment: contextLines.join("\n"),
-                  });
-                  annotateComment.set("");
-                  annotateContext.set(null);
-                  annotateCardOpen.set(false);
-                }}
+                onPress={submitAnnotation}
               >
                 {t("workspace.browser.annotate.submit")}
               </Button>
@@ -1951,15 +1022,12 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
                   return;
                 }
                 if (hostId && event.requestId && !event.requestId.startsWith("ui-")) {
-                  const coord = automationCoordinators.get(`${hostId}\0${workspaceId}`);
-                  if (coord) {
-                    sendCoordResponse(coord, {
-                      requestId: event.requestId,
-                      ok: Boolean(event.ok),
-                      result: event.result,
-                      error: event.error,
-                    });
-                  }
+                  forwardAutomationCommandResult(hostId, workspaceId, {
+                    requestId: event.requestId,
+                    ok: Boolean(event.ok),
+                    result: event.result,
+                    error: event.error,
+                  });
                 }
               }}
               onError={(event) => {

@@ -1,44 +1,44 @@
-import { cleanup, Clipboard, computed, effect, linkedSignal, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, Clipboard, computed, effect, linkedSignal, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { HostRuntime, type FileDownloadTokenDto, type FsEntryDto } from "lyrel-native";
 import {
-  getDirectoryListing,
   getExplorerTreeState,
-  getGitStatus,
-  getWorkspaceTabs,
-  openWorkspaceTab,
   setExplorerExpanded,
   setExplorerFilterQuery,
   setExplorerSelectedPath,
   setExplorerShowHidden,
   setExplorerSortMode,
-} from "../store";
+} from "../store/code_review_store";
+import {
+  getWorkspaceTabs,
+  openWorkspaceTab,
+} from "../store/editor_buffers_store";
+import {
+  getDirectoryListing,
+  getGitStatus,
+} from "../store/repository_surface_store";
 import {
   AlertDialog,
   Badge,
   Button,
-  ContextMenu,
   Empty,
-  FileIcon,
   Icon,
   IconButton,
   Input,
-  MenuItem,
-  MenuSeparator,
-  Spinner,
-  Surface,
   Select,
+  Surface,
   Tab,
   Tabs,
-  Tree,
-  type TreeEntry,
-  type TreeRef,
 } from "../ui";
+import { startDirectoryWatchController } from "./directory_watch_controller";
+import { ExplorerChangesTab } from "./ExplorerChangesTab";
+import { ExplorerCommitsTab } from "./ExplorerCommitsTab";
 import {
   EntryNameDialog,
   UploadFileDialog,
   type EntryDialogMode,
 } from "./ExplorerEntryDialogs";
+import { ExplorerFilesTab } from "./ExplorerFilesTab";
 import {
   createExplorerEntry,
   deleteExplorerEntry,
@@ -54,7 +54,6 @@ import {
   stageExplorerPaths,
   unstageExplorerPaths,
   uploadExplorerFile,
-  watchDirectoryTree,
 } from "./explorer_service";
 import {
   baseName,
@@ -63,18 +62,13 @@ import {
   buildExplorerDiffTab,
   buildExplorerFileTab,
   buildFileTreeItems,
-  formatRelativeCommitTime,
   joinRelPath,
   normalizeRelPath,
   parentRelPath,
-  parseChangeNodeId,
   parseCheckoutStatus,
-  TREE_INDENT_PER_LEVEL,
-  treeIndentGuideOffsets,
   type ChangeGroupId,
   type CommitSummaryView,
   type ExplorerSortMode,
-  type CheckoutStatusFileView,
 } from "./explorer_types";
 import {
   joinAbsPath,
@@ -189,38 +183,6 @@ function changeGroupLabel(id: ChangeGroupId): string {
   }
 }
 
-function statusLabel(status: string): string {
-  switch (status) {
-    case "added":
-      return t("explorer.changes.statusAdded");
-    case "deleted":
-      return t("explorer.changes.statusDeleted");
-    case "renamed":
-      return t("explorer.changes.statusRenamed");
-    case "untracked":
-      return t("explorer.changes.statusUntracked");
-    case "conflicted":
-      return t("explorer.changes.statusConflicted");
-    default:
-      return t("explorer.changes.statusModified");
-  }
-}
-
-function statusTone(
-  group: ChangeGroupId,
-): "destructive" | "success" | "warning" | "secondary" {
-  switch (group) {
-    case "conflicts":
-      return "destructive";
-    case "staged":
-      return "success";
-    case "untracked":
-      return "secondary";
-    default:
-      return "warning";
-  }
-}
-
 /**
  * Cross-platform **Explorer sidebar** combining dual `Files` & `Changes` virtualized
  * `Tree` views with strict dual-keying:
@@ -262,15 +224,9 @@ export function ExplorerSidebar(props: ExplorerSidebarProps): JSX.Element {
 
   let loadGeneration = 0;
   let commitsGeneration = 0;
-  let filesTreeRef: TreeRef | null = null;
   let sidebarDisposed = false;
-  let focusTimer: ReturnType<typeof setTimeout> | null = null;
   cleanup(() => {
     sidebarDisposed = true;
-    if (focusTimer !== null) {
-      clearTimeout(focusTimer);
-      focusTimer = null;
-    }
   });
 
   const isMobile = () => props.mode === "mobile";
@@ -502,61 +458,12 @@ export function ExplorerSidebar(props: ExplorerSidebarProps): JSX.Element {
     const serverId = props.serverId;
     const cwd = props.cwd;
     if (!hostId || !cwd) return;
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const pendingDirs = new Set<string>();
-    let refreshSeq = 0;
-
-    const flush = () => {
-      timer = null;
-      if (disposed) return;
-      const changed = Array.from(pendingDirs);
-      pendingDirs.clear();
-      const seq = ++refreshSeq;
-      const stale = () => disposed || seq !== refreshSeq;
-      const visible = ["", ...treeState().expandedPaths.map(normalizeRelPath)];
-      const targets = changed.length === 0
-        ? visible
-        : visible.filter((dir) =>
-            changed.some(
-              (c) =>
-                c === dir ||
-                (dir === "" && c === "") ||
-                (dir !== "" && (c.startsWith(`${dir}/`) || dir.startsWith(`${c}/`))),
-            ),
-          );
-      const dirsToRefresh = targets.length > 0 ? targets : [""];
-      void Promise.all([
-        loadExpandedDirectories(hostId, serverId, cwd, dirsToRefresh, stale),
-        refreshCheckoutChanges(hostId, serverId, cwd, stale).catch(() => undefined),
-      ]);
-    };
-
-    const stopWatch = watchDirectoryTree({
+    return startDirectoryWatchController({
       hostId,
+      serverId,
       cwd,
-      onDirectoriesChanged: (affected) => {
-        if (disposed) return;
-        for (const d of affected) {
-          pendingDirs.add(normalizeRelPath(d));
-        }
-        if (timer !== null) {
-          clearTimeout(timer);
-        }
-        timer = setTimeout(flush, 120);
-      },
+      getExpandedPaths: () => treeState().expandedPaths,
     });
-
-    return () => {
-      disposed = true;
-      refreshSeq += 1;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      pendingDirs.clear();
-      stopWatch();
-    };
   });
 
   // Clear the preview banner automatically once a previewed file is promoted to
@@ -790,351 +697,6 @@ export function ExplorerSidebar(props: ExplorerSidebarProps): JSX.Element {
     } finally {
       busyPath.set(null);
     }
-  };
-
-  const findChangeFile = (group: ChangeGroupId, path: string): CheckoutStatusFileView | null => {
-    const found = changeGroups().find((g) => g.id === group);
-    return found?.files.find((f) => f.path === path) ?? null;
-  };
-
-  const renderFileRow = (entry: TreeEntry): JSX.Element => {
-    const relPath = entry.id;
-    const parentForNew = entry.folder ? relPath : parentRelPath(relPath);
-    const kindText = entry.folder
-      ? t("explorer.files.folderKind")
-      : t("explorer.files.fileKind");
-    const rowA11y = t("explorer.files.itemA11y", {
-      kind: kindText,
-      path: relPath,
-    });
-
-    const guideOffsets = treeIndentGuideOffsets(entry.depth);
-
-    const rowBody = (
-      <View
-        testID={`${rootId()}-file-row-${relPath}`}
-        accessibilityLabel={rowA11y}
-        class="relative flex-1 flex-row items-center gap-2"
-        style={{ paddingLeft: entry.depth * TREE_INDENT_PER_LEVEL }}
-      >
-        {guideOffsets.map((left) => (
-          <View
-            testID="tree-indent-guide"
-            class="pointer-events-none absolute bottom-0 top-0 w-px bg-tree-guide"
-            style={{ left }}
-          />
-        ))}
-        <View
-          class={
-            entry.folder
-              ? "shrink-0 items-center justify-center transition-transform duration-120 group-aria-expanded:rotate-90"
-              : "shrink-0 items-center justify-center opacity-0"
-          }
-          style={{ width: 16, height: 16 }}
-        >
-          <Icon name="chevron-right" size="sm" tone="muted-foreground" />
-        </View>
-        {!entry.folder ? <FileIcon fileName={entry.label} isFolder={false} size="sm" /> : null}
-        <Text
-          class={
-            isMobile()
-              ? "min-w-0 flex-1 truncate text-base text-foreground/80 group-hover:text-foreground group-selected:font-medium group-selected:text-accent-foreground"
-              : "min-w-0 flex-1 truncate text-sm text-foreground/80 group-hover:text-foreground group-selected:font-medium group-selected:text-accent-foreground"
-          }
-        >
-          {entry.label}
-        </Text>
-      </View>
-    );
-
-    const editors = externalProjection().editors;
-
-    return (
-      <ContextMenu
-        testID={`${rootId()}-file-ctx-${relPath}`}
-        trigger={rowBody}
-      >
-        <MenuItem
-          testID={`${rootId()}-ctx-new-file`}
-          icon="file-plus"
-          onSelect={() => openEntryDialog("newFile", parentForNew)}
-        >
-          {t("explorer.files.newFile")}
-        </MenuItem>
-        <MenuItem
-          testID={`${rootId()}-ctx-new-folder`}
-          icon="folder-plus"
-          onSelect={() => openEntryDialog("newFolder", parentForNew)}
-        >
-          {t("explorer.files.newFolder")}
-        </MenuItem>
-        {props.onAddToChat ? (
-          <MenuItem
-            testID={`${rootId()}-ctx-add-to-chat`}
-            icon="message-square-plus"
-            onSelect={() =>
-              props.onAddToChat?.({
-                path: normalizeRelPath(relPath),
-                kind: entry.folder ? "directory" : "file",
-              })
-            }
-          >
-            {t("workspace.fileActions.addToChat")}
-          </MenuItem>
-        ) : null}
-        <MenuSeparator />
-        <MenuItem
-          testID={`${rootId()}-ctx-copy-path`}
-          icon="copy"
-          onSelect={() =>
-            void copyToClipboard(
-              joinAbsPath(props.cwd, normalizeRelPath(relPath)),
-              t("workspace.fileActions.pathCopiedLabel"),
-            )
-          }
-        >
-          {t("workspace.fileActions.copyPath")}
-        </MenuItem>
-        <MenuItem
-          testID={`${rootId()}-ctx-copy-rel-path`}
-          icon="copy"
-          onSelect={() =>
-            void copyToClipboard(
-              normalizeRelPath(relPath),
-              t("workspace.fileActions.relativePathCopiedLabel"),
-            )
-          }
-        >
-          {t("workspace.fileActions.copyRelativePath")}
-        </MenuItem>
-        <MenuSeparator />
-        {editors.map((editor) => (
-          <MenuItem
-            testID={`${rootId()}-ctx-open-in-${editor.id}`}
-            icon="external-link"
-            disabled={!canUseNativePathActions()}
-            onSelect={() => void runNativePathAction(relPath, "open")}
-          >
-            {t("workspace.fileActions.openIn", { target: editor.label })}
-          </MenuItem>
-        ))}
-        <MenuItem
-          testID={`${rootId()}-ctx-open-default`}
-          icon="external-link"
-          disabled={!canUseNativePathActions()}
-          onSelect={() => void runNativePathAction(relPath, "open")}
-        >
-          {t("workspaceHeader.openInDefaultApp")}
-        </MenuItem>
-        <MenuItem
-          testID={`${rootId()}-ctx-reveal-file-manager`}
-          icon="folder-open"
-          disabled={!canUseNativePathActions()}
-          onSelect={() => void runNativePathAction(relPath, "reveal")}
-        >
-          {revealTargetLabel()}
-        </MenuItem>
-        {!entry.folder ? (
-          <MenuItem
-            testID={`${rootId()}-ctx-download`}
-            icon="download"
-            onSelect={() => void handleDownloadEntry(relPath)}
-          >
-            {t("explorer.files.download")}
-          </MenuItem>
-        ) : null}
-        <MenuItem
-          testID={`${rootId()}-ctx-upload`}
-          icon="upload"
-          onSelect={() => {
-            uploadDialogError.set(null);
-            uploadDialogOpen.set(true);
-          }}
-        >
-          {t("explorer.files.upload")}
-        </MenuItem>
-        <MenuSeparator />
-        <MenuItem
-          testID={`${rootId()}-ctx-rename`}
-          icon="pencil"
-          onSelect={() => openEntryDialog("rename", relPath, entry.label)}
-        >
-          {t("explorer.files.rename")}
-        </MenuItem>
-        <MenuItem
-          testID={`${rootId()}-ctx-duplicate`}
-          icon="copy-plus"
-          onSelect={() => void handleDuplicateEntry(relPath)}
-        >
-          {t("explorer.files.duplicate")}
-        </MenuItem>
-        <MenuSeparator />
-        <MenuItem
-          testID={`${rootId()}-ctx-delete`}
-          icon="trash"
-          destructive
-          onSelect={() => void handleDeleteEntry(relPath)}
-        >
-          {t("explorer.files.delete")}
-        </MenuItem>
-      </ContextMenu>
-    );
-  };
-
-  const renderChangeRow = (entry: TreeEntry): JSX.Element => {
-    if (entry.id.startsWith("group:")) {
-      const groupId = entry.id.slice("group:".length) as ChangeGroupId;
-      const groupData = changeGroups().find((g) => g.id === groupId);
-      const count = groupData?.files.length ?? 0;
-      const isConflict = groupId === "conflicts";
-      return (
-        <View
-          testID={`${rootId()}-change-group-${groupId}`}
-          class={
-            isConflict
-              ? "flex-1 flex-row items-center justify-between gap-2 rounded-(--radius) bg-destructive/10 px-1 py-0.5"
-              : "flex-1 flex-row items-center justify-between gap-2"
-          }
-        >
-          <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-            <Icon
-              name={isConflict ? "alert-triangle" : "chevron-right"}
-              size="sm"
-              tone={isConflict ? "destructive" : "muted-foreground"}
-            />
-            <Text
-              class={
-                isConflict
-                  ? "text-xs font-semibold text-destructive"
-                  : "text-xs font-semibold text-muted-foreground"
-              }
-            >
-              {changeGroupLabel(groupId)}
-            </Text>
-            <Badge
-              testID={`${rootId()}-change-count-${groupId}`}
-              variant={statusTone(groupId)}
-              size="sm"
-            >
-              {String(count)}
-            </Badge>
-          </View>
-          {groupId === "staged" && count > 0 ? (
-            <IconButton
-              testID={`${rootId()}-unstage-all-btn`}
-              icon="minus"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("explorer.changes.unstageAll")}
-              onPress={() =>
-                void handleUnstage(groupData?.files.map((f) => f.path) ?? [])
-              }
-            />
-          ) : (groupId === "unstaged" || groupId === "untracked") && count > 0 ? (
-            <IconButton
-              testID={`${rootId()}-stage-all-${groupId}-btn`}
-              icon="plus"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("explorer.changes.stageAll")}
-              onPress={() =>
-                void handleStage(groupData?.files.map((f) => f.path) ?? [])
-              }
-            />
-          ) : null}
-        </View>
-      );
-    }
-
-    const parsed = parseChangeNodeId(entry.id);
-    if (!parsed) {
-      return <Text class="text-sm text-foreground">{entry.label}</Text>;
-    }
-    const file = findChangeFile(parsed.group, parsed.path);
-    const dirHint = parentRelPath(parsed.path);
-    const isConflict = parsed.group === "conflicts";
-    const rowA11y = t("explorer.changes.itemA11y", {
-      group: changeGroupLabel(parsed.group),
-      path: parsed.path,
-      status: statusLabel(file?.status ?? "modified"),
-    });
-
-    return (
-      <View
-        testID={`${rootId()}-change-row-${parsed.group}-${parsed.path}`}
-        accessibilityLabel={rowA11y}
-        class={
-          isConflict
-            ? "flex-1 flex-row items-center justify-between gap-1.5 rounded-(--radius) bg-destructive/10 px-1 py-0.5"
-            : "flex-1 flex-row items-center justify-between gap-1.5"
-        }
-        style={{ paddingLeft: entry.depth * 12 }}
-      >
-        <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-          {isConflict ? (
-            <Icon name="alert-triangle" size="sm" tone="destructive" />
-          ) : (
-            <FileIcon fileName={entry.label} size="sm" />
-          )}
-          <View class="min-w-0 flex-1">
-            <Text
-              class={
-                isConflict
-                  ? "text-sm font-semibold text-destructive"
-                  : isMobile()
-                    ? "text-base text-foreground group-selected:font-medium group-selected:text-accent-foreground"
-                    : "text-sm text-foreground group-selected:font-medium group-selected:text-accent-foreground"
-              }
-            >
-              {entry.label}
-            </Text>
-            {dirHint ? (
-              <Text class="text-xs text-muted-foreground">{dirHint}</Text>
-            ) : null}
-          </View>
-        </View>
-
-        <View class="shrink-0 flex-row items-center gap-1">
-          <Badge variant={statusTone(parsed.group)} size="sm">
-            {statusLabel(file?.status ?? "modified")}
-          </Badge>
-          {parsed.group === "staged" ? (
-            <IconButton
-              testID={`${rootId()}-unstage-${parsed.path}`}
-              icon="minus"
-              size="sm"
-              variant="ghost"
-              disabled={busyPath() === parsed.path}
-              accessibilityLabel={`${t("explorer.changes.unstage")} ${parsed.path}`}
-              onPress={() => void handleUnstage([parsed.path])}
-            />
-          ) : (
-            <View class="flex-row items-center gap-0.5">
-              <IconButton
-                testID={`${rootId()}-stage-${parsed.path}`}
-                icon="plus"
-                size="sm"
-                variant="ghost"
-                disabled={busyPath() === parsed.path}
-                accessibilityLabel={`${t("explorer.changes.stage")} ${parsed.path}`}
-                onPress={() => void handleStage([parsed.path])}
-              />
-              {!isConflict ? (
-                <IconButton
-                  testID={`${rootId()}-discard-${parsed.path}`}
-                  icon="trash"
-                  size="sm"
-                  variant="ghost"
-                  disabled={busyPath() === parsed.path}
-                  accessibilityLabel={`${t("explorer.changes.discard")} ${parsed.path}`}
-                  onPress={() => void handleDiscard(parsed.path)}
-                />
-              ) : null}
-            </View>
-          )}
-        </View>
-      </View>
-    );
   };
 
   return (
@@ -1411,299 +973,99 @@ export function ExplorerSidebar(props: ExplorerSidebarProps): JSX.Element {
         }
         if (mode === "files") {
           return (
-            <View class="min-h-0 flex-1">
-              {() =>
-                showFilesSpinner() ? (
-                  <View class="flex-1 items-center justify-center gap-2 p-4">
-                    <Spinner />
-                    <Text class="text-xs text-muted-foreground">
-                      {t("explorer.loading")}
-                    </Text>
-                  </View>
-                ) : (
-                  <Tree
-                    ref={(ref) => {
-                      filesTreeRef = ref;
-                    }}
-                    testID={`${rootId()}-files-tree`}
-                    class="flex-1"
-                    reveal={false}
-                    reducedMotion={props.reducedMotion}
-                    items={fileTreeItems()}
-                    expanded={expandedPaths()}
-                    selected={selectedPath()}
-                    accessibilityLabel={t("explorer.files.treeLabel")}
-                    emptyTitle={t("explorer.files.emptyTitle")}
-                    emptyDescription={t("explorer.files.emptyDesc")}
-                    renderItem={renderFileRow}
-                    onExpandedChange={({ expanded }) => {
-                      const prev = expandedPaths();
-                      const prevSet = new Set(prev.map(normalizeRelPath));
-                      const nextSet = new Set(expanded.map(normalizeRelPath));
-                      for (const oldPath of prevSet) {
-                        if (!nextSet.has(oldPath)) {
-                          setExplorerExpanded(props.workspaceId, oldPath, false);
-                        }
-                      }
-                      for (const newPath of nextSet) {
-                        if (!prevSet.has(newPath)) {
-                          setExplorerExpanded(props.workspaceId, newPath, true);
-                          if (!getDirectoryListing(props.serverId, props.cwd, newPath)) {
-                            void loadDirectoryListing(
-                              props.hostId,
-                              props.serverId,
-                              props.cwd,
-                              newPath,
-                            ).catch((err) => errorMsg.set(String(err)));
-                          }
-                        }
-                      }
-                    }}
-                    onSelectedChange={({ selected }) => {
-                      setExplorerSelectedPath(props.workspaceId, selected);
-                    }}
-                    onItemPress={({ id }) => {
-                      filesTreeRef?.focus();
-                      if (lookupEntryKind(props.serverId, props.cwd, id) === "file") {
-                        handleOpenFile(id, false);
-                        if (focusTimer !== null) {
-                          clearTimeout(focusTimer);
-                        }
-                        focusTimer = setTimeout(() => {
-                          focusTimer = null;
-                          if (!sidebarDisposed) {
-                            filesTreeRef?.focus();
-                          }
-                        }, 0);
-                      }
-                    }}
-                    onAction={({ id }) => {
-                      if (lookupEntryKind(props.serverId, props.cwd, id) === "file") {
-                        handleOpenFile(id, true);
-                      }
-                    }}
-                  />
-                )
-              }
-            </View>
+            <ExplorerFilesTab
+              rootId={rootId}
+              cwd={props.cwd}
+              isMobile={isMobile}
+              showSpinner={showFilesSpinner}
+              items={fileTreeItems}
+              expandedPaths={expandedPaths}
+              selectedPath={selectedPath}
+              reducedMotion={props.reducedMotion}
+              editors={() => externalProjection().editors}
+              canUseNativePathActions={canUseNativePathActions}
+              revealTargetLabel={revealTargetLabel}
+              hasAddToChat={Boolean(props.onAddToChat)}
+              lookupEntryKind={(relPath) => lookupEntryKind(props.serverId, props.cwd, relPath)}
+              onExpandedChange={(expanded) => {
+                const prev = expandedPaths();
+                const prevSet = new Set(prev.map(normalizeRelPath));
+                const nextSet = new Set(expanded.map(normalizeRelPath));
+                for (const oldPath of prevSet) {
+                  if (!nextSet.has(oldPath)) {
+                    setExplorerExpanded(props.workspaceId, oldPath, false);
+                  }
+                }
+                for (const newPath of nextSet) {
+                  if (!prevSet.has(newPath)) {
+                    setExplorerExpanded(props.workspaceId, newPath, true);
+                    if (!getDirectoryListing(props.serverId, props.cwd, newPath)) {
+                      void loadDirectoryListing(
+                        props.hostId,
+                        props.serverId,
+                        props.cwd,
+                        newPath,
+                      ).catch((err) => errorMsg.set(String(err)));
+                    }
+                  }
+                }
+              }}
+              onSelectedChange={(selected) => setExplorerSelectedPath(props.workspaceId, selected)}
+              onOpenFile={handleOpenFile}
+              onNewFile={(parentPath) => openEntryDialog("newFile", parentPath)}
+              onNewFolder={(parentPath) => openEntryDialog("newFolder", parentPath)}
+              onAddToChat={props.onAddToChat}
+              onCopyPath={(value, label) => void copyToClipboard(value, label)}
+              onNativePathAction={(relPath, action) => void runNativePathAction(relPath, action)}
+              onDownload={(relPath) => void handleDownloadEntry(relPath)}
+              onOpenUpload={() => {
+                uploadDialogError.set(null);
+                uploadDialogOpen.set(true);
+              }}
+              onRename={(relPath, label) => openEntryDialog("rename", relPath, label)}
+              onDuplicate={(relPath) => void handleDuplicateEntry(relPath)}
+              onDelete={(relPath) => void handleDeleteEntry(relPath)}
+            />
           );
         }
         if (mode === "changes") {
           return (
-            <View class="min-h-0 flex-1 gap-2">
-              {() =>
-              checkoutStatus().hasConflicts ? (
-                <Surface
-                  testID={`${rootId()}-conflict-banner`}
-                  variant="muted"
-                  class="gap-2 border border-destructive/50 bg-destructive/10 p-2.5"
-                >
-                  <View class="flex-row items-center gap-1.5">
-                    <Icon name="alert-triangle" size="sm" tone="destructive" />
-                    <Text class="min-w-0 flex-1 text-xs font-semibold text-destructive">
-                      {t("explorer.changes.conflictBanner", {
-                        count: checkoutStatus().conflictFiles.length,
-                      })}
-                    </Text>
-                  </View>
-                  {props.onRequestResolveConflicts ? (
-                    <Button
-                      testID={`${rootId()}-resolve-conflicts-btn`}
-                      variant="destructive"
-                      size="sm"
-                      onPress={() =>
-                        props.onRequestResolveConflicts?.([
-                          ...checkoutStatus().conflictFiles,
-                        ])
-                      }
-                    >
-                      {t("explorer.changes.resolveWithAgent")}
-                    </Button>
-                  ) : null}
-                </Surface>
-              ) : null
-            }
-
-            <Tree
-              testID={`${rootId()}-changes-tree`}
-              class="flex-1"
-              reveal={false}
+            <ExplorerChangesTab
+              rootId={rootId}
+              isMobile={isMobile}
+              checkoutStatus={checkoutStatus}
+              changeGroups={changeGroups}
+              items={changeTreeItems}
+              expandedGroups={expandedChangeGroups}
+              selectedPath={() => treeState().selectedPath}
+              filterQuery={() => treeState().filterQuery}
+              busyPath={busyPath}
+              hasResolveConflicts={Boolean(props.onRequestResolveConflicts)}
               reducedMotion={props.reducedMotion}
-              items={changeTreeItems()}
-              expanded={expandedChangeGroups()}
-              selected={treeState().selectedPath}
-              showFileIcons={false}
-              accessibilityLabel={t("explorer.changes.treeLabel")}
-              emptyTitle={
-                treeState().filterQuery.trim().length > 0
-                  ? t("explorer.changes.noMatchTitle")
-                  : t("explorer.changes.emptyTitle")
-              }
-              emptyDescription={
-                treeState().filterQuery.trim().length > 0
-                  ? t("explorer.changes.noMatchDesc")
-                  : t("explorer.changes.emptyDesc")
-              }
-              renderItem={renderChangeRow}
-              onExpandedChange={({ expanded }) => expandedChangeGroups.set(expanded)}
-              onSelectedChange={({ selected }) => {
-                setExplorerSelectedPath(props.workspaceId, selected);
-              }}
-              onItemPress={({ id }) => {
-                const parsed = parseChangeNodeId(id);
-                if (parsed) handleOpenDiff(parsed.path, parsed.group, false);
-              }}
-              onAction={({ id }) => {
-                const parsed = parseChangeNodeId(id);
-                if (parsed) handleOpenDiff(parsed.path, parsed.group, true);
-              }}
+              changeGroupLabel={changeGroupLabel}
+              onExpandedChange={(expanded) => expandedChangeGroups.set(expanded)}
+              onSelectedChange={(selected) => setExplorerSelectedPath(props.workspaceId, selected)}
+              onOpenDiff={handleOpenDiff}
+              onStage={(paths) => void handleStage(paths)}
+              onUnstage={(paths) => void handleUnstage(paths)}
+              onDiscard={(relPath) => void handleDiscard(relPath)}
+              onRequestResolveConflicts={props.onRequestResolveConflicts}
             />
-          </View>
           );
         }
         return (
-          <View testID={`${rootId()}-commits-panel`} class="min-h-0 flex-1 gap-2">
-            {() => {
-              if (commitsLoading() && commits().length === 0) {
-                return (
-                  <View class="flex-1 items-center justify-center gap-2 p-4">
-                    <Spinner />
-                    <Text class="text-xs text-muted-foreground">
-                      {t("workspace.git.diff.commits.loading")}
-                    </Text>
-                  </View>
-                );
-              }
-              const err = commitsError();
-              if (err) {
-                return (
-                  <Surface
-                    testID={`${rootId()}-commits-error`}
-                    variant="muted"
-                    class="gap-2 border border-destructive/40 p-3"
-                  >
-                    <Text class="text-xs text-destructive">
-                      {t("workspace.git.diff.commits.loadError")}
-                    </Text>
-                    <Button
-                      testID={`${rootId()}-commits-retry-btn`}
-                      variant="outline"
-                      size="sm"
-                      onPress={() => void refreshCommits()}
-                    >
-                      {t("explorer.retry")}
-                    </Button>
-                  </Surface>
-                );
-              }
-              const q = filterQuery().trim().toLowerCase();
-              const filteredCommits = q
-                ? commits().filter(
-                    (c) =>
-                      c.subject.toLowerCase().includes(q) ||
-                      c.shortSha.toLowerCase().includes(q) ||
-                      c.authorName.toLowerCase().includes(q),
-                  )
-                : commits();
-
-              if (filteredCommits.length === 0) {
-                return (
-                  <View class="flex-1 items-center justify-center p-4">
-                    <Empty
-                      testID={`${rootId()}-commits-empty`}
-                      icon="git-commit-horizontal"
-                      title={t("workspace.git.diff.commits.empty")}
-                      description={t("workspace.git.diff.commits.noneAhead", {
-                        baseRef: t("workspace.git.diff.base"),
-                      })}
-                    />
-                  </View>
-                );
-              }
-
-              return (
-                <Scroll testID={`${rootId()}-commits-list`} class="min-h-0 flex-1">
-                  <View class="gap-0.5 p-1">
-                    {filteredCommits.map((commit, index) => {
-                      const isSelected = selectedCommitSha() === commit.sha;
-                      const isFirst = index === 0;
-                      const isLast = index === filteredCommits.length - 1;
-                      const relTime = formatRelativeCommitTime(commit.committedAt);
-                      return (
-                        <View class="gap-1">
-                          <Button
-                            testID={`${rootId()}-commit-row-${commit.shortSha}`}
-                            variant={isSelected ? "secondary" : "ghost"}
-                            size="sm"
-                            selected={isSelected}
-                            class="w-full justify-between px-2 py-1"
-                            onPress={() => void handleSelectCommit(commit)}
-                          >
-                            <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                              <View class="relative h-5 w-3 items-center justify-center">
-                                {!isFirst ? (
-                                  <View class="absolute top-0 h-2.5 w-px bg-tree-guide" />
-                                ) : null}
-                                <View class="size-2 rounded-full bg-primary" />
-                                {!isLast ? (
-                                  <View class="absolute bottom-0 h-2.5 w-px bg-tree-guide" />
-                                ) : null}
-                              </View>
-                              <Text class="w-14 shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
-                                {commit.shortSha}
-                              </Text>
-                              <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
-                                {commit.subject || commit.shortSha}
-                              </Text>
-                              {relTime ? (
-                                <Text class="shrink-0 text-xs text-muted-foreground tabular-nums">
-                                  {relTime}
-                                </Text>
-                              ) : null}
-                              <Icon
-                                name={isSelected ? "chevron-down" : "chevron-right"}
-                                size="xs"
-                                tone="muted-foreground"
-                              />
-                            </View>
-                          </Button>
-                          {() => {
-                            if (!isSelected) return null;
-                            if (selectedCommitDiffLoading()) {
-                              return (
-                                <View class="flex-row items-center gap-2 px-4 py-2">
-                                  <Spinner size="sm" />
-                                  <Text class="text-xs text-muted-foreground">
-                                    {t("explorer.loading")}
-                                  </Text>
-                                </View>
-                              );
-                            }
-                            const diffText = selectedCommitDiff();
-                            if (!diffText) return null;
-                            return (
-                              <Surface
-                                testID={`${rootId()}-commit-diff-${commit.shortSha}`}
-                                variant="muted"
-                                bordered
-                                class="mx-2 mb-1 max-h-40 overflow-hidden p-2"
-                              >
-                                <Scroll class="max-h-36">
-                                  <Text class="font-mono text-xs text-foreground">
-                                    {diffText.slice(0, 2000)}
-                                  </Text>
-                                </Scroll>
-                              </Surface>
-                            );
-                          }}
-                        </View>
-                      );
-                    })}
-                  </View>
-                </Scroll>
-              );
-            }}
-          </View>
+          <ExplorerCommitsTab
+            rootId={rootId}
+            commits={commits}
+            loading={commitsLoading}
+            error={commitsError}
+            filterQuery={filterQuery}
+            selectedCommitSha={selectedCommitSha}
+            selectedCommitDiff={selectedCommitDiff}
+            selectedCommitDiffLoading={selectedCommitDiffLoading}
+            onRetry={() => void refreshCommits()}
+            onSelectCommit={(commit) => void handleSelectCommit(commit)}
+          />
         );
       }}
 

@@ -32,7 +32,7 @@ import {
   type PluginComposerDraftHandle,
   type PluginNewWorkspaceHandle,
   type SerializedPluginAttachmentDescriptor,
-} from "./deep_slots";
+} from "./slots/index";
 
 export interface ComposerPluginSlotsBarProps {
   /** Controlled draft handle (never raw store mutators). */
@@ -291,7 +291,7 @@ export function NewWorkspacePluginItems(props: NewWorkspacePluginItemsProps): JS
         if (items.length === 0) {
           return (
             <Text class="text-xs text-muted-foreground">
-              {t("plugins.deepSlots.noNewWorkspaceItems")}
+              {t("plugins.interactionSlots.noNewWorkspaceItems")}
             </Text>
           );
         }
@@ -343,7 +343,7 @@ export function AttachmentSourcesPluginList(
         if (sources.length === 0) {
           return (
             <Text class="text-xs text-muted-foreground">
-              {t("plugins.deepSlots.noAttachmentSources")}
+              {t("plugins.interactionSlots.noAttachmentSources")}
             </Text>
           );
         }

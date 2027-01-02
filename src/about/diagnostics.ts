@@ -17,7 +17,7 @@ import {
   type DiagnosticsExportResultDto,
   type HostApi,
 } from "lyrel-native";
-import { hostsMirror } from "../components/directory_state";
+import { hostsMirror } from "../store/workspace_catalog_store";
 import {
   isAccessDeniedError,
   parseClientError,

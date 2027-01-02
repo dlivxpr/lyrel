@@ -1,5 +1,5 @@
 /**
- * Isolated test fixture for Slice 9 Ticket 08 cross-platform notifications,
+ * Isolated test fixture for cross-platform notifications,
  * optional Desktop `Tray`, `PermissionGuidance` recovery on `ERR_ACCESS_DENIED`,
  * `fcmDisabled` degradation, Web degradation, and cold-start deep-link guard.
  */

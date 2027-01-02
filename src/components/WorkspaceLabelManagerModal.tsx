@@ -11,7 +11,7 @@ import {
   Input,
   Select,
 } from "../ui";
-import { hostsMirror, mergedLabelsMirror, refreshDirectoryMirror, workspacesMirror } from "./directory_state";
+import { hostsMirror, mergedLabelsMirror, refreshDirectoryMirror, workspacesMirror } from "../store/workspace_catalog_store";
 
 /** Props for the cross-host Workspace label manager. */
 export interface WorkspaceLabelManagerModalProps {

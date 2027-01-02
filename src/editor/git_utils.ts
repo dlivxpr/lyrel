@@ -1,5 +1,5 @@
 /**
- * Defensive JSON parsers for Slice 3 `HostApi` Git / Branch / Stash RPC responses.
+ * Defensive JSON parsers for `HostApi` Git / Branch / Stash RPC responses.
  * Pure TypeScript with zero UI or native runtime dependencies.
  */
 

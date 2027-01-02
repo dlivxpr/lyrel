@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::oneshot;
 
-use crate::agent_types::{AgentOpenPatch, LaunchWrap};
+use crate::agents::{AgentOpenPatch, LaunchWrap};
 use crate::plugins::PluginRuntimeService;
 use crate::plugins::process::{PluginExitStatus, PluginProcessHandle};
 
@@ -627,10 +627,12 @@ impl PluginHookDispatcher {
         let mut by_name: BTreeMap<String, ResolvedPluginAgentTool> = BTreeMap::new();
 
         for (plugin_id, desc) in registered {
-            by_name.entry(desc.name.clone()).or_insert_with(|| ResolvedPluginAgentTool {
-                plugin_id: Some(plugin_id),
-                descriptor: desc,
-            });
+            by_name
+                .entry(desc.name.clone())
+                .or_insert_with(|| ResolvedPluginAgentTool {
+                    plugin_id: Some(plugin_id),
+                    descriptor: desc,
+                });
         }
 
         for raw in patched_tools {
@@ -731,12 +733,19 @@ impl PluginHookDispatcher {
             let handles = runtime.list_running_handles();
             handles
                 .iter()
-                .find(|h| h.registration.agent_tools.iter().any(|t| t.name == tool_name))
+                .find(|h| {
+                    h.registration
+                        .agent_tools
+                        .iter()
+                        .any(|t| t.name == tool_name)
+                })
                 .cloned()
                 .or_else(|| {
-                    handles
-                        .into_iter()
-                        .find(|h| h.registration.hooks.contains(&PluginHookName::AgentOpenBefore))
+                    handles.into_iter().find(|h| {
+                        h.registration
+                            .hooks
+                            .contains(&PluginHookName::AgentOpenBefore)
+                    })
                 })
         };
 

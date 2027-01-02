@@ -1,4 +1,4 @@
-//! Offline contract tests for Slice 3 Ticket 05:
+//! Offline contract tests for multi-**Forge** integration and auto-archive-on-merge:
 //! - Multi-**Forge** `ForgeService` trait & `ForgeRegistry` (5 brands / 3 adapter families)
 //! - Local fake `gh` / `glab` / `tea` binaries compiled with `rustc` (`shell: false`, zero internet)
 //! - Local loopback HTTP fixture verifying ZERO anonymous probes to unknown remote hosts
@@ -18,6 +18,7 @@ use std::time::Duration;
 use lyrel_daemon::auto_archive::{
     AutoArchiveCoordinator, AutoArchiveGateFailure, AutoArchiveInput,
 };
+use lyrel_daemon::context::SharedDaemonState;
 use lyrel_daemon::database::DaemonDatabase;
 use lyrel_daemon::forge::github::GraphQlBudgetConfig;
 use lyrel_daemon::forge::{
@@ -25,7 +26,7 @@ use lyrel_daemon::forge::{
     probe_http_json_guarded,
 };
 use lyrel_daemon::git_cli::{GitRunOptions, find_kept_commit_ref, head_commit, run_git_checked};
-use lyrel_daemon::http_server::{DaemonHttpServer, SharedDaemonState};
+use lyrel_daemon::http::DaemonHttpServer;
 use lyrel_daemon::workspaces::WorkspaceRegistry;
 use lyrel_daemon::worktrees::{
     BranchAction, CreateWorkspaceOptions, WorkspaceIsolation, create_workspace,
@@ -42,7 +43,6 @@ struct FakeForgeBins {
     glab: PathBuf,
     tea: PathBuf,
 }
-
 
 fn fake_bins() -> &'static FakeForgeBins {
     static BINS: OnceLock<FakeForgeBins> = OnceLock::new();
@@ -812,7 +812,13 @@ async fn ws_pr_status_triggers_auto_archive_on_open_to_merged_transition() {
     fs::write(&body_path, format!(r#"{{"number":77,"title":"Done","url":"{pr_url}","state":"MERGED","isDraft":false,"headRefName":"feat/auto-archive","headRefOid":"{sha}","baseRefName":"main","mergeable":"MERGEABLE","author":{{"login":"alice"}},"statusCheckRollup":[]}}"#)).unwrap();
     let fake_gh = crate::support::cached_fake("gh");
     let mut cfg = forge_config_with_fakes(GraphQlBudgetConfig::default());
-    cfg.gh = ForgeCliExecutable::with_prefix(fake_gh, vec!["--fake-gh-pr-view-file".to_owned(), body_path.to_string_lossy().into_owned()]);
+    cfg.gh = ForgeCliExecutable::with_prefix(
+        fake_gh,
+        vec![
+            "--fake-gh-pr-view-file".to_owned(),
+            body_path.to_string_lossy().into_owned(),
+        ],
+    );
     let registry = Arc::new(ForgeRegistry::new(cfg));
     // Seed previous state as `open` for this worktree + PR URL.
     registry.record_and_swap_pr_state(&wt_path, Some("open".to_owned()), Some(pr_url.to_owned()));

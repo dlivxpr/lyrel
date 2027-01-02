@@ -1,4 +1,4 @@
-//! Offline Fake Executable + Golden Fixture contract tests for Slice 2 Ticket 02:
+//! Offline Fake Executable + Golden Fixture contract tests for Claude Code and Codex providers:
 //! - Direct pure-Rust **Claude Code** provider (`claude` CLI `stream-json` stdio)
 //! - Direct pure-Rust **Codex** provider (`codex app-server` JSON-RPC stdio)
 //! - Daemon registration of both providers with `CatalogRefreshPolicy::Background`
@@ -10,21 +10,21 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc};
+use std::sync::Arc;
 use std::time::Duration;
 
 use lyrel_daemon::access::{
     AccessService, ActiveSessionRegistry, DaemonKeyPair, NoopSignInPluginHook,
 };
-use lyrel_daemon::agent_manager::CreateAgentInput;
-use lyrel_daemon::agent_types::{
+use lyrel_daemon::agents::CreateAgentInput;
+use lyrel_daemon::agents::{
     AgentPromptInput, AgentSession, AgentSessionConfig, AgentStatus, AgentStreamEvent,
     CatalogRefreshPolicy, LaunchWrap, McpSessionEndpoint, PermissionResponse, ProviderClient,
     QuestionAnswer, RewindResult, RewindScope, SteerOptions, SteerResult, ToolPolicy,
     UnmatchedToolPolicy,
 };
+use lyrel_daemon::context::SharedDaemonState;
 use lyrel_daemon::database::DaemonDatabase;
-use lyrel_daemon::http_server::SharedDaemonState;
 use lyrel_daemon::managed_processes::ManagedProcessLedger;
 use lyrel_daemon::owned_subscriptions::SessionDelivery;
 use lyrel_daemon::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
@@ -42,7 +42,6 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 // ── Shared rustc-compiled fake executables ──────────────────────────────────
-
 
 fn fake_claude_bin() -> PathBuf {
     crate::support::cached_fake("fake_claude")

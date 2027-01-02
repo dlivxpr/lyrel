@@ -6,7 +6,7 @@
  * timeline sync, or UI rendering.
  */
 import { HostRuntime } from "lyrel-native";
-import { hostsMirror } from "../components/directory_state";
+import { hostsMirror } from "../store/workspace_catalog_store";
 
 /** Matches Daemon `PRESENCE_THRESHOLD_MS` (`3` minutes). */
 export const PRESENCE_THRESHOLD_MS = 180_000;

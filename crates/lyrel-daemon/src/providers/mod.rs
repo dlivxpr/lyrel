@@ -5,28 +5,33 @@
 //! - [`jsonl_rpc`]: Shared line-delimited JSONL stdio transport
 //! - [`pi`]: Pi CLI (`pi --mode rpc`)
 //! - [`omp`]: OMP CLI (`omp --mode rpc-ui`, default-disabled opt-in)
-//! - [`acp_client`]: Shared ndjson stdio ACP client, bounded line reader, permission ordering
+//! - [`acp`]: Shared ndjson stdio ACP client, bounded line reader, permission ordering
 //! - [`acp_providers`]: Copilot, Cursor, Kimi, Kiro, Trae, 6 former built-in plugin ACP providers,
 //!   and **Custom command providers** (`extends: "acp"`)
 //! - [`muse_msp`]: Pure-Rust **Muse Code** MSP JSON-RPC 2.0 adapter (`muse serve`)
 
-pub mod acp_client;
+pub mod acp;
 pub mod acp_providers;
 pub mod claude_code;
 pub mod codex;
+pub mod history_common;
 pub mod jsonl_rpc;
+pub mod mock_providers;
 pub mod muse_msp;
 pub mod omp;
 pub mod opencode;
 pub mod pi;
+pub mod provider_installation;
+pub mod provider_instances;
+pub mod provider_snapshots;
 
 use std::sync::Arc;
 
-use crate::agent_types::ProviderClient;
+use crate::agents::ProviderClient;
 use crate::managed_processes::ManagedProcessLedger;
-use crate::tool_catalog::LyrelToolCatalog;
+use crate::mcp_tools::LyrelToolCatalog;
 
-pub use acp_client::{
+pub use acp::{
     ACP_PROTOCOL_VERSION, AcpClientConfig, AcpConfigOption, AcpConfigSelectOption,
     AcpModelDiscoveryMode, AcpPermissionDecision, AcpProvider, AcpProviderSpec, AcpSession,
     DEFAULT_ACP_MAX_LINE_BYTES, DEFAULT_ACP_REQUEST_TIMEOUT, evaluate_acp_permission,

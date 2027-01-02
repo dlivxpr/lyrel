@@ -16,16 +16,19 @@ import {
   type RichComposerHandle,
 } from "../composer";
 import {
-  applyDiffStreamEvent,
   getActiveDiffCompareKey,
-  getComposerDraft,
-  getGitDiff,
+  getReviewAttachmentMirror,
   getReviewDrafts,
-  resetCodeWorkflowStore,
+  resetCodeReviewStore,
   setActiveDiffScope,
   setDiffFocusTarget,
+} from "../store/code_review_store";
+import {
+  applyDiffStreamEvent,
+  getGitDiff,
+  resetRepositorySurfaceStore,
   setGitDiff,
-} from "../store";
+} from "../store/repository_surface_store";
 import { Badge, Button, Surface } from "../ui";
 import {
   ChangesSidePane,
@@ -34,7 +37,7 @@ import {
   type LoadedDiffEntryResult,
 } from "./index";
 
-export const DIFF_FIXTURE_STORAGE_KEY = "lyrel.fixture.slice3.t09";
+export const DIFF_FIXTURE_STORAGE_KEY = "lyrel.fixture.diff_review";
 
 export interface DiffReviewFixtureConfig {
   hostId: string;
@@ -45,7 +48,7 @@ export interface DiffReviewFixtureConfig {
   agentA?: string;
   agentB?: string;
   forceDesktop: boolean;
-  mode: "daemon" | "two_text" | "fallback" | "changes_side_pane" | "slice_b";
+  mode: "daemon" | "two_text" | "fallback" | "changes_side_pane" | "focus_and_handoff";
   draftTarget?: boolean;
   emptyFilesInitial?: boolean;
   loadDelayMs?: number;
@@ -176,7 +179,7 @@ function makeEmptyFilesSnapshot(): DiffSnapshotDto {
   };
 }
 
-function makeSliceBSnapshot(scope: "default" | "unstaged" | "staged"): DiffSnapshotDto {
+function makeFocusHandoffSnapshot(scope: "default" | "unstaged" | "staged"): DiffSnapshotDto {
   const suffix = scope === "unstaged" ? "unstaged" : scope === "staged" ? "staged" : "all";
   return {
     slot: 4,
@@ -276,7 +279,7 @@ function makeSliceBSnapshot(scope: "default" | "unstaged" | "staged"): DiffSnaps
 export function DiffReviewFixture(): JSX.Element {
   const cfg = signal<DiffReviewFixtureConfig | null>(null);
   const activeWs = signal<"A" | "B">("A");
-  const mode = signal<"daemon" | "two_text" | "fallback" | "changes_side_pane" | "slice_b">("daemon");
+  const mode = signal<"daemon" | "two_text" | "fallback" | "changes_side_pane" | "focus_and_handoff">("daemon");
   const statusText = signal("booting");
   const diffEvents = signal(0);
   const compareKey = signal<string | undefined>(undefined);
@@ -312,7 +315,7 @@ export function DiffReviewFixture(): JSX.Element {
     if (!c) return null;
     if (mode() === "fallback") return makeFallbackSnapshot();
     if (mode() === "two_text") return null;
-    if (mode() === "slice_b") {
+    if (mode() === "focus_and_handoff") {
       return getGitDiff(c.serverId, c.cwd, getActiveDiffCompareKey(activeWsId()));
     }
     return getGitDiff(c.serverId, c.cwd, compareKey());
@@ -386,7 +389,8 @@ export function DiffReviewFixture(): JSX.Element {
         statusText.set("missing_config");
         return;
       }
-      resetCodeWorkflowStore();
+      resetRepositorySurfaceStore();
+resetCodeReviewStore();
       draftStore.reset();
       const parsed = JSON.parse(raw) as DiffReviewFixtureConfig;
       mode.set(parsed.mode);
@@ -395,7 +399,7 @@ export function DiffReviewFixture(): JSX.Element {
       if (parsed.mode === "daemon") {
         await HostRuntime.hosts();
         await subscribeDaemonDiff(parsed);
-      } else if (parsed.mode === "slice_b") {
+      } else if (parsed.mode === "focus_and_handoff") {
         if (parsed.emptyFilesInitial) {
           setGitDiff(parsed.serverId, parsed.cwd, makeEmptyFilesSnapshot(), "default");
           setDiffFocusTarget(parsed.wsA, {
@@ -404,11 +408,11 @@ export function DiffReviewFixture(): JSX.Element {
             nonce: ++focusNonce,
           });
         } else {
-          setGitDiff(parsed.serverId, parsed.cwd, makeSliceBSnapshot("default"), "default");
-          setGitDiff(parsed.serverId, parsed.cwd, makeSliceBSnapshot("unstaged"), "unstaged");
-          setGitDiff(parsed.serverId, parsed.cwd, makeSliceBSnapshot("staged"), "staged");
+          setGitDiff(parsed.serverId, parsed.cwd, makeFocusHandoffSnapshot("default"), "default");
+          setGitDiff(parsed.serverId, parsed.cwd, makeFocusHandoffSnapshot("unstaged"), "unstaged");
+          setGitDiff(parsed.serverId, parsed.cwd, makeFocusHandoffSnapshot("staged"), "staged");
         }
-        statusText.set("ready_slice_b");
+        statusText.set("ready_focus_and_handoff");
       } else {
         statusText.set("ready");
       }
@@ -521,7 +525,7 @@ export function DiffReviewFixture(): JSX.Element {
             {() => `drafts:${getReviewDrafts(activeWsId()).length}`}
           </Text>
           <Text testID="fixture-ws-att-count" class="font-mono text-xs text-muted-foreground">
-            {() => `wsAtts:${getComposerDraft(activeWsId()).attachments.length}`}
+            {() => `wsAtts:${getReviewAttachmentMirror(activeWsId()).attachments.length}`}
           </Text>
           <Text testID="fixture-hunk-action" class="font-mono text-xs text-muted-foreground">
             {() => `hunk:${lastHunkAction()}`}
@@ -563,7 +567,7 @@ export function DiffReviewFixture(): JSX.Element {
                 serverId={c.serverId}
                 cwd={c.cwd}
                 agentOrDraftId={activeAgentId()}
-                snapshot={mode() === "slice_b" ? undefined : activeSnapshot()}
+                snapshot={mode() === "focus_and_handoff" ? undefined : activeSnapshot()}
                 oldValue={mode() === "two_text" ? oldText() : undefined}
                 newValue={mode() === "two_text" ? newText() : undefined}
                 filePath={mode() === "two_text" ? "src/sample.ts" : undefined}

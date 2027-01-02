@@ -1,14 +1,14 @@
 import { mount, signal, Storage, Text, View, type JSX } from "nsh";
 import { HostRuntime, type CreateWorktreeFromForgeInputDto, type ForgeDefinitionDto, type HostApi } from "lyrel-native";
 import { ArchivedWorkspacesDialog } from "../components/WorkspaceArchiveFlow";
-import { NewWorkspaceDialog } from "../composer/ProjectWorkspaceDialogs";
+import { NewWorkspaceDialog } from "../workspace/NewWorkspaceDialog";
 import { DiffReviewPanel } from "../diff/DiffReviewPanel";
-import { resetCodeWorkflowStore } from "../store/code_workflow_store";
+import { resetRepositorySurfaceStore } from "../store/repository_surface_store";
 import { Button, Surface } from "../ui";
 import { ChangeRequestPanel, type ForgeViewDiffTarget } from "./ChangeRequestPanel";
-import type { ForgeSearchItem } from "./registry";
+import type { ForgeSearchItem } from "./response_normalizer";
 
-export const FORGE_FIXTURE_STORAGE_KEY = "lyrel.fixture.slice3.t11";
+export const FORGE_FIXTURE_STORAGE_KEY = "lyrel.fixture.forge_panel";
 
 export interface ForgeFixtureConfig {
   readonly hostId: string;
@@ -142,7 +142,7 @@ export function ForgePanelFixture(): JSX.Element {
 
   void Storage.getItem(FORGE_FIXTURE_STORAGE_KEY).then((raw) => {
     if (!raw) return;
-    resetCodeWorkflowStore();
+    resetRepositorySurfaceStore();
     cfg.set(JSON.parse(raw) as ForgeFixtureConfig);
   });
 

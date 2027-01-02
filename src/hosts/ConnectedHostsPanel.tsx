@@ -9,7 +9,7 @@ import {
   type ConnectedHostUpdateInputDto,
   type HostApi,
 } from "lyrel-native";
-import { hostsMirror } from "../components/directory_state";
+import { hostsMirror } from "../store/workspace_catalog_store";
 import { parseClientError } from "../runtime/errors";
 import {
   getHostBadgeMode,
@@ -232,7 +232,7 @@ export function ConnectedHostsPanel(props: ConnectedHostsPanelProps): JSX.Elemen
     }
   };
 
-  // Reload & reset transient form state whenever target host changes (STD-07).
+  // Reload & reset transient form state whenever target host changes.
   effect(() => {
     const hid = resolvedHostId();
     const hasInjected = Boolean(props.client);
@@ -391,7 +391,7 @@ export function ConnectedHostsPanel(props: ConnectedHostsPanelProps): JSX.Elemen
     const pinnedDisplay = host.serverId ?? t("hosts.identityConflict.nonePinned");
     const capturedHostId = resolvedHostId();
     const capturedSeq = loadSeq;
-    // Set pending lock BEFORE AlertDialog so duplicate triggers cannot race while open (STD-07).
+    // Set pending lock BEFORE AlertDialog so duplicate triggers cannot race while open.
     saving.set(true);
     let confirm;
     try {
@@ -487,7 +487,7 @@ export function ConnectedHostsPanel(props: ConnectedHostsPanelProps): JSX.Elemen
     const hostDisplay = host.label ?? host.registrationId;
     const capturedHostId = resolvedHostId();
     const capturedSeq = loadSeq;
-    // Lock BEFORE AlertDialog so duplicate triggers and host switches cannot race (STD-07).
+    // Lock BEFORE AlertDialog so duplicate triggers and host switches cannot race.
     busyId.set(host.registrationId);
     let confirm;
     try {

@@ -21,13 +21,13 @@ use serde_json::Value;
 
 use crate::audio_engine::{
     AudioCaptureSession, AudioLevelMeter, AudioProcessor, CODE_INVALID_AUDIO_FORMAT,
-    PCM_FORMAT_MIME, SAMPLE_RATE_HZ, SoftwareDspProcessor, audio_error,
-    i16_slice_to_pcm16le_bytes, pcm16le_bytes_to_i16, resample_mono_pcm16le,
+    PCM_FORMAT_MIME, SAMPLE_RATE_HZ, SoftwareDspProcessor, audio_error, i16_slice_to_pcm16le_bytes,
+    pcm16le_bytes_to_i16, resample_mono_pcm16le,
 };
-use crate::keep_awake::KeepAwakeController;
-use crate::slice7_dto::{
+use crate::dto::speech_voice::{
     DictationStartInputDto, DictationStateDto, VoiceModeResultDto, VoiceSessionStateDto,
 };
+use crate::keep_awake::KeepAwakeController;
 
 /// Maximum queued local TTS playback samples retained per host (~60 s at 16 kHz mono).
 const MAX_PLAYBACK_SAMPLES: usize = (SAMPLE_RATE_HZ as usize) * 60;
@@ -1301,7 +1301,8 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_dictation_capture_drives_meter_and_drains_chunks_while_permission_denial_blocks_start() {
+    fn synthetic_dictation_capture_drives_meter_and_drains_chunks_while_permission_denial_blocks_start()
+     {
         let (bridge, ka, _) = make_bridge();
 
         // 1. Permission denied must fail immediately without holding KeepAwake.
@@ -1382,7 +1383,12 @@ mod tests {
             }),
         );
         assert_eq!(bridge.voice_session_state("h1").queued_playback_bytes, 0);
-        assert!(bridge.voice_session_state("h1").pending_playback_ids.is_empty());
+        assert!(
+            bridge
+                .voice_session_state("h1")
+                .pending_playback_ids
+                .is_empty()
+        );
 
         bridge.set_output_muted("h1", false);
         assert!(!bridge.output_muted("h1"));
@@ -1399,7 +1405,10 @@ mod tests {
                 }
             }),
         );
-        assert_eq!(bridge.voice_session_state("h1").queued_playback_bytes, 1_600);
+        assert_eq!(
+            bridge.voice_session_state("h1").queued_playback_bytes,
+            1_600
+        );
     }
 
     #[test]
@@ -1425,7 +1434,10 @@ mod tests {
                 }
             }),
         );
-        assert_eq!(bridge.voice_session_state("h1").queued_playback_bytes, 1_600);
+        assert_eq!(
+            bridge.voice_session_state("h1").queued_playback_bytes,
+            1_600
+        );
 
         // cleanup_on_disconnect must also clear output_muted.
         bridge.set_output_muted("h1", true);

@@ -1,7 +1,6 @@
 /**
- * Paseo-aligned Settings → About section (`{ kind: "settings", section: "about" }`).
+ * Settings -> About section (`{ kind: "settings", section: "about" }`).
  *
- * Structure matches `paseo/packages/app/src/screens/settings-screen.tsx`:
  * 1. **About** card: App version, What's new (Changelog modal), and on Desktop:
  *    Release channel, Automatic updates, App updates (with sidecar parity checks).
  *    Non-dev native builds also expose a compact UI Hot Update (OTA) row.
@@ -17,21 +16,19 @@ import { parseClientError } from "../runtime/errors";
 import {
   AlertDialog,
   Button,
-  SegmentedControl,
   SettingsCard,
   SettingsDetailRow,
   SettingsRow,
   SettingsSection,
-  StatusPill,
-  type StatusPillTone,
 } from "../ui";
 import { playThinkingCue } from "../voice/thinkingCue";
 import { AppDiagnosticModal } from "./AppDiagnosticModal";
 import { type ChangelogEntry } from "./changelog";
 import { ChangelogModal } from "./ChangelogModal";
+import { DesktopBinaryUpdateCard, formatVersionBadge } from "./DesktopBinaryUpdateCard";
 import type { DiagnosticsAdapter } from "./diagnostics";
+import { OtaBundleUpdateCard } from "./OtaBundleUpdateCard";
 import {
-  computeDownloadPercent,
   createDefaultAboutUpdaterAdapter,
   isPackageUpdateAllowed,
   isUpdaterInstallAllowed,
@@ -63,37 +60,6 @@ export interface AboutSettingsSectionProps {
   changelog?: readonly ChangelogEntry[];
   /** Optional stable test identifier prefix. */
   testID?: string;
-}
-
-function sidecarBadgeMeta(action: string): { tone: StatusPillTone; label: string } {
-  switch (action) {
-    case "ready":
-      return { tone: "success", label: t("about.sidecarReady") };
-    case "startRequired":
-      return { tone: "info", label: t("about.sidecarStartRequired") };
-    case "replaceManaged":
-      return { tone: "warning", label: t("about.sidecarReplaceManaged") };
-    case "attachOnlyWarning":
-      return { tone: "warning", label: t("about.sidecarAttachOnlyWarning") };
-    case "sidecarMissing":
-      return { tone: "destructive", label: t("about.sidecarMissing") };
-    case "sidecarMismatch":
-      return { tone: "destructive", label: t("about.sidecarMismatch") };
-    default:
-      return { tone: "muted", label: action };
-  }
-}
-
-function autoUpdateDescription(mode: AutoUpdateMode): string {
-  if (mode === "off") return t("settings.about.autoUpdate.descriptions.off");
-  if (mode === "notify") return t("settings.about.autoUpdate.descriptions.notify");
-  return t("settings.about.autoUpdate.descriptions.automatic");
-}
-
-function formatVersionBadge(version: string | null | undefined): string {
-  const raw = (version ?? "").trim();
-  if (!raw) return "—";
-  return raw.startsWith("v") || raw.startsWith("V") ? raw : `v${raw}`;
 }
 
 export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Element {
@@ -203,8 +169,9 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
         updaterState.set({ kind: "available", update });
       }
     } catch (err) {
-      if (disposed) return;
-      updaterState.set({ kind: "error", message: parseClientError(err).message });
+      if (!disposed) {
+        updaterState.set({ kind: "error", message: parseClientError(err).message });
+      }
     }
   };
 
@@ -454,85 +421,6 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
     return t("settings.about.thisDevice");
   };
 
-  const updaterHintText = (): string => {
-    if (info().development) {
-      return t("about.updaterUnavailableDev");
-    }
-    const st = updaterState();
-    switch (st.kind) {
-      case "idle":
-        return t("about.updaterIdle");
-      case "checking":
-        return t("about.updaterChecking");
-      case "upToDate":
-        return t("about.updaterUpToDate");
-      case "available":
-        return st.update.canInstall
-          ? t("about.updaterAvailable", { version: st.update.version })
-          : t("about.updaterAvailableManual", { version: st.update.version });
-      case "downloading": {
-        const pct = computeDownloadPercent(st.progress);
-        return pct !== null && typeof st.progress.total === "number"
-          ? t("about.updaterDownloadingRatio", {
-              received: String(st.progress.received),
-              total: String(st.progress.total),
-              percent: String(pct),
-            })
-          : t("about.updaterDownloadingBytes", {
-              received: String(st.progress.received),
-            });
-      }
-      case "readyToInstall":
-        return t("settings.about.updates.readyToInstall", {
-          version: formatVersionBadge(st.update.version),
-        });
-      case "installing":
-        return t("settings.about.updates.installing");
-      case "scheduledQuit":
-        return t("about.updaterScheduledQuit");
-      case "error":
-        return st.message;
-    }
-  };
-
-  const otaHintText = (): string => {
-    const st = otaState();
-    switch (st.kind) {
-      case "idle":
-        return t("about.otaIdle");
-      case "checking":
-        return t("about.otaChecking");
-      case "upToDate":
-        return t("about.otaUpToDate");
-      case "available":
-        return t("about.otaAvailable", {
-          version: st.pkg.version,
-          build: String(st.pkg.build),
-        });
-      case "downloading": {
-        const pct = computeDownloadPercent(st.progress);
-        return pct !== null && typeof st.progress.total === "number"
-          ? t("about.otaDownloadingRatio", {
-              received: String(st.progress.received),
-              total: String(st.progress.total),
-              percent: String(pct),
-            })
-          : t("about.otaDownloadingBytes", {
-              received: String(st.progress.received),
-            });
-      }
-      case "readyToRestart":
-        return t("about.otaReady", {
-          version: st.pkg.version,
-          build: String(st.pkg.build),
-        });
-      case "restarting":
-        return t("about.otaRestarting");
-      case "error":
-        return t("about.otaError", { message: st.message });
-    }
-  };
-
   return (
     <View testID={baseId()} class="gap-6">
       {/* Section 1: About */}
@@ -557,243 +445,39 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
             onPress={() => changelogOpen.set(true)}
           />
 
-          {() => {
-            if (!isDesktop()) return null;
-            return (
-              <View>
-                <SettingsRow
-                  label={t("settings.about.releaseChannel.label")}
-                  hint={
-                    updateChannel() === "beta"
-                      ? t("settings.about.releaseChannel.nightlyDescription")
-                      : t("settings.about.releaseChannel.description")
-                  }
-                  control={
-                    <SegmentedControl
-                      testID={`${baseId()}-channel-select`}
-                      accessibilityLabel={t("settings.about.releaseChannel.label")}
-                      size="sm"
-                      value={updateChannel()}
-                      disabled={
-                        !canInstall() ||
-                        updaterState().kind === "checking" ||
-                        updaterState().kind === "downloading" ||
-                        updaterState().kind === "installing"
-                      }
-                      items={[
-                        { value: "stable", label: t("settings.about.releaseChannel.stable") },
-                        { value: "beta", label: t("settings.about.releaseChannel.nightly") },
-                      ]}
-                      onChange={({ value }) => void handleChannelChange(value)}
-                    />
-                  }
-                />
-                <SettingsRow
-                  label={t("settings.about.autoUpdate.label")}
-                  hint={autoUpdateDescription(autoUpdateMode())}
-                  control={
-                    <SegmentedControl
-                      testID={`${baseId()}-auto-update-select`}
-                      accessibilityLabel={t("settings.about.autoUpdate.label")}
-                      size="sm"
-                      value={autoUpdateMode()}
-                      disabled={!canInstall()}
-                      items={[
-                        { value: "automatic", label: t("settings.about.autoUpdate.options.automatic") },
-                        { value: "notify", label: t("settings.about.autoUpdate.options.notify") },
-                        { value: "off", label: t("settings.about.autoUpdate.options.off") },
-                      ]}
-                      onChange={({ value }) => handleAutoUpdateModeChange(value)}
-                    />
-                  }
-                />
-                <SettingsRow
-                  label={t("settings.about.updates.label")}
-                  hint={updaterHintText()}
-                  error={updaterState().kind === "error" ? (updaterState() as { kind: "error"; message: string }).message : null}
-                  control={
-                    <View class="flex-row flex-wrap items-center gap-2">
-                      <Button
-                        testID={`${baseId()}-check-updates-btn`}
-                        variant="outline"
-                        size="sm"
-                        loading={updaterState().kind === "checking"}
-                        disabled={
-                          !canInstall() ||
-                          updaterState().kind === "checking" ||
-                          updaterState().kind === "downloading" ||
-                          updaterState().kind === "installing"
-                        }
-                        onPress={() => void handleCheck()}
-                      >
-                        {updaterState().kind === "checking"
-                          ? t("settings.about.updates.checking")
-                          : t("settings.about.updates.check")}
-                      </Button>
-
-                      {() => {
-                        const st = updaterState();
-                        if (st.kind === "available" && st.update.canInstall) {
-                          return (
-                            <Button
-                              testID={`${baseId()}-download-update-btn`}
-                              variant="primary"
-                              size="sm"
-                              onPress={() => void handleDownload()}
-                            >
-                              {t("settings.about.updates.downloadTo", {
-                                version: formatVersionBadge(st.update.version),
-                              })}
-                            </Button>
-                          );
-                        }
-                        if (st.kind === "downloading") {
-                          return (
-                            <Button
-                              testID={`${baseId()}-cancel-download-btn`}
-                              variant="outline"
-                              size="sm"
-                              onPress={handleCancelDownload}
-                            >
-                              {t("about.cancelDownloadAction")}
-                            </Button>
-                          );
-                        }
-                        if (st.kind === "readyToInstall") {
-                          return (
-                            <View class="flex-row items-center gap-1.5">
-                              <Button
-                                testID={`${baseId()}-install-quit-btn`}
-                                variant="outline"
-                                size="sm"
-                                onPress={() => void handleInstallOnQuit()}
-                              >
-                                {t("about.installOnQuitAction")}
-                              </Button>
-                              <Button
-                                testID={`${baseId()}-install-restart-btn`}
-                                variant="primary"
-                                size="sm"
-                                onPress={() => void handleInstallAndRestart()}
-                              >
-                                {t("settings.about.updates.updateTo", {
-                                  version: formatVersionBadge(st.update.version),
-                                })}
-                              </Button>
-                            </View>
-                          );
-                        }
-                        return (
-                          <Button
-                            testID={`${baseId()}-update-action-btn`}
-                            variant="primary"
-                            size="sm"
-                            disabled
-                          >
-                            {t("settings.about.updates.update")}
-                          </Button>
-                        );
-                      }}
-                    </View>
-                  }
-                />
-
-                {() => {
-                  const st = updaterState();
-                  if (st.kind !== "downloading") return null;
-                  const pct = computeDownloadPercent(st.progress);
-                  if (pct === null) return null;
-                  return (
-                    <View class="border-b border-border px-4 pb-3.5 last:border-b-0">
-                      <View class="h-1.5 w-full overflow-hidden rounded-full bg-secondary">
-                        <View
-                          class="h-full rounded-full bg-primary"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </View>
-                    </View>
-                  );
-                }}
-
-                {() => {
-                  const coord = sidecarInfo();
-                  if (!sidecarChecked() || !coord) return null;
-                  const meta = sidecarBadgeMeta(coord.action);
-                  return (
-                    <View
-                      testID={`${baseId()}-sidecar-card`}
-                      class="gap-1 border-b border-border bg-surface-0 px-4 py-3 last:border-b-0"
-                    >
-                      <View class="flex-row items-center justify-between gap-2">
-                        <Text class="text-xs font-medium text-foreground">
-                          {t("about.sidecarHeading")}
-                        </Text>
-                        <StatusPill testID={`${baseId()}-sidecar-pill`} size="sm" dot tone={meta.tone}>
-                          {meta.label}
-                        </StatusPill>
-                      </View>
-                      <Text class="text-xs text-muted-foreground">{coord.guidance}</Text>
-                      {!coord.updateSafeWithoutLocking ? (
-                        <Text class="text-xs text-warning">
-                          {t("about.sidecarLockRiskLabel")}
-                        </Text>
-                      ) : null}
-                    </View>
-                  );
-                }}
-              </View>
-            );
-          }}
-
-          {() => {
-            if (!canOta()) return null;
-            const st = otaState();
-            return (
-              <SettingsRow
-                testID={`${baseId()}-ota-row`}
-                label={t("about.otaHeading")}
-                hint={otaHintText()}
-                controlLayout={st.kind === "available" || st.kind === "readyToRestart" ? "stacked" : "intrinsic"}
-                control={
-                  <View class="flex-row flex-wrap items-center gap-1.5">
-                    {st.kind === "available" ? (
-                      <Button
-                        testID={`${baseId()}-ota-download-btn`}
-                        variant="primary"
-                        size="sm"
-                        onPress={() => void handleOtaDownload()}
-                      >
-                        {t("about.otaDownloadAction")}
-                      </Button>
-                    ) : st.kind === "readyToRestart" ? (
-                      <Button
-                        testID={`${baseId()}-ota-restart-btn`}
-                        variant="primary"
-                        size="sm"
-                        onPress={() => void handleOtaRestart()}
-                      >
-                        {t("about.otaRestartAction")}
-                      </Button>
-                    ) : null}
-                    <Button
-                      testID={`${baseId()}-ota-check-btn`}
-                      variant="outline"
-                      size="sm"
-                      loading={st.kind === "checking"}
-                      disabled={
-                        st.kind === "checking" ||
-                        st.kind === "downloading" ||
-                        st.kind === "restarting"
-                      }
-                      onPress={() => void handleOtaCheck()}
-                    >
-                      {t("about.otaCheckAction")}
-                    </Button>
-                  </View>
-                }
+          {() =>
+            isDesktop() ? (
+              <DesktopBinaryUpdateCard
+                baseId={baseId()}
+                isDevelopment={Boolean(info().development)}
+                canInstall={canInstall()}
+                updateChannel={updateChannel()}
+                autoUpdateMode={autoUpdateMode()}
+                updaterState={updaterState()}
+                sidecarInfo={sidecarInfo()}
+                sidecarChecked={sidecarChecked()}
+                onChannelChange={(value) => void handleChannelChange(value)}
+                onAutoUpdateModeChange={handleAutoUpdateModeChange}
+                onCheck={() => void handleCheck()}
+                onDownload={() => void handleDownload()}
+                onCancelDownload={handleCancelDownload}
+                onInstallOnQuit={() => void handleInstallOnQuit()}
+                onInstallAndRestart={() => void handleInstallAndRestart()}
               />
-            );
-          }}
+            ) : null
+          }
+
+          {() =>
+            canOta() ? (
+              <OtaBundleUpdateCard
+                baseId={baseId()}
+                otaState={otaState()}
+                onCheck={() => void handleOtaCheck()}
+                onDownload={() => void handleOtaDownload()}
+                onRestart={() => void handleOtaRestart()}
+              />
+            ) : null
+          }
         </SettingsCard>
       </SettingsSection>
 

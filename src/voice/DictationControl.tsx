@@ -319,7 +319,7 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
                     </Text>
                   ) : (
                     <AudioLevelMeter
-                      variant="paseo"
+                      variant="threeBar"
                       tone="on-accent"
                       active={p === "recording"}
                       elapsedMs={controller.elapsedMs()}

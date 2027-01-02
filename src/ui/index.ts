@@ -1,8 +1,8 @@
 export {
-  applyPaseoTheme,
+  applyPresetTheme,
   buildNshThemeForPreset,
-  isPaseoThemeId,
-  PASEO_THEME_OPTIONS,
+  isPresetThemeId,
+  PRESET_THEME_OPTIONS,
   DEFAULT_CONTENT_MAX_WIDTH,
   WIDE_CONTENT_MAX_WIDTH,
   deriveBorderFocus,
@@ -16,9 +16,9 @@ export {
   type BorderLadder,
   type PluginThemeEntry,
   type SurfaceStates,
-  type PaseoThemeId,
-  type PaseoThemeOption,
-  type PaseoThemePreview,
+  type PresetThemeId,
+  type PresetThemeOption,
+  type PresetThemePreview,
 } from "./themes";
 export {
   currentDensity,
@@ -212,7 +212,6 @@ export {
   type TreeProps,
   type TreeRef,
 } from "./data";
-export { Gallery, type GalleryProps } from "./gallery/Gallery";
 export {
   Accordion,
   AccordionHeader,

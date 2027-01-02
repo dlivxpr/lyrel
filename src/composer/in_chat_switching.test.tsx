@@ -10,7 +10,7 @@ import {
   resolveWorkspacePanelActiveEvent,
   type DockPromotionGuard,
   type WorkspaceTabItem,
-} from "../components/WorkspaceScreen";
+} from "../store/workspace_tabs_store";
 import {
   defaultModeFor,
   normalizeDraftOptions,
@@ -21,8 +21,8 @@ import {
   switchProvider,
 } from "./draft_options";
 
-const FIXTURE_08_KEY = "lyrel.fixture.08";
-const FIXTURE_10_KEY = "lyrel.fixture.10";
+const AGENT_TIMELINE_FIXTURE_KEY = "lyrel.fixture.agent_timeline";
+const COMPOSER_FIXTURE_KEY = "lyrel.fixture.composer";
 const SKILLS_MODEL_FIXTURE_KEY = "lyrel.fixture.skills_model";
 
 const MULTI_PROVIDER_SNAPSHOT = {
@@ -135,8 +135,8 @@ const MULTI_PROVIDER_SNAPSHOT = {
 
 test("macOS 1280x800 live AgentSessionPane: hydration separation, model->thinking refresh, zero error banners, and send after switch", async () => {
   const daemon = await startIsolatedDaemon({
-    hostIdPrefix: "e2e_slice_d",
-    label: "Slice D Live Daemon",
+    hostIdPrefix: "e2e_in_session_switch",
+    label: "In-Session Switching Mock Daemon",
   });
   const home = daemon.repoRoot!;
   const projDir = path.resolve(".");
@@ -151,8 +151,8 @@ test("macOS 1280x800 live AgentSessionPane: hydration separation, model->thinkin
     const wsRes = (await api.createDirectoryWorkspace(
       projDir,
       projRes.payload.project.projectId,
-      "Slice D WS",
-      "idem-slice-d-ws",
+      "In-Session Switch Workspace",
+      "idem-in-session-switch-ws",
     )) as {
       payload: { workspace: { workspaceId: string } };
     };
@@ -164,7 +164,7 @@ test("macOS 1280x800 live AgentSessionPane: hydration separation, model->thinkin
       thinking: "low",
       cwd: projDir,
       workspaceId: wsRes.payload.workspace.workspaceId,
-      title: "Slice D Agent",
+      title: "In-Session Switch Agent",
     })) as { payload: { agent: { id: string } } };
     const agentId = agentRes.payload.agent.id;
 
@@ -174,11 +174,11 @@ test("macOS 1280x800 live AgentSessionPane: hydration separation, model->thinkin
       height: 800,
       locale: "en",
       storage: {
-        [FIXTURE_08_KEY]: JSON.stringify({
+        [AGENT_TIMELINE_FIXTURE_KEY]: JSON.stringify({
           mode: "live",
           hostId,
           agentId,
-          title: "Slice D Agent",
+          title: "In-Session Switch Agent",
         }),
       },
     });
@@ -269,7 +269,7 @@ test("macOS 1280x800 rapid consecutive provider/model switching resets incompati
     height: 800,
     locale: "en",
     storage: {
-      [FIXTURE_10_KEY]: JSON.stringify({
+      [COMPOSER_FIXTURE_KEY]: JSON.stringify({
         mode: "controls-provider-switch",
         snapshotPayload: MULTI_PROVIDER_SNAPSHOT,
       }),
@@ -325,7 +325,7 @@ test("macOS 1280x800 ModelBrowserPopover cross-provider selection, canonical rai
     },
   });
 
-  // Open AgentControls' ModelBrowserPopover (paseoCompact) and verify canonical left-rail labels
+  // Open AgentControls' ModelBrowserPopover (compact) and verify canonical left-rail labels
   await app.waitFor("id:controls-model-select");
   await app.press("id:controls-model-select");
   await app.waitFor("id:model-browser-left-rail");

@@ -1,11 +1,11 @@
+mod access_and_hosts_contracts;
 mod binary_and_transport;
+mod browser_and_automation_contracts;
 mod core_session_rpcs;
 mod forge_manifest;
+mod mcp_tunnels_and_usage_contracts;
+mod plugins_and_auth_contracts;
 mod project_config;
 mod protocol_audit;
 mod protocol_contracts;
-mod slice4_protocol_contracts;
-mod slice5_protocol_contracts;
-mod slice6_protocol_contracts;
-mod slice7_protocol_contracts;
-mod slice8_protocol_contracts;
+mod voice_and_speech_contracts;

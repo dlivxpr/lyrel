@@ -17,7 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 
-use crate::slice8_dto::{
+use crate::dto::plugins_auth::{
     AuthenticationAttemptDto, AuthenticationAttemptUpdateDto, AuthenticationSourceDto,
     AuthenticationSourcesUpdateDto, PluginNotificationDto, PluginRpcClosedDto, PluginRpcEventDto,
     PluginSummaryDto, parse_auth_attempt_update, parse_auth_sources_update,

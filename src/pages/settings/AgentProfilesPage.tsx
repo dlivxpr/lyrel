@@ -3,8 +3,8 @@ import { t } from "nsh/i18n";
 import { HostRuntime, type AvailableProviderDto, type HostApi } from "lyrel-native";
 import { parseProviderSnapshots, type ProviderCatalogSnapshot } from "../../composer/draft_options";
 import { agentProfileStore, type AgentProfile } from "../../composer/profiles";
-import { hostsMirror } from "../../components/directory_state";
-import { formatProviderName } from "./ProviderSettings";
+import { hostsMirror } from "../../store/workspace_catalog_store";
+import { formatProviderName } from "./providers/provider_display";
 import {
   AlertDialog,
   Button,

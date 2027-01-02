@@ -1,5 +1,5 @@
 /**
- * Reusable test & Ticket 11 visual-capture fixture for Slice 9 Ticket 09
+ * Reusable test & visual-capture fixture for about, changelog, updater,
  * Settings → About, Changelog, Diagnostics Center, and Desktop `nsh/updater`.
  *
  * Modes (via `Storage` key `ABOUT_FIXTURE_MODE_KEY`):

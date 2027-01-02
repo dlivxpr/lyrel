@@ -13,12 +13,15 @@ import {
   joinAbsPath,
 } from "./file_routing";
 import {
-  getEditorDirtyPaths,
   getEditorJumpTarget,
-  resetCodeWorkflowStore,
-  setEditorDirty,
+  resetCodeReviewStore,
   setEditorJumpTarget,
-} from "../store";
+} from "../store/code_review_store";
+import {
+  getEditorDirtyPaths,
+  resetEditorBuffersStore,
+  setEditorDirty,
+} from "../store/editor_buffers_store";
 import {
   parseBranchSuggestions,
   parseCheckoutCommitResult,
@@ -201,7 +204,8 @@ test("detectLineSeparator and applyLineSeparator preserve CRLF and LF line endin
 });
 
 test("EditorJumpTarget and setEditorDirty store contracts normalize Windows paths", () => {
-  resetCodeWorkflowStore();
+  resetCodeReviewStore();
+resetEditorBuffersStore();
   setEditorJumpTarget("ws_1", {
     path: ".\\src\\editor\\EditorPanel.tsx",
     line: 42,
@@ -221,5 +225,6 @@ test("EditorJumpTarget and setEditorDirty store contracts normalize Windows path
   expect(getEditorDirtyPaths("ws_1")).toEqual(["src/editor/EditorPanel.tsx"]);
   setEditorDirty("ws_1", "src/editor/EditorPanel.tsx", false);
   expect(getEditorDirtyPaths("ws_1")).toEqual([]);
-  resetCodeWorkflowStore();
+  resetCodeReviewStore();
+resetEditorBuffersStore();
 });

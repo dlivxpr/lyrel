@@ -12,7 +12,7 @@ use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::agent_types::{
+use crate::agents::{
     AgentPersistenceHandle, AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession,
     AgentStatus, AgentStreamEvent, BoxFuture, OutOfBandCommandResult, PermissionOption,
     PermissionOptionKind, PermissionRequest, PermissionResponse, RewindResult, RewindScope,
@@ -287,7 +287,10 @@ impl OpenCodeSession {
                 format!("{prefix}/permission/{permission_id}/reply")
             }
             OpenCodeRuntimeKind::V1 => {
-                format!("{prefix}/session/{}/permissions/{permission_id}", self.session_id)
+                format!(
+                    "{prefix}/session/{}/permissions/{permission_id}",
+                    self.session_id
+                )
             }
         };
         let url = join_url(self.service.source.url(), &path);
@@ -331,10 +334,7 @@ impl OpenCodeSession {
         if let Some(obj) = body.as_object_mut() {
             if prefix == "/api" {
                 if !self.cwd.is_empty() {
-                    obj.insert(
-                        "location".to_owned(),
-                        json!({ "directory": self.cwd }),
-                    );
+                    obj.insert("location".to_owned(), json!({ "directory": self.cwd }));
                 }
                 if let Some(m) = model {
                     if let Some(mref) = build_v2_model_ref(&m, thinking.as_deref()) {
@@ -687,19 +687,23 @@ impl AgentSession for OpenCodeSession {
             if let Some(ref a) = auth {
                 sse_headers.push(("Authorization", a.as_str()));
             }
-            let mut sse =
-                match SseStream::connect(&sse_url, &sse_headers, self.request_timeout, &turn_cancel)
-                    .await
-                {
-                    Ok(s) => Some(s),
-                    Err(_) if sse_rel == "/global/event" => {
-                        let fb = join_url(self.service.source.url(), "/event");
-                        SseStream::connect(&fb, &sse_headers, self.request_timeout, &turn_cancel)
-                            .await
-                            .ok()
-                    }
-                    Err(_) => None,
-                };
+            let mut sse = match SseStream::connect(
+                &sse_url,
+                &sse_headers,
+                self.request_timeout,
+                &turn_cancel,
+            )
+            .await
+            {
+                Ok(s) => Some(s),
+                Err(_) if sse_rel == "/global/event" => {
+                    let fb = join_url(self.service.source.url(), "/event");
+                    SseStream::connect(&fb, &sse_headers, self.request_timeout, &turn_cancel)
+                        .await
+                        .ok()
+                }
+                Err(_) => None,
+            };
 
             if let Err(err) = self.submit_prompt_async(&prompt, &turn_cancel).await {
                 {
@@ -742,8 +746,7 @@ impl AgentSession for OpenCodeSession {
                                 "server.connected"
                                 | "session.execution.started"
                                 | "session.step.started" => {}
-                                "session.execution.completed"
-                                | "session.execution.succeeded" => {
+                                "session.execution.completed" | "session.execution.succeeded" => {
                                     saw_terminal_sse = true;
                                     break;
                                 }
@@ -783,12 +786,11 @@ impl AgentSession for OpenCodeSession {
                                         && let Some((input_tokens, output_tokens)) =
                                             extract_v2_tokens(tokens)
                                     {
-                                        let _ = self.events_tx.send(
-                                            AgentStreamEvent::UsageUpdated {
+                                        let _ =
+                                            self.events_tx.send(AgentStreamEvent::UsageUpdated {
                                                 input_tokens,
                                                 output_tokens,
-                                            },
-                                        );
+                                            });
                                     }
                                 }
                                 "session.step.failed" => {
@@ -796,19 +798,16 @@ impl AgentSession for OpenCodeSession {
                                         && let Some((input_tokens, output_tokens)) =
                                             extract_v2_tokens(tokens)
                                     {
-                                        let _ = self.events_tx.send(
-                                            AgentStreamEvent::UsageUpdated {
+                                        let _ =
+                                            self.events_tx.send(AgentStreamEvent::UsageUpdated {
                                                 input_tokens,
                                                 output_tokens,
-                                            },
-                                        );
+                                            });
                                     }
-                                    if let Some(err) =
-                                        props.get("error").filter(|e| !e.is_null())
-                                    {
+                                    if let Some(err) = props.get("error").filter(|e| !e.is_null()) {
                                         let (err_code, err_msg) = extract_v2_error(err);
-                                        let _ = self.events_tx.send(
-                                            AgentStreamEvent::TimelineItem {
+                                        let _ =
+                                            self.events_tx.send(AgentStreamEvent::TimelineItem {
                                                 item: json!({
                                                     "type": "error",
                                                     "code": err_code,
@@ -818,8 +817,7 @@ impl AgentSession for OpenCodeSession {
                                                 turn_trigger: false,
                                                 client_message_id: None,
                                                 identity: Some(format!("oc-err-{turn_id}")),
-                                            },
-                                        );
+                                            });
                                         turn_error = Some(err_msg);
                                     }
                                 }
@@ -829,11 +827,10 @@ impl AgentSession for OpenCodeSession {
                                         .or_else(|| props.get("messageID"))
                                         .and_then(Value::as_str)
                                         .unwrap_or("msg");
-                                    let ordinal = props
-                                        .get("ordinal")
-                                        .and_then(Value::as_u64)
-                                        .unwrap_or(0);
-                                    text_buffers.insert(format!("{msg_id}:{ordinal}"), String::new());
+                                    let ordinal =
+                                        props.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
+                                    text_buffers
+                                        .insert(format!("{msg_id}:{ordinal}"), String::new());
                                 }
                                 "session.reasoning.started" => {
                                     let msg_id = props
@@ -841,10 +838,8 @@ impl AgentSession for OpenCodeSession {
                                         .or_else(|| props.get("messageID"))
                                         .and_then(Value::as_str)
                                         .unwrap_or("msg");
-                                    let ordinal = props
-                                        .get("ordinal")
-                                        .and_then(Value::as_u64)
-                                        .unwrap_or(0);
+                                    let ordinal =
+                                        props.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
                                     reasoning_buffers
                                         .insert(format!("{msg_id}:{ordinal}"), String::new());
                                 }
@@ -865,8 +860,8 @@ impl AgentSession for OpenCodeSession {
                                         let buf = text_buffers.entry(key.clone()).or_default();
                                         buf.push_str(delta);
                                         saw_assistant_text = true;
-                                        let _ = self.events_tx.send(
-                                            AgentStreamEvent::TimelineItem {
+                                        let _ =
+                                            self.events_tx.send(AgentStreamEvent::TimelineItem {
                                                 item: json!({
                                                     "type": "assistant_message",
                                                     "messageId": msg_id,
@@ -876,8 +871,7 @@ impl AgentSession for OpenCodeSession {
                                                 turn_trigger: false,
                                                 client_message_id: None,
                                                 identity: Some(format!("oc-text:{key}")),
-                                            },
-                                        );
+                                            });
                                     }
                                 }
                                 "session.reasoning.delta" => {
@@ -896,8 +890,8 @@ impl AgentSession for OpenCodeSession {
                                         let key = format!("{msg_id}:{ordinal}");
                                         let buf = reasoning_buffers.entry(key.clone()).or_default();
                                         buf.push_str(delta);
-                                        let _ = self.events_tx.send(
-                                            AgentStreamEvent::TimelineItem {
+                                        let _ =
+                                            self.events_tx.send(AgentStreamEvent::TimelineItem {
                                                 item: json!({
                                                     "type": "reasoning",
                                                     "text": buf.clone(),
@@ -906,8 +900,7 @@ impl AgentSession for OpenCodeSession {
                                                 turn_trigger: false,
                                                 client_message_id: None,
                                                 identity: Some(format!("oc-reason:{key}")),
-                                            },
-                                        );
+                                            });
                                     }
                                 }
                                 "message.part.delta" => {
@@ -971,17 +964,16 @@ impl AgentSession for OpenCodeSession {
                                         && let Some((input_tokens, output_tokens)) =
                                             extract_v2_tokens(tokens)
                                     {
-                                        let _ = self.events_tx.send(
-                                            AgentStreamEvent::UsageUpdated {
+                                        let _ =
+                                            self.events_tx.send(AgentStreamEvent::UsageUpdated {
                                                 input_tokens,
                                                 output_tokens,
-                                            },
-                                        );
+                                            });
                                     }
                                     if let Some(err) = info.get("error").filter(|e| !e.is_null()) {
                                         let (err_code, err_msg) = extract_v2_error(err);
-                                        let _ = self.events_tx.send(
-                                            AgentStreamEvent::TimelineItem {
+                                        let _ =
+                                            self.events_tx.send(AgentStreamEvent::TimelineItem {
                                                 item: json!({
                                                     "type": "error",
                                                     "code": err_code,
@@ -991,8 +983,7 @@ impl AgentSession for OpenCodeSession {
                                                 turn_trigger: false,
                                                 client_message_id: None,
                                                 identity: Some(format!("oc-err-{turn_id}")),
-                                            },
-                                        );
+                                            });
                                         turn_error = Some(err_msg);
                                     }
                                 }
@@ -1000,10 +991,8 @@ impl AgentSession for OpenCodeSession {
                                 | "message.part.added"
                                 | "message.part.created" => {
                                     let part = props.get("part").unwrap_or(props);
-                                    let part_type = part
-                                        .get("type")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("text");
+                                    let part_type =
+                                        part.get("type").and_then(Value::as_str).unwrap_or("text");
                                     let identity = part
                                         .get("id")
                                         .and_then(Value::as_str)
@@ -1201,8 +1190,7 @@ impl AgentSession for OpenCodeSession {
                                             );
                                             turn_error = Some(err_msg);
                                         } else if turn_error.is_none() {
-                                            turn_error =
-                                                Some("OpenCode session failed".to_owned());
+                                            turn_error = Some("OpenCode session failed".to_owned());
                                         }
                                         break;
                                     }
@@ -1692,7 +1680,11 @@ pub(crate) fn parse_opencode_replay_items(payload: &Value) -> Vec<Value> {
                         .collect::<Vec<_>>()
                         .join("\n")
                 })
-                .or_else(|| msg.get("text").and_then(Value::as_str).map(ToOwned::to_owned))
+                .or_else(|| {
+                    msg.get("text")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
                 .unwrap_or_default();
             if !text.trim().is_empty() {
                 items.push(json!({
@@ -1720,10 +1712,7 @@ pub(crate) fn parse_opencode_replay_items(payload: &Value) -> Vec<Value> {
                                 .or_else(|| part.get("id"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("tool");
-                            let name = part
-                                .get("tool")
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool");
+                            let name = part.get("tool").and_then(Value::as_str).unwrap_or("tool");
                             let state = part.get("state").unwrap_or(&Value::Null);
                             items.push(json!({
                                 "type": "tool_call",

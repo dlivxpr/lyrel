@@ -1,6 +1,6 @@
 /**
  * Injectable Provider CLI detector and local managed Daemon controller used by
- * [`OnboardingWizard`]. Matches existing `ProvidersSettingsSection` (`HostRuntime`)
+ * [`OnboardingWizard`]. Matches active `ProvidersListAndItem` (`HostRuntime`)
  * and `DesktopDaemon` boundaries without spawning shells directly from TSX.
  */
 import { platform } from "nsh";
@@ -10,7 +10,7 @@ import {
   type HostApi,
   type LocalDaemonProbeDto,
 } from "lyrel-native";
-import { hostsMirror } from "../components/directory_state";
+import { hostsMirror } from "../store/workspace_catalog_store";
 import { parseClientError } from "../runtime/errors";
 
 export const DEFAULT_LOCAL_DAEMON_LISTEN = "127.0.0.1:6789";

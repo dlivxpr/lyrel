@@ -1,5 +1,5 @@
 /**
- * Pure domain helpers for Slice 1 Ticket 11:
+ * Pure domain helpers for composer tracks:
  * - **Queue track** parsing, filtering, and `held` state calculation
  * - **Subagents track** merging and strict **Background agent** exclusion
  * - **Tasks track** extraction (from `AgentRecord` and `todo` timeline items) and progress summary

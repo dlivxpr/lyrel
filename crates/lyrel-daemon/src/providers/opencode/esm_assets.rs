@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::agent_types::AgentProviderError;
+use crate::agents::AgentProviderError;
 use crate::atomic_fs::{ensure_private_dir, write_file_atomic};
 
 /// Directory name created inside the OpenCode plugin configuration directory.

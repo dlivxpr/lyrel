@@ -15,7 +15,7 @@ import {
   type TunnelProviderInfoDto,
 } from "lyrel-native";
 
-/** Typed adapter over Slice 5 external MCP & tunnel `HostApi` endpoints. */
+/** Typed adapter over external MCP & tunnel `HostApi` endpoints. */
 export interface ExternalMcpClient {
   readonly serverFeatures: HostServerFeaturesDto;
   mcpServerGetStatus(observe?: boolean | null): Promise<McpServerStatusDto>;

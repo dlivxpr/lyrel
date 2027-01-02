@@ -49,9 +49,10 @@ fn handle(mut stream: std::net::TcpStream) {
             break;
         }
         if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
-            }
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse().unwrap_or(0);
+        }
     }
     if content_len > 0 {
         let mut buf = vec![0u8; content_len];
@@ -60,7 +61,11 @@ fn handle(mut stream: std::net::TcpStream) {
 
     match path {
         "/global/health" => write_json(&mut stream, 200, r#"{"healthy":true,"version":"2.0.31"}"#),
-        "/plugin" => write_json(&mut stream, 200, r#"{"ready":true,"plugins":[{"name":"lyrel-opencode-bridge","status":"ready"}]}"#),
+        "/plugin" => write_json(
+            &mut stream,
+            200,
+            r#"{"ready":true,"plugins":[{"name":"lyrel-opencode-bridge","status":"ready"}]}"#,
+        ),
         "/global/event" | "/event" => {
             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n: ok\n\n";
             let _ = stream.write_all(hdr.as_bytes());

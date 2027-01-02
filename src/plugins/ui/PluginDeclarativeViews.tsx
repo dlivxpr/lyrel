@@ -21,9 +21,9 @@ import {
 } from "../../ui";
 import {
   DeclarativeSchemaForm,
-  HtmlFrame,
   type DeclarativePluginSchema,
-} from "../html_frame";
+} from "../DeclarativeSchemaForm";
+import { HtmlFrame } from "../HtmlFrame";
 import { sanitizeOverviewMarkdown } from "./markdown_sanitize";
 import { safePluginErrorText } from "./plugin_ui_client";
 

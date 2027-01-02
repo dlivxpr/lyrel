@@ -1,6 +1,6 @@
 import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
-import { hostsMirror } from "../components/directory_state";
+import { hostsMirror } from "../store/workspace_catalog_store";
 import { redactSecretsInMessage } from "../runtime/errors";
 import {
   Alert,
@@ -40,7 +40,7 @@ import {
 import { UsageReportCard } from "./UsageReportCard";
 
 export interface UsageSettingsSectionProps {
-  /** Optional explicit host ID selected in Settings (STD-04). When set and offline, never falls back to another host. */
+  /** Optional explicit host ID selected in Settings. When set and offline, never falls back to another host. */
   hostId?: string | null;
   /** Optional injected client (defaults to the first connected host). */
   client?: UsageClient;

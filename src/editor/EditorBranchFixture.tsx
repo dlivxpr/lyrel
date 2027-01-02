@@ -1,10 +1,15 @@
 import { mount, signal, Storage, Text, View, type JSX } from "nsh";
-import { getComposerDraft, resetCodeWorkflowStore } from "../store";
+import {
+  getReviewAttachmentMirror,
+  resetCodeReviewStore,
+} from "../store/code_review_store";
+import { resetEditorBuffersStore } from "../store/editor_buffers_store";
+import { resetRepositorySurfaceStore } from "../store/repository_surface_store";
 import { Button, Input } from "../ui";
-import { BranchSwitcher } from "./BranchSwitcher";
+import { GitOperationsPopover } from "../git";
 import { EditorPanel } from "./EditorPanel";
 
-export const EDITOR_FIXTURE_KEY = "lyrel.fixture.slice3.t10";
+export const EDITOR_FIXTURE_KEY = "lyrel.fixture.editor_git";
 
 export interface EditorFixtureConfig {
   hostId: string;
@@ -25,7 +30,9 @@ export function EditorBranchFixture(): JSX.Element {
   const editorMountGen = signal(0);
   const hideTabBar = signal(false);
 
-  resetCodeWorkflowStore();
+  resetRepositorySurfaceStore();
+  resetCodeReviewStore();
+  resetEditorBuffersStore();
 
   void Storage.getItem(EDITOR_FIXTURE_KEY).then((raw) => {
     if (!raw) return;
@@ -41,7 +48,7 @@ export function EditorBranchFixture(): JSX.Element {
   const composerSummary = (): string => {
     const c = cfg();
     if (!c) return "att:0";
-    const draft = getComposerDraft(c.workspaceId);
+    const draft = getReviewAttachmentMirror(c.workspaceId);
     const kinds = draft.attachments.map((a) => `${a.kind}:${a.label}`).join("|");
     return `att:${draft.attachments.length}|${kinds}`;
   };
@@ -124,7 +131,7 @@ export function EditorBranchFixture(): JSX.Element {
               </Text>
             </View>
 
-            {/* Main split layout: EditorPanel + BranchSwitcher */}
+            {/* Main split layout: EditorPanel + GitOperationsPopover */}
             <View class="flex-1 flex-row">
               <View class="flex-1 border-r border-border">
                 {() => {
@@ -148,7 +155,7 @@ export function EditorBranchFixture(): JSX.Element {
                 }}
               </View>
               <View class="w-80">
-                <BranchSwitcher
+                <GitOperationsPopover
                   hostId={c.hostId}
                   serverId={c.serverId}
                   cwd={c.cwd}

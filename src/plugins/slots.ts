@@ -1,5 +1,5 @@
 /**
- * Core plugin UI slot registry designed for extensibility by Ticket 10.
+ * Core plugin UI slot registry designed for extensible interaction slots.
  *
  * Covers:
  * - Screens & Settings screens (extracts URL query `param.*`, static/dynamic titles)
@@ -9,7 +9,7 @@
  *   `minWidth`, file extension/name takeover, isolated per-tab persisted `tab.state` / `setState`,
  *   `setModified`, `setTitle`, `revision`)
  * - Shared ref-counted session observer pool for embedded `AgentChat`
- * - Clean `registerDeepSlot` extension seam so Ticket 10 can attach Command Center,
+ * - Clean `registerDeepSlot` extension seam so plugins can attach Command Center,
  *   Actions, Slash commands, Composer, Attachment sources, Timeline & Code block renderers
  *   without rewriting this module.
  */
@@ -151,7 +151,7 @@ export interface PluginPanelContribution {
   readonly render: (ctx: PluginPanelRenderContext) => JSX.Element;
 }
 
-/** Extensible seam for Ticket 10 deep interaction slots without rewriting `slots.ts`. */
+/** Extensible seam for plugin interaction slots without rewriting `slots.ts`. */
 export type PluginDeepSlotKind =
   | "command"
   | "action"
@@ -601,7 +601,7 @@ export function getPluginTabHandle<T extends Record<string, unknown> = Record<st
 }
 
 // ---------------------------------------------------------------------------
-// Ticket 10 Deep Interaction Slot Extension Seam
+// Plugin Interaction Slot Extension Seam
 // ---------------------------------------------------------------------------
 
 export function registerDeepSlot(contribution: PluginDeepSlotContribution): () => void {

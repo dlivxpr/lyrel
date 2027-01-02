@@ -21,9 +21,9 @@ export interface PaneFindBarProps {
 export function PaneFindBar(props: PaneFindBarProps): JSX.Element {
   const countLabel = () => {
     if (props.totalMatches <= 0 || props.activeIndex === null) {
-      return t("timelineDeep.findEmpty");
+      return t("timelineActions.findEmpty");
     }
-    return t("timelineDeep.findCount", {
+    return t("timelineActions.findCount", {
       current: props.activeIndex + 1,
       total: props.totalMatches,
     });
@@ -56,8 +56,8 @@ export function PaneFindBar(props: PaneFindBarProps): JSX.Element {
               submitBehavior="submit"
               returnKeyType="search"
               value={props.query}
-              placeholder={t("timelineDeep.findPlaceholder")}
-              accessibilityLabel={t("timelineDeep.findOpenLabel")}
+              placeholder={t("timelineActions.findPlaceholder")}
+              accessibilityLabel={t("timelineActions.findOpenLabel")}
               class="min-w-0 flex-1 border-0 bg-transparent px-0 py-0 focus:ring-0"
               onChange={({ value }) => props.onQueryChange(value)}
               onSubmit={() => props.onNext()}
@@ -75,7 +75,7 @@ export function PaneFindBar(props: PaneFindBarProps): JSX.Element {
             size="sm"
             variant="ghost"
             disabled={props.totalMatches <= 0}
-            accessibilityLabel={t("timelineDeep.findPrevLabel")}
+            accessibilityLabel={t("timelineActions.findPrevLabel")}
             onPress={() => props.onPrev()}
           />
           <IconButton
@@ -84,7 +84,7 @@ export function PaneFindBar(props: PaneFindBarProps): JSX.Element {
             size="sm"
             variant="ghost"
             disabled={props.totalMatches <= 0}
-            accessibilityLabel={t("timelineDeep.findNextLabel")}
+            accessibilityLabel={t("timelineActions.findNextLabel")}
             onPress={() => props.onNext()}
           />
           <IconButton
@@ -92,13 +92,13 @@ export function PaneFindBar(props: PaneFindBarProps): JSX.Element {
             icon="x"
             size="sm"
             variant="ghost"
-            accessibilityLabel={t("timelineDeep.findCloseLabel")}
+            accessibilityLabel={t("timelineActions.findCloseLabel")}
             onPress={() => props.onClose()}
           />
         </View>
       </View>
       <Text testID="pane-find-limit-note" class="mt-1 text-right text-xs text-muted-foreground">
-        {props.limitNote || t("timelineDeep.findLimitNote")}
+        {props.limitNote || t("timelineActions.findLimitNote")}
       </Text>
     </View>
   );

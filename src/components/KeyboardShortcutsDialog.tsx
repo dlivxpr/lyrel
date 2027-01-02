@@ -29,11 +29,11 @@ export function shortcutRows(query: string): ShortcutRow[] {
   const rows: ShortcutRow[] = GIT_ACTIONS.map((name) => {
     const id = COMMAND_IDS[name];
     const def = commandBus.getCommand(id);
-    return { id, label: def?.label() ?? t(`shortcutsV23.${name}`), group: t("shortcutsV23.groupGit"), binding: def ? commandBus.effectiveShortcut(def) : shortcutOverride(id), defaultBinding: def?.shortcut, editable: true };
+    return { id, label: def?.label() ?? t(`shellShortcuts.${name}`), group: t("shellShortcuts.groupGit"), binding: def ? commandBus.effectiveShortcut(def) : shortcutOverride(id), defaultBinding: def?.shortcut, editable: true };
   });
   const groups = [
-    t("shortcutsV23.groupGeneral"), t("shortcutsV23.groupWorkspaces"), t("shortcutsV23.groupGit"),
-    t("shortcutsV23.groupTabs"), t("shortcutsV23.groupLayout"), t("shortcutsV23.groupPlugins"),
+    t("shellShortcuts.groupGeneral"), t("shellShortcuts.groupWorkspaces"), t("shellShortcuts.groupGit"),
+    t("shellShortcuts.groupTabs"), t("shellShortcuts.groupLayout"), t("shellShortcuts.groupPlugins"),
   ];
   for (const def of commandBus.listCommands()) {
     if (gitIds.has(def.id) || (!def.shortcut && !plugins.has(def.id))) continue;
@@ -45,7 +45,7 @@ export function shortcutRows(query: string): ShortcutRow[] {
   }
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   return rows.filter((row) => {
-    const text = `${row.label} ${row.group} ${row.binding ?? ""} ${formatShortcutLabel(row.binding) ?? t("shortcutsV23.unset")}`.toLowerCase();
+    const text = `${row.label} ${row.group} ${row.binding ?? ""} ${formatShortcutLabel(row.binding) ?? t("shellShortcuts.unset")}`.toLowerCase();
     return words.every((word) => text.includes(word));
   }).sort((a, b) => groups.indexOf(a.group) - groups.indexOf(b.group));
 }
@@ -64,12 +64,12 @@ function ShortcutRowsBody(props: {
     if (saving()) return;
     const binding = value === null ? row.defaultBinding ?? "" : normalizeShortcutOverride(value);
     if (binding === null) {
-      error.set(t("shortcutsV23.invalid"));
+      error.set(t("shellShortcuts.invalid"));
       return;
     }
     const conflict = shortcutRows("").find((other) => other.id !== row.id && other.binding && shortcutConflicts(other.binding, binding));
     if (conflict) {
-      error.set(t("shortcutsV23.conflict", { name: conflict.label }));
+      error.set(t("shellShortcuts.conflict", { name: conflict.label }));
       return;
     }
     saving.set(true);
@@ -78,7 +78,7 @@ function ShortcutRowsBody(props: {
       editing.set(null);
       error.set("");
     } catch {
-      error.set(t("shortcutsV23.saveError"));
+      error.set(t("shellShortcuts.saveError"));
     } finally {
       saving.set(false);
     }
@@ -93,7 +93,7 @@ function ShortcutRowsBody(props: {
           size="sm"
           onPress={() => void resetShortcutOverrides()}
         >
-          {t("shortcutsV23.resetAll")}
+          {t("shellShortcuts.resetAll")}
         </Button>
       ) : null}
       {() => {
@@ -145,19 +145,19 @@ function ShortcutRowsBody(props: {
                           variant="ghost"
                           size="sm"
                           testID={`shortcut-edit-${row.id}`}
-                          accessibilityLabel={`${t("shortcutsV23.edit")}: ${row.label}`}
+                          accessibilityLabel={`${t("shellShortcuts.edit")}: ${row.label}`}
                           onPress={() => {
                             strokes.set(shortcutStrokes(row.binding ?? ""));
                             error.set("");
                             editing.set(row.id);
                           }}
                         >
-                          {formatted ?? t("shortcutsV23.unset")}
+                          {formatted ?? t("shellShortcuts.unset")}
                         </Button>
                       ) : formatted ? (
                         <Shortcut chord={formatted} />
                       ) : (
-                        <Text class="text-sm text-muted-foreground">{t("shortcutsV23.unset")}</Text>
+                        <Text class="text-sm text-muted-foreground">{t("shellShortcuts.unset")}</Text>
                       )}
                     </View>
                     {() =>
@@ -170,7 +170,7 @@ function ShortcutRowsBody(props: {
                             <ShortcutInput
                               testID="shortcut-settings-recorder"
                               value={strokes().at(-1) ?? ""}
-                              placeholder={t("shortcutsV23.record")}
+                              placeholder={t("shellShortcuts.record")}
                               accessibilityLabel={row.label}
                               invalid={Boolean(error())}
                               disabled={saving()}
@@ -187,15 +187,15 @@ function ShortcutRowsBody(props: {
                               disabled={strokes().length === 0 || !strokes().at(-1) || strokes().length >= 3}
                               onPress={() => strokes.update((prev) => [...prev, ""])}
                             >
-                              {t("shortcutsV23.addStroke")}
+                              {t("shellShortcuts.addStroke")}
                             </Button>
                           </View>
                           {error() ? <Text class="text-xs text-destructive">{error()}</Text> : null}
                           <View class="flex-row flex-wrap items-center gap-2">
-                            <Button size="sm" loading={saving()} disabled={!strokes().at(-1)} onPress={() => void save(row, strokes().join(" "))}>{t("shortcutsV23.save")}</Button>
-                            <Button size="sm" variant="ghost" disabled={saving()} onPress={() => void save(row, "")}>{t("shortcutsV23.clear")}</Button>
-                            <Button size="sm" variant="ghost" disabled={saving() || shortcutOverride(row.id) === undefined} onPress={() => void save(row, null)}>{t("shortcutsV23.reset")}</Button>
-                            <Button size="sm" variant="ghost" onPress={() => editing.set(null)}>{t("shortcutsV23.cancel")}</Button>
+                            <Button size="sm" loading={saving()} disabled={!strokes().at(-1)} onPress={() => void save(row, strokes().join(" "))}>{t("shellShortcuts.save")}</Button>
+                            <Button size="sm" variant="ghost" disabled={saving()} onPress={() => void save(row, "")}>{t("shellShortcuts.clear")}</Button>
+                            <Button size="sm" variant="ghost" disabled={saving() || shortcutOverride(row.id) === undefined} onPress={() => void save(row, null)}>{t("shellShortcuts.reset")}</Button>
+                            <Button size="sm" variant="ghost" onPress={() => editing.set(null)}>{t("shellShortcuts.cancel")}</Button>
                           </View>
                         </View>
                       ) : null
@@ -219,8 +219,8 @@ export function ShortcutList(props: { editable?: boolean; hideResetAll?: boolean
         testID={props.editable ? "shortcut-settings-search" : "keyboard-shortcuts-search"}
         autoFocus={!props.editable}
         value={query()}
-        placeholder={t("shortcutsV23.searchShortcuts")}
-        accessibilityLabel={t("shortcutsV23.searchShortcuts")}
+        placeholder={t("shellShortcuts.searchShortcuts")}
+        accessibilityLabel={t("shellShortcuts.searchShortcuts")}
         onChange={({ value }) => query.set(value)}
       />
       <ShortcutRowsBody editable={props.editable} hideResetAll={props.hideResetAll} query={query} />
@@ -263,7 +263,7 @@ export function KeyboardShortcutsDialog(): JSX.Element {
     <AdaptiveModalSheet
       testID="keyboard-shortcuts-dialog"
       open={open()}
-      title={t("shortcutsV23.keyboardShortcuts")}
+      title={t("shellShortcuts.keyboardShortcuts")}
       maxWidth={520}
       height={Math.min(560, windowSize().height * 0.85)}
       search={
@@ -272,8 +272,8 @@ export function KeyboardShortcutsDialog(): JSX.Element {
           autoFocus
           size="sm"
           value={query()}
-          placeholder={t("shortcutsV23.searchShortcuts")}
-          accessibilityLabel={t("shortcutsV23.searchShortcuts")}
+          placeholder={t("shellShortcuts.searchShortcuts")}
+          accessibilityLabel={t("shellShortcuts.searchShortcuts")}
           onChange={({ value }) => query.set(value)}
         />
       }

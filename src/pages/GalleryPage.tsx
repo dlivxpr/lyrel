@@ -1,12 +1,12 @@
 import { signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { Badge, Counter, Format } from "lyrel-native";
-import { Gallery } from "../ui";
+import { Gallery } from "../ui/gallery/Gallery";
 
 // Its count lives in Rust (`ext/lyrel-native/src/lib.rs`).
 const counter = new Counter();
 
-/** Preserved Slice 0 UI Gallery debug route with the `lyrel-native` smoke check footer. */
+/** UI Gallery debug route with the `lyrel-native` smoke check footer. */
 export function GalleryPage(): JSX.Element {
   const count = signal(counter.count);
   return (

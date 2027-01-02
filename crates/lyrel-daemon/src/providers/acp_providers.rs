@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 
-use crate::agent_types::LaunchWrap;
+use crate::agents::LaunchWrap;
 use crate::managed_processes::ManagedProcessLedger;
-use crate::providers::acp_client::{AcpModelDiscoveryMode, AcpProvider, AcpProviderSpec};
+use crate::providers::acp::{AcpModelDiscoveryMode, AcpProvider, AcpProviderSpec};
 
 // ── Provider IDs ─────────────────────────────────────────────────────────────
 

@@ -5,10 +5,12 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 
-use crate::extended_cmds::{
-    AccessCommand, AuthCommand, HeartbeatCommand, HostCommand, HubCommand, PermitCommand,
-    PluginCommand, ProviderCommand, ScheduleCommand, SpeechCommand, UsageCommand,
-};
+use crate::commands::access_auth::{AccessCommand, AuthCommand, PermitCommand};
+use crate::commands::host_hub::{HostCommand, HubCommand};
+use crate::commands::plugin::PluginCommand;
+use crate::commands::provider_usage::{ProviderCommand, UsageCommand};
+use crate::commands::schedule_heartbeat::{HeartbeatCommand, ScheduleCommand};
+use crate::commands::speech::SpeechCommand;
 use crate::output::OutputFormat;
 
 /// Top-level `lyrel` CLI parser.
@@ -65,7 +67,7 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
-/// Top-level commands implemented across Slice 9 Tickets 01–02.
+/// Top-level commands supported by the `lyrel` CLI.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Manage the Lyrel daemon supervisor, configuration, pairing, and host password.
@@ -87,7 +89,7 @@ pub enum Commands {
         command: WorkspaceCommand,
     },
     /// Deprecated alias for `workspace`.
-    // COMPAT(cliWorktree): remove after 2027-01-17
+    // COMPAT(worktreeCli): remove after 2027-01-17
     #[command(hide = true)]
     Worktree {
         /// Worktree subcommand mapped directly to `workspace`.
@@ -151,7 +153,7 @@ pub enum Commands {
     Pair(DaemonPairArgs),
     /// Initialize `$LYREL_HOME`, start the daemon, and output pairing details.
     Onboard(OnboardArgs),
-    // --- Slice 9 Ticket 03 subcommand groups ---
+    // --- Admin, automation, provider, host, plugin, and speech subcommand groups ---
     /// Manage persistent cron/one-shot schedules.
     Schedule {
         /// Schedule subcommand.
@@ -669,7 +671,7 @@ pub enum WorkspaceCommand {
 }
 
 /// Subcommands under hidden COMPAT alias `lyrel worktree`.
-// COMPAT(cliWorktree): remove after 2027-01-17
+// COMPAT(worktreeCli): remove after 2027-01-17
 #[derive(Debug, Subcommand)]
 pub enum WorktreeCommand {
     /// List workspaces/worktrees.

@@ -259,7 +259,7 @@ function FixtureRoot(): JSX.Element {
             <AgentControls
               catalogs={SAMPLE_CATALOGS}
               selection={currentSelection()}
-              paseoCompact
+              compact
               density={cfg.density ?? "full"}
               onChangeSelection={(next) => currentSelection.set(next)}
             />

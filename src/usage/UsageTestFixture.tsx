@@ -28,7 +28,7 @@ import {
 export const USAGE_FIXTURE_MODE_KEY = "lyrel.fixture.usage.mode";
 export const USAGE_FIXTURE_NOW_MS = Date.parse("2026-12-27T12:00:00.000Z");
 
-/** Deterministic sample **Usage reports** covering every state for tests & Ticket 11 visual captures. */
+/** Deterministic sample **Usage reports** covering every state for tests & visual captures. */
 export function buildSampleUsageReports(): UsageReportEntryDto[] {
   const now = USAGE_FIXTURE_NOW_MS;
   const isoPlus = (ms: number) => new Date(now + ms).toISOString();
@@ -269,7 +269,7 @@ export interface UsageFixtureProps {
 
 /**
  * Reusable Usage verification fixture component consumed by both
- * headless `usage_surface.test.tsx` and Ticket 11's live Windows 11 screenshot run.
+ * headless `usage_surface.test.tsx` and live Windows 11 screenshot runs.
  */
 export function UsageFixtureSurface(props: UsageFixtureProps): JSX.Element {
   const mode = () => props.mode ?? "default";

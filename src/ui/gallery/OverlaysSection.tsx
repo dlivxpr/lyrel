@@ -33,7 +33,7 @@ function formatDetent(detent: SheetDetent): string {
 }
 
 /**
- * Interactive showcase of all 13 Slice 0 navigation, menu, disclosure,
+ * Interactive showcase of all 13 navigation, menu, disclosure,
  * overlay, and command-palette controls. Automatically responds to Gallery's
  * appearance, locale, and Normal / Reduced Motion toggles.
  */

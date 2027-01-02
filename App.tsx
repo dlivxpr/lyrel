@@ -8,7 +8,7 @@ mount(() => {
   }
   const mainOpen = signal(true);
   // Register Dock/app `reopen` above `<Window id="main">` so closing the main window on macOS
-  // does not dispose the listener before the user clicks the Dock icon (STD-10).
+  // does not dispose the listener before the user clicks the Dock icon.
   const stopReopen = Application.on("reopen", () => {
     if (!mainOpen()) {
       mainOpen.set(true);

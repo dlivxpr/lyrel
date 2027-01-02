@@ -13,7 +13,7 @@ import {
   validateScriptPort,
   validateServicePortsRange,
   validateTeardownTimeoutMs,
-} from "../../pages/settings/ProjectSettingsScreen";
+} from "../../pages/settings/project_config_codec";
 import { SCRIPTS_FIXTURE_MODE_KEY } from "./ScriptsTestFixture";
 import {
   applyScriptOutputUpdate,

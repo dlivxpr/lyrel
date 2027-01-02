@@ -2,13 +2,16 @@
  * On-demand visual capture & Windows WebView2 graphical smoke runner.
  * Intentionally NOT named `*.test.tsx` so headless `nsh test` stays fast and deterministic.
  *
- * Usage:
- *   nsh test scripts/visual_capture.tsx --target windows
+ * Usage on `nsh 0.12.0` (`nsh test` executes `test()` blocks only in `*.test.tsx` files,
+ * and `app.screenshot()` requires the output directory to already exist):
+ *   New-Item -ItemType Directory -Force -Path ".scratch/visual-captures" | Out-Null
+ *   Copy-Item "scripts/visual_capture.tsx" "scripts/_tmp_visual_capture.test.tsx" -Force
+ *   try { nsh test scripts/_tmp_visual_capture.test.tsx --target windows --headless }
+ *   finally { Remove-Item "scripts/_tmp_visual_capture.test.tsx" -Force -ErrorAction SilentlyContinue }
  */
 import { expect, open, test } from "nsh/test";
-import { daemonBinaryPath, makeIsolatedTempDir } from "../src/test_support/daemon_harness";
-
-const WEBVIEW2_SMOKE_CONFIG_KEY = "lyrel.test.webview2.smoke.config";
+import { WEBVIEW2_SMOKE_CONFIG_KEY } from "../src/browser/WebView2SmokeFixture";
+import { daemonBinaryPath } from "../src/test_support/daemon_harness";
 
 async function captureIfGraphical(
   app: Awaited<ReturnType<typeof open>>,
@@ -30,11 +33,11 @@ test("On-demand visual capture across core surfaces", async () => {
     height?: number;
     ready: string;
   }> = [
-    { fixture: "../src/about/AboutDiagnosticsFixture.tsx", name: "about-diagnostics", ready: "id:about-section" },
-    { fixture: "../src/automation/schedules/SchedulesTestFixture.tsx", name: "schedules", ready: "id:schedules-section" },
-    { fixture: "../src/devices/DevicesTestFixture.tsx", name: "devices", ready: "id:devices-section" },
-    { fixture: "../src/usage/UsageTestFixture.tsx", name: "usage", ready: "id:usage-section" },
-    { fixture: "../src/plugins/ui/PluginsUiFixture.tsx", name: "plugins-ui", ready: "id:plugins-ui-root" },
+    { fixture: "../src/about/AboutDiagnosticsFixture.tsx", name: "about-diagnostics", ready: "id:about-fixture-root" },
+    { fixture: "../src/automation/schedules/SchedulesTestFixture.tsx", name: "schedules", ready: "id:audit-last-create" },
+    { fixture: "../src/devices/DevicesTestFixture.tsx", name: "devices", ready: "id:fixture-audit-log" },
+    { fixture: "../src/usage/UsageTestFixture.tsx", name: "usage", ready: "id:usage-fixture-audit" },
+    { fixture: "../src/plugins/ui/PluginsUiFixture.tsx", name: "plugins-ui", ready: "id:plugins-ui-fixture" },
   ];
 
   for (const scene of scenes) {
@@ -55,8 +58,6 @@ test("On-demand visual capture across core surfaces", async () => {
 });
 
 test("Windows WebView2 live smoke: multi-profile init, /healthz load, and scheme block", async () => {
-  const partitionA = makeIsolatedTempDir("lyrel-wv2-default-");
-  const partitionB = makeIsolatedTempDir("lyrel-wv2-staging-");
   const probeApp = await open("../src/browser/WebView2SmokeFixture.tsx", {
     platform: "windows",
     width: 1024,
@@ -65,8 +66,6 @@ test("Windows WebView2 live smoke: multi-profile init, /healthz load, and scheme
     storage: {
       [WEBVIEW2_SMOKE_CONFIG_KEY]: JSON.stringify({
         url: "probe-only",
-        partitionA,
-        partitionB,
       }),
     },
   });
@@ -75,7 +74,6 @@ test("Windows WebView2 live smoke: multi-profile init, /healthz load, and scheme
     return;
   }
 
-  const daemonHome = makeIsolatedTempDir("lyrel-wv2-daemon-");
   const app = await open("../src/browser/WebView2SmokeFixture.tsx", {
     platform: "windows",
     width: 1024,
@@ -83,10 +81,8 @@ test("Windows WebView2 live smoke: multi-profile init, /healthz load, and scheme
     colorScheme: "light",
     storage: {
       [WEBVIEW2_SMOKE_CONFIG_KEY]: JSON.stringify({
-        daemonHome,
+        autoTemp: true,
         daemonExecutable: daemonBinaryPath(),
-        partitionA,
-        partitionB,
       }),
     },
   });

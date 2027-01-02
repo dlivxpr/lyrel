@@ -2,7 +2,7 @@ import { cleanup, effect, Scroll, signal, Text, View, windowSize, type JSX, type
 import { t } from "nsh/i18n";
 import type { UsageReportEntryDto } from "lyrel-native";
 import { commandBus } from "../actions";
-import { hostsMirror } from "../components/directory_state";
+import { hostsMirror } from "../store/workspace_catalog_store";
 import {
   Button,
   currentDensity,

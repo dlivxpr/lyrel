@@ -24,13 +24,13 @@ import {
   previewPulseSpec,
 } from "../motion";
 import { MotionPreferenceContext } from "../controls";
-import { applyPaseoTheme, PASEO_THEME_OPTIONS, type PaseoThemeId } from "../themes";
+import { applyPresetTheme, PRESET_THEME_OPTIONS, type PresetThemeId } from "../themes";
 import { ControlsSection } from "./ControlsSection";
 import { OverlaysSection } from "./OverlaysSection";
 import { FeedbackDataSection } from "./FeedbackDataSection";
 import { CodeSection } from "./CodeSection";
 import { PlotSection } from "./PlotSection";
-import { Ticket01Section } from "./Ticket01Section";
+import { PrimitivesSection } from "./PrimitivesSection";
 import { GalleryButton } from "./GalleryButton";
 import {
   FileIcon,
@@ -149,7 +149,7 @@ const validCustomPluginSvg =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><path d="M12 8v8M8 12h8"/></svg>';
 const maliciousPluginSvg = "<svg><script/>alert(1)</svg>";
 
-const PRESET_LABEL_KEYS: Record<PaseoThemeId, () => string> = {
+const PRESET_LABEL_KEYS: Record<PresetThemeId, () => string> = {
   system: () => t("appearance.themes.system"),
   light: () => t("appearance.themes.light"),
   dark: () => t("appearance.themes.dark"),
@@ -200,11 +200,11 @@ export interface GalleryProps {
 }
 
 /**
- * Runnable Slice 0 UI Gallery shell for inspecting semantic theme tokens,
+ * Runnable UI Gallery shell for inspecting semantic theme tokens,
  * ADE semantic roles, motion tokens, platform density, and bilingual copy.
  */
 export function Gallery(props: GalleryProps): JSX.Element {
-  const activePreset = signal<PaseoThemeId>("system");
+  const activePreset = signal<PresetThemeId>("system");
   const reducedOverride = signal<boolean | null>(null);
   const blockedCheck = validateProviderSvg(maliciousPluginSvg);
   const blockedReason = blockedCheck.ok ? null : blockedCheck.reason;
@@ -300,21 +300,21 @@ export function Gallery(props: GalleryProps): JSX.Element {
           </View>
 
           <View class="flex-row flex-wrap items-center gap-1.5">
-            {PASEO_THEME_OPTIONS.map((preset) => (
+            {PRESET_THEME_OPTIONS.map((preset) => (
               <GalleryButton
                 testID={`gallery-preset-${preset.id}`}
                 accessibilityLabel={`Theme preset: ${preset.id}`}
                 label={
                   preset.id in PRESET_LABEL_KEYS
-                    ? PRESET_LABEL_KEYS[preset.id as PaseoThemeId]()
+                    ? PRESET_LABEL_KEYS[preset.id as PresetThemeId]()
                     : preset.label ?? preset.id
                 }
                 selected={activePreset() === preset.id}
                 reducedMotion={effectiveReduced()}
                 onPress={() => {
-                  const id = preset.id as PaseoThemeId;
+                  const id = preset.id as PresetThemeId;
                   activePreset.set(id);
-                  applyPaseoTheme(id);
+                  applyPresetTheme(id);
                 }}
               />
             ))}
@@ -540,7 +540,7 @@ export function Gallery(props: GalleryProps): JSX.Element {
 
           <PlotSection />
 
-          <Ticket01Section />
+          <PrimitivesSection />
 
           <View class="gap-3">
             <SectionHeading title={t("gallery.sections.icons")} />

@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import type { DirectoryWorkspaceView } from "../components/directory_state";
+import type { DirectoryWorkspaceView } from "./workspace_catalog_store";
 import { DEFAULT_SIDEBAR_DISPLAY_PREFERENCES } from "./shell_store";
 import {
   filterSidebarWorkspaces,

@@ -4,13 +4,13 @@ import { setLocale, t } from "nsh/i18n";
 import { PluginBundleCache } from "lyrel-native";
 import type { ExtensionActivation, ExtensionInfo, ExtensionsModule } from "nsh/extensions";
 import { commandBus } from "../actions";
-import { resetDirectoryMirror, seedDirectoryMirrorForTest } from "../components/directory_state";
+import { resetDirectoryMirror, seedDirectoryMirrorForTest } from "../store/workspace_catalog_store";
 import { activePluginWorkspaceId, publishPluginActiveWorkspaceId } from "./frozen_state";
 import {
   loadDeclarativeClientPlugin,
   MAX_CLIENT_CONTRIBUTIONS_BYTES,
   parseClientContributionsJson,
-} from "./client_loader";
+} from "./declarative/index";
 import {
   clearPluginPanelOpenRequest,
   getPluginHostSyncState,

@@ -1,16 +1,16 @@
 import type { IconName } from "../ui";
 
-/** Slice 1 active attachment kinds rendered inside the horizontal `AttachmentTray`. */
-export type Slice1AttachmentKind = "file" | "image" | "text_snippet" | "chat_history";
+/** Core attachment kinds rendered inside the horizontal `AttachmentTray`. */
+export type CoreAttachmentKind = "file" | "image" | "text_snippet" | "chat_history";
 
-/** Reserved extension attachment kinds for future Forge, Review annotations, and Plugin sources. */
-export type FutureAttachmentKind = "forge" | "review_annotation" | "plugin";
+/** Extended attachment kinds for Forge, Review annotations, and Plugin sources. */
+export type ExtendedAttachmentKind = "forge" | "review_annotation" | "plugin";
 
-export type AttachmentKind = Slice1AttachmentKind | FutureAttachmentKind;
+export type AttachmentKind = CoreAttachmentKind | ExtendedAttachmentKind;
 
 export type AttachmentStatus = "ready" | "uploading" | "uploaded" | "error";
 
-/** Serializable icon contract shared by Slice 1 and future extension attachment sources. */
+/** Serializable icon contract shared by core and extended attachment sources. */
 export interface AttachmentIconContract {
   readonly kind: AttachmentKind;
   readonly iconName: IconName;

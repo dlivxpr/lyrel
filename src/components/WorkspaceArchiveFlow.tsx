@@ -10,7 +10,8 @@ import {
 } from "lyrel-native";
 import { commandBus } from "../actions";
 import { parseClientError } from "../runtime/errors";
-import { clearWorkspaceOwnedState } from "../store";
+import { clearCodeReviewState } from "../store/code_review_store";
+import { clearEditorWorkspaceState } from "../store/editor_buffers_store";
 import {
   AlertDialog,
   Badge,
@@ -81,7 +82,8 @@ export async function runSafeArchiveWorkspaceFlow(
     }
 
     const handleSuccess = async (res: ArchiveWorkspaceResultDto) => {
-      clearWorkspaceOwnedState(options.workspaceId);
+      clearCodeReviewState(options.workspaceId);
+      clearEditorWorkspaceState(options.workspaceId);
       await options.onArchived?.(res);
       let message: string;
       if (res.directoryLeftBehind) {

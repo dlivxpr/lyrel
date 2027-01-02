@@ -20,25 +20,25 @@ export interface AttachmentTrayProps {
 function kindLabel(kind: AttachmentKind): string {
   switch (kind) {
     case "file":
-      return t("composerDeep.attachmentKindFile");
+      return t("composerControls.attachmentKindFile");
     case "image":
-      return t("composerDeep.attachmentKindImage");
+      return t("composerControls.attachmentKindImage");
     case "text_snippet":
-      return t("composerDeep.attachmentKindSnippet");
+      return t("composerControls.attachmentKindSnippet");
     case "chat_history":
-      return t("composerDeep.attachmentKindHistory");
+      return t("composerControls.attachmentKindHistory");
     case "forge":
-      return t("composerDeep.attachmentKindForge");
+      return t("composerControls.attachmentKindForge");
     case "review_annotation":
-      return t("composerDeep.attachmentKindReview");
+      return t("composerControls.attachmentKindReview");
     case "plugin":
-      return t("composerDeep.attachmentKindPlugin");
+      return t("composerControls.attachmentKindPlugin");
   }
 }
 
 /**
  * Horizontal scrollable `AttachmentTray` rendered directly above `RichEditor`.
- * Supports Slice 1 types (local file, image, folded text snippet, fork `chat_history`)
+ * Supports core attachment types (local file, image, folded text snippet, fork `chat_history`)
  * and reserved extension types (Forge, Review annotation, Plugin) through the shared
  * serializable `AttachmentIconContract`.
  */
@@ -130,11 +130,11 @@ export function AttachmentTray(props: AttachmentTrayProps): JSX.Element {
               )}
               {att.status === "uploading" ? (
                 <Badge variant="outline" size="sm">
-                  {t("composerDeep.attachmentUploading")}
+                  {t("composerControls.attachmentUploading")}
                 </Badge>
               ) : att.status === "error" ? (
                 <Badge variant="destructive" size="sm">
-                  {t("composerDeep.attachmentError")}
+                  {t("composerControls.attachmentError")}
                 </Badge>
               ) : null}
               <IconButton
@@ -142,7 +142,7 @@ export function AttachmentTray(props: AttachmentTrayProps): JSX.Element {
                 icon="x"
                 size="sm"
                 variant="ghost"
-                accessibilityLabel={t("composerDeep.attachmentRemove", {
+                accessibilityLabel={t("composerControls.attachmentRemove", {
                   name: contract.label,
                 })}
                 class="size-5"
@@ -169,7 +169,7 @@ export function AttachmentTray(props: AttachmentTrayProps): JSX.Element {
           return (
             <View
               testID="composer-attachment-tray"
-              accessibilityLabel={t("composerDeep.attachmentTrayLabel")}
+              accessibilityLabel={t("composerControls.attachmentTrayLabel")}
               class="flex-row items-center pb-1"
             >
               <Popover
@@ -200,7 +200,7 @@ export function AttachmentTray(props: AttachmentTrayProps): JSX.Element {
         return (
           <View
             testID="composer-attachment-tray"
-            accessibilityLabel={t("composerDeep.attachmentTrayLabel")}
+            accessibilityLabel={t("composerControls.attachmentTrayLabel")}
             class="gap-1 pb-1"
           >
             <Scroll horizontal>
@@ -219,7 +219,7 @@ export function AttachmentTray(props: AttachmentTrayProps): JSX.Element {
           <Dialog
             testID="attachment-snippet-preview-dialog"
             open
-            accessibilityLabel={t("composerDeep.attachmentSnippetPreview")}
+            accessibilityLabel={t("composerControls.attachmentSnippetPreview")}
             onOpenChange={({ open }) => {
               if (!open) closePreview();
             }}
@@ -253,7 +253,7 @@ export function AttachmentTray(props: AttachmentTrayProps): JSX.Element {
                   size="sm"
                   onPress={closePreview}
                 >
-                  {t("composerDeep.attachmentClosePreview")}
+                  {t("composerControls.attachmentClosePreview")}
                 </Button>
               </View>
             </View>

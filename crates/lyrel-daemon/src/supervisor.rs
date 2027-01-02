@@ -21,8 +21,10 @@ use crate::atomic_fs::{
     ensure_private_dir, ensure_private_file, read_file_with_retry, write_file_atomic,
 };
 use crate::authorization::ALL_DAEMON_PERMISSIONS;
+use crate::context::ServerTimingConfig;
+use crate::context::SharedDaemonState;
 use crate::database::{DaemonDatabase, DatabaseError};
-use crate::http_server::{DaemonHttpServer, HttpServerConfig, SharedDaemonState};
+use crate::http::{DaemonHttpServer, HttpServerConfig};
 use crate::ipc::{
     ControlRequest, ControlResponse, IpcError, IpcListener, IpcStream, SupervisorToWorker,
     WorkerToSupervisor, connect_ipc,
@@ -37,7 +39,6 @@ use crate::pid_lock::{
 };
 use crate::proxy::resolve_proxy_from_current_env;
 use crate::receipts::spawn_receipt_pruner;
-use crate::ws_transport::ServerTimingConfig;
 use tokio_util::sync::CancellationToken;
 
 /// Configuration for running the daemon supervisor process.
@@ -405,7 +406,7 @@ fn spawn_and_await_worker(
     if let Some(ref web_dir) = config.static_dir {
         cmd.arg("--web-dir").arg(web_dir);
     }
-    let stderr_stdio = if crate::agent_types::is_isolated_test_mode() {
+    let stderr_stdio = if crate::agents::is_isolated_test_mode() {
         Stdio::null()
     } else {
         Stdio::inherit()

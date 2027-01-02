@@ -1,7 +1,7 @@
 //! Built-in read-only **Usage source** for `openrouter-host`.
 //!
 //! Uses the exact ID `"openrouter-host"` to avoid colliding with a future third-party
-//! `"openrouter"` plugin (Slice 8). Preserves full USD precision (including `< $1` balances).
+//! `"openrouter"` plugin. Preserves full USD precision (including `< $1` balances).
 
 use std::collections::BTreeMap;
 

@@ -15,7 +15,7 @@ import { redactSecretsInMessage } from "../../runtime/errors";
 export type WorkflowsTab = "definitions" | "runs" | "validator";
 
 export interface WorkflowClient {
-  /** Optional capability flag from `server_info.features.workflows` (ADR-0001 / STD-08). */
+  /** Optional capability flag from `server_info.features.workflows` (ADR-0001). */
   supportsWorkflows?: boolean;
   validateWorkflowYaml(yaml: string, sourcePath?: string | null): WorkflowYamlValidationDto;
   listWorkflowDefinitions(projectRoot?: string | null): Promise<WorkflowDefinitionDto[]>;

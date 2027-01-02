@@ -103,7 +103,13 @@ impl UsageSource for OmpUsageSource {
                 return result;
             };
             let bin_str = bin.to_string_lossy().into_owned();
-            match run_omp_usage(&bin, OMP_TIMEOUT, OMP_MAX_STDOUT_BYTES, OMP_MAX_STDERR_BYTES).await
+            match run_omp_usage(
+                &bin,
+                OMP_TIMEOUT,
+                OMP_MAX_STDOUT_BYTES,
+                OMP_MAX_STDERR_BYTES,
+            )
+            .await
             {
                 Ok(json) => {
                     let mapped = map_omp_accounts(&json, ctx.now_ms, &bin_str);
@@ -116,7 +122,10 @@ impl UsageSource for OmpUsageSource {
                         ));
                         return result;
                     }
-                    let mut cache = self.snapshot_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cache = self
+                        .snapshot_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     for item in mapped {
                         cache.insert(item.account_key.clone(), item.report);
                         let mut credentials = BTreeMap::new();
@@ -528,8 +537,12 @@ fn map_single_omp_report(report: &Value, fallback_now_ms: i64) -> AvailableUsage
                 });
 
             let tone = match status {
-                Some("exhausted") => lyrel_protocol::session::providers_usage::ProviderUsageTone::Danger,
-                Some("warning") => lyrel_protocol::session::providers_usage::ProviderUsageTone::Warning,
+                Some("exhausted") => {
+                    lyrel_protocol::session::providers_usage::ProviderUsageTone::Danger
+                }
+                Some("warning") => {
+                    lyrel_protocol::session::providers_usage::ProviderUsageTone::Warning
+                }
                 _ => used_pct
                     .map(tone_for_used_pct)
                     .unwrap_or(lyrel_protocol::session::providers_usage::ProviderUsageTone::Ok),
@@ -547,13 +560,12 @@ fn map_single_omp_report(report: &Value, fallback_now_ms: i64) -> AvailableUsage
                 if let Some(u) = unit {
                     let used = amount.get("used").and_then(Value::as_f64);
                     let limit = amount.get("limit").and_then(Value::as_f64);
-                    let remaining = amount
-                        .get("remaining")
-                        .and_then(Value::as_f64)
-                        .or_else(|| match (used, limit) {
+                    let remaining = amount.get("remaining").and_then(Value::as_f64).or_else(|| {
+                        match (used, limit) {
                             (Some(us), Some(li)) => Some((li - us).max(0.0)),
                             _ => None,
-                        });
+                        }
+                    });
                     if used.is_some() || limit.is_some() || remaining.is_some() {
                         balances.push(ProviderUsageBalance {
                             id: unique_id(raw_id.clone(), &mut balance_ids),
@@ -646,25 +658,19 @@ fn map_omp_accounts(payload: &Value, now_ms: i64, store_identity: &str) -> Vec<M
             let email = meta.and_then(|m| non_empty_str(m.get("email")));
             let account_id = meta
                 .and_then(|m| non_empty_str(m.get("accountId")))
-                .or_else(|| {
-                    first_scope.and_then(|l| non_empty_str(l.pointer("/scope/accountId")))
-                });
+                .or_else(|| first_scope.and_then(|l| non_empty_str(l.pointer("/scope/accountId"))));
             let org_id = meta
                 .and_then(|m| non_empty_str(m.get("orgId")))
                 .or_else(|| first_scope.and_then(|l| non_empty_str(l.pointer("/scope/orgId"))));
             let org_name = meta.and_then(|m| non_empty_str(m.get("orgName")));
             let project_id = meta
                 .and_then(|m| non_empty_str(m.get("projectId")))
-                .or_else(|| {
-                    first_scope.and_then(|l| non_empty_str(l.pointer("/scope/projectId")))
-                });
+                .or_else(|| first_scope.and_then(|l| non_empty_str(l.pointer("/scope/projectId"))));
 
             let ordinal = *ordinals.entry(provider.clone()).or_insert(0);
             *ordinals.get_mut(&provider).unwrap() += 1;
-            let durable = email.is_some()
-                || account_id.is_some()
-                || org_id.is_some()
-                || project_id.is_some();
+            let durable =
+                email.is_some() || account_id.is_some() || org_id.is_some() || project_id.is_some();
             let base_seed = if durable {
                 format!(
                     "{provider}|{}|{}|{}|{}",
@@ -710,7 +716,8 @@ fn map_omp_accounts(payload: &Value, now_ms: i64, store_identity: &str) -> Vec<M
             if item.get("type").and_then(Value::as_str) != Some("oauth") {
                 continue;
             }
-            let problem = if let Some(status) = item.get("usageAuthRejected").and_then(Value::as_u64)
+            let problem = if let Some(status) =
+                item.get("usageAuthRejected").and_then(Value::as_u64)
                 && matches!(status, 401 | 403)
             {
                 Some(UsageProblem::Rejected {

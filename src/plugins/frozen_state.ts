@@ -13,7 +13,7 @@ import {
   hostsMirror,
   projectsMirror,
   workspacesMirror,
-} from "../components/directory_state";
+} from "../store/workspace_catalog_store";
 
 /** Read-only Host view exposed to client plugins. */
 export interface FrozenHostView {

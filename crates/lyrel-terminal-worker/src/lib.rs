@@ -59,7 +59,7 @@ pub const ERR_TERMINAL_WORKER_CAP_REACHED: &str = "terminal_worker_cap_reached";
 /// Stable error code when a draining (`previous`) worker rejects new terminal creation.
 pub const ERR_TERMINAL_WORKER_DRAINING: &str = "terminal_worker_draining";
 
-/// Composable CLI entrypoint dispatch ready to be merged into the Slice 9 single-role `lyrel` binary.
+/// Composable CLI entrypoint dispatch ready to be merged into the single-role `lyrel` binary.
 pub fn dispatch_cli(args: &[String]) -> Result<(), String> {
     let Some(first) = args.first().map(String::as_str) else {
         return Err(

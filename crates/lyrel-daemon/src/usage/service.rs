@@ -5,9 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use lyrel_protocol::session::providers_usage::{
-    ProviderUsage, UsageAccount, UsageEntryReport, UsageLastSuccessful,
-    UsageLoginError, UsageProviderInstanceRef, UsageRefresh, UsageRefreshDeferred, UsageReport,
-    UsageReportEntry,
+    ProviderUsage, UsageAccount, UsageEntryReport, UsageLastSuccessful, UsageLoginError,
+    UsageProviderInstanceRef, UsageRefresh, UsageRefreshDeferred, UsageReport, UsageReportEntry,
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
@@ -84,7 +83,7 @@ impl UsageService {
         )
     }
 
-    /// Creates a customizable [`UsageService`] (used by tests and Ticket 07 source registration).
+    /// Creates a customizable [`UsageService`] (used by tests and built-in source registration).
     pub fn with_options(
         sources: Vec<Arc<dyn UsageSource>>,
         config: Arc<DaemonConfigStore>,
@@ -124,7 +123,7 @@ impl UsageService {
             .unwrap_or_else(|e| e.into_inner()) = Some(provider);
     }
 
-    /// Registers an additional [`UsageSource`] (e.g. Ticket 07 standalone/embedded sources).
+    /// Registers an additional [`UsageSource`] (e.g. standalone/embedded usage sources).
     pub fn register_source(&mut self, source: Arc<dyn UsageSource>) {
         self.sources.push(source);
     }

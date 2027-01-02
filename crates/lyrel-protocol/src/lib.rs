@@ -5,9 +5,10 @@
 pub mod binary;
 pub mod capabilities;
 pub mod close_codes;
-pub mod compat;
+pub mod compat_registry;
 pub mod connection_offer;
 pub mod envelope;
+pub mod extension_tags;
 pub mod forge_manifest;
 pub mod frame_transport;
 pub mod invite_links;

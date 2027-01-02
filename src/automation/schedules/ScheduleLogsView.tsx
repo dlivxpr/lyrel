@@ -28,8 +28,6 @@ export interface ScheduleLogsViewProps {
   loading: boolean;
   /** Error message when `listScheduleLogs` fails. */
   error: string | null;
-  /** Optional override kept for backwards compatibility. */
-  forcePresentation?: "drawer" | "sheet";
   /** Refreshes logs for the current schedule. */
   onRefresh: () => void;
   /** Closes the logs viewer. */

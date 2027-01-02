@@ -12,13 +12,13 @@ import {
   type FileUploadResultDto,
   type HostApi,
 } from "lyrel-native";
-import { subscribeDirectoryChanges } from "../components/directory_state";
+import { subscribeDirectoryChanges } from "../store/workspace_catalog_store";
 import {
   getDirectoryListing,
   normalizeSurfaceCwd,
   setDirectoryListing,
   setGitStatus,
-} from "../store";
+} from "../store/repository_surface_store";
 import {
   EXPLORER_MAX_UPLOAD_BYTES,
   joinRelPath,

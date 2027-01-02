@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent_types::AgentProviderError;
+use crate::agents::AgentProviderError;
 
 /// Stable error code returned when OpenCode v2 is older than `2.0.10` or major version is unsupported.
 pub const ERR_OPENCODE_VERSION_UNSUPPORTED: &str = "opencode_version_unsupported";

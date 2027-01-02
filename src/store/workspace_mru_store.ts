@@ -1,5 +1,5 @@
 import { signal } from "nsh";
-import type { DirectoryWorkspaceView } from "../components/directory_state";
+import type { DirectoryWorkspaceView } from "./workspace_catalog_store";
 
 export interface WorkspaceVisit {
   readonly key: string;

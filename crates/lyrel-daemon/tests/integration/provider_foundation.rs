@@ -1,4 +1,4 @@
-//! Offline black-box tests for Slice 2 Ticket 01:
+//! Offline black-box tests for provider foundation:
 //! - `ProviderClient` / `AgentSession` extensions (`launchWrap`, `stat`-only `binaryFingerprint`,
 //!   `catalogRefresh`, `supportsNativePaseoTools`, `installation()`) & `ManagedProcessLedger` helper registration
 //! - Unified `LyrelToolCatalog`, `/_internal/mcp/agents` HTTP MCP adapter, and atomic Orchestration Skills
@@ -19,8 +19,8 @@ use futures_util::{SinkExt, StreamExt};
 use lyrel_daemon::access::{
     AccessService, ActiveSessionRegistry, DaemonKeyPair, NoopSignInPluginHook,
 };
-use lyrel_daemon::agent_manager::CreateAgentInput;
-use lyrel_daemon::agent_types::{
+use lyrel_daemon::agents::CreateAgentInput;
+use lyrel_daemon::agents::{
     AgentCapabilityFlags, AgentModeDefinition, AgentModelDefinition, AgentPersistenceHandle,
     AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession, AgentSessionConfig,
     AgentStatus, AgentStreamEvent, BinaryFingerprint, BoxFuture, CatalogRefreshPolicy, LaunchWrap,
@@ -29,12 +29,15 @@ use lyrel_daemon::agent_types::{
     ProviderUpdateOutcome, ProviderUpdateOutputChunk, RewindResult, RewindScope, SteerOptions,
     SteerResult, ToolPolicy, UnmatchedToolPolicy, stat_binary_fingerprint,
 };
+use lyrel_daemon::context::ServerTimingConfig;
+use lyrel_daemon::context::SharedDaemonState;
 use lyrel_daemon::database::DaemonDatabase;
-use lyrel_daemon::http_server::{DaemonHttpServer, HttpServerConfig, SharedDaemonState};
+use lyrel_daemon::http::{DaemonHttpServer, HttpServerConfig};
 use lyrel_daemon::managed_processes::{
     ManagedProcessInspection, ManagedProcessKind, ManagedProcessLedger, ManagedProcessSnapshot,
     ProcessTable, ProcessTerminator, TerminateRequest,
 };
+use lyrel_daemon::mcp_tools::{LyrelToolCatalog, ToolFilter, ToolGroup};
 use lyrel_daemon::orchestration_skills::{BuiltinSkill, OrchestrationSkillsManager};
 use lyrel_daemon::owned_subscriptions::SessionDelivery;
 use lyrel_daemon::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
@@ -47,8 +50,6 @@ use lyrel_daemon::provider_snapshots::{
     DIRECT_BACKGROUND_REFRESH_INTERVAL, MAX_CONCURRENT_PROBES_PER_PROVIDER,
     ProviderSnapshotManager, compute_catalog_content_hash,
 };
-use lyrel_daemon::tool_catalog::{LyrelToolCatalog, ToolFilter, ToolGroup};
-use lyrel_daemon::ws_transport::ServerTimingConfig;
 use lyrel_protocol::limits::WS_PROTOCOL_VERSION;
 use serde_json::{Value, json};
 use tempfile::TempDir;

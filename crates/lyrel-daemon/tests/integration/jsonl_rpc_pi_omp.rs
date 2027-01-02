@@ -12,18 +12,19 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lyrel_daemon::access::AccessService;
-use lyrel_daemon::agent_manager::{AgentManager, AgentManagerConfig, CreateAgentInput};
 use lyrel_daemon::agent_queue::AgentMessageQueueStore;
-use lyrel_daemon::agent_types::{
+use lyrel_daemon::agents::{AgentManager, AgentManagerConfig, CreateAgentInput};
+use lyrel_daemon::agents::{
     AgentPersistenceHandle, AgentPromptInput, AgentSessionConfig, AgentStatus, AgentStreamEvent,
     LaunchWrap, PermissionResponse, ProviderClient, QuestionAnswer, RewindResult, RewindScope,
     ToolPolicy, UnmatchedToolPolicy,
 };
+use lyrel_daemon::context::SharedDaemonState;
 use lyrel_daemon::database::DaemonDatabase;
 use lyrel_daemon::directory_sync::{DirectorySyncService, SyncCollectionService};
 use lyrel_daemon::heartbeat::HeartbeatStore;
-use lyrel_daemon::http_server::SharedDaemonState;
 use lyrel_daemon::managed_processes::ManagedProcessLedger;
+use lyrel_daemon::mcp_tools::{LyrelToolCatalog, ToolFilter};
 use lyrel_daemon::owned_subscriptions::SessionDelivery;
 use lyrel_daemon::provider_snapshots::ProviderSnapshotManager;
 use lyrel_daemon::providers::jsonl_rpc::{
@@ -38,7 +39,6 @@ use lyrel_daemon::providers::pi::{
     PI_EXTENSION_ADAPTER_COUNT, PI_PROVIDER_ID, PiCommandInfo, PiConfig, PiExtensionRegistry,
     PiMcpKind, PiProvider, import_pi_session_jsonl,
 };
-use lyrel_daemon::tool_catalog::{LyrelToolCatalog, ToolFilter};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::broadcast;

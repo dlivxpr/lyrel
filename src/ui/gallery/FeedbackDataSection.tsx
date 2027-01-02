@@ -96,7 +96,7 @@ const GALLERY_TREE_ITEMS: TreeItem[] = [
 ];
 
 /**
- * Interactive showcase of all 12 Slice 0 feedback, surface, and data
+ * Interactive showcase of all 12 feedback, surface, and data
  * collection controls inside the UI Gallery.
  */
 export function FeedbackDataSection(): JSX.Element {

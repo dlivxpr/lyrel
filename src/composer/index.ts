@@ -17,6 +17,12 @@ export {
 } from "./ContextWindowRing";
 export { AgentControls, type AgentControlsProps } from "./AgentControls";
 export {
+  AgentProfileFormDialog,
+  formatThinkingOptionLabel,
+  type AgentProfileFormDialogProps,
+} from "./AgentProfileFormDialog";
+export { ComposerAddMenu, type ComposerAddMenuProps } from "./ComposerAddMenu";
+export {
   ModelBrowserPopover,
   type ModelBrowserPopoverProps,
 } from "./ModelBrowserPopover";
@@ -41,7 +47,18 @@ export {
 export {
   focusActiveComposer,
   registerActiveComposerFocus,
+  RichComposer,
+  type ComposerModelChoice,
+  type RichComposerHandle,
+  type RichComposerProps,
 } from "./RichComposer";
+export {
+  docFromPlainText,
+  EMPTY_RICH_DOC,
+  extractClipboardPlainText,
+  extractMentionPathsFromDoc,
+  extractPlainTextFromRichDoc,
+} from "./rich_doc_codec";
 export {
   ALLOWED_IMAGE_MIME_TYPES,
   attachmentIconContract,
@@ -65,8 +82,8 @@ export {
   type AttachmentValidationErrorCode,
   type AttachmentValidationResult,
   type ComposerAttachment,
-  type FutureAttachmentKind,
-  type Slice1AttachmentKind,
+  type CoreAttachmentKind,
+  type ExtendedAttachmentKind,
 } from "./attachments";
 export { AttachmentTray, type AttachmentTrayProps } from "./AttachmentTray";
 export {
@@ -111,20 +128,6 @@ export {
   type AgentProfileStore,
 } from "./profiles";
 export {
-  AddProjectDialog,
-  NewWorkspaceDialog,
-  type AddProjectDialogProps,
-  type IsolationMode,
-  type NewWorkspaceDialogProps,
-  type ProjectOptionItem,
-  type WorkspaceCreationPhase,
-} from "./ProjectWorkspaceDialogs";
-export {
-  RichComposer,
-  type RichComposerHandle,
-  type RichComposerProps,
-} from "./RichComposer";
-export {
   DEFAULT_CLIENT_COMMANDS,
   mergeSlashCommands,
   parseDirectorySuggestionsResponse,
@@ -141,14 +144,17 @@ export {
   type HeartbeatPillProps,
 } from "./HeartbeatPill";
 export { QueueTrack, type QueueTrackProps } from "./QueueTrack";
-export { BackgroundWorkTrack, type BackgroundWorkTrackProps } from "./BackgroundWorkTrack";
 export {
-  parseBackgroundWorkSnapshot,
-  summarizeBackgroundWork,
-  type BackgroundWorkItem,
-  type BackgroundWorkStatus,
-  type BackgroundWorkCounts,
-} from "./background_work";
+  BackgroundProcessesTrack,
+  type BackgroundProcessesTrackProps,
+} from "./BackgroundProcessesTrack";
+export {
+  parseBackgroundProcessesSnapshot,
+  summarizeBackgroundProcesses,
+  type BackgroundProcessesCounts,
+  type BackgroundProcessesItem,
+  type BackgroundProcessesStatus,
+} from "./background_processes";
 export { SubagentsTrack, type SubagentsTrackProps } from "./SubagentsTrack";
 export { TasksTrack, type TasksTrackProps } from "./TasksTrack";
 export {

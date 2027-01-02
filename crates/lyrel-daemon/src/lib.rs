@@ -1,90 +1,63 @@
 //! Pure-Rust Lyrel daemon runtime, storage engine, supervisor/worker IPC, and process governance.
 
 pub mod access;
-pub mod agent_manager;
-pub mod agent_queue;
-pub mod agent_skills;
-pub mod agent_subscriptions;
-pub mod agent_timeline;
-pub mod agent_types;
-pub mod atomic_fs;
-pub mod authorization;
-pub mod auto_archive;
+pub mod agents;
+pub mod automation;
+pub mod bootstrap;
 pub mod browser_tools;
-pub mod checkout_ops;
-pub mod connected_hosts;
-pub mod daemon_config;
-pub mod database;
+pub mod connectivity;
+pub mod context;
 pub mod diagnostics;
-pub mod diff_service;
-pub mod directory_suggestions;
-pub mod directory_sync;
-pub mod directory_watch;
 pub mod embedded_web;
-pub mod file_guard;
-pub mod file_observer;
-pub mod file_transfer;
-pub mod forge;
-pub mod fs_budget;
-pub mod fs_service;
-pub mod git_cli;
-pub mod git_meta;
-pub mod git_root_watcher;
-pub mod heartbeat;
-pub mod http_server;
-pub mod hub_controller;
-pub mod ipc;
-pub mod managed_processes;
-pub mod mcp_oauth;
-pub mod mcp_server;
-pub mod mock_providers;
-pub mod network_tunnel;
+pub mod fs;
+pub mod git_forge;
+pub mod http;
+pub mod mcp;
+pub mod mcp_tools;
 pub mod notifications;
-pub mod orchestration_skills;
-pub mod owned_subscriptions;
-pub mod password_limiter;
-pub mod paths;
-pub mod pid_lock;
 pub mod plugins;
-pub mod project_config;
-pub mod projects;
-pub mod provider_installation;
-pub mod provider_instances;
-pub mod provider_snapshots;
 pub mod providers;
-pub mod proxy;
-pub mod receipts;
-pub mod relay_transport;
-pub mod revocation;
-pub mod schedules;
-pub mod schema;
 pub mod speech;
+pub mod storage;
 pub mod supervisor;
-pub mod tailscale_listeners;
-pub mod terminal_activity;
-pub mod terminal_hooks;
-pub mod terminal_profiles;
-pub mod terminal_service;
-pub mod tool_catalog;
-pub mod triggers;
-pub mod tunnels;
+pub mod terminals;
 pub mod usage;
-pub mod workflows_runtime;
-pub mod workspace_git_runtime;
-pub mod workspace_labels;
-pub mod workspace_scripts;
-pub mod workspaces;
-pub mod worktree_include;
-pub mod worktrees;
-pub mod ws_access_rpc;
-pub mod ws_agent_rpc;
-pub mod ws_authentication_rpc;
-pub mod ws_hub_rpc;
-pub mod ws_mcp_rpc;
-pub mod ws_plugin_rpc;
-pub mod ws_terminal_rpc;
-pub mod ws_transport;
-pub mod ws_tunnel_rpc;
+pub mod ws_rpc;
 
+// Public crate-root module aliases preserving external compatibility for `lyrel-cli`,
+// `ext/lyrel-native/tests/`, and `tests/integration/main.rs` without tightening visibility.
+pub use access::{authorization, password_limiter, revocation};
+pub use agents::{
+    orchestration_skills, queue as agent_queue, skills as agent_skills,
+    subscriptions as agent_subscriptions, timeline as agent_timeline,
+};
+pub use automation::{
+    auto_archive, heartbeat, managed_processes, schedules, triggers,
+    workflows as workflows_runtime, workspace_scripts,
+};
+pub use connectivity::{
+    connected_hosts, hub_controller, ipc, network_tunnel, owned_subscriptions, proxy, receipts,
+    relay_transport, tailscale_listeners, tunnels,
+};
 #[cfg(windows)]
-pub mod win_security;
+pub use fs::win_security;
+pub use fs::{
+    atomic_fs, directory_suggestions, directory_sync, directory_watch, file_guard, file_observer,
+    file_transfer, fs_budget, fs_service, paths,
+};
+pub use git_forge::{
+    checkout_ops, diff_service, forge, git_cli, git_meta, git_root_watcher, workspace_git_runtime,
+    worktree_include, worktrees,
+};
+pub use mcp::{mcp_oauth, mcp_server};
+pub use providers::{
+    mock_providers, provider_installation, provider_instances, provider_snapshots,
+};
+pub use storage::{
+    daemon_config, database, pid_lock, project_config, projects, schema, workspace_labels,
+    workspaces,
+};
+pub use terminals as terminal_service;
+pub use terminals::{
+    activity as terminal_activity, hooks as terminal_hooks, profiles as terminal_profiles,
+};

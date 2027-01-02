@@ -11,13 +11,14 @@ use lyrel_crypto::device_auth::sign_device_auth;
 use lyrel_daemon::access::{
     AccessService, ActiveSessionRegistry, DaemonKeyPair, NoopSignInPluginHook, SignInPluginHook,
 };
-use lyrel_daemon::agent_types::ProviderClient;
+use lyrel_daemon::agents::ProviderClient;
+use lyrel_daemon::context::ServerTimingConfig;
+use lyrel_daemon::context::SharedDaemonState;
 use lyrel_daemon::database::DaemonDatabase;
 use lyrel_daemon::git_cli::{GitRunOptions, run_git_checked};
-use lyrel_daemon::http_server::{DaemonHttpServer, HttpServerConfig, SharedDaemonState};
+use lyrel_daemon::http::{DaemonHttpServer, HttpServerConfig};
 use lyrel_daemon::owned_subscriptions::SessionDelivery;
 use lyrel_daemon::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
-use lyrel_daemon::ws_transport::ServerTimingConfig;
 use lyrel_protocol::limits::WS_PROTOCOL_VERSION;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -87,7 +88,10 @@ pub fn find_free_port_range(width: u16) -> (u16, u16) {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .subsec_nanos() as u64;
-        let offset = (u64::from(std::process::id()).wrapping_mul(313).wrapping_add(nanos)) % 20_000;
+        let offset = (u64::from(std::process::id())
+            .wrapping_mul(313)
+            .wrapping_add(nanos))
+            % 20_000;
         AtomicU16::new(20_000 + offset as u16)
     });
     for _ in 0..400 {
@@ -346,13 +350,24 @@ pub async fn recv_json(ws: &mut WsStream, timeout: Duration) -> Value {
 }
 
 pub async fn send_rpc(ws: &mut WsStream, msg: Value, timeout: Duration) -> Value {
-    let req_id = msg.get("requestId").and_then(Value::as_str).map(ToOwned::to_owned);
-    ws.send(Message::Text(json!({ "type": "session", "message": msg }).to_string().into()))
-        .await
-        .unwrap();
+    let req_id = msg
+        .get("requestId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    ws.send(Message::Text(
+        json!({ "type": "session", "message": msg })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let v = recv_json(ws, deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+        let v = recv_json(
+            ws,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await;
         if v["type"] != "session" {
             continue;
         }
@@ -420,7 +435,11 @@ pub async fn start_http_server(state: Arc<SharedDaemonState>, server_id: &str) -
 
 /// Connects a WebSocket client and sends `hello`, returning `(stream, first_reply)` without
 /// asserting `server_info` (so callers can verify both acceptance and rejection frames).
-pub async fn connect_ws_raw(addr: SocketAddr, client_id: &str, client_type: &str) -> (WsStream, Value) {
+pub async fn connect_ws_raw(
+    addr: SocketAddr,
+    client_id: &str,
+    client_type: &str,
+) -> (WsStream, Value) {
     let (mut ws, _) = connect_async(format!("ws://{addr}/ws"))
         .await
         .expect("ws connect");

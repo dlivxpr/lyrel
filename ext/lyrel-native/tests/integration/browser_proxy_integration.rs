@@ -17,8 +17,9 @@ use std::time::Duration;
 use lyrel_daemon::access::{
     AccessService, ActiveSessionRegistry, AdmissionSessionKind, DaemonKeyPair, NoopSignInPluginHook,
 };
+use lyrel_daemon::context::{ServerTimingConfig, SharedDaemonState};
 use lyrel_daemon::database::DaemonDatabase;
-use lyrel_daemon::http_server::{DaemonHttpServer, HttpServerConfig, SharedDaemonState};
+use lyrel_daemon::http::{DaemonHttpServer, HttpServerConfig};
 use lyrel_daemon::network_tunnel::{
     DnsResolveFuture, NetworkTunnelConfig, NetworkTunnelService, TunnelDnsResolver,
     TunnelTicketBinding,
@@ -26,7 +27,6 @@ use lyrel_daemon::network_tunnel::{
 use lyrel_daemon::owned_subscriptions::SessionDelivery;
 use lyrel_daemon::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
 use lyrel_daemon::revocation::RevocationEvent;
-use lyrel_daemon::ws_transport::ServerTimingConfig;
 use lyrel_native::browser_proxy::{RemoteBrowserProxyPool, TunnelTicketSpec};
 use lyrel_protocol::envelope::DaemonPermission;
 use tempfile::TempDir;

@@ -13,7 +13,7 @@ import {
   directoryInitialSyncSettled,
   findWorkspaceByIds,
   hostsMirror,
-} from "../components/directory_state";
+} from "../store/workspace_catalog_store";
 import {
   evaluateExternalUrl,
   isValidOpaqueId,

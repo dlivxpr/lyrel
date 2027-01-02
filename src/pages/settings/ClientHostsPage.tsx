@@ -1,7 +1,7 @@
 import { signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { HostRuntime, type HostSummaryDto } from "lyrel-native";
-import { hostsMirror, refreshDirectoryMirror } from "../../components/directory_state";
+import { hostsMirror, refreshDirectoryMirror } from "../../store/workspace_catalog_store";
 import { AddConnectionModal } from "../../hosts";
 import { classifyClientHostError } from "../../hosts/helpers";
 import {

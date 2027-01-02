@@ -10,7 +10,7 @@ import {
 test("Desktop windows 1280x800 E2E: daemon diff stream, inline comment/Composer tray, dual-workspace isolation & ChangesSidePane stats sharing one daemon", async () => {
   const daemon = await startIsolatedDaemon({
     hostIdPrefix: "s3_t09_shared",
-    label: "Slice 3 T09 Daemon",
+    label: "Diff Review Daemon",
   });
   const hostId = daemon.hostId;
   const serverId = daemon.serverId;
@@ -85,7 +85,7 @@ test("Desktop windows 1280x800 E2E: daemon diff stream, inline comment/Composer 
     // Wait for slim hunkBounds overview ruler to receive at least one hunk.
     await app.waitFor("id:diff-ruler-hunk-0");
 
-    // Review comment send controls are hidden when 0 drafts exist (Paseo ReviewFeedbackAction parity).
+    // Review comment send controls are hidden when 0 drafts exist.
     expect(app.layout("id:diff-review-target-input")).toBeNull();
     expect(app.layout("id:diff-review-target-select")).toBeNull();
     expect(app.layout("id:diff-package-composer-btn")).toBeNull();
@@ -105,7 +105,7 @@ test("Desktop windows 1280x800 E2E: daemon diff stream, inline comment/Composer 
     expect(app.layout("id:diff-review-notice")).toBeNull();
     await app.waitFor("id:diff-file-draft-count-README_md");
     expect(app.texts("id:diff-file-draft-count-README_md")[0]).toBe("1");
-    // Floating Paseo-parity bottom feedback handoff pill surfaces with draft count; menu actions stay tucked inside popover.
+    // Floating bottom feedback handoff pill surfaces with draft count; menu actions stay tucked inside popover.
     await app.waitFor("id:diff-floating-feedback-pill");
     expect(
       app.texts("id:diff-floating-feedback-pill").some((t) => t.includes("1")),
@@ -246,7 +246,7 @@ test("Desktop windows 1280x800 (dark, zh-CN): two-text hunk revert/accept, expan
   expect(sendFileBox!.x + sendFileBox!.width).toBeLessThanOrEqual(1280);
   expect(Math.abs(statsBox!.y - sendFileBox!.y)).toBeLessThanOrEqual(10);
 
-  // 3x hunk fold toggle width stability check (Paseo parity).
+  // 3x hunk fold toggle width stability check.
   const expandWidth1 = app.layout("id:diff-expand-toggle")?.width ?? 0;
   await app.press("id:diff-ruler-hunk-1");
   await app.press("id:diff-expand-toggle");
@@ -451,15 +451,15 @@ test("DiffReviewPanel at 550px center-dock width: wraps toolbar without clipping
   expect(app.layout("id:diff-direct-send-btn")).toBeNull();
 });
 
-test("Desktop windows 1280x800 (Slice B): DiffFocusTarget auto-expand & scroll, scope sync, per-file collapse preservation, and draft composer handoff", async () => {
+test("Desktop windows 1280x800: DiffFocusTarget auto-expand & scroll, scope sync, per-file collapse preservation, and draft composer handoff", async () => {
   const cfg: DiffReviewFixtureConfig = {
     hostId: "offline",
-    serverId: "srv_slice_b",
-    cwd: "C:\\Repo\\SliceB",
-    wsA: "ws_slice_b_a",
-    wsB: "ws_slice_b_b",
+    serverId: "srv_focus_handoff",
+    cwd: "C:\\Repo\\FocusHandoff",
+    wsA: "ws_focus_handoff_a",
+    wsB: "ws_focus_handoff_b",
     forceDesktop: true,
-    mode: "slice_b",
+    mode: "focus_and_handoff",
     draftTarget: true,
   };
 
@@ -473,7 +473,7 @@ test("Desktop windows 1280x800 (Slice B): DiffFocusTarget auto-expand & scroll, 
   });
 
   await app.waitFor("id:diff-review-view");
-  await app.waitUntil(() => app.texts("id:fixture-status")[0] === "ready_slice_b");
+  await app.waitUntil(() => app.texts("id:fixture-status")[0] === "ready_focus_and_handoff");
   await app.waitFor("id:diff-file-header-src_first_ts");
   await app.waitFor("id:diff-file-header-src_second_ts");
 
@@ -555,15 +555,15 @@ test("Desktop windows 1280x800 (Slice B): DiffFocusTarget auto-expand & scroll, 
   ).toBe(true);
 });
 
-test("Desktop windows 1280x800 (Slice B race fix): Add to chat awaits onLoadEntryOnDemand when snap.files is initially empty and guards duplicate clicks", async () => {
+test("Desktop windows 1280x800: Add to chat awaits onLoadEntryOnDemand when snap.files is initially empty and guards duplicate clicks", async () => {
   const cfg: DiffReviewFixtureConfig = {
     hostId: "offline",
-    serverId: "srv_slice_b_ondemand",
+    serverId: "srv_focus_ondemand",
     cwd: "C:\\Repo\\OnDemand",
     wsA: "ws_ondemand_a",
     wsB: "ws_ondemand_b",
     forceDesktop: true,
-    mode: "slice_b",
+    mode: "focus_and_handoff",
     draftTarget: true,
     emptyFilesInitial: true,
     loadDelayMs: 60,
@@ -579,7 +579,7 @@ test("Desktop windows 1280x800 (Slice B race fix): Add to chat awaits onLoadEntr
   });
 
   await app.waitFor("id:diff-review-panel");
-  await app.waitUntil(() => app.texts("id:fixture-status")[0] === "ready_slice_b");
+  await app.waitUntil(() => app.texts("id:fixture-status")[0] === "ready_focus_and_handoff");
   await app.waitFor("id:diff-focused-file");
   expect(app.texts("id:diff-focused-file")[0]).toBe("README.md");
 

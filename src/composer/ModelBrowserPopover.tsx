@@ -227,7 +227,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
     const copied = applyProfileOneShot(profile, props.catalogs);
     props.onChangeSelection(copied);
     setOpenState(false);
-    props.onNotice?.(t("composerDeep.profilesAppliedNotice", { name: profile.name }));
+    props.onNotice?.(t("composerControls.profilesAppliedNotice", { name: profile.name }));
   };
 
   const createProfileFromModel = (providerId: string, m: ModelSnapshot) => {
@@ -696,7 +696,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                       <View class="gap-0.5">
                         {profs.length === 0 ? (
                           <Text class="px-2 py-4 text-xs text-muted-foreground">
-                            {t("composerDeep.controlsNoProfilesHint")}
+                            {t("composerControls.controlsNoProfilesHint")}
                           </Text>
                         ) : (
                           profs.map((p) => {
@@ -772,7 +772,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                           {props.refreshingProvider === cat.provider || cat.status === "loading"
                             ? t("ui.pending")
                             : isProviderHealthy(cat)
-                              ? t("composerDeep.controlsProviderNoModels")
+                              ? t("composerControls.controlsProviderNoModels")
                               : cat.error ?? cat.diagnostic ?? t("providerSelection.unavailable")}
                         </Text>
                         {props.onRefreshProvider &&
@@ -785,7 +785,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                             size="sm"
                             onPress={() => props.onRefreshProvider?.(cat.provider)}
                           >
-                            {t("composerDeep.controlsRefresh")}
+                            {t("composerControls.controlsRefresh")}
                           </Button>
                         ) : null}
                       </View>

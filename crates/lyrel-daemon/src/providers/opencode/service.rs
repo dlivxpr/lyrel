@@ -19,7 +19,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent_types::{AgentProviderError, LaunchWrap};
+use crate::agents::{AgentProviderError, LaunchWrap};
 use crate::managed_processes::ManagedProcessLedger;
 use crate::providers::opencode::http_client::{
     SseStream, get_http, is_loopback_http_url, join_url, normalize_base_url,
@@ -406,8 +406,14 @@ impl OpenCodeServiceManager {
         custom_args: &[String],
         directory: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Result<(ResolvedOpenCodeService, Option<Child>, Option<JoinHandle<()>>), AgentProviderError>
-    {
+    ) -> Result<
+        (
+            ResolvedOpenCodeService,
+            Option<Child>,
+            Option<JoinHandle<()>>,
+        ),
+        AgentProviderError,
+    > {
         // Priority 1: Explicit configured URL (never registered in ledger, never stopped).
         if let Some(ref explicit) = self.config.explicit_url {
             let url = normalize_base_url(explicit).map_err(|err| AgentProviderError::Other {
@@ -519,8 +525,14 @@ impl OpenCodeServiceManager {
         custom_args: &[String],
         directory: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Result<(ResolvedOpenCodeService, Option<Child>, Option<JoinHandle<()>>), AgentProviderError>
-    {
+    ) -> Result<
+        (
+            ResolvedOpenCodeService,
+            Option<Child>,
+            Option<JoinHandle<()>>,
+        ),
+        AgentProviderError,
+    > {
         if cancel.is_cancelled() || self.ledger.is_shutting_down() {
             return Err(AgentProviderError::Cancelled);
         }
@@ -623,26 +635,29 @@ impl OpenCodeServiceManager {
         });
 
         // Immediately record Lyrel-spawned helper in ManagedProcessLedger.
-        let record = match self
-            .ledger
-            .register_helper("opencode", "serve", pid, &final_program, &final_args)
-        {
-            Ok(rec) => rec,
-            Err(err) => {
-                if pid > 0 {
-                    kill_managed_process_tree(pid);
+        let record =
+            match self
+                .ledger
+                .register_helper("opencode", "serve", pid, &final_program, &final_args)
+            {
+                Ok(rec) => rec,
+                Err(err) => {
+                    if pid > 0 {
+                        kill_managed_process_tree(pid);
+                    }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    if let Some(task) = stdout_task {
+                        task.abort();
+                    }
+                    return Err(AgentProviderError::Other {
+                        code: "opencode_ledger_failed",
+                        message: format!(
+                            "Failed to register managed OpenCode serve in ledger: {err}"
+                        ),
+                    });
                 }
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                if let Some(task) = stdout_task {
-                    task.abort();
-                }
-                return Err(AgentProviderError::Other {
-                    code: "opencode_ledger_failed",
-                    message: format!("Failed to register managed OpenCode serve in ledger: {err}"),
-                });
-            }
-        };
+            };
 
         // RAII drop guard guarantees that even if an outer `tokio::time::timeout` drops this
         // future mid-startup, the spawned process + ledger entry + stdout task are cleaned up!
@@ -991,7 +1006,8 @@ async fn probe_binary_version(binary: &Path) -> Option<String> {
     let mut job = child
         .id()
         .and_then(crate::managed_processes::HelperJobObject::attach);
-    let output = match tokio::time::timeout(Duration::from_secs(2), child.wait_with_output()).await {
+    let output = match tokio::time::timeout(Duration::from_secs(2), child.wait_with_output()).await
+    {
         Ok(Ok(out)) => out,
         _ => {
             if let Some(j) = job.take() {
@@ -1079,15 +1095,9 @@ async fn wait_for_health_and_version(
     child: &mut Child,
 ) -> Result<OpenCodeVersionPolicy, AgentProviderError> {
     let empty_auth = Arc::new(Mutex::new(HashMap::new()));
-    let (policy, _) = wait_for_health_and_version_full(
-        base_url,
-        &empty_auth,
-        None,
-        start_timeout,
-        cancel,
-        child,
-    )
-    .await?;
+    let (policy, _) =
+        wait_for_health_and_version_full(base_url, &empty_auth, None, start_timeout, cancel, child)
+            .await?;
     Ok(policy)
 }
 

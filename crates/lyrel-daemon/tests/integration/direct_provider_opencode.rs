@@ -1,4 +1,4 @@
-//! Offline contract tests for Slice 2 Ticket 03:
+//! Offline contract tests for OpenCode provider:
 //! OpenCode v1 & v2 >= 2.0.10 direct provider, strict service selection priority,
 //! ManagedProcessLedger registration, `plugin.list` warmup, SSE + message-log reconciliation,
 //! cumulative cross-stop cancel settlement gate, `/_internal/opencode` loopback tool bridge,
@@ -24,16 +24,17 @@ use futures_util::stream;
 use lyrel_daemon::access::{
     AccessService, ActiveSessionRegistry, DaemonKeyPair, NoopSignInPluginHook,
 };
-use lyrel_daemon::agent_types::{
+use lyrel_daemon::agents::{
     AgentPromptInput, AgentSessionConfig, AgentStatus, AgentStreamEvent, CatalogRefreshPolicy,
     ProviderClient, ToolPolicy, UnmatchedToolPolicy,
 };
+use lyrel_daemon::context::SharedDaemonState;
 use lyrel_daemon::database::DaemonDatabase;
-use lyrel_daemon::http_server::SharedDaemonState;
 use lyrel_daemon::managed_processes::{
     ManagedProcessInspection, ManagedProcessLedger, ManagedProcessSnapshot, ProcessTable,
     ProcessTerminator, TerminateRequest,
 };
+use lyrel_daemon::mcp_tools::{LyrelToolCatalog, ToolFilter};
 use lyrel_daemon::owned_subscriptions::SessionDelivery;
 use lyrel_daemon::password_limiter::{PasswordAttemptLimiter, PasswordAttemptLimiterConfig};
 use lyrel_daemon::paths::db_path;
@@ -48,7 +49,6 @@ use lyrel_daemon::providers::opencode::{
     PLUGIN_WARMUP_TOTAL_TIMEOUT, deploy_esm_bridge_package, evaluate_opencode_version,
     parse_opencode_version, require_permission_assert, wait_for_plugin_warmup,
 };
-use lyrel_daemon::tool_catalog::{LyrelToolCatalog, ToolFilter};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;

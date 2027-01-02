@@ -2,7 +2,7 @@ import { cleanup, effect, signal, Storage, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { HostRuntime } from "lyrel-native";
 import { Button, IconButton } from "../ui";
-import { projectsMirror, type DirectoryWorkspaceView } from "./directory_state";
+import { projectsMirror, type DirectoryWorkspaceView } from "../store/workspace_catalog_store";
 
 const DISMISSED_KEY = "lyrel.worktree_setup_callout.dismissed.v1";
 

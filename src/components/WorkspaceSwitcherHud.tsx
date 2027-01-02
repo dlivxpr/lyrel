@@ -11,7 +11,7 @@ import {
 } from "../ui";
 import { Shortcut } from "../ui/data";
 import { projectInitials } from "./ProjectEditSheet";
-import { findWorkspaceByIds, projectsMirror, workspacesMirror, type DirectoryWorkspaceView } from "./directory_state";
+import { findWorkspaceByIds, projectsMirror, workspacesMirror, type DirectoryWorkspaceView } from "../store/workspace_catalog_store";
 
 interface SwitcherState {
   readonly rows: readonly DirectoryWorkspaceView[];
@@ -137,8 +137,8 @@ export function WorkspaceSwitcherHud(props: { switcher: WorkspaceSwitcher }): JS
               const projectName = project?.customName ?? project?.displayName;
               const lastVisit = workspaceVisits().find((visit) => visit.key === workspaceKey(row))?.visitedAt;
               const minutes = lastVisit === undefined ? undefined : Math.max(0, Math.floor((Date.now() - lastVisit) / 60000));
-              const elapsed = minutes === undefined ? "" : minutes === 0 ? t("shortcutsV23.justNow") : minutes < 60
-                ? t("shortcutsV23.minutesAgo", { count: `${minutes}` }) : t("shortcutsV23.hoursAgo", { count: `${Math.floor(minutes / 60)}` });
+              const elapsed = minutes === undefined ? "" : minutes === 0 ? t("shellShortcuts.justNow") : minutes < 60
+                ? t("shellShortcuts.minutesAgo", { count: `${minutes}` }) : t("shellShortcuts.hoursAgo", { count: `${Math.floor(minutes / 60)}` });
               const selected = state.index === index;
               const colorId = project ? deriveIdentityColorId(`${project.hostId}:${project.projectId}`) : null;
               const metaParts = [projectName, row.branch, row.changeRequest ? `#${row.changeRequest.number}` : null, row.hostLabel].filter(Boolean);

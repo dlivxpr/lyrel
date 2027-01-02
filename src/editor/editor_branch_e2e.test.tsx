@@ -3,7 +3,7 @@ import os from "os";
 import { HostRuntime, TestGitFixture, type TempGitRepoDto } from "lyrel-native";
 import { startIsolatedDaemon } from "../test_support/daemon_harness";
 
-const EDITOR_FIXTURE_KEY = "lyrel.fixture.slice3.t10";
+const EDITOR_FIXTURE_KEY = "lyrel.fixture.editor_git";
 
 // Valid 1x1 transparent PNG encoded as base64.
 const TINY_PNG_BASE64 =
@@ -41,7 +41,7 @@ async function createRepoWorkspace(
 test("Editor & Branch E2E (save/stale conflict, previews, branch/stash/merge conflict, recovery) sharing one isolated daemon", async () => {
   const daemon = await startIsolatedDaemon({
     hostIdPrefix: "s3_t10_shared",
-    label: "Slice 3 T10 Daemon",
+    label: "Editor Git Daemon",
   });
   const hostId = daemon.hostId;
   const serverId = daemon.serverId;
@@ -116,7 +116,7 @@ test("Editor & Branch E2E (save/stale conflict, previews, branch/stash/merge con
         app.texts("id:editor-notice").some((t) => t.includes("refreshed from disk")),
       { timeout: 10_000 },
     );
-    // Clean resting state hides noisy "Saved" label & Save button (Paseo parity).
+    // Clean resting state hides noisy "Saved" label & Save button.
     expect(app.shows("id:editor-save-btn")).toBe(false);
     expect(app.shows("id:editor-stale-conflict-banner")).toBe(false);
 
@@ -280,7 +280,7 @@ test("Editor & Branch E2E (save/stale conflict, previews, branch/stash/merge con
     await app.dispose();
     }
 
-    // Sub-suite 3: BranchSwitcher & Git merge conflict jump + Resolve with Agent
+    // Sub-suite 3: GitOperationsPopover & Git merge conflict jump + Resolve with Agent
     {
       const ctx = { ...(await createRepoWorkspace(api, "WS Git E2E", extraRepos)), hostId, serverId, api };
     // Capture initial branch name (typically main or master).
@@ -380,7 +380,7 @@ test("Editor & Branch E2E (save/stale conflict, previews, branch/stash/merge con
       // Some daemon versions return conflict in payload; others may throw.
     }
 
-    // Refresh BranchSwitcher so it surfaces conflict files.
+    // Refresh GitOperationsPopover so it surfaces conflict files.
     await app.press("id:git-refresh-btn");
     await app.waitFor("id:branch-conflicts-panel", { timeout: 10_000 });
     await app.waitFor("id:conflict-open-shared.txt");
@@ -405,7 +405,7 @@ test("Editor & Branch E2E (save/stale conflict, previews, branch/stash/merge con
     await app.dispose();
     }
 
-    // Sub-suite 4: BranchSwitcher debounced collision check and error recovery banner retry/dismiss
+    // Sub-suite 4: GitOperationsPopover debounced collision check and error recovery banner retry/dismiss
     {
       const ctx = { ...(await createRepoWorkspace(api, "WS Branch Recovery", extraRepos)), hostId, serverId, api };
     const app = await open("./EditorBranchFixture.tsx", {

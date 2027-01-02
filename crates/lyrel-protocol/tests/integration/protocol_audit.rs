@@ -2,16 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lyrel_protocol::compat::{COMPAT_REGISTRY, validate_lyrel_extension_tag};
+use lyrel_protocol::compat_registry::COMPAT_REGISTRY;
 use lyrel_protocol::envelope::{
     WsInboundEnvelope, WsOutboundEnvelope, decode_inbound_envelope, decode_outbound_envelope,
 };
+use lyrel_protocol::extension_tags::validate_lyrel_extension_tag;
 use lyrel_protocol::session::{
     ALL_INBOUND_TAGS, ALL_OUTBOUND_TAGS, SessionDomain, SessionInboundMessage,
     SessionOutboundMessage, access, authentication, browser_automation,
     decode_session_inbound_json, decode_session_inbound_raw, decode_session_outbound_json,
-    decode_session_outbound_raw, hosts_hub, legacy_slash, mcp_server, plugins, providers_usage,
-    tunnels, voice_speech,
+    decode_session_outbound_raw, deprecated_slash_compat, hosts_hub, mcp_server, plugins,
+    providers_usage, schedules, tunnels, voice_speech,
 };
 use lyrel_protocol::validation::WireDecodeError;
 use serde_json::Value;
@@ -61,7 +62,7 @@ fn all_10_extended_domains_match_paseo_v0224_wire_tags_and_totals_are_288_322() 
         usize,
         usize,
     );
-    let expected_ext: [DomainSpec; 10] = [
+    let expected_ext: [DomainSpec; 9] = [
         (
             "Access",
             access::INBOUND_TAGS,
@@ -125,17 +126,27 @@ fn all_10_extended_domains_match_paseo_v0224_wire_tags_and_totals_are_288_322() 
             11,
             13,
         ),
-        (
-            "LegacySlash",
-            legacy_slash::INBOUND_TAGS,
-            legacy_slash::OUTBOUND_TAGS,
-            21,
-            21,
-        ),
     ];
+    // Split schedule/* (9/9) and deprecated chat/* + loop/* (12/12) still match the golden
+    // Paseo v0.22.4 LegacySlash fixture (21/21) verbatim.
+    let mut legacy_slash_in = schedules::INBOUND_TAGS.to_vec();
+    legacy_slash_in.extend_from_slice(deprecated_slash_compat::INBOUND_TAGS);
+    let mut legacy_slash_out = schedules::OUTBOUND_TAGS.to_vec();
+    legacy_slash_out.extend_from_slice(deprecated_slash_compat::OUTBOUND_TAGS);
+    assert_eq!(schedules::INBOUND_TAGS.len(), 9);
+    assert_eq!(schedules::OUTBOUND_TAGS.len(), 9);
+    assert_eq!(deprecated_slash_compat::INBOUND_TAGS.len(), 12);
+    assert_eq!(deprecated_slash_compat::OUTBOUND_TAGS.len(), 12);
+    let legacy_entry = &ext_domains["LegacySlash"];
+    let want_legacy_in = json_string_set(&legacy_entry["inbound_tags"]);
+    let want_legacy_out = json_string_set(&legacy_entry["outbound_tags"]);
+    assert_eq!(slice_set(&legacy_slash_in), want_legacy_in);
+    assert_eq!(slice_set(&legacy_slash_out), want_legacy_out);
+    assert_eq!(legacy_slash_in.len(), want_legacy_in.len());
+    assert_eq!(legacy_slash_out.len(), want_legacy_out.len());
 
-    let mut ext_in = 0usize;
-    let mut ext_out = 0usize;
+    let mut ext_in = legacy_slash_in.len();
+    let mut ext_out = legacy_slash_out.len();
     for (name, in_tags, out_tags, want_in_len, want_out_len) in expected_ext {
         assert_eq!(in_tags.len(), want_in_len, "{name} inbound count mismatch");
         assert_eq!(
@@ -164,7 +175,7 @@ fn all_10_extended_domains_match_paseo_v0224_wire_tags_and_totals_are_288_322() 
     assert_eq!(ext_in, 117);
     assert_eq!(ext_out, 134);
 
-    // Grand totals across all 18 domains: 288 in / 322 out = 610 total.
+    // Grand totals across all 19 domains: 288 in / 322 out = 610 total.
     assert_eq!(ALL_INBOUND_TAGS.len(), 288);
     assert_eq!(ALL_OUTBOUND_TAGS.len(), 322);
     assert_eq!(ALL_INBOUND_TAGS.len() + ALL_OUTBOUND_TAGS.len(), 610);
@@ -305,7 +316,7 @@ fn two_stage_dispatch_roundtrips_all_10_extended_domains() {
             SessionDomain::ProvidersUsage,
         ),
         ("voice_dictation_start", SessionDomain::VoiceSpeech),
-        ("legacy_chat_post", SessionDomain::LegacySlash),
+        ("legacy_chat_post", SessionDomain::DeprecatedSlashCompat),
     ];
     for (sample, domain) in checks {
         let raw = serde_json::to_string(&in_samples[sample]["message"]).unwrap();
@@ -507,7 +518,12 @@ fn lyrel_extension_naming_guard_enforces_dotted_names() {
     }
 
     // Sanity check: legacy preserved tags include flat & slash names that the guard blocks for NEW extensions.
-    assert!(legacy_slash::INBOUND_TAGS.iter().all(|t| t.contains('/')));
+    assert!(schedules::INBOUND_TAGS.iter().all(|t| t.contains('/')));
+    assert!(
+        deprecated_slash_compat::INBOUND_TAGS
+            .iter()
+            .all(|t| t.contains('/'))
+    );
     assert!(validate_lyrel_extension_tag("chat/create").is_err());
     assert!(validate_lyrel_extension_tag("voice_audio_chunk").is_err());
 }

@@ -1,4 +1,4 @@
-//! Single-threaded browser WebSocket transport for `wasm32-unknown-unknown` builds (ADR-0002 / STD-03).
+//! Single-threaded browser WebSocket transport for `wasm32-unknown-unknown` builds (ADR-0002).
 //!
 //! Provides `connect`, `send_rpc`, `send_notification`, and `disconnect` over `web_sys::WebSocket`
 //! so the self-hosted NSH Web bundle connects directly to `/ws` without returning

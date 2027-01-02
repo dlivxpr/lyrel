@@ -21,13 +21,11 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::agent_types::LaunchWrap;
+use crate::agents::LaunchWrap;
 use crate::managed_processes::ManagedProcessLedger;
 
 /// Default bounded control-plane RPC timeout (`45s`, within the `30s`–`60s` contract).
 pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
-
-
 
 /// Default graceful shutdown wait before escalating to force kill (`2s`).
 pub const DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);

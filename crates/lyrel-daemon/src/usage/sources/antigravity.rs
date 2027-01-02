@@ -351,8 +351,14 @@ pub async fn run_antigravity_usage(
     max_stderr: usize,
 ) -> Result<(String, bool), String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let (status, stdout_str, stderr_str) =
-        run_agy_command(binary, &["usage", "--output-format", "json"], timeout, max_stdout, max_stderr).await?;
+    let (status, stdout_str, stderr_str) = run_agy_command(
+        binary,
+        &["usage", "--output-format", "json"],
+        timeout,
+        max_stdout,
+        max_stderr,
+    )
+    .await?;
     if status.success() {
         return Ok((stdout_str, false));
     }
@@ -367,7 +373,14 @@ pub async fn run_antigravity_usage(
         }
         let (fb_status, fb_stdout, fb_stderr) = run_agy_command(
             binary,
-            &["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"],
+            &[
+                "-p",
+                "/usage",
+                "--output-format",
+                "json",
+                "--print-timeout",
+                "20s",
+            ],
             remaining,
             max_stdout,
             max_stderr,
@@ -513,7 +526,10 @@ fn parse_antigravity_payload(payload: &Value, raw_stdout: &str, now_ms: i64) -> 
                     .filter(|s| !s.is_empty())
                     .unwrap_or("bucket")
                     .to_owned();
-                let raw_name = bucket.get("name").and_then(Value::as_str).unwrap_or("Quota");
+                let raw_name = bucket
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Quota");
                 let window_raw = bucket.get("window").and_then(Value::as_str);
                 let win_label = format_window_label(raw_name, window_raw);
                 let mut label_parts = Vec::new();
@@ -548,7 +564,8 @@ fn parse_antigravity_payload(payload: &Value, raw_stdout: &str, now_ms: i64) -> 
                         tone_for_used_pct(used),
                     )
                 };
-                let summary = !disabled && window_raw.is_some_and(|w| w.eq_ignore_ascii_case("weekly"));
+                let summary =
+                    !disabled && window_raw.is_some_and(|w| w.eq_ignore_ascii_case("weekly"));
                 let resets_at = if disabled {
                     None
                 } else {

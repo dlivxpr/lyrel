@@ -13,7 +13,7 @@ import {
   TIMELINE_PLUGIN_DATA_MAX_BYTES,
   validatePluginTimelineCard,
   type PluginTimelineCardErrorCode,
-} from "./deep_slots";
+} from "./slots/index";
 
 export interface TimelinePluginCardProps {
   /** Stable timeline item ID. */
@@ -27,19 +27,19 @@ export interface TimelinePluginCardProps {
 function fallbackTitleForCode(code: PluginTimelineCardErrorCode): string {
   switch (code) {
     case "oversized_data":
-      return t("plugins.deepSlots.cardOversizedTitle");
+      return t("plugins.interactionSlots.cardOversizedTitle");
     case "missing_renderer":
-      return t("plugins.deepSlots.cardMissingRendererTitle");
+      return t("plugins.interactionSlots.cardMissingRendererTitle");
     case "version_mismatch":
-      return t("plugins.deepSlots.cardVersionMismatchTitle");
+      return t("plugins.interactionSlots.cardVersionMismatchTitle");
     case "schema_invalid":
-      return t("plugins.deepSlots.cardSchemaInvalidTitle");
+      return t("plugins.interactionSlots.cardSchemaInvalidTitle");
     case "non_serializable_data":
     case "malformed_payload":
     case "missing_kind":
     case "missing_version":
     default:
-      return t("plugins.deepSlots.cardMalformedTitle");
+      return t("plugins.interactionSlots.cardMalformedTitle");
   }
 }
 
@@ -51,26 +51,26 @@ function fallbackDescriptionForCode(
 ): string {
   switch (code) {
     case "oversized_data":
-      return t("plugins.deepSlots.cardOversizedDesc", {
+      return t("plugins.interactionSlots.cardOversizedDesc", {
         bytes: byteLength ?? 0,
         limit: TIMELINE_PLUGIN_DATA_MAX_BYTES,
       });
     case "missing_renderer":
-      return t("plugins.deepSlots.cardMissingRendererDesc", {
+      return t("plugins.interactionSlots.cardMissingRendererDesc", {
         kind: kind ?? "unknown",
       });
     case "version_mismatch":
-      return t("plugins.deepSlots.cardVersionMismatchDesc", {
+      return t("plugins.interactionSlots.cardVersionMismatchDesc", {
         kind: kind ?? "unknown",
         version: version ?? "unknown",
       });
     case "schema_invalid":
-      return t("plugins.deepSlots.cardSchemaInvalidDesc", {
+      return t("plugins.interactionSlots.cardSchemaInvalidDesc", {
         kind: kind ?? "unknown",
         version: version ?? "unknown",
       });
     default:
-      return t("plugins.deepSlots.cardMalformedDesc");
+      return t("plugins.interactionSlots.cardMalformedDesc");
   }
 }
 
@@ -153,7 +153,7 @@ export function TimelinePluginCard(props: TimelinePluginCardProps): JSX.Element 
           <View class="flex-row items-center gap-1.5">
             <Icon name="alert-circle" size="sm" tone="destructive" />
             <Text role="header" class="text-xs font-semibold text-foreground">
-              {t("plugins.deepSlots.cardRenderErrorTitle")}
+              {t("plugins.interactionSlots.cardRenderErrorTitle")}
             </Text>
           </View>
           <StatusPill size="sm" tone="destructive" dot>

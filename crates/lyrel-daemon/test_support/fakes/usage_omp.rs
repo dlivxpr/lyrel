@@ -15,7 +15,9 @@ pub fn run() {
             }
         }
         _ => {
-            println!(r#"{{"generatedAt":"2026-12-27T12:00:00Z","reports":[{{"provider":"openai","limits":[{{"id":"5h","label":"5-hour","scope":{{"shared":true}},"amount":{{"usedFraction":0.42}},"window":{{"durationSeconds":18000,"resetsAt":"2026-12-27T17:00:00Z"}}}}]}}],"accountsWithoutUsage":[{{"provider":"demo","email":"a@b.c"}}]}}"#);
+            println!(
+                r#"{{"generatedAt":"2026-12-27T12:00:00Z","reports":[{{"provider":"openai","limits":[{{"id":"5h","label":"5-hour","scope":{{"shared":true}},"amount":{{"usedFraction":0.42}},"window":{{"durationSeconds":18000,"resetsAt":"2026-12-27T17:00:00Z"}}}}]}}],"accountsWithoutUsage":[{{"provider":"demo","email":"a@b.c"}}]}}"#
+            );
         }
     }
 }

@@ -2,7 +2,7 @@ import { cleanup, effect, openUrl, platform, Scroll, signal, Text, View, type JS
 import { t } from "nsh/i18n";
 import { HostRuntime, type ScheduleRecordDto } from "lyrel-native";
 import { commandBus } from "../../actions";
-import { hostsMirror, projectsMirror } from "../../components/directory_state";
+import { hostsMirror, projectsMirror } from "../../store/workspace_catalog_store";
 import {
   Alert,
   AlertDialog,
@@ -67,8 +67,6 @@ export interface SchedulesPageProps {
   onOpenHostSettings?: () => void;
   /** Optional back handler on compact/mobile shells. */
   onBack?: () => void;
-  /** Optional override forcing logs presentation for backwards compatibility. */
-  forceLogsPresentation?: "drawer" | "sheet";
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -460,8 +458,6 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
     >
       {/* Clean 40px header matching Paseo */}
       <WindowDragBar
-        safeLeft={props.sidebarOpen === false}
-        safeRight
         class="justify-between border-b border-border/60 px-3"
       >
         <View class="flex-row items-center gap-2">
@@ -769,7 +765,6 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
         logs={selectedLogs()}
         loading={selectedLogsLoading()}
         error={selectedLogsError()}
-        forcePresentation={props.forceLogsPresentation}
         onRefresh={() => {
           const id = selectedLogsScheduleId();
           if (id) {

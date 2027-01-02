@@ -170,7 +170,7 @@ test("hard-rejects unknown schemes, traversal, backslashes in URLs, control char
   }
 });
 
-test("accepts lyrel://open-project?dir=... and fragment-based #offer=/#connect= pairing links (SPC-05)", () => {
+test("accepts lyrel://open-project?dir=... and fragment-based #offer=/#connect= pairing links", () => {
   const posixOpen = evaluateExternalUrl("lyrel://open-project?dir=%2Ftmp%2Fmy%20repo");
   expect(posixOpen).toEqual({
     allowed: true,

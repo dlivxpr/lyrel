@@ -12,8 +12,8 @@ use std::sync::{Mutex, OnceLock};
 use nsh_core::prelude::*;
 use roxmltree::{Document, Node, ParsingOptions};
 
+use crate::dto::plugins_auth::PluginSvgValidationResultDto;
 use crate::plugin_bundle_cache::compute_sha256_hex;
-use crate::slice8_dto::PluginSvgValidationResultDto;
 
 /// Maximum allowed UTF-8 byte length for untrusted inline SVG icons (64 KiB).
 pub const PLUGIN_SVG_ICON_MAX_BYTES: usize = 64 * 1024;

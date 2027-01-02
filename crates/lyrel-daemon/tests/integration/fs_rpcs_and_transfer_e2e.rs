@@ -1,4 +1,4 @@
-//! Black-box WebSocket + HTTP E2E tests for Slice 3 Ticket 03:
+//! Black-box WebSocket + HTTP E2E tests for filesystem RPCs and transfer:
 //! - All 10 `FsInbound` / 11 `FsOutbound` Session RPCs (`file_explorer_request`,
 //!   `fs.file.subscribe`/`unsubscribe`/`update`, `fs.file.write`, `fs.entry.{create,rename,duplicate,delete}`,
 //!   `file_download_token_request`, `file.upload.request`).
@@ -19,10 +19,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use lyrel_daemon::context::SharedDaemonState;
 use lyrel_daemon::file_guard::MAX_FILE_NAME_BYTES;
 use lyrel_daemon::file_transfer::{MAX_IMAGE_UPLOAD_BYTES, TRANSFER_CHUNK_BYTES};
 use lyrel_daemon::fs_service::CODE_STALE_WRITE_CONFLICT;
-use lyrel_daemon::http_server::{DaemonHttpServer, SharedDaemonState};
+use lyrel_daemon::http::DaemonHttpServer;
 use lyrel_protocol::binary::file_transfer::{
     FileBeginMetadata, FileEncoding, FileTransferFrame, encode_file_transfer_frame,
 };

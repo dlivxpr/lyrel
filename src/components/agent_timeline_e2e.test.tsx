@@ -6,7 +6,7 @@ import {
 } from "lyrel-native";
 import { daemonBinaryPath, startIsolatedDaemon } from "../test_support/daemon_harness";
 
-const FIXTURE_CONFIG_KEY = "lyrel.fixture.08";
+const FIXTURE_CONFIG_KEY = "lyrel.fixture.agent_timeline";
 
 const ONE_PIXEL_PNG =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII=";
@@ -243,10 +243,10 @@ test("AgentTimeline renders inline images compactly alongside text/siblings, blo
   await app.press("id:timeline-image-preview-close");
 });
 
-test("full E2E Ticket 08 loop against isolated lyrel-daemon (mock provider): create project/ws/agent, stream Markdown via RichEditor, link intercept, image preview, resync & reconnect restore", async () => {
+test("full E2E AgentSessionPane loop against isolated lyrel-daemon (mock provider): create project/ws/agent, stream Markdown via RichEditor, link intercept, image preview, resync & reconnect restore", async () => {
   const daemon = await startIsolatedDaemon({
     hostIdPrefix: "e2e_chat",
-    label: "Ticket 08 Mock Daemon",
+    label: "Agent Session Mock Daemon",
   });
   const home = daemon.home;
   const repoDir = daemon.repoRoot!;

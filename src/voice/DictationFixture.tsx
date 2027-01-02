@@ -1,7 +1,7 @@
 import { cleanup, mount, signal, Storage, Text, View, type AnimatedValue, type JSX } from "nsh";
 import { setLocale } from "nsh/i18n";
 import { RichComposer } from "../composer/RichComposer";
-import { extractPlainTextFromRichDoc } from "../components/timeline_utils";
+import { extractPlainTextFromRichDoc } from "../composer/rich_doc_codec";
 import { registerPluginSlashCommand } from "../plugins";
 import { Button, type RichEditorRef } from "../ui";
 import {
@@ -16,7 +16,7 @@ export const FIXTURE_DICTATION_KEY = "lyrel.fixture.s7t08";
 
 export interface DictationFixtureConfig {
   forceDesktop?: boolean;
-  paseoCompact?: boolean;
+  compact?: boolean;
   reducedMotion?: boolean;
   initialMode?: DictationMode;
   appSettingsAvailable?: boolean;
@@ -477,7 +477,7 @@ export function DictationFixture(): JSX.Element {
             dictationTerms={config().dictationTerms}
             dictationAdapter={adapter}
             initialDictationMode={config().initialMode}
-            paseoCompact={config().paseoCompact}
+            compact={config().compact}
             forceDesktop={config().forceDesktop}
             reducedMotion={config().reducedMotion}
             connected

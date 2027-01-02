@@ -97,7 +97,7 @@ test("long-paste auto-folding triggers on character or line threshold and preser
   expect(folded.metadata?.lineCount).toBe(LONG_PASTE_FOLD_LINE_THRESHOLD + 1);
 });
 
-test("serializable icon contract covers Slice 1 types and reserved Forge/Review/Plugin extension sources", () => {
+test("serializable icon contract covers core types and extended Forge/Review/Plugin extension sources", () => {
   const history = createForkChatHistoryAttachment({
     sourceAgentId: "agent_src_1",
     messageCount: 14,

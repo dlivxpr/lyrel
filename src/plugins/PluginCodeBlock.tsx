@@ -13,7 +13,7 @@ import { Badge, Surface, type TextViewCodeBlock } from "../ui";
 import {
   tryRenderPluginCodeBlock,
   type PluginCodeBlockPhase,
-} from "./deep_slots";
+} from "./slots/index";
 
 export interface PluginCodeBlockProps {
   /** Code block descriptor emitted by `TextView`. */
@@ -32,7 +32,7 @@ export function DefaultCodeBlock(props: {
   phase: PluginCodeBlockPhase;
   testID?: string;
 }): JSX.Element {
-  const langLabel = () => props.value.language?.trim() || t("plugins.deepSlots.codeBlockPlain");
+  const langLabel = () => props.value.language?.trim() || t("plugins.interactionSlots.codeBlockPlain");
 
   return (
     <Surface
@@ -48,7 +48,7 @@ export function DefaultCodeBlock(props: {
         </Badge>
         {props.phase === "streaming" ? (
           <Badge variant="info" size="sm">
-            {t("plugins.deepSlots.codeBlockStreaming")}
+            {t("plugins.interactionSlots.codeBlockStreaming")}
           </Badge>
         ) : null}
       </View>

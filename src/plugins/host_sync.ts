@@ -13,13 +13,13 @@ import {
   type PluginCatalogGetResultDto,
   type PluginListResultDto,
 } from "lyrel-native";
-import { hostsMirror } from "../components/directory_state";
+import { hostsMirror } from "../store/workspace_catalog_store";
 import {
   createHostPluginRpcClient,
   loadDeclarativeClientPlugin,
   type ClientContributionRpcClient,
   type PluginBundleCacheLike,
-} from "./client_loader";
+} from "./declarative/index";
 import { deactivatePlugin, type ManagedExtensionStatus } from "./extensions_runtime";
 import { setPluginHosts, type PluginHostOption } from "./slots";
 

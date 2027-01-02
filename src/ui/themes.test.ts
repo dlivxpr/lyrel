@@ -14,12 +14,12 @@ import {
   deriveSidebarStateText,
   deriveSurfaceStates,
   deriveTertiaryText,
-  isPaseoThemeId,
-  PASEO_THEME_OPTIONS,
-  type PaseoThemeId,
+  isPresetThemeId,
+  PRESET_THEME_OPTIONS,
+  type PresetThemeId,
 } from "./themes";
 
-const EXPECTED_PRESETS: PaseoThemeId[] = [
+const EXPECTED_PRESETS: PresetThemeId[] = [
   "system",
   "light",
   "dark",
@@ -31,11 +31,11 @@ const EXPECTED_PRESETS: PaseoThemeId[] = [
   "pureBlack",
 ];
 
-test("PASEO_THEME_OPTIONS exposes all 9 Paseo theme presets with valid NSH token tables", () => {
-  expect(PASEO_THEME_OPTIONS.map((o) => o.id)).toEqual(EXPECTED_PRESETS);
+test("PRESET_THEME_OPTIONS exposes all 9 theme presets with valid NSH token tables", () => {
+  expect(PRESET_THEME_OPTIONS.map((o) => o.id)).toEqual(EXPECTED_PRESETS);
 
   for (const id of EXPECTED_PRESETS) {
-    expect(isPaseoThemeId(id)).toBe(true);
+    expect(isPresetThemeId(id)).toBe(true);
     const theme = buildNshThemeForPreset(id);
     const light = theme.cssVars?.light as Record<string, string | number>;
     const dark = theme.cssVars?.dark as Record<string, string | number>;
@@ -67,7 +67,7 @@ test("PASEO_THEME_OPTIONS exposes all 9 Paseo theme presets with valid NSH token
   expect(systemDark["status-success-tint"]).toBeDefined();
   expect(systemDark["status-dot-merged"]).toBeDefined();
   expect(nikus.sidebar).toBe("#222222");
-  expect(PASEO_THEME_OPTIONS[0].preview.canvas).toBe("#000000");
+  expect(PRESET_THEME_OPTIONS[0].preview.canvas).toBe("#000000");
 });
 
 test("derives visible WCAG contrast-ratio border and surface ladders on pure black and white", () => {
@@ -92,8 +92,8 @@ test("derives visible WCAG contrast-ratio border and surface ladders on pure bla
 
 
 test("rejects unknown theme preset ids", () => {
-  expect(isPaseoThemeId("nonexistent")).toBe(false);
-  expect(isPaseoThemeId(null)).toBe(false);
+  expect(isPresetThemeId("nonexistent")).toBe(false);
+  expect(isPresetThemeId(null)).toBe(false);
 });
 
 test("identityTint produces distinct translucent tint from identityForeground across all color formats", () => {

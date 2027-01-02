@@ -68,7 +68,7 @@ pub type BinaryCallback = Arc<dyn Fn(&str, u64, PluginFrame) + Send + Sync>;
 /// Callback invoked once when a plugin subprocess terminates.
 pub type ExitCallback = Arc<dyn Fn(String, u64, PluginExitStatus) + Send + Sync>;
 
-/// Inbound frame callbacks supplied by [`super::PluginRuntimeService`] so Wave 3 tickets
+/// Inbound frame callbacks supplied by [`super::PluginRuntimeService`] so RPC, hook, and notification layers
 /// (RPC, binary frames, hooks, notifications) can plug in cleanly without rewriting `process.rs`.
 pub struct ProcessCallbacks {
     /// Called for each validated JSON control message that is not `Log` or `ShutdownAck`.
@@ -178,7 +178,6 @@ impl PluginProcessHandle {
 
         let _ = ledger.remove(&self.ledger_record_id);
     }
-
 }
 
 /// Errors produced while spawning or handshaking a plugin subprocess.
@@ -376,7 +375,8 @@ pub(crate) fn prune_stale_plugin_run_dirs(lyrel_home: &Path, ledger: &ManagedPro
                 if !inst_path.is_dir() {
                     continue;
                 }
-                let canon_inst = std::fs::canonicalize(&inst_path).unwrap_or_else(|_| inst_path.clone());
+                let canon_inst =
+                    std::fs::canonicalize(&inst_path).unwrap_or_else(|_| inst_path.clone());
                 let in_use = active_commands
                     .iter()
                     .any(|cmd| cmd.starts_with(&canon_inst) || cmd.starts_with(&inst_path));

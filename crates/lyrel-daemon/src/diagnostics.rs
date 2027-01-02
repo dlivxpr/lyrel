@@ -21,7 +21,7 @@ use lyrel_protocol::session::hosts_hub::HostStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::http_server::SharedDaemonState;
+use crate::context::SharedDaemonState;
 
 /// Placeholder replacing scrubbed secret values.
 pub const REDACTED_VALUE: &str = "[REDACTED]";

@@ -2,142 +2,42 @@
  * Synchronized read-only mirror of Rust/Daemon-owned **Workspace script** and
  * **Service** runtime state, driven exclusively by `HostApi.listWorkspaceScripts`
  * and `HostApi.onScriptStatusUpdate`.
- *
- * Rust/Daemon remains the single write owner; TSX keeps only transient action
- * flags, bounded status/output previews, and parsed errors.
  */
 import { batch, signal } from "nsh";
-import {
-  HostRuntime,
-  type ScriptActionResultDto,
-  type ScriptOutputDto,
-  type ScriptOutputUpdateDto,
-  type ScriptStatusEntryDto,
-  type ScriptStatusUpdateDto,
-  type ScriptTunnelResultDto,
+import type {
+  ScriptOutputUpdateDto,
+  ScriptStatusEntryDto,
+  ScriptStatusUpdateDto,
 } from "lyrel-native";
 import { parseClientError, type StructuredClientError } from "../../runtime/errors";
+import {
+  appendBoundedOutput,
+  boundOutputLines,
+  EMPTY_OUTPUT,
+  itemKey,
+  lookupByItem,
+  lookupByWorkspace,
+  lookupEntriesForWorkspace,
+  resolveExistingItemKey,
+  wsKey,
+  type ScriptOutputPreview,
+} from "./output_ring_buffer";
+import type { ScriptsHostClient } from "./scripts_rpc_client";
 
-/** Maximum retained lines per script in the bounded output preview buffer. */
-export const MAX_SCRIPT_OUTPUT_LINES = 200;
-/** Maximum retained UTF-8 byte length per script in the bounded output preview buffer. */
-export const MAX_SCRIPT_OUTPUT_BYTES = 16 * 1024;
+export {
+  MAX_SCRIPT_OUTPUT_BYTES,
+  MAX_SCRIPT_OUTPUT_LINES,
+  type ScriptOutputPreview,
+} from "./output_ring_buffer";
+export {
+  createScriptsHostClient,
+  type ScriptsHostClient,
+} from "./scripts_rpc_client";
 
 export type ScriptPendingAction = "start" | "stop" | "restart";
 export type TunnelPendingAction = "open" | "close";
 export type TunnelProviderOption = "cloudflared" | "tailscale-funnel";
 export type ServiceHealthSummary = "unhealthy" | "pending" | "healthy" | "idle";
-
-/** Bounded per-script output preview snapshot. */
-export interface ScriptOutputPreview {
-  readonly lines: readonly string[];
-  readonly truncated: boolean;
-  readonly terminalId: string | null;
-}
-
-/** Minimal `HostApi` boundary interface for **Workspace scripts** & **Services**. */
-export interface ScriptsHostClient {
-  listWorkspaceScripts(workspaceId: string): Promise<ScriptStatusEntryDto[]>;
-  startWorkspaceScript(workspaceId: string, scriptName: string): Promise<ScriptActionResultDto>;
-  stopWorkspaceScript(workspaceId: string, scriptName: string): Promise<ScriptActionResultDto>;
-  openWorkspaceScriptTunnel(
-    workspaceId: string,
-    scriptName: string,
-    providerId: string,
-  ): Promise<ScriptTunnelResultDto>;
-  closeWorkspaceScriptTunnel(
-    workspaceId: string,
-    scriptName: string,
-  ): Promise<ScriptTunnelResultDto>;
-  onScriptStatusUpdate(
-    workspaceId: string,
-    listener: (event: ScriptStatusUpdateDto) => void,
-  ): () => void;
-  /** Optional Daemon ring-buffer output RPC (`workspace.script.output.request`). */
-  getWorkspaceScriptOutput?: (
-    workspaceId: string,
-    scriptName: string,
-  ) => Promise<ScriptOutputDto>;
-  /** Optional streaming output update subscription (`script_output_update`). */
-  onScriptOutputUpdate?: (
-    workspaceId: string,
-    listener: (event: ScriptOutputUpdateDto) => void,
-  ) => () => void;
-  /** Optional disposal guard checked before async dispatch or state updates. */
-  isDisposed?: () => boolean;
-}
-
-/** Wraps `HostRuntime.getApi(hostId)` into a disposable [`ScriptsHostClient`]. */
-export function createScriptsHostClient(hostId: string): {
-  client: ScriptsHostClient;
-  dispose: () => void;
-} {
-  const api = HostRuntime.getApi(hostId);
-  let disposed = false;
-
-  const rejectDisposed = () => Promise.reject(new Error("ScriptsHostClient disposed"));
-
-  return {
-    client: {
-      isDisposed: () => disposed,
-      listWorkspaceScripts: (workspaceId) =>
-        disposed ? rejectDisposed() : api.listWorkspaceScripts(workspaceId),
-      startWorkspaceScript: (workspaceId, scriptName) =>
-        disposed ? rejectDisposed() : api.startWorkspaceScript(workspaceId, scriptName),
-      stopWorkspaceScript: (workspaceId, scriptName) =>
-        disposed ? rejectDisposed() : api.stopWorkspaceScript(workspaceId, scriptName),
-      openWorkspaceScriptTunnel: (workspaceId, scriptName, providerId) =>
-        disposed ? rejectDisposed() : api.openWorkspaceScriptTunnel(workspaceId, scriptName, providerId),
-      closeWorkspaceScriptTunnel: (workspaceId, scriptName) =>
-        disposed ? rejectDisposed() : api.closeWorkspaceScriptTunnel(workspaceId, scriptName),
-      onScriptStatusUpdate: (workspaceId, listener) => {
-        if (disposed) return () => {};
-        const stop = api.onScriptStatusUpdate(workspaceId, (event) => {
-          if (!disposed) listener(event);
-        });
-        return () => {
-          if (!disposed) {
-            try {
-              stop();
-            } catch {
-              // Ignore unsubscribe errors if HostApi was already torn down.
-            }
-          }
-        };
-      },
-      getWorkspaceScriptOutput: (workspaceId, scriptName) =>
-        disposed ? rejectDisposed() : api.getWorkspaceScriptOutput(workspaceId, scriptName),
-      onScriptOutputUpdate: (workspaceId, listener) => {
-        if (disposed) return () => {};
-        const stop = api.onScriptOutputUpdate(workspaceId, (event) => {
-          if (!disposed) listener(event);
-        });
-        return () => {
-          if (!disposed) {
-            try {
-              stop();
-            } catch {
-              // Ignore unsubscribe errors if HostApi was already torn down.
-            }
-          }
-        };
-      },
-    },
-    dispose: () => {
-      if (disposed) return;
-      disposed = true;
-      try {
-        api.dispose();
-      } catch {
-        // Ignore double-dispose errors during rapid workspace teardown.
-      }
-    },
-  };
-}
-
-// -----------------------------------------------------------------------------
-// Private reactive mirror signals
-// -----------------------------------------------------------------------------
 
 const scriptsByKeySignal = signal<Record<string, ScriptStatusEntryDto[]>>({});
 const loadingByKeySignal = signal<Record<string, boolean>>({});
@@ -150,85 +50,8 @@ const outputByItemSignal = signal<Record<string, ScriptOutputPreview>>({});
 const outputLoadingByItemSignal = signal<Record<string, boolean>>({});
 const outputErrorByItemSignal = signal<Record<string, StructuredClientError | null>>({});
 
-const EMPTY_OUTPUT: ScriptOutputPreview = { lines: [], truncated: false, terminalId: null };
 const loadSeqByKey = new Map<string, number>();
 const outputSeqByKey = new Map<string, number>();
-
-function wsKey(workspaceId: string, hostId?: string | null): string {
-  const trimmedHost = hostId?.trim();
-  return trimmedHost ? `${trimmedHost}::${workspaceId}` : workspaceId;
-}
-
-function itemKey(workspaceId: string, scriptName: string, hostId?: string | null): string {
-  return `${wsKey(workspaceId, hostId)}##${scriptName}`;
-}
-
-function lookupByWorkspace<T>(
-  record: Record<string, T>,
-  workspaceId: string,
-  hostId?: string | null,
-): T | undefined {
-  if (hostId && hostId.trim()) {
-    return record[wsKey(workspaceId, hostId)];
-  }
-  if (Object.prototype.hasOwnProperty.call(record, workspaceId)) {
-    return record[workspaceId];
-  }
-  const suffix = `::${workspaceId}`;
-  for (const k of Object.keys(record)) {
-    if (k.endsWith(suffix)) {
-      return record[k];
-    }
-  }
-  return undefined;
-}
-
-function lookupByItem<T>(
-  record: Record<string, T>,
-  workspaceId: string,
-  scriptName: string,
-  hostId?: string | null,
-): T | undefined {
-  if (hostId && hostId.trim()) {
-    return record[itemKey(workspaceId, scriptName, hostId)];
-  }
-  const bare = itemKey(workspaceId, scriptName);
-  if (Object.prototype.hasOwnProperty.call(record, bare)) {
-    return record[bare];
-  }
-  const suffix = `::${bare}`;
-  for (const k of Object.keys(record)) {
-    if (k.endsWith(suffix)) {
-      return record[k];
-    }
-  }
-  return undefined;
-}
-
-function lookupEntriesForWorkspace(
-  record: Record<string, ScriptStatusEntryDto[]>,
-  workspaceId: string,
-  hostId?: string | null,
-): ScriptStatusEntryDto[] {
-  if (hostId && hostId.trim()) {
-    return record[wsKey(workspaceId, hostId)] ?? [];
-  }
-  if (Object.prototype.hasOwnProperty.call(record, workspaceId)) {
-    return record[workspaceId];
-  }
-  const suffix = `::${workspaceId}`;
-  const merged: ScriptStatusEntryDto[] = [];
-  for (const k of Object.keys(record)) {
-    if (k.endsWith(suffix)) {
-      merged.push(...record[k]);
-    }
-  }
-  return merged;
-}
-
-// -----------------------------------------------------------------------------
-// Pure domain helpers
-// -----------------------------------------------------------------------------
 
 /** Returns `true` when an entry represents a long-running **Service**. */
 export function isServiceEntry(entry: ScriptStatusEntryDto): boolean {
@@ -258,10 +81,7 @@ export function isScriptActiveStatus(status: string): boolean {
   return s === "running" || s === "starting" || s === "stopping";
 }
 
-/**
- * Resolves the local preview URL & host label for a running **Service**
- * (matching Paseo `resolveWorkspaceScriptLink`). Stopped services return `null`.
- */
+/** Resolves the local preview URL & host label for a running **Service**. */
 export function resolveLocalServiceLink(
   entry: ScriptStatusEntryDto,
   hostUrl?: string | null,
@@ -290,10 +110,9 @@ export function resolveLocalServiceLink(
     }
   }
 
-  const url = `http://${hostname}:${entry.port}`;
   return {
     label: `${hostname}:${entry.port}`,
-    url,
+    url: `http://${hostname}:${entry.port}`,
   };
 }
 
@@ -314,10 +133,6 @@ export function isTunnelPermissionError(
     hay.includes("403")
   );
 }
-
-// -----------------------------------------------------------------------------
-// Read accessors
-// -----------------------------------------------------------------------------
 
 /** Returns the latest mirrored `ScriptStatusEntryDto[]` for a **Workspace**. */
 export function scriptsForWorkspace(
@@ -434,40 +249,6 @@ export function scriptOutputError(
   return lookupByItem(outputErrorByItemSignal(), workspaceId, scriptName, hostId) ?? null;
 }
 
-// -----------------------------------------------------------------------------
-// Bounded output buffer & state updaters
-// -----------------------------------------------------------------------------
-
-function approxBytes(lines: readonly string[]): number {
-  let total = 0;
-  for (const line of lines) {
-    total += line.length + 1;
-  }
-  return total;
-}
-
-function resolveExistingItemKey(
-  record: Record<string, ScriptOutputPreview>,
-  workspaceId: string,
-  scriptName: string,
-  hostId?: string | null,
-): string {
-  if (hostId && hostId.trim()) {
-    return itemKey(workspaceId, scriptName, hostId);
-  }
-  const bare = itemKey(workspaceId, scriptName);
-  if (Object.prototype.hasOwnProperty.call(record, bare)) {
-    return bare;
-  }
-  const suffix = `::${bare}`;
-  for (const k of Object.keys(record)) {
-    if (k.endsWith(suffix)) {
-      return k;
-    }
-  }
-  return bare;
-}
-
 /** Appends a line to the bounded per-script output preview ring buffer. */
 export function appendScriptOutput(
   workspaceId: string,
@@ -478,50 +259,11 @@ export function appendScriptOutput(
   const existingMap = outputByItemSignal();
   const key = resolveExistingItemKey(existingMap, workspaceId, scriptName, options?.hostId);
   const current = existingMap[key] ?? EMPTY_OUTPUT;
-  const incoming = text.split(/\r?\n/).filter((l) => l.length > 0);
-  const nextLines = [...current.lines, ...incoming];
-  let truncated = current.truncated;
-
-  while (nextLines.length > MAX_SCRIPT_OUTPUT_LINES) {
-    nextLines.shift();
-    truncated = true;
-  }
-  while (nextLines.length > 1 && approxBytes(nextLines) > MAX_SCRIPT_OUTPUT_BYTES) {
-    nextLines.shift();
-    truncated = true;
-  }
-
+  const next = appendBoundedOutput(current, text, options?.terminalId);
   outputByItemSignal.update((prev) => ({
     ...prev,
-    [key]: {
-      lines: nextLines,
-      truncated,
-      terminalId: options?.terminalId !== undefined ? options.terminalId : current.terminalId,
-    },
+    [key]: next,
   }));
-}
-
-function boundOutputLines(text: string, remoteTruncated: boolean): {
-  lines: string[];
-  truncated: boolean;
-} {
-  if (!text) {
-    return { lines: [], truncated: remoteTruncated };
-  }
-  const split = text.split(/\r?\n/);
-  if (split.length > 0 && split[split.length - 1] === "") {
-    split.pop();
-  }
-  let truncated = remoteTruncated;
-  while (split.length > MAX_SCRIPT_OUTPUT_LINES) {
-    split.shift();
-    truncated = true;
-  }
-  while (split.length > 1 && approxBytes(split) > MAX_SCRIPT_OUTPUT_BYTES) {
-    split.shift();
-    truncated = true;
-  }
-  return { lines: split, truncated };
 }
 
 /** Replaces the bounded output preview with a Daemon ring-buffer snapshot. */
@@ -718,7 +460,12 @@ export function subscribeWorkspaceScripts(
   const unsubStatus = client.onScriptStatusUpdate(workspaceId, (event) => {
     if (unsubscribed || client.isDisposed?.()) return;
     const changed = applyScriptStatusUpdate(event);
-    if (client.getWorkspaceScriptOutput && changed.length > 0 && !unsubscribed && !client.isDisposed?.()) {
+    if (
+      client.getWorkspaceScriptOutput &&
+      changed.length > 0 &&
+      !unsubscribed &&
+      !client.isDisposed?.()
+    ) {
       for (const scriptName of changed) {
         void loadWorkspaceScriptOutput(client, event.workspaceId, scriptName, event.hostId);
       }
@@ -737,10 +484,6 @@ export function subscribeWorkspaceScripts(
     unsubOutput?.();
   };
 }
-
-// -----------------------------------------------------------------------------
-// Async HostApi commands
-// -----------------------------------------------------------------------------
 
 /** Fetches the latest `ScriptStatusEntryDto[]` snapshot for a **Workspace**. */
 export async function loadWorkspaceScripts(
@@ -775,31 +518,19 @@ export async function loadWorkspaceScripts(
   }
 }
 
-function setPendingScript(
-  key: string,
-  action: ScriptPendingAction | null,
-): void {
+function setPendingScript(key: string, action: ScriptPendingAction | null): void {
   pendingScriptActionSignal.update((prev) => ({ ...prev, [key]: action }));
 }
 
-function setScriptError(
-  key: string,
-  error: StructuredClientError | null,
-): void {
+function setScriptError(key: string, error: StructuredClientError | null): void {
   scriptActionErrorSignal.update((prev) => ({ ...prev, [key]: error }));
 }
 
-function setPendingTunnel(
-  key: string,
-  action: TunnelPendingAction | null,
-): void {
+function setPendingTunnel(key: string, action: TunnelPendingAction | null): void {
   pendingTunnelActionSignal.update((prev) => ({ ...prev, [key]: action }));
 }
 
-function setTunnelError(
-  key: string,
-  error: StructuredClientError | null,
-): void {
+function setTunnelError(key: string, error: StructuredClientError | null): void {
   tunnelActionErrorSignal.update((prev) => ({ ...prev, [key]: error }));
 }
 

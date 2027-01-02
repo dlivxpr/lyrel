@@ -21,17 +21,16 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent_manager::AgentManagerEvent;
-use crate::agent_types::AgentStatus;
+use crate::agents::AgentManagerEvent;
+use crate::agents::AgentStatus;
 use crate::atomic_fs::{AtomicFsError, read_file_with_retry, write_json_atomic};
+use crate::context::{SessionFrameSink, SharedDaemonState, send_sink_session_json};
 use crate::daemon_config::DaemonConfigStore;
-use crate::http_server::SharedDaemonState;
 use crate::owned_subscriptions::SourceId;
 use crate::proxy::ProxyConfig;
 use crate::terminal_activity::TerminalAttentionReason;
 use crate::terminal_service::TerminalDaemonEvent;
 use crate::usage::http::{UsageHttpClient, UsageHttpError, UsageHttpRequest};
-use crate::ws_transport::{OutboundSender, send_session_json_pub};
 
 /// Fixed online presence threshold in milliseconds (`3` minutes).
 pub const PRESENCE_THRESHOLD_MS: i64 = 180_000;
@@ -557,7 +556,7 @@ pub enum PushDeliveryError {
 }
 
 struct ClientEntry {
-    sender: OutboundSender,
+    sender: Arc<dyn SessionFrameSink>,
     session_id: String,
     account_id: String,
     can_receive_notifications: bool,
@@ -706,7 +705,7 @@ impl NotificationService {
         source_id: SourceId,
         session_id: String,
         account_id: String,
-        sender: OutboundSender,
+        sender: Arc<dyn SessionFrameSink>,
         can_receive_notifications: bool,
     ) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -908,7 +907,7 @@ impl NotificationService {
                 );
             }
 
-            let mut target_sender: Option<OutboundSender> = None;
+            let mut target_sender: Option<Arc<dyn SessionFrameSink>> = None;
             let mut messages: Vec<OutboundPushMessage> = Vec::new();
 
             if let Some(winner_id) = plan.in_app_target_source_id {
@@ -943,7 +942,7 @@ impl NotificationService {
         };
 
         if let Some(sender) = target_sender {
-            send_in_app_notification(&sender, event);
+            send_in_app_notification(&*sender, event);
         }
 
         (result, messages)
@@ -1008,7 +1007,7 @@ impl NotificationService {
         Ok(revoke)
     }
 
-    /// Spawns background listeners bridging `AgentManager`, `TerminalService`, and Slice 8
+    /// Spawns background listeners bridging `AgentManager`, `TerminalService`, and plugin
     /// `PluginNotificationDispatcher` events into [`NotificationService::dispatch_event`].
     pub fn start_background_forwarders(
         self: &Arc<Self>,
@@ -1312,7 +1311,7 @@ impl NotificationService {
     }
 }
 
-fn send_in_app_notification(sender: &OutboundSender, event: &NotificationEvent) {
+fn send_in_app_notification(sender: &dyn SessionFrameSink, event: &NotificationEvent) {
     match event.kind {
         NotificationEventKind::AgentFinished
         | NotificationEventKind::AgentAttention
@@ -1329,7 +1328,7 @@ fn send_in_app_notification(sender: &OutboundSender, event: &NotificationEvent) 
             if let Some(ref body) = event.body {
                 payload["body"] = Value::String(body.clone());
             }
-            send_session_json_pub(
+            send_sink_session_json(
                 sender,
                 &AgentsTimelineOutbound::AgentAttentionRequired { payload },
             );
@@ -1347,14 +1346,14 @@ fn send_in_app_notification(sender: &OutboundSender, event: &NotificationEvent) 
             if let Some(ref body) = event.body {
                 payload["body"] = Value::String(body.clone());
             }
-            send_session_json_pub(
+            send_sink_session_json(
                 sender,
                 &TerminalsOutbound::TerminalAttentionRequired { payload },
             );
         }
         NotificationEventKind::Plugin => {
             if let Some(ref payload) = event.plugin_payload {
-                send_session_json_pub(
+                send_sink_session_json(
                     sender,
                     &PluginsOutbound::Notification {
                         payload: payload.clone(),
@@ -1748,8 +1747,22 @@ mod tests {
         );
         svc.register_push_token("tok-1", "owner", None).unwrap();
 
+        struct TestFrameSink(tokio::sync::mpsc::UnboundedSender<String>);
+        impl SessionFrameSink for TestFrameSink {
+            fn send_text(&self, text: String) -> Result<(), crate::context::OutboundSendError> {
+                self.0
+                    .send(text)
+                    .map_err(|_| crate::context::OutboundSendError::Closed)
+            }
+            fn send_binary(
+                &self,
+                _data: bytes::Bytes,
+            ) -> Result<(), crate::context::OutboundSendError> {
+                Ok(())
+            }
+        }
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let sender = OutboundSender::new(tx, 1024 * 1024, CancellationToken::new());
+        let sender: Arc<dyn SessionFrameSink> = Arc::new(TestFrameSink(tx));
         svc.attach_client(
             SourceId::new(10),
             "s10".to_owned(),
@@ -1891,8 +1904,22 @@ mod tests {
             ProxyConfig::default(),
         );
 
+        struct TestFrameSink(tokio::sync::mpsc::UnboundedSender<String>);
+        impl SessionFrameSink for TestFrameSink {
+            fn send_text(&self, text: String) -> Result<(), crate::context::OutboundSendError> {
+                self.0
+                    .send(text)
+                    .map_err(|_| crate::context::OutboundSendError::Closed)
+            }
+            fn send_binary(
+                &self,
+                _data: bytes::Bytes,
+            ) -> Result<(), crate::context::OutboundSendError> {
+                Ok(())
+            }
+        }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let sender = OutboundSender::new(tx, 1024 * 1024, CancellationToken::new());
+        let sender: Arc<dyn SessionFrameSink> = Arc::new(TestFrameSink(tx));
         svc.attach_client(
             SourceId::new(20),
             "s20".to_owned(),
@@ -1961,10 +1988,7 @@ mod tests {
             };
             let (res, _) = svc.prepare_dispatch(&evt, now + idx as i64);
             assert!(res.sent_in_app);
-            let (msg, _) = rx.try_recv().expect("agent_attention_required frame");
-            let axum::extract::ws::Message::Text(txt) = msg else {
-                panic!("expected text frame, got {msg:?}");
-            };
+            let txt = rx.try_recv().expect("agent_attention_required frame");
             let frame: Value = serde_json::from_str(&txt).unwrap();
             assert_eq!(frame["type"], "session");
             assert_eq!(frame["message"]["type"], "agent_attention_required");
@@ -1994,10 +2018,7 @@ mod tests {
         };
         let (term_res, _) = svc.prepare_dispatch(&term_evt, now + 10);
         assert!(term_res.sent_in_app);
-        let (term_msg, _) = rx.try_recv().expect("terminal_attention_required frame");
-        let axum::extract::ws::Message::Text(term_txt) = term_msg else {
-            panic!("expected text frame, got {term_msg:?}");
-        };
+        let term_txt = rx.try_recv().expect("terminal_attention_required frame");
         let term_frame: Value = serde_json::from_str(&term_txt).unwrap();
         assert_eq!(term_frame["type"], "session");
         assert_eq!(term_frame["message"]["type"], "terminal_attention_required");
@@ -2005,6 +2026,9 @@ mod tests {
         assert_eq!(term_frame["message"]["payload"]["workspaceId"], "ws-42");
         assert_eq!(term_frame["message"]["payload"]["reason"], "needs_input");
         assert_eq!(term_frame["message"]["payload"]["title"], "PowerShell");
-        assert_eq!(term_frame["message"]["payload"]["body"], "Terminal needs input.");
+        assert_eq!(
+            term_frame["message"]["payload"]["body"],
+            "Terminal needs input."
+        );
     }
 }

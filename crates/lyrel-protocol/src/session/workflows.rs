@@ -3,7 +3,7 @@
 //! These tags are intentionally **excluded** from [`super::ALL_INBOUND_TAGS`] and
 //! [`super::ALL_OUTBOUND_TAGS`] so exact Paseo `v0.22.4` parity (`288` / `322`) remains
 //! unchanged. Every tag uses dotted `lyrel.` naming validated by
-//! [`crate::compat::validate_lyrel_extension_tag`].
+//! [`crate::extension_tags::validate_lyrel_extension_tag`].
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

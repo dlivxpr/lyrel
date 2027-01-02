@@ -1,8 +1,8 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { WorkflowValidator } from "lyrel-native";
-import { seedDirectoryMirrorForTest } from "../../components/directory_state";
-import { resolveWorkspaceWorkflowProjectRoot } from "../../components/WorkspaceScreen";
+import { seedDirectoryMirrorForTest } from "../../store/workspace_catalog_store";
+import { resolveWorkspaceWorkflowProjectRoot } from "../../workspace/WorkspacePaneRenderer";
 import { createWorkflowStore, type WorkflowClient } from "./store";
 import {
   buildSampleDefinitions,

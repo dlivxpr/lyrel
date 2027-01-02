@@ -1,5 +1,5 @@
 import { cleanup, mount, signal, Storage, Text, View, type JSX } from "nsh";
-import { DesktopDaemon } from "lyrel-native";
+import { DesktopDaemon, TestGitFixture } from "lyrel-native";
 import { BrowserNativeView } from "./BrowserNativeView";
 import { Button, Surface } from "../ui";
 
@@ -12,8 +12,10 @@ interface SmokeConfig {
   daemonHome?: string;
   /** Path to `lyrel-daemon` executable (`shell: false`). */
   daemonExecutable?: string;
-  partitionA: string;
-  partitionB: string;
+  partitionA?: string;
+  partitionB?: string;
+  /** When true, allocates isolated temp dirs inside the app host via `TestGitFixture`. */
+  autoTemp?: boolean;
 }
 
 /**
@@ -42,18 +44,33 @@ export default function WebView2SmokeFixture(): JSX.Element {
   let stopRequested = false;
   let startedHome: string | null = null;
   let inFlightHome: string | null = null;
+  const ownedTempRoots: string[] = [];
+
+  const cleanupOwnedTemps = () => {
+    while (ownedTempRoots.length > 0) {
+      const root = ownedTempRoots.pop();
+      if (!root) continue;
+      try {
+        TestGitFixture.removeTempDir(root);
+      } catch {
+        // Best-effort cleanup on Windows handle release.
+      }
+    }
+  };
 
   const stopDaemonIfStarted = () => {
     stopRequested = true;
     const home = startedHome ?? inFlightHome;
-    if (!home) return;
-    startedHome = null;
-    inFlightHome = null;
-    try {
-      DesktopDaemon.stop(home, false);
-    } catch {
-      // Best-effort cleanup.
+    if (home) {
+      startedHome = null;
+      inFlightHome = null;
+      try {
+        DesktopDaemon.stop(home, false);
+      } catch {
+        // Best-effort cleanup.
+      }
     }
+    cleanupOwnedTemps();
     if (active) daemonRunning.set(false);
   };
 
@@ -70,12 +87,25 @@ export default function WebView2SmokeFixture(): JSX.Element {
         // Headless graphical probe mode: do not start a background daemon.
         return;
       }
+      let effectiveDaemonHome = parsed.daemonHome;
+      let effectivePartitionA = parsed.partitionA;
+      let effectivePartitionB = parsed.partitionB;
+      if (parsed.autoTemp || !effectivePartitionA || !effectivePartitionB) {
+        const tempA = TestGitFixture.createTempRepo(null, null);
+        const tempB = TestGitFixture.createTempRepo(null, null);
+        ownedTempRoots.push(tempA.repoRoot, tempB.repoRoot);
+        effectivePartitionA = effectivePartitionA ?? tempA.repoRoot;
+        effectivePartitionB = effectivePartitionB ?? tempB.repoRoot;
+        if (!parsed.url && !effectiveDaemonHome && parsed.daemonExecutable) {
+          effectiveDaemonHome = tempA.daemonHome;
+        }
+      }
       let resolvedUrl = parsed.url ?? "";
-      if (!resolvedUrl && parsed.daemonHome && parsed.daemonExecutable) {
-        daemonHome.set(parsed.daemonHome);
-        inFlightHome = parsed.daemonHome;
+      if (!resolvedUrl && effectiveDaemonHome && parsed.daemonExecutable) {
+        daemonHome.set(effectiveDaemonHome);
+        inFlightHome = effectiveDaemonHome;
         const probe = await DesktopDaemon.startManaged({
-          home: parsed.daemonHome,
+          home: effectiveDaemonHome,
           executable: parsed.daemonExecutable,
           listen: "127.0.0.1:0",
           timeoutMs: 15_000,
@@ -83,13 +113,14 @@ export default function WebView2SmokeFixture(): JSX.Element {
         inFlightHome = null;
         if (!active || stopRequested) {
           try {
-            DesktopDaemon.stop(parsed.daemonHome, false);
+            DesktopDaemon.stop(effectiveDaemonHome, false);
           } catch {
             // Best-effort cleanup.
           }
+          cleanupOwnedTemps();
           return;
         }
-        startedHome = parsed.daemonHome;
+        startedHome = effectiveDaemonHome;
         daemonRunning.set(true);
         resolvedUrl = `http://${probe.listen as string}/healthz`;
       }
@@ -97,7 +128,13 @@ export default function WebView2SmokeFixture(): JSX.Element {
         lastError.set("missing smoke URL or daemon config");
         return;
       }
-      config.set({ ...parsed, url: resolvedUrl });
+      config.set({
+        ...parsed,
+        url: resolvedUrl,
+        daemonHome: effectiveDaemonHome,
+        partitionA: effectivePartitionA,
+        partitionB: effectivePartitionB,
+      });
       targetUrl.set(resolvedUrl);
     } catch (err) {
       if (active) {
@@ -194,7 +231,7 @@ export default function WebView2SmokeFixture(): JSX.Element {
           );
         }
         const profileId = activeProfile();
-        const partitionDir = profileId === "default" ? cfg.partitionA : cfg.partitionB;
+        const partitionDir = profileId === "default" ? cfg.partitionA ?? "" : cfg.partitionB ?? "";
         return (
           <View class="min-h-64 flex-1 overflow-hidden rounded-(--radius) border border-border">
             <BrowserNativeView

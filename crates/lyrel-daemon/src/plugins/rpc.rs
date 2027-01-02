@@ -22,9 +22,9 @@ use lyrel_protocol::session::plugins::{
 };
 use serde_json::{Map, Value};
 
+use crate::context::{SessionFrameSink, send_sink_session_json};
 use crate::owned_subscriptions::SourceId;
 use crate::plugins::process::PluginProcessHandle;
-use crate::ws_transport::{OutboundSender, send_session_json_pub};
 
 /// Stable error code returned when nested bytes appear inside a JSON object or array.
 pub const ERR_NESTED_BYTES_FORBIDDEN: &str = "nested_bytes_forbidden";
@@ -133,7 +133,7 @@ struct PendingInvoke {
     plugin_id: String,
     instance_id: u64,
     source_id: SourceId,
-    sender: OutboundSender,
+    sender: Arc<dyn SessionFrameSink>,
 }
 
 struct PendingSubscribe {
@@ -142,14 +142,14 @@ struct PendingSubscribe {
     plugin_id: String,
     instance_id: u64,
     source_id: SourceId,
-    sender: OutboundSender,
+    sender: Arc<dyn SessionFrameSink>,
 }
 
 struct ActiveSubscription {
     plugin_id: String,
     instance_id: u64,
     source_id: SourceId,
-    sender: OutboundSender,
+    sender: Arc<dyn SessionFrameSink>,
     handle: Arc<PluginProcessHandle>,
 }
 
@@ -177,7 +177,7 @@ pub struct RpcInvocation {
     /// Owning WebSocket client source ID.
     pub source_id: SourceId,
     /// Client outbound sender handle.
-    pub sender: OutboundSender,
+    pub sender: Arc<dyn SessionFrameSink>,
     /// Correlating client `requestId`.
     pub client_request_id: String,
     /// Target plugin RPC or subscription method name.
@@ -220,7 +220,7 @@ impl PluginRpcRouter {
             && let Err(err) = validate_json_no_nested_bytes(val, "input")
         {
             send_invoke_error(
-                &sender,
+                &*sender,
                 client_request_id,
                 Some(handle.plugin_id.clone()),
                 err.to_wire(),
@@ -261,7 +261,7 @@ impl PluginRpcRouter {
                 .remove(&ipc_request_id);
             if let Some(p) = pending {
                 send_invoke_error(
-                    &p.sender,
+                    &*p.sender,
                     p.client_request_id,
                     Some(p.plugin_id),
                     PluginWireError {
@@ -282,7 +282,7 @@ impl PluginRpcRouter {
         &self,
         handle: Arc<PluginProcessHandle>,
         source_id: SourceId,
-        sender: OutboundSender,
+        sender: Arc<dyn SessionFrameSink>,
         client_request_id: String,
         method: String,
         payload: bytes::Bytes,
@@ -320,7 +320,7 @@ impl PluginRpcRouter {
                 .remove(&ipc_request_id);
             if let Some(p) = pending {
                 send_invoke_error(
-                    &p.sender,
+                    &*p.sender,
                     p.client_request_id,
                     Some(p.plugin_id),
                     PluginWireError {
@@ -346,7 +346,7 @@ impl PluginRpcRouter {
         if let Some(ref val) = input
             && let Err(err) = validate_json_no_nested_bytes(val, "input")
         {
-            send_subscribe_error(&sender, client_request_id, err.to_wire());
+            send_subscribe_error(&*sender, client_request_id, err.to_wire());
             return;
         }
 
@@ -397,7 +397,7 @@ impl PluginRpcRouter {
             };
             if let Some(p) = pending {
                 send_subscribe_error(
-                    &p.sender,
+                    &*p.sender,
                     p.client_request_id,
                     PluginWireError {
                         code: ERR_PLUGIN_NOT_RUNNING.to_owned(),
@@ -439,8 +439,8 @@ impl PluginRpcRouter {
                 .await;
         });
 
-        send_session_json_pub(
-            &sub.sender,
+        send_sink_session_json(
+            &*sub.sender,
             &PluginsOutbound::RpcClosed {
                 payload: PluginRpcClosedPayload {
                     subscription_id: subscription_id.to_owned(),
@@ -530,7 +530,7 @@ impl PluginRpcRouter {
 
         for p in invokes {
             send_invoke_error(
-                &p.sender,
+                &*p.sender,
                 p.client_request_id,
                 Some(p.plugin_id),
                 PluginWireError {
@@ -543,7 +543,7 @@ impl PluginRpcRouter {
 
         for p in pending_subs {
             send_subscribe_error(
-                &p.sender,
+                &*p.sender,
                 p.client_request_id,
                 PluginWireError {
                     code: ERR_PLUGIN_STOPPED.to_owned(),
@@ -554,8 +554,8 @@ impl PluginRpcRouter {
         }
 
         for (sub_id, sub) in active_subs {
-            send_session_json_pub(
-                &sub.sender,
+            send_sink_session_json(
+                &*sub.sender,
                 &PluginsOutbound::RpcClosed {
                     payload: PluginRpcClosedPayload {
                         subscription_id: sub_id,
@@ -595,7 +595,7 @@ impl PluginRpcRouter {
                 if let Some(p) = pending {
                     if let Some(err) = error.clone() {
                         send_invoke_error(
-                            &p.sender,
+                            &*p.sender,
                             p.client_request_id,
                             Some(p.plugin_id),
                             sdk_error_to_wire(err),
@@ -604,14 +604,14 @@ impl PluginRpcRouter {
                         && let Err(nested) = validate_json_no_nested_bytes(val, "result")
                     {
                         send_invoke_error(
-                            &p.sender,
+                            &*p.sender,
                             p.client_request_id,
                             Some(p.plugin_id),
                             nested.to_wire(),
                         );
                     } else {
-                        send_session_json_pub(
-                            &p.sender,
+                        send_sink_session_json(
+                            &*p.sender,
                             &PluginsOutbound::RpcInvokeResponse {
                                 payload: PluginRpcInvokeResponsePayload {
                                     request_id: p.client_request_id,
@@ -652,8 +652,8 @@ impl PluginRpcRouter {
                     matched
                 };
                 if let Some(p) = pending {
-                    send_session_json_pub(
-                        &p.sender,
+                    send_sink_session_json(
+                        &*p.sender,
                         &PluginsOutbound::RpcSubscribeResponse {
                             payload: PluginRpcSubscribeResponsePayload {
                                 request_id: p.client_request_id,
@@ -692,8 +692,8 @@ impl PluginRpcRouter {
                                 .await;
                         });
                         let wire_err = nested.to_wire();
-                        send_session_json_pub(
-                            &sub.sender,
+                        send_sink_session_json(
+                            &*sub.sender,
                             &PluginsOutbound::RpcClosed {
                                 payload: PluginRpcClosedPayload {
                                     subscription_id: subscription_id.clone(),
@@ -716,8 +716,8 @@ impl PluginRpcRouter {
                         .map(|s| s.sender.clone())
                 };
                 if let Some(sender) = target_sender {
-                    send_session_json_pub(
-                        &sender,
+                    send_sink_session_json(
+                        &*sender,
                         &PluginsOutbound::RpcEvent {
                             payload: PluginRpcEventPayload {
                                 subscription_id: subscription_id.clone(),
@@ -744,8 +744,8 @@ impl PluginRpcRouter {
                     }
                 };
                 if let Some(sub) = removed {
-                    send_session_json_pub(
-                        &sub.sender,
+                    send_sink_session_json(
+                        &*sub.sender,
                         &PluginsOutbound::RpcClosed {
                             payload: PluginRpcClosedPayload {
                                 subscription_id: subscription_id.clone(),
@@ -823,12 +823,12 @@ impl PluginRpcRouter {
 
 /// Sends a structured `plugin.rpc.invoke.response` error envelope to a client socket.
 pub fn send_invoke_error(
-    sender: &OutboundSender,
+    sender: &dyn SessionFrameSink,
     request_id: String,
     plugin_id: Option<String>,
     error: PluginWireError,
 ) {
-    send_session_json_pub(
+    send_sink_session_json(
         sender,
         &PluginsOutbound::RpcInvokeResponse {
             payload: PluginRpcInvokeResponsePayload {
@@ -843,8 +843,12 @@ pub fn send_invoke_error(
 }
 
 /// Sends a structured `plugin.rpc.subscribe.response` error envelope to a client socket.
-pub fn send_subscribe_error(sender: &OutboundSender, request_id: String, error: PluginWireError) {
-    send_session_json_pub(
+pub fn send_subscribe_error(
+    sender: &dyn SessionFrameSink,
+    request_id: String,
+    error: PluginWireError,
+) {
+    send_sink_session_json(
         sender,
         &PluginsOutbound::RpcSubscribeResponse {
             payload: PluginRpcSubscribeResponsePayload {

@@ -13,7 +13,7 @@ import { Button, Surface } from "../../ui";
 import { PluginsGalleryScreen } from "./PluginsGalleryScreen";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
 import type { PluginsUiClient } from "./plugin_ui_client";
-import type { DeclarativePluginSchema } from "../html_frame";
+import type { DeclarativePluginSchema } from "../DeclarativeSchemaForm";
 import type { ManagedExtensionStatus } from "../extensions_runtime";
 
 const VALID_SVG =
