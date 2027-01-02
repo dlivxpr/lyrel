@@ -15,6 +15,7 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 use crate::MAX_FRAME_BYTES;
+use crate::palette::TerminalPaletteSpec;
 
 /// Byte header size for every terminal worker frame (`4B length + 1B kind`).
 pub const FRAME_HEADER_BYTES: usize = 5;
@@ -100,6 +101,91 @@ pub struct PtyBinaryFrame {
     pub data: Vec<u8>,
 }
 
+/// OSC 133 **Command zone** lifecycle phase emitted by a terminal shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandZonePhase {
+    /// OSC 133 `A` / `N`: prompt began.
+    Prompt,
+    /// OSC 133 `B` / `I`: command input began.
+    Input,
+    /// OSC 133 `C`: command started executing (output zone began).
+    Running,
+    /// OSC 133 `D` (or `N` closing a running command): command finished.
+    Finished,
+}
+
+/// OSC 7501 **Program status** operational state (`rev 0.4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramStatusState {
+    /// Program is at rest, waiting for the user's next instruction.
+    Idle,
+    /// Program is actively executing work.
+    Working,
+    /// Program completed its work.
+    Done,
+    /// Program is blocked awaiting user interaction (`kind` specifies why).
+    Blocked,
+    /// Program stopped with an error.
+    Error,
+    /// Remove the addressed record path and its descendants (or all records when `id` is absent).
+    Clear,
+}
+
+/// Specific reason an OSC 7501 `blocked` program is waiting on the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramBlockedKind {
+    /// Waiting for user permission/tool approval.
+    Permission,
+    /// Waiting for user answer to a question.
+    Question,
+    /// Waiting for authentication/login confirmation.
+    Auth,
+}
+
+/// Validated OSC 7501 **Program status** report replacing its target path record wholesale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramStatusReport {
+    /// Reported operational state.
+    pub state: ProgramStatusState,
+    /// Optional blocked reason (only set when `state == Blocked`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ProgramBlockedKind>,
+    /// Optional stable program identifier (e.g. `claude-code`, `cargo`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Optional single-line human-readable status message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
+    /// Optional short label for the status record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional progress percentage (`0..=100`, only on `Working` or `Blocked`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    /// Optional slash-delimited hierarchical record path (`None` addresses the root record).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+/// OSC 7501 **Program status** lifecycle or report event forwarded from worker to daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProgramStatusEvent {
+    /// A validated OSC 7501 status report.
+    Report {
+        /// Structured status payload replacing the addressed record wholesale.
+        status: ProgramStatusReport,
+    },
+    /// OSC 133 `A`: new shell prompt began; drop `working` and `blocked` records while preserving `done`/`error`.
+    PromptStart,
+    /// Full terminal reset (RIS): clear all program status records.
+    Reset,
+}
+
 /// Public summary of a terminal hosted by a worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +215,12 @@ pub struct TerminalInfo {
     pub exit_code: Option<i32>,
     /// Latest emitted output revision.
     pub latest_revision: u64,
+    /// Active OSC 7501 **Program status** records retained by this terminal across daemon restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_statuses: Vec<ProgramStatusReport>,
+    /// Exit code reported by the most recent OSC 133 `D` command finish, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit_code: Option<i32>,
 }
 
 /// Frozen UTF-8 JSON control envelope carried in [`FrameKind::Control`] (`0x01`) frames.
@@ -252,6 +344,14 @@ pub enum ControlMessage {
         /// New row count (`>= 1`).
         rows: u16,
     },
+    /// Updates a terminal's default color palette for instant `OSC 10/11/12` replies.
+    SetPalette {
+        /// Target terminal identifier.
+        #[serde(rename = "terminalId")]
+        terminal_id: String,
+        /// Synchronized default foreground/background/cursor/ANSI palette.
+        palette: TerminalPaletteSpec,
+    },
     /// Terminates a PTY terminal.
     KillTerminal {
         /// Target terminal identifier.
@@ -294,6 +394,83 @@ pub enum ControlMessage {
         /// Revision associated with the title change.
         revision: u64,
     },
+    /// Notification emitted when an OSC 7 or OSC 9;9 sequence updates or clears a terminal's working directory.
+    TerminalCwdChanged {
+        /// Terminal identifier.
+        #[serde(rename = "terminalId")]
+        terminal_id: String,
+        /// Terminal numeric slot.
+        #[serde(rename = "terminalSlot")]
+        terminal_slot: u32,
+        /// Updated working directory, or `None` when cleared by an empty OSC 7 / OSC 9;9 payload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// Revision associated with the working directory change.
+        revision: u64,
+    },
+    /// Notification emitted when an OSC 133 **Command zone** phase transition occurs.
+    ///
+    /// Always emitted strictly after flushing pending coalesced output for `terminalSlot`.
+    TerminalCommandEvent {
+        /// Terminal identifier.
+        #[serde(rename = "terminalId")]
+        terminal_id: String,
+        /// Terminal numeric slot.
+        #[serde(rename = "terminalSlot")]
+        terminal_slot: u32,
+        /// Command zone phase (`"prompt"`, `"input"`, `"running"`, or `"finished"`).
+        phase: CommandZonePhase,
+        /// Optional process exit code reported on OSC 133 `D`.
+        #[serde(default, rename = "exitCode", skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        /// Optional command execution duration in milliseconds computed by `rio-vt`.
+        #[serde(
+            default,
+            rename = "durationMs",
+            skip_serializing_if = "Option::is_none"
+        )]
+        duration_ms: Option<u64>,
+        /// Revision associated with the command event boundary.
+        revision: u64,
+    },
+    /// Notification emitted when an OSC 7501 **Program status** report or lifecycle event
+    /// (`PromptStart` / `Reset`) occurs.
+    ///
+    /// Always emitted strictly after flushing pending coalesced output for `terminalSlot`.
+    TerminalProgramStatus {
+        /// Terminal identifier.
+        #[serde(rename = "terminalId")]
+        terminal_id: String,
+        /// Terminal numeric slot.
+        #[serde(rename = "terminalSlot")]
+        terminal_slot: u32,
+        /// Structured program status event (`report`, `prompt_start`, or `reset`).
+        event: ProgramStatusEvent,
+        /// Revision associated with the program status event boundary.
+        revision: u64,
+    },
+    /// On-demand query for the most recent OSC 133 **Command zone** output of `terminalId`.
+    GetCommandOutput {
+        /// Target terminal identifier.
+        #[serde(rename = "terminalId")]
+        terminal_id: String,
+    },
+    /// Reply to [`ControlMessage::GetCommandOutput`].
+    GetCommandOutputResult {
+        /// Target terminal identifier.
+        #[serde(rename = "terminalId")]
+        terminal_id: String,
+        /// Clean command output text (excluding prompt and command input), if available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        /// Optional exit code of the last finished command (`None` while running or unreported).
+        #[serde(default, rename = "exitCode", skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        /// Whether the most recent command is currently still running.
+        running: bool,
+        /// Whether the command output was truncated by scrollback eviction.
+        truncated: bool,
+    },
     /// Advertises optional connection capabilities (e.g. `"terminal_chunked_replay"`) and
     /// slow-client catch-up policy without altering the frozen `hello` envelope.
     SetCapabilities {
@@ -314,7 +491,7 @@ pub enum ControlMessage {
         #[serde(rename = "catchUpOnSlow")]
         catch_up_on_slow: bool,
     },
-    /// Requests a flushed, one-shot ANSI replay snapshot for `terminalId`.
+    /// Requests a flushed, one-shot ANSI replay snapshot (or plain-text capture when `plain: true`) for `terminalId`.
     ///
     /// Emits `snapshotReady` followed by either `ReplayBegin (0x06)` -> `ReplayData (0x07)` ->
     /// `ReplayEnd (0x08)` or legacy single-frame `Restore (0x05)`.
@@ -332,6 +509,9 @@ pub enum ControlMessage {
             skip_serializing_if = "Option::is_none"
         )]
         max_history_lines: Option<usize>,
+        /// When `true`, emits `FormatOptions::plain().with_scrollback(true)` UTF-8 text instead of ANSI VT.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        plain: bool,
     },
     /// Boundary marker emitted immediately after flushing pending output and before replay frames.
     SnapshotReady {

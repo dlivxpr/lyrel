@@ -1,8 +1,15 @@
-import { View, type JSX } from "nsh";
+import { Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type { TerminalInfoDto, TerminalProfileDto } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
-import { AI_CLI_TERMINAL_PRESETS } from "../components/terminal_utils";
+import {
+  AI_CLI_TERMINAL_PRESETS,
+  blockedKindIcon,
+  extractTerminalProgramStatus,
+  formatBlockedKindLabel,
+  formatCompactCwdLabel,
+  formatProgramStatusTooltip,
+} from "../components/terminal_utils";
 import {
   Badge,
   Button,
@@ -11,8 +18,11 @@ import {
   Menu,
   MenuItem,
   MenuSeparator,
+  motionDuration,
+  motionReducedDuration,
   Select,
   StatusPill,
+  Tooltip,
 } from "../ui";
 
 export interface TerminalToolbarProps {
@@ -36,6 +46,7 @@ export interface TerminalToolbarProps {
   onPastePath: () => void;
   onToggleFind: () => void;
   onCopy: () => void;
+  onCopyLastCommandOutput: () => void;
   onPaste: () => void;
   onClearBuffer: () => void;
   onKill: () => void;
@@ -127,6 +138,29 @@ export function TerminalToolbar(props: TerminalToolbarProps): JSX.Element {
             </Button>
           ) : null
         }
+        {() => {
+          const cwd = props.activeTerminal?.cwd?.trim() || null;
+          const compact = formatCompactCwdLabel(cwd);
+          if (!cwd || !compact) return null;
+          return (
+            <View
+              tooltip={
+                <Tooltip placement="bottom" reducedMotion={props.isReducedMotion}>
+                  {t("terminal.cwdTooltip", { cwd })}
+                </Tooltip>
+              }
+            >
+              <View
+                testID="terminal-cwd-chip"
+                accessibilityLabel={t("terminal.cwdTooltip", { cwd })}
+                class="max-w-52 flex-row items-center gap-1 rounded-md border border-border bg-surface-1 px-2 py-0.5"
+              >
+                <Icon name="folder" size="xs" tone="muted-foreground" />
+                <Text class="min-w-0 truncate text-xs text-muted-foreground">{compact}</Text>
+              </View>
+            </View>
+          );
+        }}
       </View>
 
       <View class="flex-row flex-wrap items-center gap-1.5">
@@ -149,8 +183,114 @@ export function TerminalToolbar(props: TerminalToolbarProps): JSX.Element {
           {props.focused ? t("terminal.guardActive") : t("terminal.guardInactive")}
         </Badge>
         {() => {
+          const summary = extractTerminalProgramStatus(props.activeTerminal);
+          if (!summary) return null;
+          const blocked = summary.blockedKind ?? null;
+          const blockedText = blocked ? formatBlockedKindLabel(blocked) : null;
+          const progress = typeof summary.progress === "number" ? summary.progress : null;
+          const tooltipText = formatProgramStatusTooltip(summary, blockedText);
+          const barTransitionDuration = props.isReducedMotion
+            ? motionReducedDuration.instant
+            : motionDuration.fast;
+
+          const wrapTooltip = (child: JSX.Element) =>
+            tooltipText ? (
+              <View
+                tooltip={
+                  <Tooltip placement="bottom" reducedMotion={props.isReducedMotion}>
+                    {tooltipText}
+                  </Tooltip>
+                }
+              >
+                {child}
+              </View>
+            ) : (
+              child
+            );
+
+          if (blocked || progress !== null) {
+            return (
+              <View class="flex-row items-center gap-1.5">
+                {blocked && blockedText
+                  ? wrapTooltip(
+                      <StatusPill
+                        testID="terminal-program-blocked-hint"
+                        size="sm"
+                        tone="warning"
+                        icon={blockedKindIcon(blocked)}
+                        accessibilityLabel={
+                          tooltipText ??
+                          t("terminal.programStatus.blockedA11y", { reason: blockedText })
+                        }
+                      >
+                        {blockedText}
+                      </StatusPill>,
+                    )
+                  : null}
+                {progress !== null
+                  ? wrapTooltip(
+                      <View
+                        testID="terminal-program-progress"
+                        role="status"
+                        accessibilityLabel={
+                          tooltipText ??
+                          t("terminal.programStatus.progressA11y", { progress })
+                        }
+                        class="flex-row items-center gap-1.5 rounded-full border border-border bg-surface-1 px-2 py-0.5"
+                      >
+                        <Icon
+                          name="loader"
+                          size="xs"
+                          tone={blocked ? "warning" : "primary"}
+                        />
+                        <View class="h-1.5 w-10 overflow-hidden rounded-full bg-muted">
+                          <View
+                            testID="terminal-program-progress-bar"
+                            class={
+                              blocked
+                                ? "h-full rounded-full bg-warning"
+                                : "h-full rounded-full bg-primary"
+                            }
+                            style={{
+                              width: `${progress}%`,
+                              transitionDuration: barTransitionDuration,
+                            }}
+                          />
+                        </View>
+                        <Text class="text-xs font-medium tabular-nums text-foreground">
+                          {t("terminal.programStatus.progressLabel", { progress })}
+                        </Text>
+                      </View>,
+                    )
+                  : null}
+              </View>
+            );
+          }
+
+          const compactLabel = summary.statusTitle ?? summary.programApp;
+          if (!compactLabel) return null;
+          const isWorking = summary.activityState === "working";
+          return wrapTooltip(
+            <View
+              testID="terminal-program-status-chip"
+              role="status"
+              accessibilityLabel={tooltipText ?? compactLabel}
+              class="max-w-44 flex-row items-center gap-1 rounded-full border border-border bg-surface-1 px-2 py-0.5"
+            >
+              <Icon
+                name={isWorking ? "loader" : "check-circle"}
+                size="xs"
+                tone={isWorking ? "primary" : "muted-foreground"}
+              />
+              <Text class="min-w-0 truncate text-xs text-muted-foreground">{compactLabel}</Text>
+            </View>,
+          );
+        }}
+        {() => {
           const reason = props.attentionReason;
           if (!reason) return null;
+          const summary = extractTerminalProgramStatus(props.activeTerminal);
+          if (reason === "needs_input" && summary?.blockedKind) return null;
           return (
             <StatusPill
               testID="terminal-attention-pill"
@@ -175,6 +315,15 @@ export function TerminalToolbar(props: TerminalToolbarProps): JSX.Element {
             </Badge>
           );
         }}
+        <IconButton
+          testID="terminal-copy-last-output-btn"
+          icon="file-text"
+          size={props.isDesktop ? "sm" : "md"}
+          variant="ghost"
+          disabled={!props.activeTerminal}
+          accessibilityLabel={t("terminal.copyLastCommandOutput")}
+          onPress={() => props.onCopyLastCommandOutput()}
+        />
         <IconButton
           testID="terminal-paste-path-btn"
           icon="copy"
@@ -217,6 +366,15 @@ export function TerminalToolbar(props: TerminalToolbarProps): JSX.Element {
             onSelect={() => props.onCopy()}
           >
             {t("terminal.accessory.copy")}
+          </MenuItem>
+          <MenuItem
+            testID="terminal-toolbar-copy-last-command-output"
+            icon="file-text"
+            reducedMotion={props.isReducedMotion}
+            disabled={!props.activeTerminal}
+            onSelect={() => props.onCopyLastCommandOutput()}
+          >
+            {t("terminal.copyLastCommandOutput")}
           </MenuItem>
           <MenuItem
             testID="terminal-toolbar-paste"

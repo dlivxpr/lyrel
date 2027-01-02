@@ -12,11 +12,13 @@ use lyrel_plugin_sdk::hooks::PluginHookName;
 use lyrel_protocol::binary::terminal::TerminalResizeIntent;
 use lyrel_terminal_worker::TERMINAL_WORKER_PROTOCOL_VERSION;
 use lyrel_terminal_worker::framing::{
-    ControlMessage, FrameKind, PtyBinaryFrame, ReplayBinaryFrame, TerminalInfo,
+    CommandZonePhase, ControlMessage, FrameKind, ProgramStatusEvent, PtyBinaryFrame,
+    ReplayBinaryFrame, TerminalInfo,
 };
 use lyrel_terminal_worker::launcher::{LaunchConfig, launch_detached_worker};
+use lyrel_terminal_worker::palette::TerminalPaletteSpec;
 use lyrel_terminal_worker::records::{
-    SystemProcessInspector, read_active_record, reap_stale_records,
+    SystemProcessInspector, read_active_record, reap_stale_records, records_dir,
 };
 use lyrel_terminal_worker::replay::CAP_TERMINAL_CHUNKED_REPLAY;
 use lyrel_terminal_worker::self_copy::reap_stale_self_copies;
@@ -138,9 +140,43 @@ pub struct DaemonTerminalInfo {
     /// Specific attention reason (`finished` / `needs_input`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_reason: Option<String>,
+    /// Exit code reported by the most recent OSC 133 `D` command finish, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit_code: Option<i32>,
+    /// Optional stable program identifier from the primary OSC 7501 **Program status** record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_app: Option<String>,
+    /// Optional blocked reason (`"permission"`, `"question"`, or `"auth"`) from OSC 7501.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_kind: Option<String>,
+    /// Optional progress percentage (`0..=100`) from the primary OSC 7501 record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    /// Optional human-readable status message from the primary OSC 7501 record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
+    /// Optional short status title from the primary OSC 7501 record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_title: Option<String>,
     /// WebSocket source ID currently owning terminal size, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_owner: Option<u64>,
+}
+
+/// Result returned by [`TerminalService::get_command_output`] for the most recent OSC 133 **Command zone**.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonCommandOutput {
+    /// Clean command output text (excluding prompt and command input), or `None` if unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Exit code reported by OSC 133 `D` when finished, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Whether the most recent command is currently still running.
+    pub running: bool,
+    /// Whether the command output was truncated by scrollback eviction.
+    pub truncated: bool,
 }
 
 /// Parameters for creating a managed terminal via [`TerminalService::create_terminal`].
@@ -178,10 +214,12 @@ pub struct ResizeOutcome {
 /// Events broadcast from [`TerminalService`] to WebSocket session forwarders.
 #[derive(Debug, Clone)]
 pub enum TerminalDaemonEvent {
-    /// A terminal was created, adopted, renamed, resized, exited, killed, or changed activity.
+    /// A terminal was created, adopted, renamed, resized, exited, killed, or changed activity/cwd.
     TerminalsChanged {
         terminal_id: String,
         cwd: Option<String>,
+        previous_cwd: Option<String>,
+        initial_cwd: Option<String>,
         workspace_id: Option<String>,
         terminal: Box<Option<DaemonTerminalInfo>>,
         removed: bool,
@@ -256,11 +294,16 @@ struct PersistedTerminalMeta {
     agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_cwd: Option<String>,
 }
 
 pub(super) struct ManagedTerminalMeta {
     pub(super) info: TerminalInfo,
     pub(super) worker_record_id: String,
+    pub(super) initial_cwd: Option<String>,
     pub(super) workspace_id: Option<String>,
     pub(super) agent_id: Option<String>,
     pub(super) profile_id: Option<String>,
@@ -492,7 +535,17 @@ impl TerminalService {
                             .unwrap_or_else(|e| e.into_inner());
                         for t in &record.terminals {
                             slot_map.insert(t.terminal_slot, t.terminal_id.clone());
+                            let is_new = !terms.contains_key(&t.terminal_id);
                             self.activity.register_or_get_token(&t.terminal_id);
+                            if is_new
+                                && (!t.program_statuses.is_empty() || t.last_exit_code.is_some())
+                            {
+                                self.activity.restore_worker_state(
+                                    &t.terminal_id,
+                                    &t.program_statuses,
+                                    t.last_exit_code,
+                                );
+                            }
                             let meta_restored =
                                 saved.get(&t.terminal_id).cloned().unwrap_or_default();
                             terms
@@ -510,9 +563,18 @@ impl TerminalService {
                                     if existing.profile_id.is_none() {
                                         existing.profile_id = meta_restored.profile_id.clone();
                                     }
+                                    if existing.initial_cwd.is_none() {
+                                        existing.initial_cwd = meta_restored
+                                            .initial_cwd
+                                            .clone()
+                                            .or_else(|| t.cwd.clone());
+                                    }
                                 })
                                 .or_insert_with(|| ManagedTerminalMeta {
                                     exited_confirmed: !t.alive,
+                                    initial_cwd: meta_restored
+                                        .initial_cwd
+                                        .or_else(|| t.cwd.clone()),
                                     info: t.clone(),
                                     worker_record_id: record.record_id.clone(),
                                     workspace_id: meta_restored.workspace_id,
@@ -640,13 +702,66 @@ impl TerminalService {
             .cloned()
     }
 
+    /// Returns `true` when `$LYREL_HOME/terminal-worker/records/` contains any record file
+    /// that does not correspond to an already-connected live worker PID.
+    ///
+    /// Avoids invoking `reap_stale_records` (which runs a Windows WMI subprocess probe per
+    /// active record) on every `list_terminals` call once workers are already adopted.
+    fn has_unadopted_worker_records(&self) -> bool {
+        let home = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .home
+            .clone();
+        let Ok(entries) = std::fs::read_dir(records_dir(&home)) else {
+            return false;
+        };
+        let connected_pids: BTreeSet<u32> = self
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|w| !w.is_closed())
+            .map(|w| w.pid)
+            .collect();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                return true;
+            };
+            let Some(stem) = name.strip_suffix(".json") else {
+                return true;
+            };
+            match stem.parse::<u32>() {
+                Ok(pid) if connected_pids.contains(&pid) => continue,
+                _ => return true,
+            }
+        }
+        false
+    }
+
     /// Lists all terminals across connected workers (optionally filtered by `cwd`/`workspace_id`).
     pub async fn list_terminals(
         &self,
         cwd_filter: Option<&str>,
         workspace_filter: Option<&str>,
     ) -> Result<Vec<DaemonTerminalInfo>, TerminalServiceError> {
-        let _ = self.adopt_existing_workers();
+        if self.has_unadopted_worker_records() {
+            let weak = self
+                .self_weak
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(svc) = weak.upgrade() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = svc.adopt_existing_workers();
+                })
+                .await;
+            } else {
+                let _ = self.adopt_existing_workers();
+            }
+        }
         let workers: Vec<Arc<WorkerConnection>> = self
             .workers
             .lock()
@@ -667,7 +782,15 @@ impl TerminalService {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 for t in terminals {
+                    let is_new = !map.contains_key(&t.terminal_id);
                     self.activity.register_or_get_token(&t.terminal_id);
+                    if is_new && (!t.program_statuses.is_empty() || t.last_exit_code.is_some()) {
+                        self.activity.restore_worker_state(
+                            &t.terminal_id,
+                            &t.program_statuses,
+                            t.last_exit_code,
+                        );
+                    }
                     let meta_restored = saved.get(&t.terminal_id).cloned().unwrap_or_default();
                     map.entry(t.terminal_id.clone())
                         .and_modify(|m| {
@@ -684,9 +807,14 @@ impl TerminalService {
                             if m.profile_id.is_none() {
                                 m.profile_id = meta_restored.profile_id.clone();
                             }
+                            if m.initial_cwd.is_none() {
+                                m.initial_cwd =
+                                    meta_restored.initial_cwd.clone().or_else(|| t.cwd.clone());
+                            }
                         })
                         .or_insert_with(|| ManagedTerminalMeta {
                             exited_confirmed: !t.alive,
+                            initial_cwd: meta_restored.initial_cwd.or_else(|| t.cwd.clone()),
                             info: t,
                             worker_record_id: conn.record_id.clone(),
                             workspace_id: meta_restored.workspace_id,
@@ -792,14 +920,6 @@ impl TerminalService {
             env.extend(hook_env);
         }
 
-        let inherited_term = std::env::var("TERM").ok();
-        let inherited_colorterm = std::env::var("COLORTERM").ok();
-        lyrel_terminal_worker::pty_manager::normalize_pty_terminal_env(
-            &mut env,
-            inherited_term.as_deref(),
-            inherited_colorterm.as_deref(),
-        );
-
         let resp = worker
             .rpc(
                 ControlMessage::CreateTerminal {
@@ -827,8 +947,10 @@ impl TerminalService {
             }
         };
 
+        let initial_cwd = created.cwd.clone();
         let meta = ManagedTerminalMeta {
             exited_confirmed: !created.alive,
+            initial_cwd: initial_cwd.clone(),
             info: created,
             worker_record_id: worker.record_id.clone(),
             workspace_id: params.workspace_id.clone(),
@@ -848,12 +970,16 @@ impl TerminalService {
                 workspace_id: params.workspace_id.clone(),
                 agent_id: params.agent_id.clone(),
                 profile_id: resolved.profile_id,
+                cwd: daemon_info.cwd.clone(),
+                initial_cwd: initial_cwd.clone(),
             },
         );
 
         let _ = self.events_tx.send(TerminalDaemonEvent::TerminalsChanged {
             terminal_id,
             cwd: daemon_info.cwd.clone(),
+            previous_cwd: None,
+            initial_cwd,
             workspace_id: daemon_info.workspace_id.clone(),
             terminal: Box::new(Some(daemon_info.clone())),
             removed: false,
@@ -886,17 +1012,19 @@ impl TerminalService {
                 });
             }
         };
-        let daemon_info = {
+        let (daemon_info, initial_cwd) = {
             let mut terms = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
             let meta = terms
                 .get_mut(terminal_id)
                 .ok_or_else(|| TerminalServiceError::NotFound(terminal_id.to_owned()))?;
             meta.info.title = applied_title;
-            self.build_daemon_info(meta)
+            (self.build_daemon_info(meta), meta.initial_cwd.clone())
         };
         let _ = self.events_tx.send(TerminalDaemonEvent::TerminalsChanged {
             terminal_id: terminal_id.to_owned(),
             cwd: daemon_info.cwd.clone(),
+            previous_cwd: None,
+            initial_cwd,
             workspace_id: daemon_info.workspace_id.clone(),
             terminal: Box::new(Some(daemon_info.clone())),
             removed: false,
@@ -958,6 +1086,7 @@ impl TerminalService {
             worker_slot,
             chunked_replay,
             max_history_lines,
+            false,
         )?;
         Ok((daemon_info, latest_revision, replay_rx))
     }
@@ -1008,6 +1137,23 @@ impl TerminalService {
                 let _ = worker.send_control(&ControlMessage::DetachTerminal { terminal_id: tid });
             }
         }
+    }
+
+    /// Synchronizes a terminal's default color palette (`TerminalClientMessage::Palette`)
+    /// to its owning **Terminal worker** so `OSC 10/11/12` queries return live theme RGB colors.
+    pub fn set_palette(
+        &self,
+        terminal_id: &str,
+        default_colors: &serde_json::Value,
+    ) -> Result<(), TerminalServiceError> {
+        let Some(palette) = TerminalPaletteSpec::from_wire_value(default_colors) else {
+            return Ok(());
+        };
+        let worker = self.worker_for_terminal(terminal_id)?;
+        worker.send_control(&ControlMessage::SetPalette {
+            terminal_id: terminal_id.to_owned(),
+            palette,
+        })
     }
 
     /// Writes raw keyboard/stdin bytes directly into the terminal's worker `0x02` stream.
@@ -1094,19 +1240,21 @@ impl TerminalService {
                 |w, tx| w.kill.push_back(tx),
             )
             .await?;
-        let removed_info = {
+        let (removed_info, initial_cwd) = {
             let mut terms = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
             let meta = terms
                 .get_mut(terminal_id)
                 .ok_or_else(|| TerminalServiceError::NotFound(terminal_id.to_owned()))?;
             meta.info.alive = false;
-            self.build_daemon_info(meta)
+            (self.build_daemon_info(meta), meta.initial_cwd.clone())
         };
         self.activity.remove(terminal_id);
         self.remove_persisted_terminal_meta(terminal_id);
         let _ = self.events_tx.send(TerminalDaemonEvent::TerminalsChanged {
             terminal_id: terminal_id.to_owned(),
             cwd: removed_info.cwd.clone(),
+            previous_cwd: None,
+            initial_cwd,
             workspace_id: removed_info.workspace_id.clone(),
             terminal: Box::new(Some(removed_info.clone())),
             removed: true,
@@ -1260,8 +1408,11 @@ impl TerminalService {
         killed.len()
     }
 
-    /// Captures a terminal's current ANSI screen + scrollback snapshot, optionally stripping ANSI
-    /// escapes and slicing `[start..end]` lines.
+    /// Captures a terminal's current screen + scrollback snapshot, slicing `[start..end]` lines.
+    ///
+    /// When `strip_ansi` is `true`, requests native `rio-vt` `FormatOptions::plain().with_scrollback(true)`
+    /// output directly from the **Terminal worker** (unwrapping soft-wraps and trimming trailing blanks)
+    /// without round-tripping through ANSI serialization + escape stripping.
     pub async fn capture_terminal(
         &self,
         terminal_id: &str,
@@ -1270,7 +1421,7 @@ impl TerminalService {
         strip_ansi: bool,
     ) -> Result<String, TerminalServiceError> {
         let (worker, slot) = self.worker_and_slot(terminal_id)?;
-        let mut rx = worker.request_replay_stream(terminal_id, slot, false, None)?;
+        let mut rx = worker.request_replay_stream(terminal_id, slot, true, None, strip_ansi)?;
         let mut payload = Vec::new();
         while let Some(item) = tokio::time::timeout(WORKER_RPC_TIMEOUT, rx.recv())
             .await
@@ -1278,24 +1429,62 @@ impl TerminalService {
         {
             match item {
                 ReplayStreamItem::SnapshotReady { .. } => {}
-                ReplayStreamItem::Frame(frame) => {
-                    payload.extend_from_slice(&frame.data);
-                    if matches!(frame.kind, FrameKind::Restore | FrameKind::ReplayEnd) {
+                ReplayStreamItem::Frame(frame) => match frame.kind {
+                    FrameKind::ReplayBegin => {}
+                    FrameKind::ReplayData => {
+                        payload.extend_from_slice(&frame.data);
+                    }
+                    FrameKind::Restore => {
+                        payload.extend_from_slice(&frame.data);
                         break;
                     }
-                }
+                    FrameKind::ReplayEnd => {
+                        break;
+                    }
+                    FrameKind::Control | FrameKind::PtyBinary => {}
+                },
                 ReplayStreamItem::Error { code, message } => {
                     return Err(TerminalServiceError::Worker { code, message });
                 }
             }
         }
-        let raw_text = String::from_utf8_lossy(&payload).into_owned();
-        let cleaned = if strip_ansi {
-            strip_ansi_sequences(&raw_text)
-        } else {
-            raw_text
-        };
-        Ok(slice_lines(&cleaned, start, end))
+        let text = String::from_utf8_lossy(&payload).into_owned();
+        Ok(slice_lines(&text, start, end))
+    }
+
+    /// Queries the clean output, exit code, running flag, and truncation flag of the most recent
+    /// OSC 133 **Command zone** from the terminal's owning worker.
+    pub async fn get_command_output(
+        &self,
+        terminal_id: &str,
+    ) -> Result<DaemonCommandOutput, TerminalServiceError> {
+        let worker = self.worker_for_terminal(terminal_id)?;
+        let resp = worker
+            .rpc(
+                ControlMessage::GetCommandOutput {
+                    terminal_id: terminal_id.to_owned(),
+                },
+                |w, tx| w.command_output.push_back(tx),
+            )
+            .await?;
+        match resp {
+            ControlMessage::GetCommandOutputResult {
+                output,
+                exit_code,
+                running,
+                truncated,
+                ..
+            } => Ok(DaemonCommandOutput {
+                output,
+                exit_code,
+                running,
+                truncated,
+            }),
+            other => Err(TerminalServiceError::Worker {
+                code: "unexpected_worker_response".to_owned(),
+                message: format!("unexpected getCommandOutput response: {other:?}"),
+            }),
+        }
     }
 
     /// Records a validated activity event from `POST /api/terminal-activity` and broadcasts
@@ -1387,12 +1576,17 @@ impl TerminalService {
                 activity: transition.snapshot.clone(),
             });
         }
-        if (transition.state_changed || transition.attention_changed)
-            && let Some(info) = self.get_terminal(terminal_id)
+        if (transition.state_changed
+            || transition.attention_changed
+            || transition.exit_code_changed
+            || transition.summary_changed)
+            && let Some((info, initial_cwd)) = self.get_terminal_with_initial_cwd(terminal_id)
         {
             let _ = self.events_tx.send(TerminalDaemonEvent::TerminalsChanged {
                 terminal_id: terminal_id.to_owned(),
                 cwd: info.cwd.clone(),
+                previous_cwd: None,
+                initial_cwd,
                 workspace_id: info.workspace_id.clone(),
                 terminal: Box::new(Some(info)),
                 removed: false,
@@ -1458,7 +1652,7 @@ impl TerminalService {
     }
 
     pub(super) fn mark_exited(&self, terminal_id: &str, exit_code: Option<i32>, rev: u64) {
-        let info = {
+        let (info, initial_cwd) = {
             let mut terms = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
             let Some(meta) = terms.get_mut(terminal_id) else {
                 return;
@@ -1467,11 +1661,13 @@ impl TerminalService {
             meta.exited_confirmed = true;
             meta.info.exit_code = exit_code;
             meta.info.latest_revision = meta.info.latest_revision.max(rev);
-            self.build_daemon_info(meta)
+            (self.build_daemon_info(meta), meta.initial_cwd.clone())
         };
         let _ = self.events_tx.send(TerminalDaemonEvent::TerminalsChanged {
             terminal_id: terminal_id.to_owned(),
             cwd: info.cwd.clone(),
+            previous_cwd: None,
+            initial_cwd,
             workspace_id: info.workspace_id.clone(),
             terminal: Box::new(Some(info)),
             removed: false,
@@ -1479,22 +1675,96 @@ impl TerminalService {
     }
 
     pub(super) fn update_title(&self, terminal_id: &str, title: String, rev: u64) {
-        let info = {
+        let (info, initial_cwd) = {
             let mut terms = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
             let Some(meta) = terms.get_mut(terminal_id) else {
                 return;
             };
             meta.info.title = title;
             meta.info.latest_revision = meta.info.latest_revision.max(rev);
-            self.build_daemon_info(meta)
+            (self.build_daemon_info(meta), meta.initial_cwd.clone())
         };
         let _ = self.events_tx.send(TerminalDaemonEvent::TerminalsChanged {
             terminal_id: terminal_id.to_owned(),
             cwd: info.cwd.clone(),
+            previous_cwd: None,
+            initial_cwd,
             workspace_id: info.workspace_id.clone(),
             terminal: Box::new(Some(info)),
             removed: false,
         });
+    }
+
+    pub(super) fn handle_command_event(
+        &self,
+        terminal_id: &str,
+        phase: CommandZonePhase,
+        exit_code: Option<i32>,
+        rev: u64,
+    ) {
+        self.update_revision(terminal_id, rev);
+        if let Some(transition) = self
+            .activity
+            .apply_command_event(terminal_id, phase, exit_code)
+        {
+            self.emit_activity_transition(terminal_id, &transition);
+        }
+    }
+
+    pub(super) fn handle_program_status(
+        &self,
+        terminal_id: &str,
+        event: ProgramStatusEvent,
+        rev: u64,
+    ) {
+        self.update_revision(terminal_id, rev);
+        if let Some(transition) = self.activity.apply_program_status(terminal_id, event) {
+            self.emit_activity_transition(terminal_id, &transition);
+        }
+    }
+
+    pub(super) fn update_cwd(&self, terminal_id: &str, cwd: Option<String>, rev: u64) {
+        let (info, previous_cwd, initial_cwd, persisted) = {
+            let mut terms = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(meta) = terms.get_mut(terminal_id) else {
+                return;
+            };
+            meta.info.latest_revision = meta.info.latest_revision.max(rev);
+            if meta.info.cwd == cwd {
+                return;
+            }
+            let prev = meta.info.cwd.clone();
+            meta.info.cwd = cwd;
+            let info = self.build_daemon_info(meta);
+            let persisted = PersistedTerminalMeta {
+                workspace_id: meta.workspace_id.clone(),
+                agent_id: meta.agent_id.clone(),
+                profile_id: meta.profile_id.clone(),
+                cwd: meta.info.cwd.clone(),
+                initial_cwd: meta.initial_cwd.clone(),
+            };
+            (info, prev, meta.initial_cwd.clone(), persisted)
+        };
+        self.save_persisted_terminal_meta(terminal_id, persisted);
+        let _ = self.events_tx.send(TerminalDaemonEvent::TerminalsChanged {
+            terminal_id: terminal_id.to_owned(),
+            cwd: info.cwd.clone(),
+            previous_cwd,
+            initial_cwd,
+            workspace_id: info.workspace_id.clone(),
+            terminal: Box::new(Some(info)),
+            removed: false,
+        });
+    }
+
+    fn get_terminal_with_initial_cwd(
+        &self,
+        terminal_id: &str,
+    ) -> Option<(DaemonTerminalInfo, Option<String>)> {
+        let terms = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+        terms
+            .get(terminal_id)
+            .map(|m| (self.build_daemon_info(m), m.initial_cwd.clone()))
     }
 
     fn save_persisted_terminal_meta(&self, terminal_id: &str, meta: PersistedTerminalMeta) {
@@ -1530,7 +1800,17 @@ impl TerminalService {
 
     fn build_daemon_info(&self, meta: &ManagedTerminalMeta) -> DaemonTerminalInfo {
         let snap = self.activity.snapshot(&meta.info.terminal_id);
-        let (activity_state, requires_attention, attention_reason) = match snap {
+        let (
+            activity_state,
+            requires_attention,
+            attention_reason,
+            last_exit_code,
+            program_app,
+            blocked_kind,
+            progress,
+            status_message,
+            status_title,
+        ) = match snap {
             Some(s) => (
                 match s.state {
                     crate::terminal_activity::TerminalActivityState::Idle => "idle".to_owned(),
@@ -1547,8 +1827,24 @@ impl TerminalService {
                         "needs_input".to_owned()
                     }
                 }),
+                s.last_exit_code,
+                s.program_app,
+                s.blocked_kind,
+                s.progress,
+                s.status_message,
+                s.status_title,
             ),
-            None => ("idle".to_owned(), false, None),
+            None => (
+                "idle".to_owned(),
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
         };
         DaemonTerminalInfo {
             terminal_id: meta.info.terminal_id.clone(),
@@ -1569,6 +1865,12 @@ impl TerminalService {
             activity_state,
             requires_attention,
             attention_reason,
+            last_exit_code,
+            program_app,
+            blocked_kind,
+            progress,
+            status_message,
+            status_title,
             size_owner: meta.size_owner,
         }
     }
@@ -1644,51 +1946,6 @@ fn resolve_hook_cli() -> Option<String> {
         }
     }
     None
-}
-
-/// Strips ANSI CSI, OSC, and simple 2-byte escape sequences for clean `capture_terminal` output.
-pub fn strip_ansi_sequences(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
-            out.push(ch);
-            continue;
-        }
-        match chars.peek().copied() {
-            Some('[') => {
-                // CSI sequence ends with byte in 0x40..=0x7E.
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                // OSC sequence ends with BEL (\x07) or ST (ESC \).
-                chars.next();
-                while let Some(c) = chars.next() {
-                    if c == '\x07' {
-                        break;
-                    }
-                    if c == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            Some('(') | Some(')') | Some('*') | Some('+') => {
-                chars.next();
-                chars.next();
-            }
-            Some(_) => {
-                chars.next();
-            }
-            None => {}
-        }
-    }
-    out
 }
 
 fn normalize_verbatim_cwd(path: &str) -> String {
@@ -1845,6 +2102,8 @@ mod tests {
                 workspace_id: Some("ws_alpha".to_owned()),
                 agent_id: Some("agent_1".to_owned()),
                 profile_id: Some("pwsh".to_owned()),
+                cwd: Some("/tmp/ws_alpha/sub".to_owned()),
+                initial_cwd: Some("/tmp/ws_alpha".to_owned()),
             },
         );
         drop(svc1);

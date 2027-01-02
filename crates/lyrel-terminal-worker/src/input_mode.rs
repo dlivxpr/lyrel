@@ -1,37 +1,201 @@
 //! Single-pass terminal input mode and VT metadata tracker executed strictly once per parse batch
-//! via a `vte::ansi::Handler` proxy forwarding directly to `alacritty_terminal::Term`.
+//! via a `rio_vt::performer::handler::Handler` proxy forwarding every method (including SIMD batch
+//! fast paths and graphics/protocol hooks) directly to `rio_vt::crosswords::Crosswords`.
 
-use alacritty_terminal::event::EventListener;
-use alacritty_terminal::term::Term;
-use alacritty_terminal::vte::ansi::{
-    Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
-    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, NamedPrivateMode,
-    PrivateMode, Rgb, ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rio_graphics::GraphicData;
+use rio_graphics::glyph_layout::GlyphLayout;
+pub use rio_vt::ansi::CursorShape;
+use rio_vt::ansi::glyph_protocol::{GlyphFormat, GlyphPayload, RegisterError};
+use rio_vt::ansi::kitty_graphics_protocol::{DeleteRequest, KittyGraphicsState, PlacementRequest};
+use rio_vt::ansi::mode::{Mode, PrivateMode};
+use rio_vt::ansi::sixel;
+use rio_vt::ansi::{
+    ClearMode, KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, ProtectedMode,
+    TabulationClearMode,
 };
+use rio_vt::config::colors::{ColorRgb, NamedColor};
+use rio_vt::crosswords::Crosswords;
+use rio_vt::crosswords::attr::Attr;
+use rio_vt::crosswords::pos::{CharsetIndex, Column, Line, StandardCharset};
+use rio_vt::crosswords::semantic::SemanticMark;
+use rio_vt::crosswords::square::Hyperlink;
+use rio_vt::event::{
+    BlockedKind as RioBlockedKind, EventListener, ProgramState as RioProgramState, ProgramStatus,
+    ProgramStatusEvent as RioProgramStatusEvent, ProgressReport, RioEvent, WindowId,
+};
+use rio_vt::performer::handler::{Handler, ScpCharPath, ScpUpdateMode};
+use rio_vt::performer::parser::Params;
 
-const MAX_STACK_DEPTH: usize = 4096;
+use crate::framing::{
+    CommandZonePhase, ProgramBlockedKind, ProgramStatusEvent, ProgramStatusReport,
+    ProgramStatusState,
+};
 
 /// DEC private mode number for Win32 input mode (`CSI ? 9001 h` / `CSI ? 9001 l`).
 pub const DEC_MODE_WIN32_INPUT: u16 = 9001;
 
-/// Tracks keyboard input protocols (Kitty keyboard protocol & Win32 input mode) and auxiliary VT
-/// state that `alacritty_terminal::Term` does not expose directly via public getters (scroll region,
-/// cursor style/blink, OSC title stack).
+/// One OSC 133 **Command zone** lifecycle transition captured during a VT parse batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VtCommandEvent {
+    /// Command zone lifecycle phase.
+    pub phase: CommandZonePhase,
+    /// Optional exit code reported on OSC 133 `D`.
+    pub exit_code: Option<i32>,
+    /// Optional command execution duration in milliseconds computed by `rio-vt`.
+    pub duration_ms: Option<u64>,
+}
+
+/// Chronologically ordered protocol signal emitted during a single VT parse batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VtProtocolEvent {
+    /// An OSC 133 **Command zone** phase transition.
+    Command(VtCommandEvent),
+    /// An OSC 7501 **Program status** report or lifecycle event (`PromptStart` / `Reset`).
+    ProgramStatus(ProgramStatusEvent),
+}
+
+fn convert_program_status_event(ev: RioProgramStatusEvent) -> ProgramStatusEvent {
+    match ev {
+        RioProgramStatusEvent::Report(status) => ProgramStatusEvent::Report {
+            status: ProgramStatusReport {
+                state: match status.state {
+                    RioProgramState::Idle => ProgramStatusState::Idle,
+                    RioProgramState::Working => ProgramStatusState::Working,
+                    RioProgramState::Done => ProgramStatusState::Done,
+                    RioProgramState::Blocked => ProgramStatusState::Blocked,
+                    RioProgramState::Error => ProgramStatusState::Error,
+                    RioProgramState::Clear => ProgramStatusState::Clear,
+                },
+                kind: status.kind.map(|k| match k {
+                    RioBlockedKind::Permission => ProgramBlockedKind::Permission,
+                    RioBlockedKind::Question => ProgramBlockedKind::Question,
+                    RioBlockedKind::Auth => ProgramBlockedKind::Auth,
+                }),
+                app: status.app,
+                msg: status.msg,
+                title: status.title,
+                progress: status.progress,
+                id: status.id,
+            },
+        },
+        RioProgramStatusEvent::PromptStart => ProgramStatusEvent::PromptStart,
+        RioProgramStatusEvent::Reset => ProgramStatusEvent::Reset,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CommandFinishedSample {
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) duration_ms: u64,
+}
+
+/// Lightweight [`EventListener`] capturing structured `rio-vt` events (`CommandFinished`,
+/// `CurrentDirectoryChanged`, and `ProgramStatus`) for consumption inside [`crate::vt::RioVtEngine`].
+#[derive(Debug, Clone, Default)]
+pub struct VtEventCollector {
+    command_finished: Arc<Mutex<Option<CommandFinishedSample>>>,
+    cwd_changed: Arc<AtomicBool>,
+    program_status_events: Arc<Mutex<Vec<ProgramStatusEvent>>>,
+}
+
+impl VtEventCollector {
+    /// Consumes the most recently recorded `RioEvent::CommandFinished`, if any.
+    pub(crate) fn take_command_finished(&self) -> Option<CommandFinishedSample> {
+        self.command_finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Consumes whether a `RioEvent::CurrentDirectoryChanged` was emitted during the last batch.
+    pub(crate) fn take_cwd_changed(&self) -> bool {
+        self.cwd_changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Drains all `RioEvent::ProgramStatus` events recorded since the previous drain in order.
+    pub(crate) fn take_program_status_events(&self) -> Vec<ProgramStatusEvent> {
+        let mut guard = self
+            .program_status_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+}
+
+impl EventListener for VtEventCollector {
+    fn send_event(&self, event: RioEvent, _id: WindowId) {
+        match event {
+            RioEvent::CommandFinished {
+                exit_status,
+                duration,
+                ..
+            } => {
+                let duration_ms = duration.as_millis().min(u128::from(u64::MAX)) as u64;
+                *self
+                    .command_finished
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(CommandFinishedSample {
+                    exit_code: exit_status,
+                    duration_ms,
+                });
+            }
+            RioEvent::CurrentDirectoryChanged(_) => {
+                self.cwd_changed.store(true, Ordering::Release);
+            }
+            RioEvent::ProgramStatus(ev) => {
+                self.program_status_events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(convert_program_status_event(ev));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Cursor presentation style (shape + blinking state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorStyle {
+    /// Active cursor geometry.
+    pub shape: CursorShape,
+    /// Whether the cursor blinks.
+    pub blinking: bool,
+}
+
+impl Default for CursorStyle {
+    fn default() -> Self {
+        Self {
+            shape: CursorShape::Block,
+            blinking: false,
+        }
+    }
+}
+
+/// Tracks Win32 input mode (`DECSET/DECRST 9001`), parse batch/fast-path counters, hyperlink byte
+/// deltas, and lightweight mirrors of `Crosswords` state for single-pass VT processing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalInputModeTracker {
     screen_lines: usize,
-    alt_screen: bool,
-    primary_kitty_stack: Vec<u8>,
-    alt_kitty_stack: Vec<u8>,
-    primary_kitty_active: u8,
-    alt_kitty_active: u8,
+    kitty_keyboard_flags: u8,
     win32_input_mode: bool,
     cursor_style: CursorStyle,
     scroll_region: Option<(usize, usize)>,
     title: Option<String>,
-    title_stack: Vec<Option<String>>,
     title_dirty: bool,
     parse_batches: u64,
+    bytes_parsed: u64,
+    ascii_fast_path_calls: u64,
+    str_fast_path_calls: u64,
+    codepoints_fast_path_calls: u64,
+    char_input_calls: u64,
+    batch_hyperlink_bytes: usize,
+    history_cleared: bool,
+    last_command_exit_code: Option<i32>,
+    batch_protocol_events: Vec<VtProtocolEvent>,
 }
 
 impl TerminalInputModeTracker {
@@ -39,18 +203,22 @@ impl TerminalInputModeTracker {
     pub fn new(screen_lines: usize) -> Self {
         Self {
             screen_lines: screen_lines.max(1),
-            alt_screen: false,
-            primary_kitty_stack: Vec::new(),
-            alt_kitty_stack: Vec::new(),
-            primary_kitty_active: 0,
-            alt_kitty_active: 0,
+            kitty_keyboard_flags: 0,
             win32_input_mode: false,
             cursor_style: CursorStyle::default(),
             scroll_region: None,
             title: None,
-            title_stack: Vec::new(),
             title_dirty: false,
             parse_batches: 0,
+            bytes_parsed: 0,
+            ascii_fast_path_calls: 0,
+            str_fast_path_calls: 0,
+            codepoints_fast_path_calls: 0,
+            char_input_calls: 0,
+            batch_hyperlink_bytes: 0,
+            history_cleared: false,
+            last_command_exit_code: None,
+            batch_protocol_events: Vec::new(),
         }
     }
 
@@ -66,8 +234,30 @@ impl TerminalInputModeTracker {
     }
 
     /// Marks the start of one single-pass VT parse batch.
-    pub fn begin_batch(&mut self) {
+    pub fn begin_batch(&mut self, byte_len: usize) {
         self.parse_batches = self.parse_batches.saturating_add(1);
+        self.bytes_parsed = self.bytes_parsed.saturating_add(byte_len as u64);
+        self.batch_hyperlink_bytes = 0;
+        self.history_cleared = false;
+        self.batch_protocol_events.clear();
+    }
+
+    /// Synchronizes state owned natively by `Crosswords` after a parse batch finishes.
+    pub(crate) fn sync_from_crosswords<U: EventListener>(&mut self, cw: &Crosswords<U>) {
+        self.kitty_keyboard_flags = cw.keyboard_mode().bits();
+        self.cursor_style = CursorStyle {
+            shape: cw.cursor_shape,
+            blinking: cw.blinking_cursor,
+        };
+        let next_title = if cw.title.is_empty() {
+            None
+        } else {
+            Some(cw.title.clone())
+        };
+        if self.title != next_title {
+            self.title = next_title;
+            self.title_dirty = true;
+        }
     }
 
     /// Total number of VT parse batches observed by this tracker.
@@ -75,22 +265,34 @@ impl TerminalInputModeTracker {
         self.parse_batches
     }
 
-    /// Currently active Kitty keyboard protocol bitmask.
-    pub fn kitty_keyboard_flags(&self) -> u8 {
-        if self.alt_screen {
-            self.alt_kitty_active
-        } else {
-            self.primary_kitty_active
-        }
+    /// Total raw PTY bytes fed through this tracker.
+    pub fn bytes_parsed(&self) -> u64 {
+        self.bytes_parsed
     }
 
-    /// Full active Kitty keyboard mode stack (bottom to top) for lossless replay.
-    pub fn kitty_keyboard_stack(&self) -> &[u8] {
-        if self.alt_screen {
-            &self.alt_kitty_stack
-        } else {
-            &self.primary_kitty_stack
-        }
+    /// Number of contiguous ASCII batch fast-path calls forwarded to `Crosswords::input_ascii_str`.
+    pub fn ascii_fast_path_calls(&self) -> u64 {
+        self.ascii_fast_path_calls
+    }
+
+    /// Number of UTF-8 string batch fast-path calls forwarded to `Crosswords::input_str`.
+    pub fn str_fast_path_calls(&self) -> u64 {
+        self.str_fast_path_calls
+    }
+
+    /// Number of pre-decoded Unicode codepoint batch fast-path calls forwarded to `Crosswords::input_codepoints`.
+    pub fn codepoints_fast_path_calls(&self) -> u64 {
+        self.codepoints_fast_path_calls
+    }
+
+    /// Number of single-character `Handler::input` calls forwarded to `Crosswords::input`.
+    pub fn char_input_calls(&self) -> u64 {
+        self.char_input_calls
+    }
+
+    /// Currently active Kitty keyboard protocol bitmask (from `Crosswords::keyboard_mode`).
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        self.kitty_keyboard_flags
     }
 
     /// Whether Win32 input mode (`CSI ? 9001 h`) is currently enabled.
@@ -115,7 +317,7 @@ impl TerminalInputModeTracker {
 
     /// Explicitly updates the tracked title (e.g. from frozen `setTitle` control command).
     pub fn set_explicit_title(&mut self, title: Option<String>) {
-        self.title = title;
+        self.title = title.filter(|t| !t.is_empty());
         self.title_dirty = false;
     }
 
@@ -129,101 +331,47 @@ impl TerminalInputModeTracker {
         }
     }
 
-    /// Emits ANSI escape sequences restoring Kitty keyboard protocol flags and Win32 input mode.
-    pub fn replay_preamble(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        let stack = self.kitty_keyboard_stack();
-        let active = self.kitty_keyboard_flags();
-
-        if !stack.is_empty() {
-            for &flags in stack {
-                out.extend_from_slice(format!("\x1b[>{flags}u").as_bytes());
-            }
-            if stack.last().copied() != Some(active) {
-                out.extend_from_slice(format!("\x1b[={active};1u").as_bytes());
-            }
-        } else if active != 0 {
-            out.extend_from_slice(format!("\x1b[={active};1u").as_bytes());
-        }
-
-        if self.win32_input_mode {
-            out.extend_from_slice(b"\x1b[?9001h");
-        }
-        out
+    /// Returns hyperlink URI bytes observed in the most recent parse batch and resets the counter.
+    pub(crate) fn take_batch_hyperlink_bytes(&mut self) -> usize {
+        std::mem::take(&mut self.batch_hyperlink_bytes)
     }
 
-    fn active_kitty_mut(&mut self) -> (&mut Vec<u8>, &mut u8) {
-        if self.alt_screen {
-            (&mut self.alt_kitty_stack, &mut self.alt_kitty_active)
-        } else {
-            (
-                &mut self.primary_kitty_stack,
-                &mut self.primary_kitty_active,
-            )
-        }
+    /// Returns whether scrollback history was cleared (`CSI 3 J` or `RIS`) in the most recent batch.
+    pub(crate) fn take_history_cleared(&mut self) -> bool {
+        std::mem::take(&mut self.history_cleared)
     }
 
-    fn record_push_keyboard_mode(&mut self, mode: KeyboardModes) {
-        let bits = mode.bits();
-        let (stack, active) = self.active_kitty_mut();
-        if stack.len() >= MAX_STACK_DEPTH {
-            stack.remove(0);
-        }
-        stack.push(bits);
-        *active = bits;
+    /// Returns the exit code reported by the most recently finished OSC 133 command, if any.
+    pub fn last_command_exit_code(&self) -> Option<i32> {
+        self.last_command_exit_code
     }
 
-    fn record_pop_keyboard_modes(&mut self, to_pop: u16) {
-        let (stack, active) = self.active_kitty_mut();
-        let new_len = stack.len().saturating_sub(to_pop as usize);
-        stack.truncate(new_len);
-        *active = stack.last().copied().unwrap_or(0);
+    /// Drains chronologically interleaved OSC 133 and OSC 7501 events captured during the batch.
+    pub(crate) fn take_protocol_events(&mut self) -> Vec<VtProtocolEvent> {
+        std::mem::take(&mut self.batch_protocol_events)
     }
 
-    fn record_set_keyboard_mode(
+    pub(crate) fn push_command_event(&mut self, ev: VtCommandEvent) {
+        self.batch_protocol_events
+            .push(VtProtocolEvent::Command(ev));
+    }
+
+    pub(crate) fn push_program_status_events(
         &mut self,
-        mode: KeyboardModes,
-        behavior: KeyboardModesApplyBehavior,
+        events: impl IntoIterator<Item = ProgramStatusEvent>,
     ) {
-        let bits = mode.bits();
-        let (stack, active) = self.active_kitty_mut();
-        match behavior {
-            KeyboardModesApplyBehavior::Replace => *active = bits,
-            KeyboardModesApplyBehavior::Union => *active |= bits,
-            KeyboardModesApplyBehavior::Difference => *active &= !bits,
-        }
-        if let Some(top) = stack.last_mut() {
-            *top = *active;
+        for ev in events {
+            self.batch_protocol_events
+                .push(VtProtocolEvent::ProgramStatus(ev));
         }
     }
 
-    fn record_set_private_mode(&mut self, mode: PrivateMode) {
-        match mode {
-            PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor) => {
-                self.alt_screen = true;
-            }
-            PrivateMode::Named(NamedPrivateMode::BlinkingCursor) => {
-                self.cursor_style.blinking = true;
-            }
-            PrivateMode::Unknown(DEC_MODE_WIN32_INPUT) => {
-                self.win32_input_mode = true;
-            }
-            _ => {}
-        }
-    }
-
-    fn record_unset_private_mode(&mut self, mode: PrivateMode) {
-        match mode {
-            PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor) => {
-                self.alt_screen = false;
-            }
-            PrivateMode::Named(NamedPrivateMode::BlinkingCursor) => {
-                self.cursor_style.blinking = false;
-            }
-            PrivateMode::Unknown(DEC_MODE_WIN32_INPUT) => {
-                self.win32_input_mode = false;
-            }
-            _ => {}
+    /// Returns the ANSI escape sequence enabling Win32 input mode when active, or empty slice.
+    pub fn win32_replay_sequence(&self) -> &'static [u8] {
+        if self.win32_input_mode {
+            b"\x1b[?9001h"
+        } else {
+            b""
         }
     }
 
@@ -241,50 +389,103 @@ impl TerminalInputModeTracker {
     }
 }
 
-/// Single-pass `vte::ansi::Handler` wrapper updating [`TerminalInputModeTracker`] while forwarding
-/// every action directly to `alacritty_terminal::Term`.
-pub(crate) struct SinglePassHandler<'a, T: EventListener> {
-    pub(crate) term: &'a mut Term<T>,
+/// Direct reply callback invoked synchronously when the VT parser answers an in-band query.
+pub type VtReplyCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Single-pass `rio_vt::performer::handler::Handler` proxy forwarding every method (including
+/// SIMD batch fast paths and Kitty/Sixel/Glyph/OSC/margin hooks) to `Crosswords` while tracking
+/// Win32 input mode (`?9001`), parse batch metrics, and hyperlink budget deltas.
+pub(crate) struct SinglePassHandler<'a> {
+    pub(crate) term: &'a mut Crosswords<VtEventCollector>,
     pub(crate) tracker: &'a mut TerminalInputModeTracker,
+    pub(crate) events: &'a VtEventCollector,
+    pub(crate) reply_sink: Option<&'a VtReplyCallback>,
+    pub(crate) default_cursor_color: ColorRgb,
 }
 
-impl<T: EventListener> Handler for SinglePassHandler<'_, T> {
+impl Handler for SinglePassHandler<'_> {
     fn set_title(&mut self, title: Option<String>) {
-        if self.tracker.title != title {
-            self.tracker.title.clone_from(&title);
-            self.tracker.title_dirty = true;
-        }
         self.term.set_title(title);
     }
 
-    fn set_cursor_style(&mut self, style: Option<CursorStyle>) {
-        self.tracker.cursor_style = style.unwrap_or_default();
-        self.term.set_cursor_style(style);
+    fn set_current_directory(&mut self, path: Option<PathBuf>) {
+        self.term.set_current_directory(path);
+    }
+
+    fn set_semantic_mark(&mut self, mark: SemanticMark) {
+        self.term.set_semantic_mark(mark);
+        if matches!(mark, SemanticMark::Input { .. }) {
+            self.tracker.push_command_event(VtCommandEvent {
+                phase: CommandZonePhase::Input,
+                exit_code: None,
+                duration_ms: None,
+            });
+        }
+    }
+
+    fn set_cursor_style(&mut self, style: Option<CursorShape>, blinking: bool) {
+        self.term.set_cursor_style(style, blinking);
     }
 
     fn set_cursor_shape(&mut self, shape: CursorShape) {
-        self.tracker.cursor_style.shape = shape;
         self.term.set_cursor_shape(shape);
     }
 
+    #[inline]
     fn input(&mut self, c: char) {
+        self.tracker.char_input_calls = self.tracker.char_input_calls.saturating_add(1);
         self.term.input(c);
     }
 
-    fn goto(&mut self, line: i32, col: usize) {
+    #[inline]
+    fn input_str(&mut self, s: &str) {
+        self.tracker.str_fast_path_calls = self.tracker.str_fast_path_calls.saturating_add(1);
+        self.term.input_str(s);
+    }
+
+    #[inline]
+    fn input_ascii_str(&mut self, s: &str) {
+        self.tracker.ascii_fast_path_calls = self.tracker.ascii_fast_path_calls.saturating_add(1);
+        self.term.input_ascii_str(s);
+    }
+
+    #[inline]
+    fn input_codepoints(&mut self, codepoints: &[u32]) {
+        self.tracker.codepoints_fast_path_calls =
+            self.tracker.codepoints_fast_path_calls.saturating_add(1);
+        self.term.input_codepoints(codepoints);
+    }
+
+    fn goto(&mut self, line: Line, col: Column) {
         self.term.goto(line, col);
     }
 
-    fn goto_line(&mut self, line: i32) {
+    fn goto_line(&mut self, line: Line) {
         self.term.goto_line(line);
     }
 
-    fn goto_col(&mut self, col: usize) {
+    fn goto_col(&mut self, col: Column) {
         self.term.goto_col(col);
     }
 
     fn insert_blank(&mut self, count: usize) {
         self.term.insert_blank(count);
+    }
+
+    fn insert_columns(&mut self, count: usize) {
+        self.term.insert_columns(count);
+    }
+
+    fn delete_columns(&mut self, count: usize) {
+        self.term.delete_columns(count);
+    }
+
+    fn back_index(&mut self) {
+        self.term.back_index();
+    }
+
+    fn forward_index(&mut self) {
+        self.term.forward_index();
     }
 
     fn move_up(&mut self, rows: usize) {
@@ -303,11 +504,11 @@ impl<T: EventListener> Handler for SinglePassHandler<'_, T> {
         self.term.device_status(arg);
     }
 
-    fn move_forward(&mut self, cols: usize) {
+    fn move_forward(&mut self, cols: Column) {
         self.term.move_forward(cols);
     }
 
-    fn move_backward(&mut self, cols: usize) {
+    fn move_backward(&mut self, cols: Column) {
         self.term.move_backward(cols);
     }
 
@@ -331,20 +532,24 @@ impl<T: EventListener> Handler for SinglePassHandler<'_, T> {
         self.term.carriage_return();
     }
 
-    fn linefeed(&mut self) {
-        self.term.linefeed();
+    fn index(&mut self) {
+        self.term.index();
     }
 
     fn bell(&mut self) {
         self.term.bell();
     }
 
+    fn desktop_notification(&mut self, title: String, body: String) {
+        self.term.desktop_notification(title, body);
+    }
+
     fn substitute(&mut self) {
         self.term.substitute();
     }
 
-    fn newline(&mut self) {
-        self.term.newline();
+    fn linefeed(&mut self) {
+        self.term.linefeed();
     }
 
     fn set_horizontal_tabstop(&mut self) {
@@ -367,7 +572,7 @@ impl<T: EventListener> Handler for SinglePassHandler<'_, T> {
         self.term.delete_lines(lines);
     }
 
-    fn erase_chars(&mut self, count: usize) {
+    fn erase_chars(&mut self, count: Column) {
         self.term.erase_chars(count);
     }
 
@@ -396,27 +601,40 @@ impl<T: EventListener> Handler for SinglePassHandler<'_, T> {
     }
 
     fn clear_screen(&mut self, mode: ClearMode) {
+        if matches!(mode, ClearMode::Saved) {
+            self.tracker.history_cleared = true;
+        }
         self.term.clear_screen(mode);
     }
 
-    fn clear_tabs(&mut self, mode: TabulationClearMode) {
-        self.term.clear_tabs(mode);
+    fn set_protected_mode(&mut self, mode: ProtectedMode) {
+        self.term.set_protected_mode(mode);
+    }
+
+    fn selective_clear_line(&mut self, mode: LineClearMode) {
+        self.term.selective_clear_line(mode);
+    }
+
+    fn selective_clear_screen(&mut self, mode: ClearMode) {
+        self.term.selective_clear_screen(mode);
     }
 
     fn set_tabs(&mut self, interval: u16) {
         self.term.set_tabs(interval);
     }
 
+    fn clear_tabs(&mut self, mode: TabulationClearMode) {
+        self.term.clear_tabs(mode);
+    }
+
     fn reset_state(&mut self) {
-        let lines = self.tracker.screen_lines;
-        let batches = self.tracker.parse_batches;
-        let prev_title = self.tracker.title.clone();
-        self.tracker.reset(lines);
-        self.tracker.parse_batches = batches;
-        if prev_title.is_some() {
-            self.tracker.title_dirty = true;
-        }
+        self.tracker.win32_input_mode = false;
+        self.tracker.scroll_region = None;
+        self.tracker.history_cleared = true;
+        self.tracker.last_command_exit_code = None;
         self.term.reset_state();
+        self.tracker
+            .push_program_status_events(self.events.take_program_status_events());
     }
 
     fn reverse_index(&mut self) {
@@ -440,12 +658,16 @@ impl<T: EventListener> Handler for SinglePassHandler<'_, T> {
     }
 
     fn set_private_mode(&mut self, mode: PrivateMode) {
-        self.tracker.record_set_private_mode(mode);
+        if mode == PrivateMode::Unknown(DEC_MODE_WIN32_INPUT) {
+            self.tracker.win32_input_mode = true;
+        }
         self.term.set_private_mode(mode);
     }
 
     fn unset_private_mode(&mut self, mode: PrivateMode) {
-        self.tracker.record_unset_private_mode(mode);
+        if mode == PrivateMode::Unknown(DEC_MODE_WIN32_INPUT) {
+            self.tracker.win32_input_mode = false;
+        }
         self.term.unset_private_mode(mode);
     }
 
@@ -453,9 +675,21 @@ impl<T: EventListener> Handler for SinglePassHandler<'_, T> {
         self.term.report_private_mode(mode);
     }
 
+    fn report_version(&mut self) {
+        self.term.report_version();
+    }
+
     fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
         self.tracker.record_scrolling_region(top, bottom);
         self.term.set_scrolling_region(top, bottom);
+    }
+
+    fn left_right_margin_mode(&self) -> bool {
+        self.term.left_right_margin_mode()
+    }
+
+    fn set_left_and_right_margins(&mut self, left: usize, right: Option<usize>) {
+        self.term.set_left_and_right_margins(left, right);
     }
 
     fn set_keypad_application_mode(&mut self) {
@@ -474,11 +708,21 @@ impl<T: EventListener> Handler for SinglePassHandler<'_, T> {
         self.term.configure_charset(index, charset);
     }
 
-    fn set_color(&mut self, index: usize, color: Rgb) {
+    fn set_color(&mut self, index: usize, color: ColorRgb) {
         self.term.set_color(index, color);
     }
 
     fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str) {
+        if index == NamedColor::Cursor as usize && self.term.colors[index].is_none() {
+            if let Some(sink) = self.reply_sink {
+                let c = self.default_cursor_color;
+                sink(format!(
+                    "\x1b]{};rgb:{1:02x}{1:02x}/{2:02x}{2:02x}/{3:02x}{3:02x}{4}",
+                    prefix, c.r, c.g, c.b, terminator
+                ));
+            }
+            return;
+        }
         self.term.dynamic_color_sequence(prefix, index, terminator);
     }
 
@@ -499,20 +743,10 @@ impl<T: EventListener> Handler for SinglePassHandler<'_, T> {
     }
 
     fn push_title(&mut self) {
-        if self.tracker.title_stack.len() >= MAX_STACK_DEPTH {
-            self.tracker.title_stack.remove(0);
-        }
-        self.tracker.title_stack.push(self.tracker.title.clone());
         self.term.push_title();
     }
 
     fn pop_title(&mut self) {
-        if let Some(popped) = self.tracker.title_stack.pop()
-            && self.tracker.title != popped
-        {
-            self.tracker.title = popped;
-            self.tracker.title_dirty = true;
-        }
         self.term.pop_title();
     }
 
@@ -520,12 +754,119 @@ impl<T: EventListener> Handler for SinglePassHandler<'_, T> {
         self.term.text_area_size_pixels();
     }
 
+    fn cells_size_pixels(&mut self) {
+        self.term.cells_size_pixels();
+    }
+
     fn text_area_size_chars(&mut self) {
         self.term.text_area_size_chars();
     }
 
+    fn graphics_attribute(&mut self, pi: u16, pa: u16) {
+        self.term.graphics_attribute(pi, pa);
+    }
+
+    fn sixel_graphic_start(&mut self, params: &Params) {
+        self.term.sixel_graphic_start(params);
+    }
+
+    fn is_sixel_graphic_active(&self) -> bool {
+        self.term.is_sixel_graphic_active()
+    }
+
+    fn sixel_graphic_put(&mut self, byte: u8) -> Result<(), sixel::Error> {
+        self.term.sixel_graphic_put(byte)
+    }
+
+    fn sixel_graphic_reset(&mut self) {
+        self.term.sixel_graphic_reset();
+    }
+
+    fn sixel_graphic_finish(&mut self) {
+        self.term.sixel_graphic_finish();
+    }
+
+    fn insert_graphic(
+        &mut self,
+        data: GraphicData,
+        palette: Option<Vec<ColorRgb>>,
+        cursor_movement: Option<u8>,
+    ) {
+        self.term.insert_graphic(data, palette, cursor_movement);
+    }
+
+    fn store_graphic(&mut self, data: GraphicData) {
+        self.term.store_graphic(data);
+    }
+
+    fn kitty_transmit_and_display(&mut self, data: GraphicData, placement: PlacementRequest) {
+        self.term.kitty_transmit_and_display(data, placement);
+    }
+
+    fn place_graphic(&mut self, placement: PlacementRequest) -> bool {
+        self.term.place_graphic(placement)
+    }
+
+    fn delete_graphics(&mut self, delete: DeleteRequest) {
+        self.term.delete_graphics(delete);
+    }
+
     fn set_hyperlink(&mut self, hyperlink: Option<Hyperlink>) {
+        if let Some(ref link) = hyperlink {
+            self.tracker.batch_hyperlink_bytes = self
+                .tracker
+                .batch_hyperlink_bytes
+                .saturating_add(link.uri().len());
+        }
         self.term.set_hyperlink(hyperlink);
+    }
+
+    fn set_progress_report(&mut self, report: ProgressReport) {
+        self.term.set_progress_report(report);
+    }
+
+    fn set_program_status(&mut self, status: ProgramStatus) {
+        self.term.set_program_status(status);
+        self.tracker
+            .push_program_status_events(self.events.take_program_status_events());
+    }
+
+    fn report_program_status_support(&mut self, terminator: &str) {
+        self.term.report_program_status_support(terminator);
+    }
+
+    fn prompt_start(&mut self) {
+        self.term.prompt_start();
+        self.tracker
+            .push_program_status_events(self.events.take_program_status_events());
+        self.tracker.push_command_event(VtCommandEvent {
+            phase: CommandZonePhase::Prompt,
+            exit_code: None,
+            duration_ms: None,
+        });
+    }
+
+    fn command_start(&mut self) {
+        self.term.command_start();
+        self.tracker.last_command_exit_code = None;
+        self.tracker.push_command_event(VtCommandEvent {
+            phase: CommandZonePhase::Running,
+            exit_code: None,
+            duration_ms: None,
+        });
+    }
+
+    fn command_end(&mut self, exit_status: Option<i32>) {
+        let _ = self.events.take_command_finished();
+        self.term.command_end(exit_status);
+        if let Some(sample) = self.events.take_command_finished() {
+            self.tracker.last_command_exit_code = sample.exit_code;
+            self.tracker.push_command_event(VtCommandEvent {
+                phase: CommandZonePhase::Finished,
+                exit_code: sample.exit_code,
+                duration_ms: Some(sample.duration_ms),
+            });
+        }
     }
 
     fn report_keyboard_mode(&mut self) {
@@ -533,26 +874,73 @@ impl<T: EventListener> Handler for SinglePassHandler<'_, T> {
     }
 
     fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
-        self.tracker.record_push_keyboard_mode(mode);
         self.term.push_keyboard_mode(mode);
     }
 
     fn pop_keyboard_modes(&mut self, to_pop: u16) {
-        self.tracker.record_pop_keyboard_modes(to_pop);
         self.term.pop_keyboard_modes(to_pop);
     }
 
     fn set_keyboard_mode(&mut self, mode: KeyboardModes, behavior: KeyboardModesApplyBehavior) {
-        self.tracker.record_set_keyboard_mode(mode, behavior);
         self.term.set_keyboard_mode(mode, behavior);
     }
 
-    fn set_modify_other_keys(&mut self, mode: ModifyOtherKeys) {
-        self.term.set_modify_other_keys(mode);
+    fn xtgettcap_response(&mut self, response: String) {
+        self.term.xtgettcap_response(response);
     }
 
-    fn report_modify_other_keys(&mut self) {
-        self.term.report_modify_other_keys();
+    fn set_modify_other_keys(&mut self, level: u8) {
+        self.term.set_modify_other_keys(level);
+    }
+
+    fn kitty_graphics_response(&mut self, response: String) {
+        self.term.kitty_graphics_response(response);
+    }
+
+    fn glyph_protocol_response(&mut self, response: String) {
+        self.term.glyph_protocol_response(response);
+    }
+
+    fn glyph_register(
+        &mut self,
+        cp: u32,
+        payload: GlyphPayload,
+        width: u8,
+        layout: GlyphLayout,
+    ) -> Result<(), RegisterError> {
+        self.term.glyph_register(cp, payload, width, layout)
+    }
+
+    fn glyph_clear(&mut self, cp: Option<u32>) {
+        self.term.glyph_clear(cp);
+    }
+
+    fn glyph_query(&mut self, cp: u32) {
+        self.term.glyph_query(cp);
+    }
+
+    fn glyph_formats(&self) -> &'static [GlyphFormat] {
+        self.term.glyph_formats()
+    }
+
+    fn glyph_grapheme_query_enabled(&self) -> bool {
+        self.term.glyph_grapheme_query_enabled()
+    }
+
+    fn glyph_query_grapheme(&mut self, cps: Vec<char>) {
+        self.term.glyph_query_grapheme(cps);
+    }
+
+    fn kitty_chunking_state_mut(&mut self) -> Option<&mut KittyGraphicsState> {
+        self.term.kitty_chunking_state_mut()
+    }
+
+    fn apc_max_bytes(&self) -> usize {
+        self.term.apc_max_bytes()
+    }
+
+    fn apc(&mut self, data: &[u8], truncated: bool) {
+        self.term.apc(data, truncated);
     }
 
     fn set_scp(&mut self, char_path: ScpCharPath, update_mode: ScpUpdateMode) {

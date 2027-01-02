@@ -10,6 +10,7 @@ import {
   reduceMotion,
   signal,
   Text,
+  token,
   View,
   type JSX,
 } from "nsh";
@@ -32,6 +33,7 @@ import {
 import { createSizeOwnershipController } from "../terminal/size_ownership";
 import { TerminalToolbar } from "../terminal/TerminalToolbar";
 import {
+  buildTerminalPalette,
   Button,
   ContextMenu,
   Empty,
@@ -43,29 +45,76 @@ import {
   motionDuration,
   motionReducedDuration,
   Terminal,
+  Tooltip,
   type TerminalRef,
 } from "../ui";
 import { TerminalAccessoryBar } from "./TerminalAccessoryBar";
 import {
   applyStickyModifiers,
+  blockedKindIcon,
   detectBracketedPasteMode,
   detectTerminalLinks,
   encodeTerminalPaste,
   extractFileDropPaths,
+  extractTerminalProgramStatus,
   findTerminalMatches,
+  formatBlockedKindLabel,
   formatDroppedPaths,
+  formatProgramStatusTooltip,
+  parseTerminalChangedPayload,
+  resolveInheritedTerminalCwd,
   resolveShellKind,
   selectSurvivingTerminals,
   stepFindIndex,
+  type ParsedTerminalChangedPayload,
   type TerminalFindMatch,
   type TerminalLink,
+  type TerminalProgramStatusSummary,
 } from "./terminal_utils";
+
+function mergeTerminalChangedDto(
+  base: TerminalInfoDto,
+  updated: NonNullable<ParsedTerminalChangedPayload["terminal"]>,
+): TerminalInfoDto {
+  const nextTitle =
+    typeof updated.title === "string" && updated.title.trim().length > 0
+      ? updated.title
+      : base.title;
+  return {
+    ...base,
+    title: nextTitle,
+    cwd: updated.cwd,
+    rows: typeof updated.rows === "number" ? updated.rows : base.rows,
+    cols: typeof updated.cols === "number" ? updated.cols : base.cols,
+    alive: typeof updated.alive === "boolean" ? updated.alive : base.alive,
+    exitCode: updated.exitCode !== undefined ? updated.exitCode : base.exitCode,
+    latestRevision:
+      typeof updated.latestRevision === "number" ? updated.latestRevision : base.latestRevision,
+    activityState:
+      typeof updated.activityState === "string" ? updated.activityState : base.activityState,
+    requiresAttention:
+      typeof updated.requiresAttention === "boolean"
+        ? updated.requiresAttention
+        : base.requiresAttention,
+    attentionReason:
+      updated.attentionReason !== undefined ? updated.attentionReason : base.attentionReason,
+    lastExitCode:
+      updated.lastExitCode !== undefined ? updated.lastExitCode : base.lastExitCode,
+    programApp: updated.programApp,
+    blockedKind: updated.blockedKind,
+    progress: updated.progress,
+    statusMessage: updated.statusMessage,
+    statusTitle: updated.statusTitle,
+  };
+}
 
 export interface TerminalPaneProps {
   /** Target host ID owning the **Daemon** / **Terminal worker**. */
   hostId: string;
-  /** Working directory for launching new **Terminals**. */
+  /** Workspace root working directory used as fallback when launching new **Terminals**. */
   cwd: string;
+  /** Optional inherited initial working directory for the first auto-created **Terminal** (e.g. from split). */
+  initialCwd?: string;
   /** Optional owning **Workspace** ID. */
   workspaceId?: string;
   /** Optional existing **Terminal** ID to attach immediately on mount. */
@@ -99,12 +148,23 @@ export interface TerminalPaneProps {
   onAccessoryClearInput?: () => void;
   /** Optional hook reporting copy shortcut / menu invocation for verification. */
   onCopyTriggered?: (event: { selectedText: string }) => void;
+  /** Optional hook reporting copy-last-command-output invocations for verification. */
+  onCommandOutputCopied?: (event: {
+    output: string | null;
+    exitCode: number | null;
+    running: boolean;
+    truncated: boolean;
+  }) => void;
   /** Optional override for showing the mobile accessory bar (defaults to `!platform.desktop`). */
   forceMobileAccessory?: boolean;
-  /** Optional split-pane callback invoked from the toolbar split action. */
-  onSplitTerminal?: (direction: "right" | "down") => void;
+  /** Optional split-pane callback invoked from the toolbar/context-menu split action with inherited live `cwd`. */
+  onSplitTerminal?: (direction: "right" | "down", cwd?: string) => void;
   /** Callback fired when PTY emits an OSC window/tab title change (`>_ ...`). */
   onTitleChange?: (title: string) => void;
+  /** Callback fired when OSC 7 / OSC 9;9 updates or clears the active terminal's working directory. */
+  onCwdChange?: (cwd: string | null) => void;
+  /** Callback fired when OSC 7501 **Program status** summary updates or clears on the active terminal. */
+  onProgramStatusChange?: (summary: TerminalProgramStatusSummary | null) => void;
   /** Controls whether the top profile/controls toolbar renders (defaults to `true`; set `false` for clean canvas inside DockArea). */
   showToolbar?: boolean;
   /** Optional reduced-motion override for cursor blink & transitions in tests/previews. */
@@ -153,6 +213,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   let findPrevStop: (() => void) | null = null;
   let disposed = false;
   let attachSeq = 0;
+  let commandOutputSeq = 0;
   let subscribedTerminalId: string | null = null;
 
   const profiles = signal<TerminalProfileDto[]>([]);
@@ -167,6 +228,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const terminalTabs = signal<TerminalInfoDto[]>([]);
   const status = signal<"idle" | "creating" | "connecting" | "replaying" | "ready" | "error">("idle");
   const errorMessage = signal<string | null>(null);
+  const commandOutputFeedback = signal<{ kind: "copied" | "empty"; message: string } | null>(null);
   const replayLines = signal<number>(0);
   const exitedInfo = signal<{ code: number | null } | null>(null);
   const attentionReason = signal<string | null>(null);
@@ -192,6 +254,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   let selectedText = "";
   let pendingWriteChunks: string[] = [];
   let linkRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
   let runtimeEventStop: (() => void) | null = null;
   const retainedOutput = createRetainedOutputBuffer();
 
@@ -272,6 +335,53 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       } catch {
         // Ignore if focused view has no native selection.
       }
+    }
+  };
+
+  const showCommandOutputFeedback = (kind: "copied" | "empty", message: string) => {
+    if (feedbackTimer !== null) {
+      clearTimeout(feedbackTimer);
+      feedbackTimer = null;
+    }
+    commandOutputFeedback.set({ kind, message });
+    feedbackTimer = setTimeout(() => {
+      feedbackTimer = null;
+      if (!disposed) commandOutputFeedback.set(null);
+    }, 4_000);
+  };
+
+  const handleCopyLastCommandOutput = async () => {
+    const term = activeTerminal();
+    const api = getApi();
+    if (!term || !api || disposed) return;
+    const requestedId = term.terminalId;
+    const reqSeq = ++commandOutputSeq;
+    try {
+      const res = await api.getTerminalCommandOutput(requestedId);
+      if (disposed || reqSeq !== commandOutputSeq || activeTerminal()?.terminalId !== requestedId) {
+        return;
+      }
+      const text = res.output ?? null;
+      props.onCommandOutputCopied?.({
+        output: text,
+        exitCode: res.exitCode ?? null,
+        running: res.running,
+        truncated: res.truncated,
+      });
+      if (text && text.length > 0) {
+        await Clipboard.writeText(text);
+        if (disposed || reqSeq !== commandOutputSeq) return;
+        showCommandOutputFeedback(
+          "copied",
+          res.truncated
+            ? t("terminal.copyLastCommandOutputTruncated")
+            : t("terminal.copyLastCommandOutputCopied"),
+        );
+      } else {
+        showCommandOutputFeedback("empty", t("terminal.copyLastCommandOutputEmpty"));
+      }
+    } catch (err) {
+      if (!disposed && reqSeq === commandOutputSeq) errorMessage.set(String(err));
     }
   };
 
@@ -546,9 +656,53 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       case "exit":
         exitedInfo.set({ code: ev.exitCode ?? null });
         break;
-      case "attention":
-        attentionReason.set(ev.reason ?? null);
+      case "attention": {
+        const nextReason = ev.reason ?? null;
+        if (nextReason === "finished" && focused()) {
+          attentionReason.set(null);
+          const current = activeTerminal();
+          const api = getApi();
+          if (current && api) {
+            void api.focusTerminal(current.terminalId).catch(() => {});
+          }
+          break;
+        }
+        attentionReason.set(nextReason);
         break;
+      }
+      case "changed": {
+        if (ev.reason === "removed") break;
+        const parsed = parseTerminalChangedPayload(ev.data);
+        const updated = parsed?.terminal;
+        if (!updated) break;
+        const current = activeTerminal();
+        if (!current) break;
+        let merged = mergeTerminalChangedDto(current, updated);
+        if (merged.attentionReason === "finished" && focused()) {
+          merged = {
+            ...merged,
+            requiresAttention: false,
+            attentionReason: null,
+          };
+          const api = getApi();
+          if (api) {
+            void api.focusTerminal(merged.terminalId).catch(() => {});
+          }
+        }
+        activeTerminal.set(merged);
+        attentionReason.set(merged.attentionReason ?? null);
+        terminalTabs.update((prev) =>
+          prev.map((item) => (item.terminalId === merged.terminalId ? merged : item)),
+        );
+        if ((merged.cwd ?? null) !== (current.cwd ?? null)) {
+          props.onCwdChange?.(merged.cwd ?? null);
+        }
+        if (merged.title !== current.title) {
+          props.onTitleChange?.(merged.title);
+        }
+        props.onProgramStatusChange?.(extractTerminalProgramStatus(merged));
+        break;
+      }
       case "error":
         if (ev.error) {
           errorMessage.set(ev.error);
@@ -567,6 +721,17 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         const current = activeTerminal();
         if (current && ev.terminalId === current.terminalId) {
           handleStreamEvent(ev);
+          return;
+        }
+        if (ev.kind === "changed" && ev.reason !== "removed") {
+          const parsed = parseTerminalChangedPayload(ev.data);
+          const updated = parsed?.terminal;
+          if (!updated) return;
+          terminalTabs.update((prev) =>
+            prev.map((item) =>
+              item.terminalId === ev.terminalId ? mergeTerminalChangedDto(item, updated) : item,
+            ),
+          );
         }
       });
     } catch (err) {
@@ -574,6 +739,17 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       status.set("error");
     }
   }
+
+  const syncTerminalPalette = (terminalId?: string | null) => {
+    const tid = terminalId ?? activeTerminal()?.terminalId ?? null;
+    const api = getApi();
+    if (!tid || !api || disposed) return;
+    if (typeof api.sendTerminalPalette !== "function") return;
+    const palette = buildTerminalPalette(colorScheme() === "dark");
+    void api
+      .sendTerminalPalette(tid, palette, focused() ? "claim" : "update")
+      .catch(() => {});
+  };
 
   const attachTerminal = async (term: TerminalInfoDto, expectedSeq?: number) => {
     const api = getApi();
@@ -603,7 +779,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     try {
       await sizeOwnership.waitForInitialLayout();
       if (disposed || seq !== attachSeq) return;
-      const sub = await api.subscribeTerminal(term.terminalId, 2000);
+      const sub = await api.subscribeTerminal(term.terminalId, null);
       if (disposed || seq !== attachSeq) {
         if (sub.terminal.terminalId !== subscribedTerminalId) {
           void api.unsubscribeTerminal(sub.terminal.terminalId).catch(() => {});
@@ -620,9 +796,12 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
           : [...prev, sub.terminal];
       });
       props.onTerminalAttached?.(sub.terminal);
+      props.onCwdChange?.(sub.terminal.cwd ?? null);
+      props.onProgramStatusChange?.(extractTerminalProgramStatus(sub.terminal));
       if (status() === "connecting") {
         status.set("ready");
       }
+      syncTerminalPalette(sub.terminal.terminalId);
       sizeOwnership.sendResize(
         sizeOwnership.getRows(),
         sizeOwnership.getCols(),
@@ -639,9 +818,21 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     }
   };
 
+  const resolveSplitOrNewCwd = (): string => {
+    const current = activeTerminal();
+    if (current) {
+      return resolveInheritedTerminalCwd(current.cwd, props.cwd);
+    }
+    return resolveInheritedTerminalCwd(props.initialCwd, props.cwd);
+  };
+
+  const triggerSplitTerminal = (direction: "right" | "down") => {
+    props.onSplitTerminal?.(direction, resolveSplitOrNewCwd());
+  };
+
   const createAndAttachTerminal = async (
     profileIdOverride?: string | null,
-    launchOverride?: { command?: string; args?: string[] },
+    launchOverride?: { command?: string; args?: string[]; cwd?: string },
   ) => {
     const api = getApi();
     if (!api || disposed) {
@@ -649,6 +840,10 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       return;
     }
     const seq = ++attachSeq;
+    const launchCwd = resolveInheritedTerminalCwd(
+      launchOverride?.cwd ?? (activeTerminal() ? activeTerminal()?.cwd : props.initialCwd),
+      props.cwd,
+    );
     resolvingInitialTerminal.set(false);
     status.set("creating");
     errorMessage.set(null);
@@ -656,7 +851,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       await sizeOwnership.waitForInitialLayout();
       if (disposed || seq !== attachSeq) return;
       const term = await api.createTerminal({
-        cwd: props.cwd,
+        cwd: launchCwd,
         workspaceId: props.workspaceId,
         profileId: profileIdOverride ?? selectedProfileId() ?? undefined,
         command: launchOverride?.command ?? props.autoCreateCommand,
@@ -856,12 +1051,21 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   });
 
   let lastObservedColorScheme = colorScheme();
+  let lastObservedThemeKey = `${token("background")}|${token("foreground")}`;
   effect(() => {
     const scheme = colorScheme();
-    if (scheme === lastObservedColorScheme) return;
+    const themeKey = `${token("background")}|${token("foreground")}`;
+    const schemeChanged = scheme !== lastObservedColorScheme;
+    const themeChanged = themeKey !== lastObservedThemeKey;
+    if (!schemeChanged && !themeChanged) return;
     lastObservedColorScheme = scheme;
+    lastObservedThemeKey = themeKey;
     queueMicrotask(() => {
-      if (!disposed && retainedOutput.hasOutput() && showTerminalViewport()) {
+      if (disposed) return;
+      if (isSubscribed) {
+        syncTerminalPalette();
+      }
+      if (schemeChanged && retainedOutput.hasOutput() && showTerminalViewport()) {
         remountTerminalViewport(focused());
       }
     });
@@ -883,6 +1087,10 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     if (linkRefreshTimer !== null) {
       clearTimeout(linkRefreshTimer);
       linkRefreshTimer = null;
+    }
+    if (feedbackTimer !== null) {
+      clearTimeout(feedbackTimer);
+      feedbackTimer = null;
     }
     const termId = subscribedTerminalId ?? activeTerminal()?.terminalId ?? null;
     subscribedTerminalId = null;
@@ -953,11 +1161,12 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
             hasCloseHandler={Boolean(props.onClose)}
             onSelectProfile={(value) => selectedProfileId.set(value)}
             onCreateTerminal={(profileId, launch) => void createAndAttachTerminal(profileId, launch)}
-            onSplitTerminal={(dir) => props.onSplitTerminal?.(dir)}
+            onSplitTerminal={(dir) => triggerSplitTerminal(dir)}
             onClaimFocusAndSize={claimFocusAndSize}
             onPastePath={() => void handlePastePathFromClipboard()}
             onToggleFind={toggleFindBar}
             onCopy={() => void handleCopySelection()}
+            onCopyLastCommandOutput={() => void handleCopyLastCommandOutput()}
             onPaste={() => void handleClipboardPaste()}
             onClearBuffer={clearTerminalBuffer}
             onKill={() => void killActiveTerminal()}
@@ -983,6 +1192,43 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
               variant="ghost"
               accessibilityLabel={t("ui.dismiss")}
               onPress={() => errorMessage.set(null)}
+            />
+          </View>
+        );
+      }}
+
+      {() => {
+        const fb = commandOutputFeedback();
+        if (!fb) return null;
+        return (
+          <View
+            testID="terminal-command-output-feedback"
+            role="status"
+            class="flex-row items-center justify-between gap-2 border-b border-border bg-muted px-3 py-1"
+            style={findBarStyle()}
+          >
+            <Text
+              class={
+                fb.kind === "copied"
+                  ? "min-w-0 flex-1 text-xs text-foreground"
+                  : "min-w-0 flex-1 text-xs text-muted-foreground"
+              }
+            >
+              {fb.message}
+            </Text>
+            <IconButton
+              testID="terminal-command-output-feedback-dismiss"
+              icon="x"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("ui.dismiss")}
+              onPress={() => {
+                if (feedbackTimer !== null) {
+                  clearTimeout(feedbackTimer);
+                  feedbackTimer = null;
+                }
+                commandOutputFeedback.set(null);
+              }}
             />
           </View>
         );
@@ -1017,19 +1263,88 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
           >
             {tabs.map((item, idx) => {
               const selected = item.terminalId === activeId;
-              return (
-                <Button
-                  testID={`terminal-tab-${item.terminalId}`}
-                  variant={selected ? "secondary" : "ghost"}
-                  size="sm"
-                  onPress={() => {
-                    if (!selected) {
-                      void attachTerminal(item);
-                    }
-                  }}
+              const tabCwd = item.cwd?.trim() || null;
+              const summary = extractTerminalProgramStatus(item);
+              const blocked = summary?.blockedKind ?? null;
+              const blockedText = blocked ? formatBlockedKindLabel(blocked) : null;
+              const progress = typeof summary?.progress === "number" ? summary.progress : null;
+              const statusTooltip = formatProgramStatusTooltip(summary, blockedText);
+              const tooltipParts: string[] = [];
+              if (statusTooltip) tooltipParts.push(statusTooltip);
+              if (tabCwd) tooltipParts.push(t("terminal.cwdTooltip", { cwd: tabCwd }));
+              const fullTooltip = tooltipParts.join("\n");
+              const titleText =
+                item.title?.trim() || `${t("workspace.tabs.fallback.terminal")} ${idx + 1}`;
+
+              const btn = (
+                <View class="relative overflow-hidden rounded-full">
+                  <Button
+                    testID={`terminal-tab-${item.terminalId}`}
+                    variant={selected ? "secondary" : "ghost"}
+                    size="sm"
+                    onPress={() => {
+                      if (!selected) {
+                        void attachTerminal(item);
+                      }
+                    }}
+                  >
+                    <View class="flex-row items-center gap-1">
+                      {blocked && blockedText ? (
+                        <View
+                          testID={`terminal-tab-blocked-${item.terminalId}`}
+                          accessibilityLabel={
+                            statusTooltip ??
+                            t("terminal.programStatus.blockedA11y", {
+                              reason: blockedText,
+                            })
+                          }
+                        >
+                          <Icon name={blockedKindIcon(blocked)} size="xs" tone="warning" />
+                        </View>
+                      ) : null}
+                      <Text class="text-xs">{titleText}</Text>
+                      {progress !== null ? (
+                        <Text
+                          testID={`terminal-tab-progress-${item.terminalId}`}
+                          class="text-xs font-medium tabular-nums text-muted-foreground"
+                        >
+                          {t("terminal.programStatus.progressLabel", { progress })}
+                        </Text>
+                      ) : null}
+                    </View>
+                  </Button>
+                  {progress !== null ? (
+                    <View class="pointer-events-none absolute bottom-0.5 left-3 right-3 h-0.5 overflow-hidden rounded-full bg-muted/60">
+                      <View
+                        testID={`terminal-tab-progress-bar-${item.terminalId}`}
+                        class={
+                          blocked
+                            ? "h-full rounded-full bg-warning"
+                            : "h-full rounded-full bg-primary"
+                        }
+                        style={{
+                          width: `${progress}%`,
+                          transitionDuration: isReducedMotion()
+                            ? motionReducedDuration.instant
+                            : motionDuration.fast,
+                        }}
+                      />
+                    </View>
+                  ) : null}
+                </View>
+              );
+              return fullTooltip ? (
+                <View
+                  tooltip={
+                    <Tooltip placement="bottom" reducedMotion={isReducedMotion()}>
+                      {fullTooltip}
+                    </Tooltip>
+                  }
                 >
-                  {item.title?.trim() || `${t("workspace.tabs.fallback.terminal")} ${idx + 1}`}
-                </Button>
+                  {btn}
+                </View>
+              ) : (
+                btn
               );
             })}
           </View>
@@ -1215,6 +1530,15 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
           {t("terminal.accessory.copy")}
         </MenuItem>
         <MenuItem
+          testID="terminal-ctx-copy-last-command-output"
+          icon="file-text"
+          reducedMotion={isReducedMotion()}
+          disabled={!activeTerminal()}
+          onSelect={() => void handleCopyLastCommandOutput()}
+        >
+          {t("terminal.copyLastCommandOutput")}
+        </MenuItem>
+        <MenuItem
           testID="terminal-ctx-paste"
           icon="clipboard-paste"
           reducedMotion={isReducedMotion()}
@@ -1256,7 +1580,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
             testID="terminal-ctx-split-right"
             icon="columns-2"
             reducedMotion={isReducedMotion()}
-            onSelect={() => props.onSplitTerminal?.("right")}
+            onSelect={() => triggerSplitTerminal("right")}
           >
             {t("terminal.splitVertical")}
           </MenuItem>
@@ -1266,7 +1590,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
             testID="terminal-ctx-split-down"
             icon="rows-2"
             reducedMotion={isReducedMotion()}
-            onSelect={() => props.onSplitTerminal?.("down")}
+            onSelect={() => triggerSplitTerminal("down")}
           >
             {t("terminal.splitHorizontal")}
           </MenuItem>

@@ -1,6 +1,6 @@
 //! Detached worker server (`--serve --record-id <id>`): private IPC bind, `<pid>.json`
 //! ownership, constant-time `hello` handshake (`HELLO_TIMEOUT = 5s`), frozen control envelope,
-//! real PTY multiplexing (`0x02`), headless VT (`alacritty_terminal`), leading+trailing `5ms`
+//! real PTY multiplexing (`0x02`), headless VT (`rio-vt`), leading+trailing `5ms`
 //! output coalescer, `64 KiB` chunked replay (`0x06`–`0x08` / fallback `0x05`), multi-tier `4 MiB`
 //! backpressure isolation, draining rejection, and orphan self-exit watchdog.
 
@@ -20,14 +20,15 @@ use crate::backpressure::{
 };
 use crate::coalescer::{COALESCE_WINDOW, TerminalOutputCoalescer};
 use crate::framing::{
-    ControlMessage, FRAME_HEADER_BYTES, FrameKind, MAX_PRE_AUTH_HELLO_BYTES,
+    CommandZonePhase, ControlMessage, FRAME_HEADER_BYTES, FrameKind, MAX_PRE_AUTH_HELLO_BYTES,
     PTY_BINARY_HEADER_BYTES, PtyBinaryFrame, ReplayBinaryFrame, decode_control, decode_pty_binary,
     read_frame, read_frame_bounded, verify_secret_constant_time, write_control, write_pty_binary,
     write_replay_binary,
 };
 use crate::ipc::{IpcError, IpcListener, IpcStream, connect_ipc};
 use crate::pty_manager::{
-    PtyManager, SpawnTerminalParams, TerminalExitEvent, TerminalFaultEvent, TerminalTitleEvent,
+    PtyManager, SpawnTerminalParams, TerminalCommandZoneEvent, TerminalCwdEvent, TerminalExitEvent,
+    TerminalFaultEvent, TerminalProgramStatusEvent, TerminalTitleEvent,
 };
 use crate::records::{
     OrphanState, RecordError, WorkerRecord, WorkerRuntimeInfo, active_record_path, current_boot_id,
@@ -531,7 +532,10 @@ impl WorkerState {
                                 &ctrl,
                                 &terminal_id,
                                 None,
-                                Some(history_lines),
+                                ReplayOptions {
+                                    max_history_lines: Some(history_lines),
+                                    plain: false,
+                                },
                                 true,
                             );
                         });
@@ -546,7 +550,7 @@ impl WorkerState {
         ctrl: &Arc<ControllerHandle>,
         terminal_id: &str,
         chunked_override: Option<bool>,
-        max_history_lines: Option<usize>,
+        options: ReplayOptions,
         catch_up: bool,
     ) {
         let Some(info) = pty.get(terminal_id) else {
@@ -572,9 +576,7 @@ impl WorkerState {
             if let Some(emitted) = flushed {
                 self.dispatch_pty_locked(emitted);
             }
-            let Ok((_, replay_rev, snap)) =
-                pty.snapshot_replay(terminal_id, ReplayOptions { max_history_lines })
-            else {
+            let Ok((_, replay_rev, snap)) = pty.snapshot_replay(terminal_id, options) else {
                 let _ = ctrl.enqueue_frame(OutboundFrame::Control(ControlMessage::Error {
                     code: "terminal_not_found".to_owned(),
                     message: format!("terminal not found: {terminal_id}"),
@@ -760,6 +762,9 @@ pub fn run_worker_server(cfg: ServeConfig) -> Result<(), ServeError> {
     let state_for_out = Arc::clone(&state);
     let state_for_exit = Arc::clone(&state);
     let state_for_title = Arc::clone(&state);
+    let state_for_cwd = Arc::clone(&state);
+    let state_for_cmd = Arc::clone(&state);
+    let state_for_ps = Arc::clone(&state);
     let state_for_fault = Arc::clone(&state);
     let pty = Arc::new(
         PtyManager::new(
@@ -789,7 +794,45 @@ pub fn run_worker_server(cfg: ServeConfig) -> Result<(), ServeError> {
                 revision: ev.revision,
             });
         }))
+        .with_cwd_callback(Arc::new(move |ev: TerminalCwdEvent| {
+            // Mandatory flush BEFORE `cwdChange`.
+            state_for_cwd.flush_slot_before_boundary(ev.terminal_slot);
+            state_for_cwd.sync_active_record();
+            state_for_cwd.broadcast_control(ControlMessage::TerminalCwdChanged {
+                terminal_id: ev.terminal_id,
+                terminal_slot: ev.terminal_slot,
+                cwd: ev.cwd,
+                revision: ev.revision,
+            });
+        }))
+        .with_command_event_callback(Arc::new(move |ev: TerminalCommandZoneEvent| {
+            // Mandatory flush BEFORE `terminalCommandEvent` so output precedes command state transitions.
+            state_for_cmd.flush_slot_before_boundary(ev.terminal_slot);
+            if ev.phase == CommandZonePhase::Finished {
+                state_for_cmd.sync_active_record();
+            }
+            state_for_cmd.broadcast_control(ControlMessage::TerminalCommandEvent {
+                terminal_id: ev.terminal_id,
+                terminal_slot: ev.terminal_slot,
+                phase: ev.phase,
+                exit_code: ev.exit_code,
+                duration_ms: ev.duration_ms,
+                revision: ev.revision,
+            });
+        }))
+        .with_program_status_callback(Arc::new(move |ev: TerminalProgramStatusEvent| {
+            // Mandatory flush BEFORE `terminalProgramStatus` so coalesced output strictly precedes status updates.
+            state_for_ps.flush_slot_before_boundary(ev.terminal_slot);
+            state_for_ps.sync_active_record();
+            state_for_ps.broadcast_control(ControlMessage::TerminalProgramStatus {
+                terminal_id: ev.terminal_id,
+                terminal_slot: ev.terminal_slot,
+                event: ev.event,
+                revision: ev.revision,
+            });
+        }))
         .with_fault_callback(Arc::new(move |ev: TerminalFaultEvent| {
+            state_for_fault.sync_active_record();
             state_for_fault.broadcast_control(ControlMessage::TerminalFaultReset {
                 terminal_id: ev.terminal_id,
                 terminal_slot: ev.terminal_slot,
@@ -857,9 +900,24 @@ pub fn run_worker_server(cfg: ServeConfig) -> Result<(), ServeError> {
                         }
                     }
                     None => {
-                        let _ = coal_state
+                        let (guard, wait_res) = coal_state
                             .coalescer_cv
-                            .wait_timeout(guard, Duration::from_secs(1));
+                            .wait_timeout(guard, Duration::from_secs(1))
+                            .unwrap_or_else(|e| e.into_inner());
+                        drop(guard);
+                        if wait_res.timed_out()
+                            && !coal_state.shutdown_requested.load(Ordering::Acquire)
+                            && let Some(pty) = coal_state
+                                .pty
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone()
+                        {
+                            pty.compress_idle_terminals(
+                                Duration::from_secs(1),
+                                crate::vt::DEFAULT_COMPRESS_MAX_BLOCKS,
+                            );
+                        }
                     }
                 }
             }
@@ -1210,13 +1268,17 @@ fn handle_control_message(
             terminal_id,
             chunked,
             max_history_lines,
+            plain,
         } => {
             state.emit_replay_for_controller(
                 pty,
                 ctrl,
                 &terminal_id,
                 chunked,
-                max_history_lines,
+                ReplayOptions {
+                    max_history_lines,
+                    plain,
+                },
                 false,
             );
         }
@@ -1336,6 +1398,35 @@ fn handle_control_message(
                 }));
             } else {
                 state.sync_active_record();
+            }
+        }
+        ControlMessage::SetPalette {
+            terminal_id,
+            palette,
+        } => {
+            // Fire-and-forget palette sync (never emits unsolicited Error frames that could
+            // race with unrelated in-flight RPC waiters).
+            let _ = pty.set_palette(&terminal_id, &palette);
+        }
+        ControlMessage::GetCommandOutput { terminal_id } => {
+            match pty.last_command_output(&terminal_id) {
+                Ok(cmd_out) => {
+                    let _ = ctrl.enqueue_frame(OutboundFrame::Control(
+                        ControlMessage::GetCommandOutputResult {
+                            terminal_id,
+                            output: cmd_out.output,
+                            exit_code: cmd_out.exit_code,
+                            running: cmd_out.running,
+                            truncated: cmd_out.truncated,
+                        },
+                    ));
+                }
+                Err(err) => {
+                    let _ = ctrl.enqueue_frame(OutboundFrame::Control(ControlMessage::Error {
+                        code: "terminal_not_found".to_owned(),
+                        message: err.to_string(),
+                    }));
+                }
             }
         }
         ControlMessage::KillTerminal { terminal_id } => match pty.kill(&terminal_id) {

@@ -1752,6 +1752,7 @@ async fn paseo_canonical_tools_list_and_live_execution_parity_e2e() {
         "create_terminal",
         "kill_terminal",
         "capture_terminal",
+        "get_terminal_command_output",
         "send_terminal_keys",
         "create_schedule",
         "list_schedules",

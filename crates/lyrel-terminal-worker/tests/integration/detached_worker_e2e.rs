@@ -516,3 +516,456 @@ fn orphan_worker_self_exits_on_first_connect_timeout_and_missing_record() {
     wait_for_exit(pid3, Duration::from_secs(5));
     assert!(read_active_record(&home3, pid3).unwrap().is_none());
 }
+
+#[test]
+fn detached_worker_emits_deduplicated_osc7_and_osc9_9_cwd_changes_after_flushed_output() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let init_dir = tmp.path().join("init_dir");
+    let sub_a = tmp.path().join("sub_a");
+    let sub_b = tmp.path().join("sub_b");
+    fs::create_dir_all(&init_dir).unwrap();
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+
+    let (pid, socket_path) = launch_via_cli(
+        &home,
+        &[
+            "--first-connect-timeout-ms",
+            "30000",
+            "--orphan-sweep-ms",
+            "500",
+            "--coalesce-ms",
+            "50",
+        ],
+    );
+    let rec = wait_for_active_record(&home, pid);
+    let mut guard = WorkerGuard {
+        home: home.clone(),
+        pid,
+        socket_path: socket_path.clone(),
+        secret: rec.secret.clone(),
+        disarmed: false,
+    };
+
+    let (mut client, _) = WorkerClient::connect_and_hello(
+        &socket_path,
+        &rec.secret,
+        TERMINAL_WORKER_PROTOCOL_VERSION,
+        Duration::from_secs(5),
+    )
+    .expect("connect worker");
+
+    let sub_a_str = sub_a.to_string_lossy().into_owned();
+    let sub_b_str = sub_b.to_string_lossy().into_owned();
+    let sub_a_uri = if cfg!(windows) {
+        format!("file:///{}", sub_a_str.replace('\\', "/"))
+    } else {
+        format!("file://{sub_a_str}")
+    };
+
+    #[cfg(windows)]
+    let (cmd, args) = {
+        let script = format!(
+            "$e=[char]27; $b=[char]7; \
+             [Console]::Write('BEFORE_OSC7' + $e + ']7;{uri}' + $b); \
+             Start-Sleep -Milliseconds 120; \
+             [Console]::Write($e + ']7;{uri}' + $b + 'AFTER_DUP'); \
+             Start-Sleep -Milliseconds 120; \
+             [Console]::Write($e + ']9;9;{b_path}' + $b + 'AFTER_OSC99'); \
+             Start-Sleep -Milliseconds 120; \
+             [Console]::Write($e + ']7;' + $b + 'AFTER_CLEAR'); \
+             Start-Sleep -Seconds 5",
+            uri = sub_a_uri,
+            b_path = sub_b_str,
+        );
+        (
+            "powershell.exe".to_owned(),
+            vec![
+                "-NoLogo".to_owned(),
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                script,
+            ],
+        )
+    };
+    #[cfg(not(windows))]
+    let (cmd, args) = {
+        let script = format!(
+            "printf 'BEFORE_OSC7\\033]7;{uri}\\007'; sleep 0.12; \
+             printf '\\033]7;{uri}\\007AFTER_DUP'; sleep 0.12; \
+             printf '\\033]9;9;{b_path}\\007AFTER_OSC99'; sleep 0.12; \
+             printf '\\033]7;\\007AFTER_CLEAR'; sleep 5",
+            uri = sub_a_uri,
+            b_path = sub_b_str,
+        );
+        ("/bin/sh".to_owned(), vec!["-c".to_owned(), script])
+    };
+
+    client
+        .send_control(&ControlMessage::CreateTerminal {
+            terminal_id: Some("term-cwd-sync".to_owned()),
+            command: Some(cmd),
+            args,
+            cwd: Some(init_dir.to_string_lossy().into_owned()),
+            env: Default::default(),
+            cols: 120,
+            rows: 24,
+            title: Some("CwdTest".to_owned()),
+        })
+        .expect("send createTerminal");
+
+    let mut early_frames = Vec::new();
+    let slot = loop {
+        match client.read_next().expect("create reply") {
+            IncomingFrame::Control(ControlMessage::CreateTerminalResult { terminal }) => {
+                break terminal.terminal_slot;
+            }
+            frame @ IncomingFrame::Pty(_)
+            | frame @ IncomingFrame::Control(ControlMessage::TerminalCwdChanged { .. }) => {
+                early_frames.push(frame);
+            }
+            other => panic!("expected createTerminalResult, got {other:?}"),
+        }
+    };
+
+    client
+        .send_control(&ControlMessage::AttachTerminal {
+            terminal_id: "term-cwd-sync".to_owned(),
+        })
+        .expect("send attachTerminal");
+
+    let mut saw_before_osc7 = false;
+    let mut before_osc7_preceded_first_cwd = false;
+    let mut cwd_events: Vec<(Option<String>, u64)> = Vec::new();
+    let mut raw_output = String::new();
+
+    for frame in early_frames {
+        match frame {
+            IncomingFrame::Pty(frame) if frame.terminal_slot == slot => {
+                raw_output.push_str(&String::from_utf8_lossy(&frame.data));
+                if raw_output.contains("BEFORE_OSC7") {
+                    saw_before_osc7 = true;
+                }
+            }
+            IncomingFrame::Control(ControlMessage::TerminalCwdChanged {
+                terminal_id,
+                terminal_slot,
+                cwd,
+                revision,
+            }) => {
+                assert_eq!(terminal_id, "term-cwd-sync");
+                assert_eq!(terminal_slot, slot);
+                if cwd_events.is_empty() {
+                    before_osc7_preceded_first_cwd = saw_before_osc7;
+                }
+                cwd_events.push((cwd, revision));
+            }
+            _ => {}
+        }
+    }
+
+    client
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("set read timeout");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline
+        && !(cwd_events.len() >= 3 && raw_output.contains("AFTER_CLEAR"))
+    {
+        match client.read_next() {
+            Ok(IncomingFrame::Pty(frame)) if frame.terminal_slot == slot => {
+                raw_output.push_str(&String::from_utf8_lossy(&frame.data));
+                if raw_output.contains("BEFORE_OSC7") {
+                    saw_before_osc7 = true;
+                }
+                if cwd_events.len() >= 3 && raw_output.contains("AFTER_CLEAR") {
+                    break;
+                }
+            }
+            Ok(IncomingFrame::Control(ControlMessage::TerminalCwdChanged {
+                terminal_id,
+                terminal_slot,
+                cwd,
+                revision,
+            })) => {
+                assert_eq!(terminal_id, "term-cwd-sync");
+                assert_eq!(terminal_slot, slot);
+                if cwd_events.is_empty() {
+                    before_osc7_preceded_first_cwd = saw_before_osc7;
+                }
+                cwd_events.push((cwd, revision));
+            }
+            Ok(_) => {}
+            Err(lyrel_terminal_worker::client::ClientError::Frame(
+                lyrel_terminal_worker::framing::FrameError::Io(ref io_err),
+            )) if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+            {
+                if cwd_events.len() >= 3 && raw_output.contains("AFTER_CLEAR") {
+                    break;
+                }
+            }
+            Err(err) => panic!("unexpected worker read error: {err}"),
+        }
+    }
+
+    assert!(
+        before_osc7_preceded_first_cwd,
+        "coalesced PTY output before OSC 7 MUST be flushed before TerminalCwdChanged"
+    );
+    assert_eq!(
+        cwd_events.len(),
+        3,
+        "expected exactly 3 deduplicated cwd events (OSC 7 -> OSC 9;9 -> empty clear), got {cwd_events:?}"
+    );
+    assert_eq!(cwd_events[0].0.as_deref(), Some(sub_a_str.as_str()));
+    assert_eq!(cwd_events[1].0.as_deref(), Some(sub_b_str.as_str()));
+    assert_eq!(cwd_events[2].0, None);
+    assert!(cwd_events[0].1 > 0);
+    assert!(cwd_events[1].1 >= cwd_events[0].1);
+    assert!(cwd_events[2].1 >= cwd_events[1].1);
+
+    // ListTerminals and active record snapshot must reflect the cleared `cwd = None`.
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let list = client.list_terminals().expect("list_terminals");
+    let info = list
+        .iter()
+        .find(|t| t.terminal_id == "term-cwd-sync")
+        .expect("terminal present");
+    assert_eq!(info.cwd, None);
+
+    let active_rec = read_active_record(&home, pid)
+        .unwrap()
+        .expect("active record");
+    let rec_info = active_rec
+        .terminals
+        .iter()
+        .find(|t| t.terminal_id == "term-cwd-sync")
+        .expect("terminal in active record");
+    assert_eq!(rec_info.cwd, None);
+
+    client.shutdown(Some("cwd_e2e_done")).unwrap();
+    wait_for_exit(pid, Duration::from_secs(5));
+    guard.disarmed = true;
+}
+
+#[test]
+fn osc7501_program_status_flushes_output_and_emits_control_messages_in_detached_worker() {
+    use base64::Engine as _;
+    use lyrel_terminal_worker::framing::{
+        ProgramBlockedKind, ProgramStatusEvent, ProgramStatusState,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let (pid, socket_path) = launch_via_cli(
+        &home,
+        &[
+            "--first-connect-timeout-ms",
+            "30000",
+            "--orphan-sweep-ms",
+            "500",
+            "--coalesce-ms",
+            "50",
+        ],
+    );
+    let rec = wait_for_active_record(&home, pid);
+    let mut guard = WorkerGuard {
+        home: home.clone(),
+        pid,
+        socket_path: socket_path.clone(),
+        secret: rec.secret.clone(),
+        disarmed: false,
+    };
+
+    let (mut client, _) = WorkerClient::connect_and_hello(
+        &socket_path,
+        &rec.secret,
+        TERMINAL_WORKER_PROTOCOL_VERSION,
+        Duration::from_secs(5),
+    )
+    .expect("connect worker");
+
+    let title_b64 = base64::engine::general_purpose::STANDARD.encode("Build");
+    let msg_b64 = base64::engine::general_purpose::STANDARD.encode("Running tests");
+
+    #[cfg(windows)]
+    let (cmd, args) = {
+        let script = format!(
+            "$e=[char]27; $b=[char]7; \
+             [Console]::Write('BEFORE_PS' + $e + ']7501;state=working:app=cargo:progress=50:title={title_b64}:msg={msg_b64}:id=build/test' + $b); \
+             Start-Sleep -Milliseconds 120; \
+             [Console]::Write($e + ']7501;state=blocked:kind=auth:app=claude-code:id=agent' + $b); \
+             Start-Sleep -Milliseconds 120; \
+             [Console]::Write($e + ']133;A' + $b); \
+             Start-Sleep -Milliseconds 120; \
+             [Console]::Write($e + 'cAFTER_RESET'); \
+             Start-Sleep -Seconds 5",
+        );
+        (
+            "powershell.exe".to_owned(),
+            vec![
+                "-NoLogo".to_owned(),
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                script,
+            ],
+        )
+    };
+    #[cfg(not(windows))]
+    let (cmd, args) = {
+        let script = format!(
+            "printf 'BEFORE_PS\\033]7501;state=working:app=cargo:progress=50:title={title_b64}:msg={msg_b64}:id=build/test\\007'; \
+             sleep 0.12; \
+             printf '\\033]7501;state=blocked:kind=auth:app=claude-code:id=agent\\007'; \
+             sleep 0.12; \
+             printf '\\033]133;A\\007'; \
+             sleep 0.12; \
+             printf '\\033cAFTER_RESET'; \
+             sleep 5",
+        );
+        ("/bin/sh".to_owned(), vec!["-c".to_owned(), script])
+    };
+
+    client
+        .send_control(&ControlMessage::CreateTerminal {
+            terminal_id: Some("term-osc7501".to_owned()),
+            command: Some(cmd),
+            args,
+            cwd: Some(tmp.path().to_string_lossy().into_owned()),
+            env: Default::default(),
+            cols: 120,
+            rows: 24,
+            title: Some("Osc7501Test".to_owned()),
+        })
+        .expect("send createTerminal");
+
+    let mut early_frames = Vec::new();
+    let slot = loop {
+        match client.read_next().expect("create reply") {
+            IncomingFrame::Control(ControlMessage::CreateTerminalResult { terminal }) => {
+                break terminal.terminal_slot;
+            }
+            frame => early_frames.push(frame),
+        }
+    };
+
+    client
+        .send_control(&ControlMessage::AttachTerminal {
+            terminal_id: "term-osc7501".to_owned(),
+        })
+        .expect("send attachTerminal");
+
+    let mut saw_before_ps = false;
+    let mut before_ps_preceded_first_event = false;
+    let mut ps_events: Vec<ProgramStatusEvent> = Vec::new();
+    let mut raw_output = String::new();
+
+    for frame in early_frames {
+        match frame {
+            IncomingFrame::Pty(f) if f.terminal_slot == slot => {
+                raw_output.push_str(&String::from_utf8_lossy(&f.data));
+                if raw_output.contains("BEFORE_PS") {
+                    saw_before_ps = true;
+                }
+            }
+            IncomingFrame::Control(ControlMessage::TerminalProgramStatus {
+                terminal_id,
+                terminal_slot,
+                event,
+                revision,
+            }) => {
+                assert_eq!(terminal_id, "term-osc7501");
+                assert_eq!(terminal_slot, slot);
+                assert!(revision > 0);
+                if ps_events.is_empty() {
+                    before_ps_preceded_first_event = saw_before_ps;
+                }
+                ps_events.push(event);
+            }
+            _ => {}
+        }
+    }
+
+    client
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("set read timeout");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && !(ps_events.len() >= 4 && raw_output.contains("AFTER_RESET"))
+    {
+        match client.read_next() {
+            Ok(IncomingFrame::Pty(f)) if f.terminal_slot == slot => {
+                raw_output.push_str(&String::from_utf8_lossy(&f.data));
+                if raw_output.contains("BEFORE_PS") {
+                    saw_before_ps = true;
+                }
+            }
+            Ok(IncomingFrame::Control(ControlMessage::TerminalProgramStatus {
+                terminal_id,
+                terminal_slot,
+                event,
+                revision,
+            })) => {
+                assert_eq!(terminal_id, "term-osc7501");
+                assert_eq!(terminal_slot, slot);
+                assert!(revision > 0);
+                if ps_events.is_empty() {
+                    before_ps_preceded_first_event = saw_before_ps;
+                }
+                ps_events.push(event);
+            }
+            Ok(_) => {}
+            Err(lyrel_terminal_worker::client::ClientError::Frame(
+                lyrel_terminal_worker::framing::FrameError::Io(ref io_err),
+            )) if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+            Err(err) => panic!("unexpected worker read error: {err}"),
+        }
+    }
+
+    assert!(
+        before_ps_preceded_first_event,
+        "coalesced PTY output before OSC 7501 MUST be flushed before TerminalProgramStatus"
+    );
+    assert_eq!(
+        ps_events.len(),
+        4,
+        "expected Report(working), Report(blocked), PromptStart, Reset; got {ps_events:?}"
+    );
+    match &ps_events[0] {
+        ProgramStatusEvent::Report { status } => {
+            assert_eq!(status.state, ProgramStatusState::Working);
+            assert_eq!(status.app.as_deref(), Some("cargo"));
+            assert_eq!(status.progress, Some(50));
+            assert_eq!(status.title.as_deref(), Some("Build"));
+            assert_eq!(status.msg.as_deref(), Some("Running tests"));
+            assert_eq!(status.id.as_deref(), Some("build/test"));
+        }
+        other => panic!("expected working report, got {other:?}"),
+    }
+    match &ps_events[1] {
+        ProgramStatusEvent::Report { status } => {
+            assert_eq!(status.state, ProgramStatusState::Blocked);
+            assert_eq!(status.kind, Some(ProgramBlockedKind::Auth));
+            assert_eq!(status.app.as_deref(), Some("claude-code"));
+            assert_eq!(status.id.as_deref(), Some("agent"));
+        }
+        other => panic!("expected blocked report, got {other:?}"),
+    }
+    assert_eq!(ps_events[2], ProgramStatusEvent::PromptStart);
+    assert_eq!(ps_events[3], ProgramStatusEvent::Reset);
+
+    client.shutdown(Some("osc7501_e2e_done")).unwrap();
+    wait_for_exit(pid, Duration::from_secs(5));
+    guard.disarmed = true;
+}

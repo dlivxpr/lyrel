@@ -15,10 +15,13 @@ name = "lyrel-terminal-worker"
 path = "src/main.rs"
 
 [dependencies]
-alacritty_terminal = "0.26.0"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 getrandom = "0.3"
+image = { version = "0.25", default-features = false, features = ["png"] }
 portable-pty = "0.9"
+rio-graphics = "0.6.1"
+rio-vt = { version = "0.6.1", default-features = false, features = ["graphics"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

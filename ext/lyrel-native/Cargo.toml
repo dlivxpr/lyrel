@@ -35,7 +35,8 @@ opt-level = 3
 
 [dependencies]
 nsh-core = "=0.12.0"
-nsh-base = { version = "=0.12.0", default-features = false }
+nsh-base = { version = "=0.12.0", default-features = false, features = ["term"] }
+rio-vt = { version = "0.6.1", default-features = false, features = ["graphics"] }
 lyrel-protocol = { path = "../../crates/lyrel-protocol" }
 lyrel-crypto = { path = "../../crates/lyrel-crypto" }
 lyrel-workflows = { path = "../../crates/lyrel-workflows" }

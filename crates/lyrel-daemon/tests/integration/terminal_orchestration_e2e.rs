@@ -1527,3 +1527,1621 @@ async fn terminal_keystroke_to_echo_latency_smoke() {
     }
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn osc133_command_zone_activity_transitions_ws_rpc_and_mcp_command_output() {
+    use lyrel_daemon::mcp_tools::{ExternalMcpCaller, ToolCallError};
+    use lyrel_protocol::envelope::DaemonPermission;
+
+    let home = TempDir::new().unwrap();
+    let (server, state) = start_daemon_server(&home).await;
+    let addr = server.local_addr();
+    let mut ws = connect_ws(addr, true).await;
+    let cwd = home.path().to_string_lossy().into_owned();
+
+    // Subscribe to terminals list changes so `terminals_changed` and `terminal_attention_required` flow.
+    send_session(
+        &mut ws,
+        json!({
+            "type": "subscribe_terminals_request",
+            "requestId": "sub-list-osc133",
+            "cwd": cwd,
+        }),
+    )
+    .await;
+
+    #[cfg(windows)]
+    let (command, args) = (
+        "powershell.exe".to_owned(),
+        vec![
+            "-NoProfile".to_owned(),
+            "-Command".to_owned(),
+            concat!(
+                "$e=[char]27; $b=[char]7; ",
+                "[Console]::Write(\"${e}]133;A${b}`$ ${e}]133;B${b}run-check`r`n${e}]133;C${b}\"); ",
+                "Start-Sleep -Milliseconds 250; ",
+                "[Console]::Write(\"DAEMON_OSC133_LINE_1`r`nDAEMON_OSC133_LINE_2`r`n${e}]133;D;9${b}${e}]133;A${b}`$ ${e}]133;B${b}\"); ",
+                "Start-Sleep -Seconds 15"
+            )
+            .to_owned(),
+        ],
+    );
+    #[cfg(not(windows))]
+    let (command, args) = (
+        "/bin/sh".to_owned(),
+        vec![
+            "-c".to_owned(),
+            "printf '\\033]133;A\\007$ \\033]133;B\\007run-check\\r\\n\\033]133;C\\007'; sleep 0.25; printf 'DAEMON_OSC133_LINE_1\\r\\nDAEMON_OSC133_LINE_2\\r\\n\\033]133;D;9\\007\\033]133;A\\007$ \\033]133;B\\007'; sleep 15".to_owned(),
+        ],
+    );
+
+    send_session(
+        &mut ws,
+        json!({
+            "type": "create_terminal_request",
+            "requestId": "create-osc133",
+            "cwd": cwd,
+            "command": command,
+            "args": args,
+            "size": { "rows": 24, "cols": 80 },
+        }),
+    )
+    .await;
+    let created =
+        recv_session_matching(&mut ws, "create_terminal_response", Duration::from_secs(10)).await;
+    let terminal_id = created["payload"]["terminal"]["terminalId"]
+        .as_str()
+        .expect("terminalId")
+        .to_owned();
+
+    // Observe `terminals_changed` (`working` -> `idle` + `finished` + `lastExitCode: 9`) and `terminal_attention_required`.
+    let mut saw_working = false;
+    let mut saw_finished_change = false;
+    let mut saw_attention = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline
+        && !(saw_working && saw_finished_change && saw_attention)
+    {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(remaining, ws.next()).await else {
+            break;
+        };
+        let Message::Text(txt) = msg else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+            continue;
+        };
+        let inner = v.get("message").unwrap_or(&v);
+        match inner.get("type").and_then(Value::as_str) {
+            Some("terminals_changed") => {
+                if inner["payload"]["terminalId"].as_str() == Some(terminal_id.as_str()) {
+                    let term = &inner["payload"]["terminal"];
+                    if term["activityState"].as_str() == Some("working") {
+                        saw_working = true;
+                    }
+                    if term["activityState"].as_str() == Some("idle")
+                        && term["attentionReason"].as_str() == Some("finished")
+                        && term["lastExitCode"].as_i64() == Some(9)
+                    {
+                        saw_finished_change = true;
+                    }
+                }
+            }
+            Some("terminal_attention_required")
+                if inner["payload"]["terminalId"].as_str() == Some(terminal_id.as_str())
+                    && inner["payload"]["reason"].as_str() == Some("finished") =>
+            {
+                saw_attention = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_working, "expected OSC 133 working terminals_changed");
+    assert!(
+        saw_finished_change,
+        "expected OSC 133 finished terminals_changed with lastExitCode=9"
+    );
+    assert!(
+        saw_attention,
+        "expected terminal_attention_required(finished)"
+    );
+
+    // Query `lyrel.terminal.command_output.request` over WebSocket RPC.
+    send_session(
+        &mut ws,
+        json!({
+            "type": "lyrel.terminal.command_output.request",
+            "requestId": "cmd-out-1",
+            "terminalId": terminal_id,
+        }),
+    )
+    .await;
+    let resp = recv_session_matching(
+        &mut ws,
+        "lyrel.terminal.command_output.response",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(resp["payload"]["requestId"], "cmd-out-1");
+    assert_eq!(resp["payload"]["terminalId"], terminal_id);
+    assert_eq!(
+        resp["payload"]["output"],
+        "DAEMON_OSC133_LINE_1\nDAEMON_OSC133_LINE_2"
+    );
+    assert_eq!(resp["payload"]["exitCode"], 9);
+    assert_eq!(resp["payload"]["running"], false);
+    assert_eq!(resp["payload"]["truncated"], false);
+
+    // Verify MCP read-only tool `get_terminal_command_output` matches `capture_terminal` auth (`WorkspaceRead`).
+    let read_caller = ExternalMcpCaller {
+        credential_id: Some("cred-ws-read".to_owned()),
+        auth_kind: None,
+        permissions: vec![DaemonPermission::WorkspaceRead],
+    };
+    let mcp_res = state
+        .tool_catalog
+        .invoke_external_async(
+            &read_caller,
+            None,
+            "get_terminal_command_output",
+            json!({ "terminalId": terminal_id }),
+        )
+        .await
+        .expect("MCP get_terminal_command_output should succeed with WorkspaceRead");
+    assert_eq!(mcp_res["terminalId"], terminal_id);
+    assert_eq!(
+        mcp_res["output"],
+        "DAEMON_OSC133_LINE_1\nDAEMON_OSC133_LINE_2"
+    );
+    assert_eq!(mcp_res["exitCode"], 9);
+    assert_eq!(mcp_res["running"], false);
+    assert_eq!(mcp_res["truncated"], false);
+
+    // Caller without WorkspaceRead must be denied (matching `capture_terminal`).
+    let no_read_caller = ExternalMcpCaller {
+        credential_id: Some("cred-daemon-only".to_owned()),
+        auth_kind: None,
+        permissions: vec![DaemonPermission::DaemonRead],
+    };
+    let denied = state
+        .tool_catalog
+        .invoke_external_async(
+            &no_read_caller,
+            None,
+            "get_terminal_command_output",
+            json!({ "terminalId": terminal_id }),
+        )
+        .await;
+    assert!(
+        matches!(denied, Err(ToolCallError::NotFound(_))),
+        "caller without WorkspaceRead must not access get_terminal_command_output: {denied:?}"
+    );
+
+    // Verify a WS session without WorkspaceRead receives `permission_denied` (matching `capture_terminal`).
+    state
+        .access
+        .set_policy(
+            Some(lyrel_daemon::access::AccessMode::Protected),
+            Some(true),
+        )
+        .expect("switch to protected mode");
+    let daemon_read_invite = state
+        .access
+        .create_invitation(
+            lyrel_daemon::access::InvitationTarget::NewAccount {
+                label: "daemon-read-only".to_owned(),
+                permissions: vec![DaemonPermission::DaemonRead],
+            },
+            chrono::Utc::now() + chrono::Duration::hours(1),
+            "owner",
+        )
+        .expect("create invitation");
+    let seed = [41u8; 32];
+    let pub_b64 = lyrel_crypto::device_auth::ed25519_public_key_b64(&seed);
+    let (mut restricted_ws, admitted) = crate::support::connect_device_ws(
+        addr,
+        "restricted-osc133-client",
+        &seed,
+        &pub_b64,
+        Some(&daemon_read_invite.token),
+    )
+    .await;
+    assert_eq!(admitted["type"], "session");
+    send_session(
+        &mut restricted_ws,
+        json!({
+            "type": "lyrel.terminal.command_output.request",
+            "requestId": "cmd-out-denied",
+            "terminalId": terminal_id,
+        }),
+    )
+    .await;
+    let err_resp =
+        recv_session_matching(&mut restricted_ws, "rpc_error", Duration::from_secs(5)).await;
+    assert_eq!(err_resp["payload"]["requestId"], "cmd-out-denied");
+    assert_eq!(err_resp["payload"]["code"], "permission_denied");
+
+    state.terminals.shutdown(false);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn osc7_and_osc9_9_broadcast_terminals_changed_and_survive_daemon_restart() {
+    let home = TempDir::new().unwrap();
+    let init_dir = home.path().join("ws_root");
+    let sub_a = init_dir.join("sub_a");
+    let sub_b = init_dir.join("sub_b");
+    std::fs::create_dir_all(&sub_a).unwrap();
+    std::fs::create_dir_all(&sub_b).unwrap();
+
+    let init_dir_str = init_dir.to_string_lossy().into_owned();
+    let sub_a_str = sub_a.to_string_lossy().into_owned();
+    let sub_b_str = sub_b.to_string_lossy().into_owned();
+    let sub_a_uri = if cfg!(windows) {
+        format!("file:///{}", sub_a_str.replace('\\', "/"))
+    } else {
+        format!("file://{sub_a_str}")
+    };
+
+    let (server1, state1) = start_daemon_server(&home).await;
+    let mut ws1 = connect_ws(server1.local_addr(), true).await;
+
+    // Subscribe to list updates filtered by the workspace root `cwd` (Paseo-compatible filter).
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "subscribe_terminals_request",
+            "requestId": "sub-list-cwd",
+            "cwd": init_dir_str,
+        }),
+    )
+    .await;
+    let init_snap =
+        recv_session_matching(&mut ws1, "terminals_changed", Duration::from_secs(5)).await;
+    assert_eq!(init_snap["payload"]["snapshot"], true);
+
+    #[cfg(windows)]
+    let (cmd, args) = {
+        let script = format!(
+            "$e=[char]27; $b=[char]7; \
+             [Console]::Write($e + ']7;{uri}' + $b); \
+             Start-Sleep -Milliseconds 150; \
+             [Console]::Write($e + ']7;{uri}' + $b); \
+             Start-Sleep -Milliseconds 150; \
+             [Console]::Write($e + ']9;9;{b_path}' + $b); \
+             $line = [Console]::ReadLine(); \
+             if ($line -eq 'CLEAR') {{ [Console]::Write($e + ']7;' + $b); }} \
+             Start-Sleep -Seconds 10",
+            uri = sub_a_uri,
+            b_path = sub_b_str,
+        );
+        (
+            "powershell.exe".to_owned(),
+            vec![
+                "-NoLogo".to_owned(),
+                "-NoProfile".to_owned(),
+                "-Command".to_owned(),
+                script,
+            ],
+        )
+    };
+    #[cfg(not(windows))]
+    let (cmd, args) = {
+        let script = format!(
+            "printf '\\033]7;{uri}\\007'; sleep 0.15; \
+             printf '\\033]7;{uri}\\007'; sleep 0.15; \
+             printf '\\033]9;9;{b_path}\\007'; \
+             read line; \
+             if [ \"$line\" = \"CLEAR\" ]; then printf '\\033]7;\\007'; fi; \
+             sleep 10",
+            uri = sub_a_uri,
+            b_path = sub_b_str,
+        );
+        ("/bin/sh".to_owned(), vec!["-c".to_owned(), script])
+    };
+
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "create_terminal_request",
+            "requestId": "create-osc7",
+            "cwd": init_dir_str,
+            "workspaceId": "ws_osc7_sync",
+            "command": cmd,
+            "args": args,
+            "cols": 100,
+            "rows": 24
+        }),
+    )
+    .await;
+    let created = recv_session_matching(
+        &mut ws1,
+        "create_terminal_response",
+        Duration::from_secs(10),
+    )
+    .await;
+    let tid = created["payload"]["terminal"]["terminalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Collect Paseo-compatible `terminals_changed` events until OSC 7 -> sub_a and OSC 9;9 -> sub_b arrive.
+    let mut observed_cwds: Vec<Option<String>> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let ev = recv_session_matching(
+            &mut ws1,
+            "terminals_changed",
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .await;
+        if ev["payload"]["terminalId"] != tid {
+            continue;
+        }
+        let cwd_val = ev["payload"]["terminal"]["cwd"].as_str().map(str::to_owned);
+        if cwd_val.as_deref() == Some(init_dir_str.as_str()) {
+            // Initial creation `terminals_changed` broadcast.
+            continue;
+        }
+        observed_cwds.push(cwd_val.clone());
+        if cwd_val.as_deref() == Some(sub_b_str.as_str()) {
+            break;
+        }
+    }
+
+    assert_eq!(
+        observed_cwds,
+        vec![Some(sub_a_str.clone()), Some(sub_b_str.clone())],
+        "expected deduplicated OSC 7 (sub_a) then OSC 9;9 (sub_b) terminals_changed broadcasts"
+    );
+
+    // `list_terminals` reflects the live OSC 9;9 cwd.
+    send_session(
+        &mut ws1,
+        json!({ "type": "list_terminals_request", "requestId": "list-live-cwd" }),
+    )
+    .await;
+    let listed1 =
+        recv_session_matching(&mut ws1, "list_terminals_response", Duration::from_secs(5)).await;
+    let term1 = listed1["payload"]["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["terminalId"] == tid)
+        .expect("terminal present in list_terminals");
+    assert_eq!(term1["cwd"].as_str(), Some(sub_b_str.as_str()));
+
+    // Restart daemon with `keep_terminals = true` and verify adopted terminal preserves live `cwd`!
+    drop(ws1);
+    state1.terminals.shutdown(true);
+    server1.shutdown().await;
+
+    let (server2, state2) = start_daemon_server(&home).await;
+    let mut ws2 = connect_ws(server2.local_addr(), true).await;
+
+    send_session(
+        &mut ws2,
+        json!({ "type": "list_terminals_request", "requestId": "list-after-restart-cwd" }),
+    )
+    .await;
+    let listed2 =
+        recv_session_matching(&mut ws2, "list_terminals_response", Duration::from_secs(10)).await;
+    let adopted = listed2["payload"]["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["terminalId"] == tid)
+        .expect("adopted terminal present");
+    assert_eq!(adopted["cwd"].as_str(), Some(sub_b_str.as_str()));
+    assert_eq!(adopted["workspaceId"].as_str(), Some("ws_osc7_sync"));
+
+    // Subscribe to the adopted terminal and trigger empty OSC 7 clear (`\x1b]7;\x07`).
+    send_session(
+        &mut ws2,
+        json!({ "type": "subscribe_terminal_request", "requestId": "sub-clear-cwd", "terminalId": tid }),
+    )
+    .await;
+    let slot2 = recv_session_matching(
+        &mut ws2,
+        "subscribe_terminal_response",
+        Duration::from_secs(5),
+    )
+    .await["payload"]["slot"]
+        .as_u64()
+        .unwrap() as u8;
+
+    let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+    ws2.send(Message::Binary(encode_terminal_stream_frame(
+        &TerminalStreamFrame {
+            opcode: TerminalStreamOpcode::Input,
+            slot: slot2,
+            payload: Bytes::from(format!("CLEAR{newline}")),
+        },
+    )))
+    .await
+    .unwrap();
+
+    // Wait for `terminals_changed` clearing `cwd`.
+    let clear_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let ev = recv_session_matching(
+            &mut ws2,
+            "terminals_changed",
+            clear_deadline.saturating_duration_since(Instant::now()),
+        )
+        .await;
+        if ev["payload"]["terminalId"] == tid && ev["payload"]["terminal"]["cwd"].is_null() {
+            break;
+        }
+    }
+
+    send_session(
+        &mut ws2,
+        json!({ "type": "list_terminals_request", "requestId": "list-after-clear-cwd" }),
+    )
+    .await;
+    let listed3 =
+        recv_session_matching(&mut ws2, "list_terminals_response", Duration::from_secs(5)).await;
+    let cleared = listed3["payload"]["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["terminalId"] == tid)
+        .expect("terminal present after cwd clear");
+    assert!(
+        cleared["cwd"].is_null(),
+        "expected cleared cwd, got {cleared}"
+    );
+
+    state2.terminals.shutdown(false);
+    server2.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_single_responder_palette_sync_env_defaults_kitty_replay_and_plain_capture() {
+    let home = TempDir::new().unwrap();
+    let work_dir = TempDir::new().unwrap();
+    let (server, state) = start_daemon_server(&home).await;
+    let addr = server.local_addr();
+    let mut ws1 = connect_ws(addr, true).await;
+    let mut ws2 = connect_ws(addr, true).await;
+
+    // 1. Verify profile override (`PI_FORCE_IMAGE_PROTOCOL=none`, `TERM_PROGRAM=CustomTerm`)
+    //    vs default env negotiation (`PI_FORCE_IMAGE_PROTOCOL=kitty`, and `TERM_PROGRAM=Lyrel` when unset on host).
+    let (shell_cmd, shell_args, newline) = platform_shell_and_args();
+    let env_probe_default = if cfg!(windows) {
+        "echo ENV_PROBE:TP=%TERM_PROGRAM%:PI=%PI_FORCE_IMAGE_PROTOCOL%\r\n"
+    } else {
+        "printf 'ENV_PROBE:TP=%s:PI=%s\\n' \"$TERM_PROGRAM\" \"$PI_FORCE_IMAGE_PROTOCOL\"\n"
+    };
+
+    // Create default terminal (no profile override).
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "create_terminal_request",
+            "requestId": "create-env-default",
+            "cwd": work_dir.path().to_string_lossy(),
+            "command": shell_cmd,
+            "args": shell_args,
+            "size": { "rows": 24, "cols": 100 }
+        }),
+    )
+    .await;
+    let created_def = recv_session_matching(
+        &mut ws1,
+        "create_terminal_response",
+        Duration::from_secs(10),
+    )
+    .await;
+    let def_tid = created_def["payload"]["terminal"]["terminalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "subscribe_terminal_request",
+            "requestId": "sub-env-default",
+            "terminalId": def_tid
+        }),
+    )
+    .await;
+    let def_slot = recv_session_matching(
+        &mut ws1,
+        "subscribe_terminal_response",
+        Duration::from_secs(5),
+    )
+    .await["payload"]["slot"]
+        .as_u64()
+        .unwrap() as u8;
+    ws1.send(Message::Binary(encode_terminal_stream_frame(
+        &TerminalStreamFrame {
+            opcode: TerminalStreamOpcode::Input,
+            slot: def_slot,
+            payload: Bytes::from(env_probe_default.as_bytes().to_vec()),
+        },
+    )))
+    .await
+    .unwrap();
+    wait_for_binary_output(&mut ws1, def_slot, "ENV_PROBE:", Duration::from_secs(10)).await;
+    // Capture plain text to inspect exact env output.
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "capture_terminal_request",
+            "requestId": "cap-env-default",
+            "terminalId": def_tid,
+            "stripAnsi": true
+        }),
+    )
+    .await;
+    let def_cap = recv_session_matching(
+        &mut ws1,
+        "capture_terminal_response",
+        Duration::from_secs(5),
+    )
+    .await["payload"]["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let host_pi = std::env::var("PI_FORCE_IMAGE_PROTOCOL")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let expected_pi = host_pi.as_deref().unwrap_or("kitty");
+    assert!(
+        def_cap.contains(&format!(":PI={expected_pi}")),
+        "expected default PI_FORCE_IMAGE_PROTOCOL={expected_pi}, got:\n{def_cap}"
+    );
+    let host_tp = std::env::var("TERM_PROGRAM")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let expected_tp = host_tp.as_deref().unwrap_or("Lyrel");
+    assert!(
+        def_cap.contains(&format!("ENV_PROBE:TP={expected_tp}:")),
+        "expected default TERM_PROGRAM={expected_tp}, got:\n{def_cap}"
+    );
+
+    // Upsert a custom profile overriding PI_FORCE_IMAGE_PROTOCOL=none & TERM_PROGRAM=CustomTerm.
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "lyrel.terminal_profile.upsert.request",
+            "requestId": "upsert-prof-override",
+            "profile": {
+                "id": "custom_no_img",
+                "label": "No Images",
+                "command": shell_cmd,
+                "args": shell_args,
+                "env": {
+                    "PI_FORCE_IMAGE_PROTOCOL": "none",
+                    "TERM_PROGRAM": "CustomTerm"
+                }
+            }
+        }),
+    )
+    .await;
+    let _ = recv_session_matching(
+        &mut ws1,
+        "lyrel.terminal_profile.upsert.response",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "create_terminal_request",
+            "requestId": "create-env-override",
+            "cwd": work_dir.path().to_string_lossy(),
+            "profileId": "custom_no_img",
+            "size": { "rows": 24, "cols": 100 }
+        }),
+    )
+    .await;
+    let created_ovr = recv_session_matching(
+        &mut ws1,
+        "create_terminal_response",
+        Duration::from_secs(10),
+    )
+    .await;
+    let ovr_tid = created_ovr["payload"]["terminal"]["terminalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "subscribe_terminal_request",
+            "requestId": "sub-env-override",
+            "terminalId": ovr_tid
+        }),
+    )
+    .await;
+    let ovr_slot = recv_session_matching(
+        &mut ws1,
+        "subscribe_terminal_response",
+        Duration::from_secs(5),
+    )
+    .await["payload"]["slot"]
+        .as_u64()
+        .unwrap() as u8;
+    ws1.send(Message::Binary(encode_terminal_stream_frame(
+        &TerminalStreamFrame {
+            opcode: TerminalStreamOpcode::Input,
+            slot: ovr_slot,
+            payload: Bytes::from(env_probe_default.as_bytes().to_vec()),
+        },
+    )))
+    .await
+    .unwrap();
+    wait_for_binary_output(
+        &mut ws1,
+        ovr_slot,
+        "ENV_PROBE:TP=CustomTerm:PI=none",
+        Duration::from_secs(10),
+    )
+    .await;
+
+    // 2. Single-responder detached + dual-client + Palette sync (`OSC 10/11/12` + Kitty `a=q`).
+    let detached_file = work_dir.path().join("detached_replies.txt");
+    let synced_file = work_dir.path().join("synced_replies.txt");
+    let trigger_file = work_dir.path().join("trigger_phase2.txt");
+
+    #[cfg(windows)]
+    let (probe_cmd, probe_args) = {
+        let script_path = work_dir.path().join("probe_replies.ps1");
+        let script = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+try {{
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class RawConsole {{
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetNumberOfConsoleInputEvents(IntPtr hConsoleInput, out uint lpcNumberOfEvents);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
+    public static void EnableVt() {{
+        IntPtr hIn = GetStdHandle(-10);
+        SetConsoleMode(hIn, 0x0200);
+        IntPtr hOut = GetStdHandle(-11);
+        uint outMode = 0;
+        if (GetConsoleMode(hOut, out outMode)) {{
+            SetConsoleMode(hOut, outMode | 0x0004);
+        }}
+    }}
+    public static string DrainReplies(int waitMs) {{
+        IntPtr hIn = GetStdHandle(-10);
+        var sb = new System.Text.StringBuilder();
+        var buf = new byte[1024];
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        long lastDataAt = -1;
+        while (sw.ElapsedMilliseconds < waitMs) {{
+            uint avail = 0;
+            if (GetNumberOfConsoleInputEvents(hIn, out avail) && avail > 0) {{
+                uint read = 0;
+                if (ReadFile(hIn, buf, (uint)buf.Length, out read, IntPtr.Zero) && read > 0) {{
+                    sb.Append(System.Text.Encoding.ASCII.GetString(buf, 0, (int)read));
+                    lastDataAt = sw.ElapsedMilliseconds;
+                }}
+            }} else {{
+                if (lastDataAt >= 0 && (sw.ElapsedMilliseconds - lastDataAt) > 250) {{
+                    break;
+                }}
+                System.Threading.Thread.Sleep(20);
+            }}
+        }}
+        return sb.ToString();
+    }}
+}}
+'@
+[RawConsole]::EnableVt()
+$e = [char]27
+$b = [char]7
+[Console]::Write($e + '_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA' + $e + '\' + $e + ']10;?' + $b + $e + ']11;?' + $b + $e + ']12;?' + $b)
+[Console]::Out.Flush()
+$r1 = [RawConsole]::DrainReplies(4000)
+[System.IO.File]::WriteAllText('{detached}', $r1)
+while (-not (Test-Path '{trigger}')) {{ Start-Sleep -Milliseconds 40 }}
+[Console]::Write($e + '_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA' + $e + '\' + $e + ']10;?' + $b + $e + ']11;?' + $b + $e + ']12;?' + $b)
+[Console]::Out.Flush()
+$r2 = [RawConsole]::DrainReplies(4000)
+[System.IO.File]::WriteAllText('{synced}', $r2)
+Start-Sleep -Seconds 5
+}} catch {{
+    [System.IO.File]::WriteAllText('{detached}', "SCRIPT_ERROR: " + $_.Exception.ToString())
+}}
+"#,
+            detached = detached_file.to_string_lossy().replace('\'', "''"),
+            trigger = trigger_file.to_string_lossy().replace('\'', "''"),
+            synced = synced_file.to_string_lossy().replace('\'', "''"),
+        );
+        std::fs::write(&script_path, script).unwrap();
+        (
+            "powershell.exe".to_owned(),
+            vec![
+                "-NoLogo".to_owned(),
+                "-NoProfile".to_owned(),
+                "-ExecutionPolicy".to_owned(),
+                "Bypass".to_owned(),
+                "-File".to_owned(),
+                script_path.to_string_lossy().into_owned(),
+            ],
+        )
+    };
+    #[cfg(not(windows))]
+    let (probe_cmd, probe_args) = {
+        let script = format!(
+            r#"
+stty raw -echo
+printf '\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\\033]10;?\007\033]11;?\007\033]12;?\007'
+dd bs=4096 count=1 2>/dev/null > '{detached}' &
+PID=$!
+sleep 0.4
+kill $PID 2>/dev/null || true
+while [ ! -f '{trigger}' ]; do sleep 0.04; done
+printf '\033_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\033\\\033]10;?\007\033]11;?\007\033]12;?\007'
+dd bs=4096 count=1 2>/dev/null > '{synced}' &
+PID=$!
+sleep 0.4
+kill $PID 2>/dev/null || true
+sleep 5
+"#,
+            detached = detached_file.to_string_lossy(),
+            trigger = trigger_file.to_string_lossy(),
+            synced = synced_file.to_string_lossy(),
+        );
+        ("/bin/sh".to_owned(), vec!["-c".to_owned(), script])
+    };
+
+    // Create terminal WITHOUT subscribing any client (detached state!).
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "create_terminal_request",
+            "requestId": "create-reply-probe",
+            "cwd": work_dir.path().to_string_lossy(),
+            "command": probe_cmd,
+            "args": probe_args,
+            "size": { "rows": 24, "cols": 80 }
+        }),
+    )
+    .await;
+    let created_probe = recv_session_matching(
+        &mut ws1,
+        "create_terminal_response",
+        Duration::from_secs(10),
+    )
+    .await;
+    let probe_tid = created_probe["payload"]["terminal"]["terminalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Wait for detached phase replies (dark default palette, 0 clients subscribed!).
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let detached_replies = loop {
+        if let Ok(content) = std::fs::read_to_string(&detached_file)
+            && !content.is_empty()
+        {
+            break content;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for detached worker replies"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    assert_eq!(
+        detached_replies.matches("i=31;OK").count(),
+        1,
+        "detached worker must emit exactly ONE Kitty a=q OK reply: {detached_replies:?}"
+    );
+    assert_eq!(
+        detached_replies.matches("]10;rgb:fafa/fafa/fafa").count(),
+        1,
+        "detached OSC 10 must return dark default fg: {detached_replies:?}"
+    );
+    assert_eq!(
+        detached_replies.matches("]11;rgb:0000/0000/0000").count(),
+        1,
+        "detached OSC 11 must return dark default bg: {detached_replies:?}"
+    );
+    assert_eq!(
+        detached_replies.matches("]12;rgb:fafa/fafa/fafa").count(),
+        1,
+        "detached OSC 12 must return dark default cursor: {detached_replies:?}"
+    );
+
+    // Subscribe BOTH ws1 and ws2 to the same terminal, then send light theme Palette via ws1.
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "subscribe_terminal_request",
+            "requestId": "sub-probe-1",
+            "terminalId": probe_tid
+        }),
+    )
+    .await;
+    let _ = recv_session_matching(
+        &mut ws1,
+        "subscribe_terminal_response",
+        Duration::from_secs(5),
+    )
+    .await;
+    send_session(
+        &mut ws2,
+        json!({
+            "type": "subscribe_terminal_request",
+            "requestId": "sub-probe-2",
+            "terminalId": probe_tid
+        }),
+    )
+    .await;
+    let _ = recv_session_matching(
+        &mut ws2,
+        "subscribe_terminal_response",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Sync light palette through TerminalClientMessage::Palette (`#rrggbbaa` NSH format).
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "terminal_input",
+            "terminalId": probe_tid,
+            "message": {
+                "type": "palette",
+                "defaultColors": {
+                    "foreground": "#1a1a1eff",
+                    "background": "#ffffffff",
+                    "cursor": "#20744aff",
+                    "ansi": ["#1a1a1eff", "#b04138ff"]
+                },
+                "intent": "claim"
+            }
+        }),
+    )
+    .await;
+    // Allow WS -> Daemon -> Worker IPC SetPalette frame to apply before triggering phase 2.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    std::fs::write(&trigger_file, "go").unwrap();
+
+    let deadline2 = Instant::now() + Duration::from_secs(15);
+    let synced_replies = loop {
+        if let Ok(content) = std::fs::read_to_string(&synced_file)
+            && !content.is_empty()
+        {
+            break content;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "timed out waiting for palette-synced replies"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    assert_eq!(
+        synced_replies.matches("i=32;OK").count(),
+        1,
+        "dual-client terminal must emit exactly ONE Kitty a=q reply: {synced_replies:?}"
+    );
+    assert_eq!(
+        synced_replies.matches("]10;rgb:1a1a/1a1a/1e1e").count(),
+        1,
+        "synced OSC 10 must return light fg: {synced_replies:?}"
+    );
+    assert_eq!(
+        synced_replies.matches("]11;rgb:ffff/ffff/ffff").count(),
+        1,
+        "synced OSC 11 must return light bg: {synced_replies:?}"
+    );
+    assert_eq!(
+        synced_replies.matches("]12;rgb:2020/7474/4a4a").count(),
+        1,
+        "synced OSC 12 must return light cursor: {synced_replies:?}"
+    );
+
+    // 3. Soft-wrap plain capture (`stripAnsi: true` vs `false`) + disconnect/reconnect Kitty image replay!
+    let _ = newline;
+    #[cfg(windows)]
+    let (img_cmd, img_args) = {
+        let script = concat!(
+            "$e=[char]27; ",
+            "[Console]::Write($e + '[32mSOFTWRAP_0123456789_ABCDEFGHIJ' + $e + '[0m' + \"`r`n\"); ",
+            "[Console]::Write($e + '_Ga=t,f=32,s=1,v=1,t=d,i=7,q=2;/wAA/w==' + $e + '\\'); ",
+            "[Console]::Write($e + '_Ga=p,U=1,i=7,p=1,c=2,r=2,q=2' + $e + '\\'); ",
+            "[Console]::Write($e + '[38;5;7;58;5;1m' + [char]::ConvertFromUtf32(0x10EEEE) + [char]0x0305 + [char]0x0305 + $e + '[0m' + \"`r`n\"); ",
+            "[Console]::Write($e + '[5;2H' + $e + '_Ga=T,f=32,s=1,v=1,t=d,i=9,p=2,c=2,r=2,C=1,q=2;AAD//w==' + $e + '\\'); ",
+            "[Console]::Write($e + '[8;1HIMG_CAPTURE_READY'); ",
+            "[Console]::Out.Flush(); ",
+            "Start-Sleep -Seconds 15;",
+        );
+        (
+            "powershell.exe".to_owned(),
+            vec![
+                "-NoLogo".to_owned(),
+                "-NoProfile".to_owned(),
+                "-Command".to_owned(),
+                script.to_owned(),
+            ],
+        )
+    };
+    #[cfg(not(windows))]
+    let (img_cmd, img_args) = {
+        let script = concat!(
+            "printf '\\033[32mSOFTWRAP_0123456789_ABCDEFGHIJ\\033[0m\\r\\n'; ",
+            "printf '\\033_Ga=t,f=32,s=1,v=1,t=d,i=7,q=2;/wAA/w==\\033\\\\'; ",
+            "printf '\\033_Ga=p,U=1,i=7,p=1,c=2,r=2,q=2\\033\\\\'; ",
+            "printf '\\033[38;5;7;58;5;1m\\364\\216\\273\\256\\314\\205\\314\\205\\033[0m\\r\\n'; ",
+            "printf '\\033[5;2H\\033_Ga=T,f=32,s=1,v=1,t=d,i=9,p=2,c=2,r=2,C=1,q=2;AAD//w==\\033\\\\'; ",
+            "printf '\\033[8;1HIMG_CAPTURE_READY'; ",
+            "sleep 15",
+        );
+        (
+            "/bin/sh".to_owned(),
+            vec!["-c".to_owned(), script.to_owned()],
+        )
+    };
+
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "create_terminal_request",
+            "requestId": "create-img-wrap",
+            "cwd": work_dir.path().to_string_lossy(),
+            "command": img_cmd,
+            "args": img_args,
+            "size": { "rows": 12, "cols": 20 }
+        }),
+    )
+    .await;
+    let created_img = recv_session_matching(
+        &mut ws1,
+        "create_terminal_response",
+        Duration::from_secs(10),
+    )
+    .await;
+    let img_tid = created_img["payload"]["terminal"]["terminalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Poll plain capture until IMG_CAPTURE_READY appears.
+    let deadline3 = Instant::now() + Duration::from_secs(15);
+    let plain_out = loop {
+        send_session(
+            &mut ws1,
+            json!({
+                "type": "capture_terminal_request",
+                "requestId": "cap-plain",
+                "terminalId": img_tid,
+                "stripAnsi": true
+            }),
+        )
+        .await;
+        let out = recv_session_matching(
+            &mut ws1,
+            "capture_terminal_response",
+            Duration::from_secs(5),
+        )
+        .await["payload"]["output"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if out.contains("IMG_CAPTURE_READY") {
+            break out;
+        }
+        assert!(
+            Instant::now() < deadline3,
+            "timed out waiting for IMG_CAPTURE_READY; got:\n{out:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    };
+
+    assert!(
+        !plain_out.contains('\x1b'),
+        "stripAnsi=true must return pure plain text with zero escapes: {plain_out:?}"
+    );
+    assert!(
+        plain_out
+            .lines()
+            .any(|line| line.contains("SOFTWRAP_0123456789_ABCDEFGHIJ")),
+        "stripAnsi=true must unwrap 30-char soft-wrapped line in 20-col terminal onto one logical line: {plain_out:?}"
+    );
+    assert!(
+        !plain_out.ends_with('\n'),
+        "stripAnsi=true must trim trailing blank rows: {plain_out:?}"
+    );
+
+    // `stripAnsi: false` preserves raw VT escape sequences.
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "capture_terminal_request",
+            "requestId": "cap-raw-vt",
+            "terminalId": img_tid,
+            "stripAnsi": false
+        }),
+    )
+    .await;
+    let raw_out = recv_session_matching(
+        &mut ws1,
+        "capture_terminal_response",
+        Duration::from_secs(5),
+    )
+    .await["payload"]["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        raw_out.contains("\x1b["),
+        "stripAnsi=false must preserve raw VT escapes: {raw_out:?}"
+    );
+
+    // Reconnect with a fresh WebSocket client (`ws3`) and verify full chunked replay restores
+    // BOTH `U=1` (i=7) AND direct (i=9) Kitty PNG images!
+    let mut ws3 = connect_ws(addr, true).await;
+    send_session(
+        &mut ws3,
+        json!({
+            "type": "subscribe_terminal_request",
+            "requestId": "sub-reconnect-img",
+            "terminalId": img_tid
+        }),
+    )
+    .await;
+    let sub3_slot = recv_session_matching(
+        &mut ws3,
+        "subscribe_terminal_response",
+        Duration::from_secs(5),
+    )
+    .await["payload"]["slot"]
+        .as_u64()
+        .unwrap() as u8;
+
+    let mut reassembled = Vec::new();
+    let replay_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = replay_deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for reconnect replay");
+        let msg = tokio::time::timeout(rem, ws3.next())
+            .await
+            .expect("replay frame timeout")
+            .unwrap()
+            .unwrap();
+        if let Message::Binary(bin) = msg
+            && let Ok(frame) = decode_terminal_stream_frame(bin)
+            && frame.slot == sub3_slot
+        {
+            match frame.opcode {
+                TerminalStreamOpcode::ReplayData | TerminalStreamOpcode::Restore => {
+                    reassembled.extend_from_slice(&frame.payload);
+                    if frame.opcode == TerminalStreamOpcode::Restore {
+                        break;
+                    }
+                }
+                TerminalStreamOpcode::ReplayEnd => break,
+                _ => {}
+            }
+        }
+    }
+    let replay_str = String::from_utf8_lossy(&reassembled);
+    assert!(
+        replay_str.contains("\x1b_Ga=t,f=100,t=d,i=7,q=2;"),
+        "reconnect replay missing U=1 PNG transmit i=7"
+    );
+    assert!(
+        replay_str.contains("\x1b_Ga=p,U=1,i=7,p=1,c=2,r=2,q=2\x1b\\"),
+        "reconnect replay missing U=1 virtual placement i=7"
+    );
+    assert!(
+        replay_str.contains("\x1b_Ga=p,i=9,C=1,p=2,c=2,r=2,q=2\x1b\\"),
+        "reconnect replay missing direct placement i=9"
+    );
+
+    state.terminals.shutdown(false);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn osc7501_program_status_probe_priority_arbitration_and_legacy_compat_e2e() {
+    use base64::Engine as _;
+
+    let home = TempDir::new().unwrap();
+    let (server, state) = start_daemon_server(&home).await;
+    let addr = server.local_addr();
+    let mut ws = connect_ws(addr, true).await;
+    let cwd = home.path().to_string_lossy().into_owned();
+
+    send_session(
+        &mut ws,
+        json!({
+            "type": "subscribe_terminals_request",
+            "requestId": "sub-list-osc7501",
+            "cwd": cwd,
+        }),
+    )
+    .await;
+
+    let title_b64 = base64::engine::general_purpose::STANDARD.encode("Build");
+    let msg_b64 = base64::engine::general_purpose::STANDARD.encode("Compiling workspace");
+    let perm_title_b64 = base64::engine::general_purpose::STANDARD.encode("Tool approval");
+    let perm_msg_b64 = base64::engine::general_purpose::STANDARD.encode("Allow cargo test?");
+    let done_msg_b64 = base64::engine::general_purpose::STANDARD.encode("Lint passed");
+
+    // Step 1: Probe `OSC 7501 ; ? ST` in a real PTY and verify immediate reply on stdin, then
+    // emit OSC 7501 working -> OSC 133 C/D (must NOT clear working) -> OSC 7501 blocked(permission)
+    // -> OSC 133 D (must NOT clear needs_input) -> sibling done + OSC 133 A (PromptStart clears
+    // blocked & preserves done) -> RIS (clears all).
+    #[cfg(windows)]
+    let (command, args) = (
+        "powershell.exe".to_owned(),
+        vec![
+            "-NoLogo".to_owned(),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            format!(
+                "$e=[char]27; $b=[char]7; \
+                 [Console]::Write($e + ']7501;state=working:app=cargo:progress=42:title={title_b64}:msg={msg_b64}:id=build' + $b); \
+                 Start-Sleep -Milliseconds 150; \
+                 [Console]::Write($e + ']133;C' + $b + 'STEP1' + $e + ']133;D;0' + $b); \
+                 Start-Sleep -Milliseconds 150; \
+                 [Console]::Write($e + ']7501;state=blocked:kind=permission:app=claude-code:title={perm_title_b64}:msg={perm_msg_b64}:id=agent' + $b); \
+                 Start-Sleep -Milliseconds 150; \
+                 [Console]::Write($e + ']133;C' + $b + 'SUB' + $e + ']133;D;7' + $b); \
+                 Start-Sleep -Milliseconds 200; \
+                 [Console]::Write($e + ']7501;state=done:app=clippy:msg={done_msg_b64}:id=lint' + $b); \
+                 Start-Sleep -Milliseconds 150; \
+                 [Console]::Write($e + ']133;A' + $b); \
+                 Start-Sleep -Seconds 15",
+            ),
+        ],
+    );
+    #[cfg(not(windows))]
+    let (command, args) = (
+        "/bin/sh".to_owned(),
+        vec![
+            "-c".to_owned(),
+            format!(
+                "printf '\\033]7501;state=working:app=cargo:progress=42:title={title_b64}:msg={msg_b64}:id=build\\007'; \
+                 sleep 0.15; \
+                 printf '\\033]133;C\\007STEP1\\033]133;D;0\\007'; \
+                 sleep 0.15; \
+                 printf '\\033]7501;state=blocked:kind=permission:app=claude-code:title={perm_title_b64}:msg={perm_msg_b64}:id=agent\\007'; \
+                 sleep 0.15; \
+                 printf '\\033]133;C\\007SUB\\033]133;D;7\\007'; \
+                 sleep 0.2; \
+                 printf '\\033]7501;state=done:app=clippy:msg={done_msg_b64}:id=lint\\007'; \
+                 sleep 0.15; \
+                 printf '\\033]133;A\\007'; \
+                 sleep 15",
+            ),
+        ],
+    );
+
+    send_session(
+        &mut ws,
+        json!({
+            "type": "create_terminal_request",
+            "requestId": "create-osc7501-e2e",
+            "cwd": cwd,
+            "command": command,
+            "args": args,
+            "size": { "rows": 24, "cols": 80 },
+        }),
+    )
+    .await;
+    let created =
+        recv_session_matching(&mut ws, "create_terminal_response", Duration::from_secs(10)).await;
+    let terminal_id = created["payload"]["terminal"]["terminalId"]
+        .as_str()
+        .expect("terminalId")
+        .to_owned();
+
+    let mut saw_working_42 = false;
+    let mut saw_d_kept_working = false;
+    let mut saw_blocked_perm = false;
+    let mut saw_d_kept_needs_input = false;
+    let mut saw_prompt_preserved_done = false;
+    let mut saw_needs_input_attention = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline
+        && !(saw_working_42
+            && saw_d_kept_working
+            && saw_blocked_perm
+            && saw_d_kept_needs_input
+            && saw_prompt_preserved_done
+            && saw_needs_input_attention)
+    {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(remaining, ws.next()).await else {
+            break;
+        };
+        let Message::Text(txt) = msg else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+            continue;
+        };
+        let inner = v.get("message").unwrap_or(&v);
+        match inner.get("type").and_then(Value::as_str) {
+            Some("terminals_changed")
+                if inner["payload"]["terminalId"].as_str() == Some(terminal_id.as_str()) =>
+            {
+                let term = &inner["payload"]["terminal"];
+                if term["activityState"].as_str() == Some("working")
+                    && term["programApp"].as_str() == Some("cargo")
+                    && term["progress"].as_u64() == Some(42)
+                    && term["statusTitle"].as_str() == Some("Build")
+                    && term["statusMessage"].as_str() == Some("Compiling workspace")
+                {
+                    saw_working_42 = true;
+                    if term["lastExitCode"].as_i64() == Some(0)
+                        && term.get("attentionReason").is_none()
+                    {
+                        saw_d_kept_working = true;
+                    }
+                }
+                if term["activityState"].as_str() == Some("idle")
+                    && term["attentionReason"].as_str() == Some("needs_input")
+                    && term["blockedKind"].as_str() == Some("permission")
+                    && term["programApp"].as_str() == Some("claude-code")
+                    && term["statusTitle"].as_str() == Some("Tool approval")
+                    && term["statusMessage"].as_str() == Some("Allow cargo test?")
+                {
+                    saw_blocked_perm = true;
+                    if term["lastExitCode"].as_i64() == Some(7) {
+                        saw_d_kept_needs_input = true;
+                    }
+                }
+                if saw_d_kept_needs_input
+                    && term["activityState"].as_str() == Some("idle")
+                    && term.get("blockedKind").is_none()
+                    && term.get("progress").is_none()
+                    && term["programApp"].as_str() == Some("clippy")
+                    && term["statusMessage"].as_str() == Some("Lint passed")
+                {
+                    saw_prompt_preserved_done = true;
+                }
+            }
+            Some("terminal_attention_required")
+                if inner["payload"]["terminalId"].as_str() == Some(terminal_id.as_str())
+                    && inner["payload"]["reason"].as_str() == Some("needs_input") =>
+            {
+                assert_eq!(
+                    inner["payload"]["activity"]["blockedKind"].as_str(),
+                    Some("permission")
+                );
+                saw_needs_input_attention = true;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_working_42, "expected OSC 7501 working progress=42");
+    assert!(
+        saw_d_kept_working,
+        "OSC 133 D must NOT transition terminal to idle while OSC 7501 working is active"
+    );
+    assert!(
+        saw_blocked_perm,
+        "expected OSC 7501 blocked(permission) summary on DaemonTerminalInfo"
+    );
+    assert!(
+        saw_d_kept_needs_input,
+        "OSC 133 D must NOT clear active needs_input attention"
+    );
+    assert!(
+        saw_needs_input_attention,
+        "expected terminal_attention_required(needs_input)"
+    );
+    assert!(
+        saw_prompt_preserved_done,
+        "OSC 133 A (PromptStart) must clear working/blocked while preserving done record"
+    );
+
+    // Verify legacy Paseo client struct (ignoring unknown optional fields) deserializes cleanly!
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyPaseoTerminalInfo {
+        terminal_id: String,
+        activity_state: String,
+        alive: bool,
+    }
+    let live_info = state
+        .terminals
+        .get_terminal(&terminal_id)
+        .expect("terminal present");
+    let raw_json = serde_json::to_value(&live_info).unwrap();
+    let legacy: LegacyPaseoTerminalInfo = serde_json::from_value(raw_json)
+        .expect("legacy Paseo client must ignore optional OSC 7501 fields cleanly");
+    assert_eq!(legacy.terminal_id, terminal_id);
+    assert_eq!(legacy.activity_state, "idle");
+    assert!(legacy.alive);
+
+    state.terminals.shutdown(false);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn osc7501_program_status_and_exit_code_survive_keep_terminals_daemon_restart() {
+    use base64::Engine as _;
+
+    let home = TempDir::new().unwrap();
+    let (server1, state1) = start_daemon_server(&home).await;
+    let addr1 = server1.local_addr();
+    let mut ws1 = connect_ws(addr1, true).await;
+    let cwd = home.path().to_string_lossy().into_owned();
+
+    let title_b64 = base64::engine::general_purpose::STANDARD.encode("Approval");
+    let msg_b64 = base64::engine::general_purpose::STANDARD.encode("Allow bash?");
+
+    #[cfg(windows)]
+    let (command, args) = (
+        "powershell.exe".to_owned(),
+        vec![
+            "-NoLogo".to_owned(),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            format!(
+                "$e=[char]27; $b=[char]7; \
+                 [Console]::Write($e + ']133;C' + $b + 'RUN' + $e + ']133;D;13' + $b); \
+                 [Console]::Write($e + ']7501;state=blocked:kind=permission:app=claude-code:progress=65:title={title_b64}:msg={msg_b64}:id=agent/tool' + $b); \
+                 Start-Sleep -Seconds 30",
+            ),
+        ],
+    );
+    #[cfg(not(windows))]
+    let (command, args) = (
+        "/bin/sh".to_owned(),
+        vec![
+            "-c".to_owned(),
+            format!(
+                "printf '\\033]133;C\\007RUN\\033]133;D;13\\007'; \
+                 printf '\\033]7501;state=blocked:kind=permission:app=claude-code:progress=65:title={title_b64}:msg={msg_b64}:id=agent/tool\\007'; \
+                 sleep 30",
+            ),
+        ],
+    );
+
+    send_session(
+        &mut ws1,
+        json!({
+            "type": "create_terminal_request",
+            "requestId": "create-keep-osc7501",
+            "cwd": cwd,
+            "command": command,
+            "args": args,
+            "size": { "rows": 24, "cols": 80 },
+        }),
+    )
+    .await;
+    let created = recv_session_matching(
+        &mut ws1,
+        "create_terminal_response",
+        Duration::from_secs(10),
+    )
+    .await;
+    let terminal_id = created["payload"]["terminal"]["terminalId"]
+        .as_str()
+        .expect("terminalId")
+        .to_owned();
+
+    // Wait until daemon 1 observes the blocked permission + progress + last_exit_code state.
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(info) = state1.terminals.get_terminal(&terminal_id)
+            && info.blocked_kind.as_deref() == Some("permission")
+            && info.progress == Some(65)
+            && info.attention_reason.as_deref() == Some("needs_input")
+            && info.last_exit_code == Some(13)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "daemon 1 did not observe OSC 7501 blocked state before restart: {:?}",
+            state1.terminals.get_terminal(&terminal_id)
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Stop daemon 1 with `--keep-terminals` (keep_terminals = true).
+    drop(ws1);
+    state1.terminals.shutdown(true);
+    server1.shutdown().await;
+
+    // Start fresh daemon 2 on the same `$LYREL_HOME` — `adopt_existing_workers` must restore
+    // active OSC 7501 program status, attention, and last_exit_code from the surviving worker!
+    let (server2, state2) = start_daemon_server(&home).await;
+    let adopted = state2
+        .terminals
+        .get_terminal(&terminal_id)
+        .expect("surviving terminal adopted by daemon 2");
+    assert!(adopted.alive);
+    assert_eq!(adopted.activity_state, "idle");
+    assert!(adopted.requires_attention);
+    assert_eq!(adopted.attention_reason.as_deref(), Some("needs_input"));
+    assert_eq!(adopted.blocked_kind.as_deref(), Some("permission"));
+    assert_eq!(adopted.progress, Some(65));
+    assert_eq!(adopted.program_app.as_deref(), Some("claude-code"));
+    assert_eq!(adopted.status_title.as_deref(), Some("Approval"));
+    assert_eq!(adopted.status_message.as_deref(), Some("Allow bash?"));
+    assert_eq!(adopted.last_exit_code, Some(13));
+
+    // Also verify over WS `list_terminals_request`.
+    let mut ws2 = connect_ws(server2.local_addr(), true).await;
+    send_session(
+        &mut ws2,
+        json!({ "type": "list_terminals_request", "requestId": "list-after-restart", "cwd": cwd }),
+    )
+    .await;
+    let listed =
+        recv_session_matching(&mut ws2, "list_terminals_response", Duration::from_secs(5)).await;
+    let found = listed["payload"]["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["terminalId"].as_str() == Some(terminal_id.as_str()))
+        .expect("adopted terminal in list_terminals_response");
+    assert_eq!(found["blockedKind"].as_str(), Some("permission"));
+    assert_eq!(found["progress"].as_u64(), Some(65));
+    assert_eq!(found["attentionReason"].as_str(), Some("needs_input"));
+    assert_eq!(found["programApp"].as_str(), Some("claude-code"));
+    assert_eq!(found["statusTitle"].as_str(), Some("Approval"));
+    assert_eq!(found["statusMessage"].as_str(), Some("Allow bash?"));
+    assert_eq!(found["lastExitCode"].as_i64(), Some(13));
+
+    state2.terminals.shutdown(false);
+    server2.shutdown().await;
+}
+
+#[tokio::test]
+async fn capture_terminal_handles_over_4mib_scrollback_without_dropping_worker_ipc() {
+    let home = TempDir::new().unwrap();
+    let (server, state) = start_daemon_server(&home).await;
+    let addr = server.local_addr();
+    let mut ws = connect_ws(addr, true).await;
+    let cwd = home.path().to_string_lossy().into_owned();
+
+    // Emit > 4.5 MiB of scrollback (4,600 lines x ~1,040 bytes each on a 1,100-column PTY)
+    // so both plain and raw replay snapshots exceed the 4 MiB Tier 1 single-frame IPC limit.
+    #[cfg(windows)]
+    let (command, args) = (
+        "powershell.exe".to_owned(),
+        vec![
+            "-NoLogo".to_owned(),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            "$pad = 'A' * 1020; \
+             $sb = [System.Text.StringBuilder]::new(110000); \
+             for ($i = 0; $i -lt 4600; $i++) { \
+               [void]$sb.AppendFormat('BIG_{0:D4}_{1}' + [Environment]::NewLine, $i, $pad); \
+               if ($i % 100 -eq 99) { [Console]::Write($sb.ToString()); [void]$sb.Clear(); } \
+             } \
+             [Console]::WriteLine('BIG_CAPTURE_END_MARKER'); \
+             Start-Sleep -Seconds 30"
+                .to_owned(),
+        ],
+    );
+    #[cfg(not(windows))]
+    let (command, args) = (
+        "/bin/sh".to_owned(),
+        vec![
+            "-c".to_owned(),
+            "pad=$(printf '%01020d' 0 | tr 0 A); \
+             i=0; while [ $i -lt 4600 ]; do printf 'BIG_%04d_%s\\n' $i \"$pad\"; i=$((i+1)); done; \
+             echo BIG_CAPTURE_END_MARKER; \
+             sleep 30"
+                .to_owned(),
+        ],
+    );
+
+    send_session(
+        &mut ws,
+        json!({
+            "type": "create_terminal_request",
+            "requestId": "create-big-capture",
+            "cwd": cwd,
+            "command": command,
+            "args": args,
+            "size": { "rows": 24, "cols": 1100 },
+        }),
+    )
+    .await;
+    let created =
+        recv_session_matching(&mut ws, "create_terminal_response", Duration::from_secs(10)).await;
+    let terminal_id = created["payload"]["terminal"]["terminalId"]
+        .as_str()
+        .expect("terminalId")
+        .to_owned();
+
+    // Subscribe and wait until the terminal finishes printing all 4,600 lines.
+    send_session(
+        &mut ws,
+        json!({
+            "type": "subscribe_terminal_request",
+            "requestId": "sub-big-capture",
+            "terminalId": terminal_id,
+        }),
+    )
+    .await;
+    let sub_resp = recv_session_matching(
+        &mut ws,
+        "subscribe_terminal_response",
+        Duration::from_secs(10),
+    )
+    .await;
+    let slot = sub_resp["payload"]["slot"].as_u64().unwrap() as u8;
+    wait_for_binary_output(
+        &mut ws,
+        slot,
+        "BIG_CAPTURE_END_MARKER",
+        Duration::from_secs(20),
+    )
+    .await;
+
+    // 1. Plain capture (`strip_ansi = true`) > 4 MiB succeeds via chunked replay.
+    let plain = state
+        .terminals
+        .capture_terminal(&terminal_id, None, None, true)
+        .await
+        .expect("plain >4 MiB capture must succeed");
+    assert!(
+        plain.len() > 4 * 1024 * 1024,
+        "expected > 4 MiB plain capture, got {} bytes",
+        plain.len()
+    );
+    assert!(plain.contains("BIG_CAPTURE_END_MARKER"));
+    assert!(
+        !plain.starts_with('{'),
+        "ReplayBegin JSON metadata must not leak into captured text"
+    );
+    assert!(
+        !plain.contains('\x1b'),
+        "plain capture must contain zero ANSI escape sequences"
+    );
+
+    // 2. Raw capture (`strip_ansi = false`) > 4 MiB succeeds via chunked replay too.
+    let raw = state
+        .terminals
+        .capture_terminal(&terminal_id, None, None, false)
+        .await
+        .expect("raw >4 MiB capture must succeed");
+    assert!(
+        raw.len() > 4 * 1024 * 1024,
+        "expected > 4 MiB raw capture, got {} bytes",
+        raw.len()
+    );
+    assert!(raw.contains("BIG_CAPTURE_END_MARKER"));
+    assert!(
+        !raw.starts_with('{'),
+        "ReplayBegin JSON metadata must not leak into raw captured text"
+    );
+
+    // 3. Worker IPC connection must remain healthy after >4 MiB captures.
+    let listed = state
+        .terminals
+        .list_terminals(None, None)
+        .await
+        .expect("worker IPC must stay connected after >4 MiB capture");
+    assert!(
+        listed
+            .iter()
+            .any(|t| t.terminal_id == terminal_id && t.alive)
+    );
+
+    state.terminals.shutdown(false);
+    server.shutdown().await;
+}

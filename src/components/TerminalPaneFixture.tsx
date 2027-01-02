@@ -1,4 +1,4 @@
-import { cleanup, mount, signal, Storage, Text, View, type JSX } from "nsh";
+import { Clipboard, cleanup, mount, signal, Storage, Text, View, type JSX } from "nsh";
 import { DesktopDaemon, HostRuntime, type HostApi, type TerminalInfoDto, type TerminalStreamEventDto } from "lyrel-native";
 import { COMMAND_IDS, commandBus, GLOBAL_NON_OVERLAY_WHEN } from "../actions";
 import { applyPresetTheme, Button, DockArea, type DockAreaLayout } from "../ui";
@@ -34,6 +34,12 @@ interface TerminalFixtureConfig {
   useDockArea?: boolean;
   listTerminalsDelayMs?: number;
   secondPane?: boolean;
+  mockCommandOutput?: {
+    output: string | null;
+    exitCode: number | null;
+    running: boolean;
+    truncated: boolean;
+  };
 }
 
 export default function TerminalPaneFixture(): JSX.Element {
@@ -46,15 +52,36 @@ export default function TerminalPaneFixture(): JSX.Element {
   const shortcutFiredCount = signal(0);
   const newTabCommandCount = signal(0);
   const createdCommands = signal<string[]>([]);
+  const createdCwds = signal<string[]>([]);
   const sentInputs = signal<string[]>([]);
+  const sentPalettes = signal<Array<{ terminalId: string; background?: string; foreground?: string; ansiCount: number }>>([]);
   const splitLog = signal<string[]>([]);
+  const splitCwdLog = signal<string[]>([]);
   const lastTitle = signal<string>("none");
+  const lastCwd = signal<string>("none");
+  const focusAckCount = signal(0);
   const closeCount = signal(0);
+  const clipboardSnapshot = signal<string>("unset");
   const paneMounted = signal(true);
   const daemonStopped = signal(false);
   const fixtureError = signal<string | null>(null);
   const dockActiveTab = signal<"term" | "other">("term");
   let startedDaemonHome: string | null = null;
+  let emitMockCwdChange: ((nextCwd: string | null) => void) | null = null;
+  let emitMockAttention: ((reason: "finished" | "needs_input") => void) | null = null;
+  let emitMockProgramStatus:
+    | ((opts: {
+        targetIndex?: number;
+        activityState: string;
+        requiresAttention: boolean;
+        attentionReason?: string | null;
+        programApp?: string | null;
+        blockedKind?: string | null;
+        progress?: number | null;
+        statusTitle?: string | null;
+        statusMessage?: string | null;
+      }) => void)
+    | null = null;
 
   const createMockApi = (cfg: TerminalFixtureConfig): HostApi => {
     let seq = 0;
@@ -83,6 +110,83 @@ export default function TerminalPaneFixture(): JSX.Element {
     const emit = (ev: TerminalStreamEventDto) => {
       for (const cb of listeners) cb(ev);
     };
+    emitMockCwdChange = (nextCwd: string | null) => {
+      const target = terminals[terminals.length - 1];
+      if (!target) return;
+      const updated: TerminalInfoDto = { ...target, cwd: nextCwd };
+      terminals[terminals.length - 1] = updated;
+      const payload: Record<string, unknown> = {
+        terminalId: updated.terminalId,
+        removed: false,
+        terminal: {
+          terminalId: updated.terminalId,
+          title: updated.title,
+          alive: updated.alive,
+          rows: updated.rows,
+          cols: updated.cols,
+          ...(nextCwd ? { cwd: nextCwd } : {}),
+        },
+      };
+      emit({
+        kind: "changed",
+        hostId: "mock",
+        terminalId: updated.terminalId,
+        data: JSON.stringify(payload),
+      });
+    };
+    emitMockProgramStatus = (opts) => {
+      const idx = opts.targetIndex ?? 0;
+      const target = terminals[idx];
+      if (!target) return;
+      const updated: TerminalInfoDto = {
+        ...target,
+        activityState: opts.activityState,
+        requiresAttention: opts.requiresAttention,
+        attentionReason: opts.attentionReason ?? null,
+        programApp: opts.programApp ?? null,
+        blockedKind: opts.blockedKind ?? null,
+        progress: opts.progress ?? null,
+        statusTitle: opts.statusTitle ?? null,
+        statusMessage: opts.statusMessage ?? null,
+      };
+      terminals[idx] = updated;
+      const termPayload: Record<string, unknown> = {
+        terminalId: updated.terminalId,
+        title: updated.title,
+        alive: updated.alive,
+        rows: updated.rows,
+        cols: updated.cols,
+        activityState: updated.activityState,
+        requiresAttention: updated.requiresAttention,
+        ...(updated.cwd ? { cwd: updated.cwd } : {}),
+        ...(updated.attentionReason ? { attentionReason: updated.attentionReason } : {}),
+        ...(updated.programApp ? { programApp: updated.programApp } : {}),
+        ...(updated.blockedKind ? { blockedKind: updated.blockedKind } : {}),
+        ...(typeof updated.progress === "number" ? { progress: updated.progress } : {}),
+        ...(updated.statusTitle ? { statusTitle: updated.statusTitle } : {}),
+        ...(updated.statusMessage ? { statusMessage: updated.statusMessage } : {}),
+      };
+      emit({
+        kind: "changed",
+        hostId: "mock",
+        terminalId: updated.terminalId,
+        data: JSON.stringify({
+          terminalId: updated.terminalId,
+          removed: false,
+          terminal: termPayload,
+        }),
+      });
+    };
+    emitMockAttention = (reason) => {
+      const target = terminals[0];
+      if (!target) return;
+      emit({
+        kind: "attention",
+        hostId: "mock",
+        terminalId: target.terminalId,
+        reason,
+      });
+    };
     const mock = {
       listTerminalProfiles: async () => [
         { id: "pwsh", label: "PowerShell 7", command: "pwsh.exe", args: ["-NoLogo"], shell: "powershell", builtin: true },
@@ -97,14 +201,16 @@ export default function TerminalPaneFixture(): JSX.Element {
         }
         return workspaceId ? terminals.filter((t) => t.workspaceId === workspaceId) : [...terminals];
       },
-      createTerminal: async (opts: { command?: string; profileId?: string; rows?: number; cols?: number; name?: string; workspaceId?: string }) => {
+      createTerminal: async (opts: { cwd?: string; command?: string; profileId?: string; rows?: number; cols?: number; name?: string; workspaceId?: string }) => {
         seq += 1;
         const cmd = opts.command || opts.profileId || "zsh";
+        const launchCwd = opts.cwd ?? cfg.cwd;
         createdCommands.update((prev) => [...prev, cmd]);
+        createdCwds.update((prev) => [...prev, launchCwd]);
         const info: TerminalInfoDto = {
           terminalId: `mock-term-${seq}`,
           title: opts.name || cmd,
-          cwd: cfg.cwd,
+          cwd: launchCwd,
           workspaceId: opts.workspaceId ?? cfg.workspaceId ?? null,
           profileId: opts.profileId ?? null,
           pid: 1000 + seq,
@@ -140,12 +246,36 @@ export default function TerminalPaneFixture(): JSX.Element {
       sendTerminalInput: async (_terminalId: string, data: string) => {
         sentInputs.update((prev) => [...prev, data]);
       },
+      sendTerminalPalette: async (
+        terminalId: string,
+        palette: { background?: string; foreground?: string; ansi?: unknown[] },
+      ) => {
+        sentPalettes.update((prev) => [
+          ...prev,
+          {
+            terminalId,
+            background: palette?.background,
+            foreground: palette?.foreground,
+            ansiCount: Array.isArray(palette?.ansi) ? palette.ansi.length : 0,
+          },
+        ]);
+      },
       resizeTerminal: async () => {},
-      focusTerminal: async () => ({
-        terminalId: terminals[0]?.terminalId ?? "mock",
-        state: "idle",
-        requiresAttention: false,
-      }),
+      focusTerminal: async () => {
+        focusAckCount.update((n) => n + 1);
+        return {
+          terminalId: terminals[0]?.terminalId ?? "mock",
+          state: "idle",
+          requiresAttention: false,
+        };
+      },
+      getTerminalCommandOutput: async () =>
+        cfg.mockCommandOutput ?? {
+          output: null,
+          exitCode: null,
+          running: false,
+          truncated: false,
+        },
       killTerminal: async (terminalId: string) => {
         const idx = terminals.findIndex((t) => t.terminalId === terminalId);
         const removed = idx >= 0 ? terminals.splice(idx, 1)[0] : terminals[0];
@@ -243,21 +373,49 @@ export default function TerminalPaneFixture(): JSX.Element {
         <Text testID="fixture-event-log" class="text-xs text-muted-foreground">
           {`events:${eventLog()}`}
         </Text>
+        <Text testID="fixture-focus-ack-count" class="text-xs text-muted-foreground tabular-nums">
+          {`focusAck:${focusAckCount()}`}
+        </Text>
         <Text testID="fixture-commands-log" class="text-xs text-muted-foreground">
           {`commands:${createdCommands().join(",")}`}
+        </Text>
+        <Text testID="fixture-created-cwds-log" class="text-xs text-muted-foreground">
+          {`createdCwds:${createdCwds().join(",")}`}
         </Text>
         <Text testID="fixture-inputs-log" class="text-xs text-muted-foreground">
           {`inputs:${JSON.stringify(sentInputs())}`}
         </Text>
+        <Text testID="fixture-palettes-log" class="text-xs text-muted-foreground">
+          {`palettes:${JSON.stringify(sentPalettes())}`}
+        </Text>
         <Text testID="fixture-splits-log" class="text-xs text-muted-foreground">
           {`splits:${splitLog().join(",")}`}
+        </Text>
+        <Text testID="fixture-split-cwds-log" class="text-xs text-muted-foreground">
+          {`splitCwds:${splitCwdLog().join(",")}`}
         </Text>
         <Text testID="fixture-title-log" class="text-xs text-muted-foreground">
           {`title:${lastTitle()}`}
         </Text>
+        <Text testID="fixture-cwd-log" class="text-xs text-muted-foreground">
+          {`cwd:${lastCwd()}`}
+        </Text>
         <Text testID="fixture-close-count" class="text-xs text-muted-foreground tabular-nums">
           {`close:${closeCount()}`}
         </Text>
+        <Text testID="fixture-clipboard-text" class="text-xs text-muted-foreground">
+          {`clip:${clipboardSnapshot()}`}
+        </Text>
+        <Button
+          testID="fixture-read-clipboard-btn"
+          size="sm"
+          variant="ghost"
+          onPress={() => {
+            void Clipboard.readText().then((txt) => clipboardSnapshot.set(txt));
+          }}
+        >
+          ReadClipboard
+        </Button>
         <Button
           testID="fixture-trigger-shortcut-btn"
           size="sm"
@@ -291,6 +449,14 @@ export default function TerminalPaneFixture(): JSX.Element {
           DarkTheme
         </Button>
         <Button
+          testID="fixture-light-theme-btn"
+          size="sm"
+          variant="ghost"
+          onPress={() => applyPresetTheme("light")}
+        >
+          LightTheme
+        </Button>
+        <Button
           testID="fixture-dock-other-btn"
           size="sm"
           variant="ghost"
@@ -298,6 +464,148 @@ export default function TerminalPaneFixture(): JSX.Element {
         >
           SwitchTab
         </Button>
+        <Button
+          testID="fixture-emit-osc7-cwd-btn"
+          size="sm"
+          variant="ghost"
+          onPress={() => emitMockCwdChange?.("C:\\Users\\dev\\repo\\packages\\web")}
+        >
+          EmitCwd
+        </Button>
+        <Button
+          testID="fixture-emit-clear-cwd-btn"
+          size="sm"
+          variant="ghost"
+          onPress={() => emitMockCwdChange?.(null)}
+        >
+          ClearCwd
+        </Button>
+        <Button
+          testID="fixture-ps-working-btn"
+          variant="ghost"
+          size="sm"
+          onPress={() =>
+            emitMockProgramStatus?.({
+              targetIndex: 0,
+              activityState: "working",
+              requiresAttention: false,
+              programApp: "cargo",
+              progress: 42,
+              statusTitle: "Build",
+              statusMessage: "Compiling workspace",
+            })
+          }
+        >
+          PSWork
+        </Button>
+        <Button
+          testID="fixture-ps-blocked-perm-btn"
+          variant="ghost"
+          size="sm"
+          onPress={() =>
+            emitMockProgramStatus?.({
+              targetIndex: 0,
+              activityState: "idle",
+              requiresAttention: true,
+              attentionReason: "needs_input",
+              programApp: "claude-code",
+              blockedKind: "permission",
+              progress: 60,
+              statusTitle: "Tool approval",
+              statusMessage: "Allow running cargo test?",
+            })
+          }
+        >
+          PSPerm
+        </Button>
+        <Button
+          testID="fixture-ps-blocked-question-btn"
+          variant="ghost"
+          size="sm"
+          onPress={() =>
+            emitMockProgramStatus?.({
+              targetIndex: 0,
+              activityState: "idle",
+              requiresAttention: true,
+              attentionReason: "needs_input",
+              programApp: "opencode",
+              blockedKind: "question",
+              statusTitle: "Select target",
+              statusMessage: "Which workspace to deploy?",
+            })
+          }
+        >
+          PSQuest
+        </Button>
+        <Button
+          testID="fixture-ps-blocked-auth-btn"
+          variant="ghost"
+          size="sm"
+          onPress={() =>
+            emitMockProgramStatus?.({
+              targetIndex: 0,
+              activityState: "idle",
+              requiresAttention: true,
+              attentionReason: "needs_input",
+              programApp: "omp",
+              blockedKind: "auth",
+              statusTitle: "Login",
+              statusMessage: "Re-authenticate provider session",
+            })
+          }
+        >
+          PSAuth
+        </Button>
+        <Button
+          testID="fixture-ps-bg-tab-btn"
+          variant="ghost"
+          size="sm"
+          onPress={() =>
+            emitMockProgramStatus?.({
+              targetIndex: 1,
+              activityState: "idle",
+              requiresAttention: true,
+              attentionReason: "needs_input",
+              programApp: "claude-code",
+              blockedKind: "permission",
+              progress: 85,
+              statusTitle: "Background approval",
+              statusMessage: "Approve background build",
+            })
+          }
+        >
+          PSBg
+        </Button>
+        <Button
+          testID="fixture-ps-clear-btn"
+          variant="ghost"
+          size="sm"
+          onPress={() =>
+            emitMockProgramStatus?.({
+              targetIndex: 0,
+              activityState: "idle",
+              requiresAttention: false,
+            })
+          }
+        >
+          PSClear
+        </Button>
+        <View
+          testID="fixture-attn-finished-btn"
+          focusable={false}
+          class="rounded px-1.5 py-0.5"
+          onPress={() => emitMockAttention?.("finished")}
+        >
+          <Text class="text-xs text-muted-foreground">AttnFin</Text>
+        </View>
+        <View
+          testID="fixture-attn-needs-input-btn"
+          focusable={false}
+          class="rounded px-1.5 py-0.5"
+          onPress={() => emitMockAttention?.("needs_input")}
+        >
+          <Text class="text-xs text-muted-foreground">AttnNeed</Text>
+        </View>
         <Button
           testID="fixture-stop-daemon-btn"
           size="sm"
@@ -349,8 +657,12 @@ export default function TerminalPaneFixture(): JSX.Element {
             showToolbar={cfg.showToolbar ?? true}
             reducedMotion={cfg.reducedMotion}
             onTitleChange={(title) => lastTitle.set(title)}
+            onCwdChange={(cwd) => lastCwd.set(cwd ?? "null")}
             onClose={() => closeCount.update((n) => n + 1)}
-            onSplitTerminal={(dir) => splitLog.update((prev) => [...prev, dir])}
+            onSplitTerminal={(dir, inheritedCwd) => {
+              splitLog.update((prev) => [...prev, dir]);
+              splitCwdLog.update((prev) => [...prev, `${dir}:${inheritedCwd ?? ""}`]);
+            }}
             disposeApi={cfg.mockMode ? false : undefined}
             getApi={
               cfg.mockMode

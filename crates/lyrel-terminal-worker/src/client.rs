@@ -10,6 +10,8 @@ use crate::framing::{
     write_pty_binary,
 };
 use crate::ipc::{IpcError, IpcStream, connect_ipc};
+use crate::palette::TerminalPaletteSpec;
+use crate::vt::VtCommandOutput;
 
 /// Incoming frame decoded from a connected terminal worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +170,33 @@ impl WorkerClient {
             terminal_id: terminal_id.to_owned(),
             chunked,
             max_history_lines,
+            plain: false,
+        })
+    }
+
+    /// Requests a flushed, one-shot plain-text capture snapshot (`FormatOptions::plain().with_scrollback(true)`).
+    pub fn request_plain_capture(
+        &mut self,
+        terminal_id: &str,
+        chunked: Option<bool>,
+    ) -> Result<(), ClientError> {
+        self.send_control(&ControlMessage::RequestReplay {
+            terminal_id: terminal_id.to_owned(),
+            chunked,
+            max_history_lines: None,
+            plain: true,
+        })
+    }
+
+    /// Updates a terminal's default color palette for instant `OSC 10/11/12` replies.
+    pub fn set_palette(
+        &mut self,
+        terminal_id: &str,
+        palette: TerminalPaletteSpec,
+    ) -> Result<(), ClientError> {
+        self.send_control(&ControlMessage::SetPalette {
+            terminal_id: terminal_id.to_owned(),
+            palette,
         })
     }
 
@@ -211,6 +240,38 @@ impl WorkerClient {
             match self.read_next()? {
                 IncomingFrame::Control(ControlMessage::SetTitleAck { title, .. }) => {
                     return Ok(title);
+                }
+                IncomingFrame::Control(ControlMessage::Error { code, message }) => {
+                    return Err(ClientError::Remote { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// Calls `getCommandOutput` and waits for the most recent OSC 133 **Command zone** snapshot.
+    pub fn get_command_output(
+        &mut self,
+        terminal_id: &str,
+    ) -> Result<VtCommandOutput, ClientError> {
+        self.send_control(&ControlMessage::GetCommandOutput {
+            terminal_id: terminal_id.to_owned(),
+        })?;
+        loop {
+            match self.read_next()? {
+                IncomingFrame::Control(ControlMessage::GetCommandOutputResult {
+                    output,
+                    exit_code,
+                    running,
+                    truncated,
+                    ..
+                }) => {
+                    return Ok(VtCommandOutput {
+                        output,
+                        exit_code,
+                        running,
+                        truncated,
+                    });
                 }
                 IncomingFrame::Control(ControlMessage::Error { code, message }) => {
                     return Err(ClientError::Remote { code, message });

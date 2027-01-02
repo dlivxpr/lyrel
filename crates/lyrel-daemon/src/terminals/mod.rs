@@ -10,5 +10,4 @@ mod worker_ipc_client;
 pub use session_service::{
     CreateDaemonTerminalParams, DaemonTerminalInfo, ReplayStreamItem, ResizeOutcome,
     TerminalDaemonEvent, TerminalService, TerminalServiceConfig, TerminalServiceError,
-    strip_ansi_sequences,
 };

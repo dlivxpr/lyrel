@@ -17,8 +17,8 @@ use lyrel_terminal_worker::input_mode::TerminalInputModeTracker;
 use lyrel_terminal_worker::pty_manager::{PtyManager, SpawnTerminalParams};
 use lyrel_terminal_worker::records::{active_record_path, read_active_record};
 use lyrel_terminal_worker::vt::{
-    AlacrittyVtEngine, DEFAULT_CATCHUP_HISTORY_LINES, ReplayOptions, VtConfig, VtEngine,
-    VtFeedOutcome, VtReplaySnapshot,
+    DEFAULT_CATCHUP_HISTORY_LINES, ReplayOptions, RioVtEngine, VtConfig, VtEngine, VtFeedOutcome,
+    VtReplaySnapshot,
 };
 
 const WORKER_BIN: &str = env!("CARGO_BIN_EXE_lyrel-terminal-worker");
@@ -282,7 +282,7 @@ fn backpressure_tier1_tier2_tier3_isolation_units() {
 }
 
 struct PanickingVtEngine {
-    inner: AlacrittyVtEngine,
+    inner: RioVtEngine,
     panic_next_feed: bool,
     panic_next_serialize: bool,
 }
@@ -301,8 +301,8 @@ impl VtEngine for PanickingVtEngine {
             Err(_) => {
                 self.inner.reset();
                 VtFeedOutcome {
-                    title_changed: None,
                     reset_occurred: true,
+                    ..VtFeedOutcome::default()
                 }
             }
         }
@@ -395,12 +395,12 @@ fn catch_unwind_panic_resets_only_faulting_terminal_and_preserves_sibling() {
             let idx = spawned_cb.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if idx == 0 {
                 Box::new(PanickingVtEngine {
-                    inner: AlacrittyVtEngine::new(VtConfig::new(cols, rows)),
+                    inner: RioVtEngine::new(VtConfig::new(cols, rows)),
                     panic_next_feed: true,
                     panic_next_serialize: true,
                 })
             } else {
-                Box::new(AlacrittyVtEngine::new(VtConfig::new(cols, rows)))
+                Box::new(RioVtEngine::new(VtConfig::new(cols, rows)))
             }
         }));
 
@@ -606,7 +606,8 @@ fn worker_drops_stalled_controller_over_4mib_without_killing_pty() {
 
     // Stalled controller must have been disconnected (on macOS `setsockopt(SO_RCVTIMEO)` on an
     // already-closed Unix socket can itself return `EINVAL` / `InvalidInput`).
-    let mut stalled_disconnected = match stalled.set_read_timeout(Some(Duration::from_millis(200))) {
+    let mut stalled_disconnected = match stalled.set_read_timeout(Some(Duration::from_millis(200)))
+    {
         Ok(()) => false,
         Err(lyrel_terminal_worker::client::ClientError::Io(ref e))
             if matches!(

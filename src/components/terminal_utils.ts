@@ -5,6 +5,13 @@
  * - Shell-safe file drop/paste path escaping (POSIX, PowerShell, cmd)
  * - Mobile accessory synthetic key encoding (`Esc`, `Tab`, `Ctrl`, arrows)
  */
+import { t } from "nsh/i18n";
+import type {
+  TerminalBlockedKind,
+  TerminalProgramStatusSummary,
+} from "../store/workspace_tabs_store";
+
+export type { TerminalBlockedKind, TerminalProgramStatusSummary };
 
 export type TerminalShellKind = "bash" | "zsh" | "fish" | "powershell" | "cmd" | "posix";
 
@@ -377,3 +384,239 @@ export const AI_CLI_TERMINAL_PRESETS: readonly TerminalAiCliPreset[] = [
   { id: "opencode", label: "OpenCode", command: "opencode" },
   { id: "pi", label: "Pi", command: "pi" },
 ];
+
+/** Normalizes a raw `blockedKind` string into a valid OSC 7501 blocked kind or `null`. */
+export function normalizeBlockedKind(
+  raw: string | null | undefined,
+): TerminalBlockedKind | null {
+  if (raw === "permission" || raw === "question" || raw === "auth") {
+    return raw;
+  }
+  return null;
+}
+
+/** Formats the localized user-facing label for an OSC 7501 blocked reason kind. */
+export function formatBlockedKindLabel(kind: TerminalBlockedKind): string {
+  switch (kind) {
+    case "permission":
+      return t("terminal.programStatus.blockedPermission");
+    case "question":
+      return t("terminal.programStatus.blockedQuestion");
+    case "auth":
+      return t("terminal.programStatus.blockedAuth");
+  }
+}
+
+/** Validates and clamps an OSC 7501 progress percentage (`0..=100`), returning `null` if invalid. */
+export function normalizeProgramProgress(raw: number | null | undefined): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  if (raw < 0 || raw > 100) return null;
+  return Math.round(raw);
+}
+
+/** Returns the shared Lucide icon name for an OSC 7501 blocked kind. */
+export function blockedKindIcon(
+  kind: TerminalBlockedKind,
+): "shield-alert" | "help-circle" | "lock" {
+  switch (kind) {
+    case "permission":
+      return "shield-alert";
+    case "question":
+      return "help-circle";
+    case "auth":
+      return "lock";
+  }
+}
+
+/** Extracts a normalized compact OSC 7501 summary if any program-status field is active. */
+export function extractTerminalProgramStatus(
+  term:
+    | {
+        readonly activityState?: string;
+        readonly requiresAttention?: boolean;
+        readonly attentionReason?: string | null;
+        readonly programApp?: string | null;
+        readonly blockedKind?: string | null;
+        readonly progress?: number | null;
+        readonly statusMessage?: string | null;
+        readonly statusTitle?: string | null;
+      }
+    | null
+    | undefined,
+): TerminalProgramStatusSummary | null {
+  if (!term) return null;
+  const programApp = typeof term.programApp === "string" && term.programApp.trim().length > 0
+    ? term.programApp.trim()
+    : null;
+  const blockedKind = normalizeBlockedKind(term.blockedKind);
+  const progress = normalizeProgramProgress(term.progress);
+  const statusTitle = typeof term.statusTitle === "string" && term.statusTitle.trim().length > 0
+    ? term.statusTitle.trim()
+    : null;
+  const statusMessage =
+    typeof term.statusMessage === "string" && term.statusMessage.trim().length > 0
+      ? term.statusMessage.trim()
+      : null;
+  if (!programApp && !blockedKind && progress === null && !statusTitle && !statusMessage) {
+    return null;
+  }
+  return {
+    activityState: term.activityState,
+    requiresAttention: term.requiresAttention,
+    attentionReason: term.attentionReason ?? null,
+    programApp,
+    blockedKind,
+    progress,
+    statusMessage,
+    statusTitle,
+  };
+}
+
+/** Formats a compact tooltip string summarizing app, blocked reason, title, message, and progress. */
+export function formatProgramStatusTooltip(
+  summary: TerminalProgramStatusSummary | null | undefined,
+  blockedLabel?: string | null,
+): string | null {
+  if (!summary) return null;
+  const headParts: string[] = [];
+  if (summary.programApp) headParts.push(summary.programApp);
+  if (blockedLabel) headParts.push(blockedLabel);
+  if (summary.statusTitle) headParts.push(summary.statusTitle);
+  if (typeof summary.progress === "number") headParts.push(`${summary.progress}%`);
+  const head = headParts.join(" · ");
+  const msg = summary.statusMessage?.trim() || "";
+  if (head && msg) return `${head} — ${msg}`;
+  if (head) return head;
+  if (msg) return msg;
+  return null;
+}
+
+/** Parsed payload from a Paseo-compatible `terminals_changed` stream event (`kind: "changed"`). */
+export interface ParsedTerminalChangedPayload {
+  readonly terminalId?: string;
+  readonly removed: boolean;
+  readonly terminal?: {
+    readonly terminalId?: string;
+    readonly title?: string;
+    readonly cwd: string | null;
+    readonly rows?: number;
+    readonly cols?: number;
+    readonly alive?: boolean;
+    readonly exitCode?: number | null;
+    readonly latestRevision?: number;
+    readonly activityState?: string;
+    readonly requiresAttention?: boolean;
+    readonly attentionReason?: string | null;
+    readonly lastExitCode?: number | null;
+    readonly programApp: string | null;
+    readonly blockedKind: TerminalBlockedKind | null;
+    readonly progress: number | null;
+    readonly statusMessage: string | null;
+    readonly statusTitle: string | null;
+  };
+}
+
+function optTrimmedStr(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const trimmed = v.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Safely parses the JSON `data` string attached to a `TerminalStreamEventDto { kind: "changed" }`
+ * emitted for `terminals_changed` broadcasts.
+ *
+ * When `payload.terminal` is present and omits optional fields (`cwd`, `programApp`,
+ * `blockedKind`, `progress`, `statusMessage`, `statusTitle`), they resolve to `null` so
+ * cleared server-side state cleanly resets the UI.
+ */
+export function parseTerminalChangedPayload(
+  raw: string | null | undefined,
+): ParsedTerminalChangedPayload | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const obj = parsed as Record<string, unknown>;
+  const terminalId = typeof obj.terminalId === "string" ? obj.terminalId : undefined;
+  const removed = obj.removed === true;
+  const rawTerm = obj.terminal;
+  if (!rawTerm || typeof rawTerm !== "object") {
+    return { terminalId, removed };
+  }
+  const t = rawTerm as Record<string, unknown>;
+  const rawCwd = typeof t.cwd === "string" ? t.cwd.trim() : "";
+  const requiresAttention =
+    typeof t.requiresAttention === "boolean" ? t.requiresAttention : undefined;
+  const attentionReason =
+    typeof t.attentionReason === "string"
+      ? t.attentionReason
+      : t.attentionReason === null || requiresAttention === false
+        ? null
+        : undefined;
+  return {
+    terminalId,
+    removed,
+    terminal: {
+      terminalId: typeof t.terminalId === "string" ? t.terminalId : terminalId,
+      title: typeof t.title === "string" ? t.title : undefined,
+      cwd: rawCwd.length > 0 ? rawCwd : null,
+      rows: typeof t.rows === "number" ? t.rows : undefined,
+      cols: typeof t.cols === "number" ? t.cols : undefined,
+      alive: typeof t.alive === "boolean" ? t.alive : undefined,
+      exitCode:
+        typeof t.exitCode === "number" ? t.exitCode : t.exitCode === null ? null : undefined,
+      latestRevision: typeof t.latestRevision === "number" ? t.latestRevision : undefined,
+      activityState: typeof t.activityState === "string" ? t.activityState : undefined,
+      requiresAttention,
+      attentionReason,
+      lastExitCode:
+        typeof t.lastExitCode === "number"
+          ? t.lastExitCode
+          : t.lastExitCode === null
+            ? null
+            : undefined,
+      programApp: optTrimmedStr(t.programApp),
+      blockedKind: normalizeBlockedKind(typeof t.blockedKind === "string" ? t.blockedKind : null),
+      progress: normalizeProgramProgress(typeof t.progress === "number" ? t.progress : null),
+      statusMessage: optTrimmedStr(t.statusMessage),
+      statusTitle: optTrimmedStr(t.statusTitle),
+    },
+  };
+}
+
+/**
+ * Resolves the working directory for splitting or spawning a sibling terminal from an active
+ * terminal: prefers the active terminal's latest non-empty synced `cwd`, safely falling back to
+ * the owning **Workspace** root directory when unknown or cleared.
+ */
+export function resolveInheritedTerminalCwd(
+  activeCwd: string | null | undefined,
+  workspaceRootCwd: string,
+): string {
+  const trimmed = typeof activeCwd === "string" ? activeCwd.trim() : "";
+  return trimmed.length > 0 ? trimmed : workspaceRootCwd;
+}
+
+/**
+ * Formats a compact working directory label for toolbar/tab chips while keeping the full path
+ * available in tooltips and accessible labels.
+ */
+export function formatCompactCwdLabel(cwd: string | null | undefined): string | null {
+  if (typeof cwd !== "string") return null;
+  const trimmed = cwd.trim();
+  if (!trimmed) return null;
+  if (trimmed === "/" || /^[A-Za-z]:[\\/]?$/.test(trimmed)) {
+    return trimmed;
+  }
+  const normalized = trimmed.replace(/[\\/]+$/, "");
+  const parts = normalized.split(/[\\/]+/).filter((part) => part.length > 0);
+  if (parts.length <= 2) {
+    return trimmed;
+  }
+  return `…/${parts.slice(-2).join("/")}`;
+}

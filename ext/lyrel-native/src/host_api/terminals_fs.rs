@@ -18,9 +18,10 @@ use crate::runtime::engine_dispatch::{
 use crate::runtime::host_registry::core;
 use crate::runtime::send_host_rpc;
 use crate::terminal_bridge::{
-    CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
-    TerminalResizeIntentKind, TerminalStreamEventDto, TerminalSubscribeResultDto,
-    parse_capture_output, parse_terminal_activity, parse_terminal_list, parse_terminal_profiles,
+    CreateTerminalInputDto, TerminalActivityDto, TerminalCommandOutputDto, TerminalInfoDto,
+    TerminalProfileDto, TerminalResizeIntentKind, TerminalStreamEventDto,
+    TerminalSubscribeResultDto, parse_capture_output, parse_terminal_activity,
+    parse_terminal_command_output, parse_terminal_list, parse_terminal_profiles,
     parse_terminal_single, parse_terminal_subscribe_result,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -218,6 +219,42 @@ impl HostApi {
         }
     }
 
+    /// Synchronizes the semantic terminal color palette (`TerminalClientMessage::Palette`)
+    /// to the daemon -> detached **Terminal worker**.
+    pub(super) async fn send_terminal_palette_impl(
+        this: Instance<Self>,
+        terminal_id: String,
+        default_colors: Value,
+        intent: Option<String>,
+    ) -> Result<(), String> {
+        let host_id = host_id_from(&this)?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (host_id, terminal_id, default_colors, intent);
+            Err(feature_unavailable_error(
+                "HostApi.sendTerminalPalette",
+                "native WebSocket transport is unavailable in wasm32 native stub",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let conn = core().get_conn(&host_id)?;
+            let mut message = json!({
+                "type": "palette",
+                "defaultColors": default_colors,
+            });
+            if let Some(intent_val) = intent {
+                message["intent"] = Value::String(intent_val);
+            }
+            let msg = json!({
+                "type": "terminal_input",
+                "terminalId": terminal_id,
+                "message": message,
+            });
+            conn.send_session_notification(msg)
+        }
+    }
+
     /// Kills a managed **Terminal** (`kill_terminal_request`).
     pub(super) async fn kill_terminal_impl(
         this: Instance<Self>,
@@ -263,6 +300,26 @@ impl HostApi {
         }
         let resp = send_host_rpc(&host_id, msg, true, 10_000).await?;
         Ok(parse_capture_output(&resp))
+    }
+
+    /// Retrieves the clean output and status of the most recent OSC 133 **Command zone**
+    /// (`lyrel.terminal.command_output.request`).
+    pub(super) async fn get_terminal_command_output_impl(
+        this: Instance<Self>,
+        terminal_id: String,
+    ) -> Result<TerminalCommandOutputDto, String> {
+        let host_id = host_id_from(&this)?;
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.terminal.command_output.request",
+                "terminalId": terminal_id,
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_terminal_command_output(&resp))
     }
 
     /// Lists available **Terminal profiles** (`lyrel.terminal_profile.list.request`).

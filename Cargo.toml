@@ -27,10 +27,10 @@ serde_yaml_ng = "0.10"
 [profile.dev]
 debug = "line-tables-only"
 
-[profile.dev.package.alacritty_terminal]
+[profile.dev.package.rio-vt]
 opt-level = 3
 
-[profile.dev.package.vte]
+[profile.dev.package.lz4_flex]
 opt-level = 3
 
 [profile.dev.package.argon2]

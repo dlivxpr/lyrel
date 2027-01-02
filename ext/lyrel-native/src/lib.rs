@@ -29,6 +29,7 @@ pub mod push_bridge;
 pub mod qr_codec;
 pub mod qr_scanner;
 pub mod replica_cache;
+pub mod rio_terminal;
 pub mod runtime;
 pub mod secure_store;
 pub mod ssh_tunnel;
@@ -164,6 +165,9 @@ pub use push_bridge::{
 };
 pub use qr_codec::{ParsedPairingLinkDto, QrCodec};
 pub use qr_scanner::QrScanner;
+pub use rio_terminal::{
+    RioTerminalSurface, RioTerminalSurfaceApi, RioTerminalSurfaceEvent, RioTerminalSurfaceProps,
+};
 pub use runtime::{
     AddHostInputDto, CacheStatsDto, HostConnectionState, HostListSnapshot, HostRuntime,
     HostSummaryDto, HostTransportKind, MergedWorkspaceLabelDto, RemoveHostResultDto,
@@ -172,8 +176,9 @@ pub use runtime::{
 pub use secure_store::SecureStore;
 pub use svg_sanitize::{PluginSvgCache, SvgIcon};
 pub use terminal_bridge::{
-    CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
-    TerminalResizeIntentKind, TerminalStreamEventDto, TerminalSubscribeResultDto,
+    CreateTerminalInputDto, TerminalActivityDto, TerminalCommandOutputDto, TerminalInfoDto,
+    TerminalProfileDto, TerminalResizeIntentKind, TerminalStreamEventDto,
+    TerminalSubscribeResultDto,
 };
 pub use timeline_reducer::{
     PaneFindMatchDto, PaneFindResultDto, TimelineBatchDto, TimelineItemDto, TimelineReducer,
@@ -192,6 +197,7 @@ fn native_windows_components(components: &nsh_platform_windows::Components) {
 fn native(registry: &mut Registry) {
     registry
         .register::<Badge>()
+        .register::<RioTerminalSurface>()
         .module::<Format>()
         .module::<CryptoContract>()
         .module::<ProtocolContract>()

@@ -13,9 +13,17 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::framing::{PtyBinaryFrame, TerminalInfo};
+use crate::framing::{
+    CommandZonePhase, ProgramStatusEvent, ProgramStatusReport, ProgramStatusState, PtyBinaryFrame,
+    TerminalInfo,
+};
+use crate::input_mode::VtProtocolEvent;
+use crate::palette::TerminalPaletteSpec;
 use crate::records::now_iso8601;
-use crate::vt::{AlacrittyVtEngine, ReplayOptions, VtConfig, VtEngine, VtReplaySnapshot};
+use crate::vt::{
+    ReplayOptions, RioVtEngine, VtCommandOutput, VtConfig, VtEngine, VtHistoryMemory,
+    VtReplaySnapshot,
+};
 
 /// Callback invoked whenever a terminal emits raw PTY output bytes.
 pub type OutputCallback = Arc<dyn Fn(PtyBinaryFrame) + Send + Sync>;
@@ -25,6 +33,15 @@ pub type ExitCallback = Arc<dyn Fn(TerminalExitEvent) + Send + Sync>;
 
 /// Callback invoked when an OSC title sequence changes a terminal's display title.
 pub type TitleChangeCallback = Arc<dyn Fn(TerminalTitleEvent) + Send + Sync>;
+
+/// Callback invoked when an OSC 7 or OSC 9;9 sequence updates or clears a terminal's working directory.
+pub type CwdChangeCallback = Arc<dyn Fn(TerminalCwdEvent) + Send + Sync>;
+
+/// Callback invoked when an OSC 133 **Command zone** lifecycle transition occurs.
+pub type CommandEventCallback = Arc<dyn Fn(TerminalCommandZoneEvent) + Send + Sync>;
+
+/// Callback invoked when an OSC 7501 **Program status** report or lifecycle event occurs.
+pub type ProgramStatusCallback = Arc<dyn Fn(TerminalProgramStatusEvent) + Send + Sync>;
 
 /// Callback invoked when `catch_unwind` isolates a VT panic and resets a single terminal.
 pub type FaultResetCallback = Arc<dyn Fn(TerminalFaultEvent) + Send + Sync>;
@@ -57,6 +74,49 @@ pub struct TerminalTitleEvent {
     /// Updated display title.
     pub title: String,
     /// Revision associated with the title change boundary.
+    pub revision: u64,
+}
+
+/// Event payload emitted when an OSC 7 or OSC 9;9 sequence updates or clears a terminal's working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalCwdEvent {
+    /// Domain terminal identifier.
+    pub terminal_id: String,
+    /// Numeric binary frame slot.
+    pub terminal_slot: u32,
+    /// Updated working directory, or `None` when cleared.
+    pub cwd: Option<String>,
+    /// Revision associated with the working directory change boundary.
+    pub revision: u64,
+}
+
+/// Event payload emitted when an OSC 133 **Command zone** lifecycle transition occurs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalCommandZoneEvent {
+    /// Domain terminal identifier.
+    pub terminal_id: String,
+    /// Numeric binary frame slot.
+    pub terminal_slot: u32,
+    /// Command zone lifecycle phase (`prompt`, `input`, `running`, or `finished`).
+    pub phase: CommandZonePhase,
+    /// Optional exit code reported on OSC 133 `D`.
+    pub exit_code: Option<i32>,
+    /// Optional command execution duration in milliseconds computed by `rio-vt`.
+    pub duration_ms: Option<u64>,
+    /// Revision associated with the command zone transition boundary.
+    pub revision: u64,
+}
+
+/// Event payload emitted when an OSC 7501 **Program status** report or lifecycle event occurs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalProgramStatusEvent {
+    /// Domain terminal identifier.
+    pub terminal_id: String,
+    /// Numeric binary frame slot.
+    pub terminal_slot: u32,
+    /// Structured program status event (`Report`, `PromptStart`, or `Reset`).
+    pub event: ProgramStatusEvent,
+    /// Revision associated with the program status boundary.
     pub revision: u64,
 }
 
@@ -114,21 +174,93 @@ pub enum PtyError {
     Io(#[from] io::Error),
 }
 
+#[derive(Debug, Default)]
+struct ProgramStatusStore {
+    records: BTreeMap<Option<String>, (u64, ProgramStatusReport)>,
+    seq: u64,
+}
+
+impl ProgramStatusStore {
+    fn is_path_or_descendant(candidate: &Option<String>, target: &str) -> bool {
+        let Some(path) = candidate.as_deref() else {
+            return false;
+        };
+        path == target
+            || path
+                .strip_prefix(target)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    fn apply(&mut self, event: &ProgramStatusEvent) {
+        match event {
+            ProgramStatusEvent::Report { status } => {
+                let key = status
+                    .id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if status.state == ProgramStatusState::Clear {
+                    match key.as_deref() {
+                        Some(target) => {
+                            self.records
+                                .retain(|k, _| !Self::is_path_or_descendant(k, target));
+                        }
+                        None => self.records.clear(),
+                    }
+                } else {
+                    self.seq = self.seq.saturating_add(1);
+                    let mut normalized = status.clone();
+                    normalized.id = key.clone();
+                    self.records.insert(key, (self.seq, normalized));
+                }
+            }
+            ProgramStatusEvent::PromptStart => {
+                self.records.retain(|_, (_, rec)| {
+                    matches!(
+                        rec.state,
+                        ProgramStatusState::Done | ProgramStatusState::Error
+                    )
+                });
+            }
+            ProgramStatusEvent::Reset => {
+                self.records.clear();
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.records.clear();
+    }
+
+    fn snapshot(&self) -> Vec<ProgramStatusReport> {
+        let mut items: Vec<(u64, &ProgramStatusReport)> = self
+            .records
+            .values()
+            .map(|(seq, rec)| (*seq, rec))
+            .collect();
+        items.sort_by_key(|(seq, _)| *seq);
+        items.into_iter().map(|(_, rec)| rec.clone()).collect()
+    }
+}
+
 struct ManagedTerminal {
     terminal_id: String,
     terminal_slot: u32,
     title: Mutex<String>,
     pid: Option<u32>,
     dims: Mutex<(u16, u16)>,
-    cwd: Option<String>,
+    cwd: Mutex<Option<String>>,
     created_at: String,
     alive: AtomicBool,
     kill_initiated: AtomicBool,
     kill_in_flight: (Mutex<bool>, Condvar),
     exit_code: Mutex<Option<i32>>,
+    last_exit_code: Mutex<Option<i32>>,
+    program_statuses: Mutex<ProgramStatusStore>,
     latest_revision: AtomicU64,
+    last_output_at: Mutex<Instant>,
     vt: Mutex<Box<dyn VtEngine + Send>>,
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     reader_done: (Mutex<bool>, Condvar),
@@ -138,7 +270,17 @@ impl ManagedTerminal {
     fn info(&self) -> TerminalInfo {
         let (cols, rows) = *self.dims.lock().unwrap_or_else(|e| e.into_inner());
         let title = self.title.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let cwd = self.cwd.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let exit_code = *self.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+        let last_exit_code = *self
+            .last_exit_code
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let program_statuses = self
+            .program_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
         TerminalInfo {
             terminal_id: self.terminal_id.clone(),
             terminal_slot: self.terminal_slot,
@@ -146,11 +288,13 @@ impl ManagedTerminal {
             pid: self.pid,
             rows,
             cols,
-            cwd: self.cwd.clone(),
+            cwd,
             created_at: self.created_at.clone(),
             alive: self.alive.load(Ordering::Acquire),
             exit_code,
             latest_revision: self.latest_revision.load(Ordering::Acquire),
+            program_statuses,
+            last_exit_code,
         }
     }
 
@@ -224,13 +368,16 @@ pub struct PtyManager {
     on_output: OutputCallback,
     on_exit: ExitCallback,
     on_title_change: Option<TitleChangeCallback>,
+    on_cwd_change: Option<CwdChangeCallback>,
+    on_command_event: Option<CommandEventCallback>,
+    on_program_status: Option<ProgramStatusCallback>,
     on_fault_reset: Option<FaultResetCallback>,
     vt_factory: VtEngineFactory,
 }
 
 impl PtyManager {
     /// Creates a new [`PtyManager`] wired to output and exit callbacks using the default
-    /// `alacritty_terminal` headless VT backend.
+    /// `rio-vt` headless VT backend.
     pub fn new(on_output: OutputCallback, on_exit: ExitCallback) -> Self {
         Self {
             next_slot: AtomicU32::new(1),
@@ -239,6 +386,9 @@ impl PtyManager {
             on_output,
             on_exit,
             on_title_change: None,
+            on_cwd_change: None,
+            on_command_event: None,
+            on_program_status: None,
             on_fault_reset: None,
             vt_factory: default_vt_factory(),
         }
@@ -247,6 +397,24 @@ impl PtyManager {
     /// Installs a callback invoked when an OSC escape sequence updates a terminal's title.
     pub fn with_title_callback(mut self, cb: TitleChangeCallback) -> Self {
         self.on_title_change = Some(cb);
+        self
+    }
+
+    /// Installs a callback invoked when an OSC 7 or OSC 9;9 sequence updates or clears a terminal's working directory.
+    pub fn with_cwd_callback(mut self, cb: CwdChangeCallback) -> Self {
+        self.on_cwd_change = Some(cb);
+        self
+    }
+
+    /// Installs a callback invoked when an OSC 133 **Command zone** transition occurs.
+    pub fn with_command_event_callback(mut self, cb: CommandEventCallback) -> Self {
+        self.on_command_event = Some(cb);
+        self
+    }
+
+    /// Installs a callback invoked when an OSC 7501 **Program status** report or lifecycle event occurs.
+    pub fn with_program_status_callback(mut self, cb: ProgramStatusCallback) -> Self {
+        self.on_program_status = Some(cb);
         self
     }
 
@@ -300,13 +468,8 @@ impl PtyManager {
             cmd.cwd(cwd);
         }
         let mut env = params.env.clone();
-        let inherited_term = std::env::var("TERM").ok();
-        let inherited_colorterm = std::env::var("COLORTERM").ok();
-        normalize_pty_terminal_env(
-            &mut env,
-            inherited_term.as_deref(),
-            inherited_colorterm.as_deref(),
-        );
+        let inherited = OwnedInheritedTerminalEnv::from_current_process();
+        normalize_pty_terminal_env(&mut env, inherited.as_ref());
         for (key, value) in &env {
             cmd.env(key, value);
         }
@@ -335,8 +498,21 @@ impl PtyManager {
                 .unwrap_or_else(|| "terminal".to_owned())
         });
 
+        let writer = Arc::new(Mutex::new(Some(writer)));
+        let writer_for_reply_sink = Arc::clone(&writer);
+
         let mut vt_engine = (self.vt_factory)(cols, rows);
         vt_engine.set_title(Some(title.clone()));
+        vt_engine.set_current_directory(normalized_cwd.clone());
+        vt_engine.set_reply_sink(Some(Arc::new(move |reply: String| {
+            let mut guard = writer_for_reply_sink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(w) = guard.as_mut() {
+                let _ = w.write_all(reply.as_bytes());
+                let _ = w.flush();
+            }
+        })));
 
         let term = Arc::new(ManagedTerminal {
             terminal_id: terminal_id.clone(),
@@ -344,15 +520,18 @@ impl PtyManager {
             title: Mutex::new(title),
             pid,
             dims: Mutex::new((cols, rows)),
-            cwd: normalized_cwd,
+            cwd: Mutex::new(normalized_cwd),
             created_at: now_iso8601(),
             alive: AtomicBool::new(true),
             kill_initiated: AtomicBool::new(false),
             kill_in_flight: (Mutex::new(false), Condvar::new()),
             exit_code: Mutex::new(None),
+            last_exit_code: Mutex::new(None),
+            program_statuses: Mutex::new(ProgramStatusStore::default()),
             latest_revision: AtomicU64::new(0),
+            last_output_at: Mutex::new(Instant::now()),
             vt: Mutex::new(vt_engine),
-            writer: Mutex::new(Some(writer)),
+            writer,
             master: Mutex::new(Some(pair.master)),
             killer: Mutex::new(killer),
             reader_done: (Mutex::new(false), Condvar::new()),
@@ -369,6 +548,9 @@ impl PtyManager {
         let term_for_reader = Arc::clone(&term);
         let on_output = Arc::clone(&self.on_output);
         let on_title_change = self.on_title_change.clone();
+        let on_cwd_change = self.on_cwd_change.clone();
+        let on_command_event = self.on_command_event.clone();
+        let on_program_status = self.on_program_status.clone();
         let on_fault_reset = self.on_fault_reset.clone();
         thread::Builder::new()
             .name(format!("tw-pty-rd-{terminal_slot}"))
@@ -379,6 +561,10 @@ impl PtyManager {
                         Ok(0) => break,
                         Ok(n) => {
                             let chunk = &buf[..n];
+                            *term_for_reader
+                                .last_output_at
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Instant::now();
                             let revision = term_for_reader
                                 .latest_revision
                                 .fetch_add(1, Ordering::AcqRel)
@@ -398,15 +584,24 @@ impl PtyManager {
                                 data: chunk.to_vec(),
                             });
 
-                            if outcome.reset_occurred
-                                && let Some(ref cb) = on_fault_reset
-                            {
-                                cb(TerminalFaultEvent {
-                                    terminal_id: term_for_reader.terminal_id.clone(),
-                                    terminal_slot: term_for_reader.terminal_slot,
-                                    phase: "parse",
-                                    revision,
-                                });
+                            if outcome.reset_occurred {
+                                term_for_reader
+                                    .program_statuses
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clear();
+                                *term_for_reader
+                                    .last_exit_code
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = None;
+                                if let Some(ref cb) = on_fault_reset {
+                                    cb(TerminalFaultEvent {
+                                        terminal_id: term_for_reader.terminal_id.clone(),
+                                        terminal_slot: term_for_reader.terminal_slot,
+                                        phase: "parse",
+                                        revision,
+                                    });
+                                }
                             }
 
                             if let Some(title_opt) = outcome.title_changed {
@@ -422,6 +617,60 @@ impl PtyManager {
                                         title: next_title,
                                         revision,
                                     });
+                                }
+                            }
+
+                            if let Some(cwd_opt) = outcome.cwd_changed {
+                                *term_for_reader
+                                    .cwd
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = cwd_opt.clone();
+                                if let Some(ref cb) = on_cwd_change {
+                                    cb(TerminalCwdEvent {
+                                        terminal_id: term_for_reader.terminal_id.clone(),
+                                        terminal_slot: term_for_reader.terminal_slot,
+                                        cwd: cwd_opt,
+                                        revision,
+                                    });
+                                }
+                            }
+
+                            for proto_ev in outcome.protocol_events {
+                                match proto_ev {
+                                    VtProtocolEvent::Command(cmd_ev) => {
+                                        if cmd_ev.phase == CommandZonePhase::Finished {
+                                            *term_for_reader
+                                                .last_exit_code
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()) =
+                                                cmd_ev.exit_code;
+                                        }
+                                        if let Some(ref cb) = on_command_event {
+                                            cb(TerminalCommandZoneEvent {
+                                                terminal_id: term_for_reader.terminal_id.clone(),
+                                                terminal_slot: term_for_reader.terminal_slot,
+                                                phase: cmd_ev.phase,
+                                                exit_code: cmd_ev.exit_code,
+                                                duration_ms: cmd_ev.duration_ms,
+                                                revision,
+                                            });
+                                        }
+                                    }
+                                    VtProtocolEvent::ProgramStatus(ps_ev) => {
+                                        term_for_reader
+                                            .program_statuses
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .apply(&ps_ev);
+                                        if let Some(ref cb) = on_program_status {
+                                            cb(TerminalProgramStatusEvent {
+                                                terminal_id: term_for_reader.terminal_id.clone(),
+                                                terminal_slot: term_for_reader.terminal_slot,
+                                                event: ps_ev,
+                                                revision,
+                                            });
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -450,7 +699,10 @@ impl PtyManager {
                 // Drop stdin writer immediately, wait briefly for buffered PTY output to drain,
                 // then drop ConPTY `MasterPty` (`ClosePseudoConsole`) so `conhost.exe` exits
                 // promptly without holding CWD/worktree directory locks.
-                *term_for_wait.writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *term_for_wait
+                    .writer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 term_for_wait.wait_reader_done(Duration::from_millis(150));
                 term_for_wait.release_pty_handles();
                 // Wait for any in-flight `kill` call to finish releasing handles and returning
@@ -561,6 +813,18 @@ impl PtyManager {
         Ok((term.terminal_slot, revision))
     }
 
+    /// Updates a terminal's default color palette used to answer `OSC 10/11/12` queries.
+    pub fn set_palette(
+        &self,
+        terminal_id: &str,
+        palette: &TerminalPaletteSpec,
+    ) -> Result<(), PtyError> {
+        let term = self.lookup(terminal_id)?;
+        let mut vt = term.vt.lock().unwrap_or_else(|e| e.into_inner());
+        vt.set_default_colors(palette);
+        Ok(())
+    }
+
     /// Resizes a live PTY terminal and synchronizes its headless VT dimensions.
     pub fn resize(&self, terminal_id: &str, cols: u16, rows: u16) -> Result<(), PtyError> {
         let cols = cols.max(1);
@@ -597,6 +861,52 @@ impl PtyManager {
         Ok(())
     }
 
+    /// Incrementally compresses cold LZ4 scrollback blocks for terminals that have been quiet
+    /// for at least `quiet_for` (or have pending post-decode recompression). Uses non-blocking
+    /// `try_lock` so active PTY output or snapshot capture is never stalled.
+    pub fn compress_idle_terminals(&self, quiet_for: Duration, max_blocks: usize) -> usize {
+        let terms: Vec<Arc<ManagedTerminal>> = {
+            let by_id = self.by_id.lock().unwrap_or_else(|e| e.into_inner());
+            by_id.values().cloned().collect()
+        };
+        let mut compressed = 0usize;
+        for term in terms {
+            let idle = term
+                .last_output_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed()
+                >= quiet_for;
+            if let Ok(mut vt) = term.vt.try_lock()
+                && vt.needs_history_compression()
+            {
+                let more = vt.compress_history(Some(max_blocks));
+                // Once stepped compression has no remaining bulk blocks and the terminal is quiet,
+                // flush the final viewport-adjacent decoded block left resident by stepped passes.
+                if !more && idle && vt.history_memory().decoded_bytes > 0 {
+                    let _ = vt.compress_history(None);
+                }
+                compressed += 1;
+            }
+        }
+        compressed
+    }
+
+    /// Returns current LZ4 scrollback memory statistics for one terminal.
+    pub fn terminal_history_memory(&self, terminal_id: &str) -> Result<VtHistoryMemory, PtyError> {
+        let term = self.lookup(terminal_id)?;
+        let vt = term.vt.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(vt.history_memory())
+    }
+
+    /// Queries the clean output, exit code, running flag, and truncation flag of the most recent
+    /// OSC 133 **Command zone** for one terminal.
+    pub fn last_command_output(&self, terminal_id: &str) -> Result<VtCommandOutput, PtyError> {
+        let term = self.lookup(terminal_id)?;
+        let vt = term.vt.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(vt.last_command_output())
+    }
+
     /// Terminates a single terminal's underlying process tree and closes ConPTY handles
     /// so no zombie child or pseudo-console handle keeps CWD/worktree directory locks.
     pub fn kill(&self, terminal_id: &str) -> Result<(), PtyError> {
@@ -626,13 +936,13 @@ impl PtyManager {
 }
 
 fn default_vt_factory() -> VtEngineFactory {
-    Arc::new(|cols, rows| Box::new(AlacrittyVtEngine::new(VtConfig::new(cols, rows))))
+    Arc::new(|cols, rows| Box::new(RioVtEngine::new(VtConfig::new(cols, rows))))
 }
 
 /// Strips Windows `\\?\` extended-length verbatim prefixes so `cmd.exe` does not treat
 /// drive-letter paths as UNC paths and fall back to `C:\Windows`, and normalizes `/` to `\`.
 fn normalize_spawn_cwd(path: &str) -> String {
-    let stripped = normalize_verbatim_prefix(path);
+    let stripped = strip_windows_verbatim_prefix(path);
     #[cfg(windows)]
     {
         stripped.replace('/', r"\")
@@ -643,7 +953,8 @@ fn normalize_spawn_cwd(path: &str) -> String {
     }
 }
 
-fn normalize_verbatim_prefix(path: &str) -> String {
+/// Strips Windows `\\?\` and `\\?\UNC\` extended-length verbatim prefixes (no-op on non-Windows).
+pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> String {
     #[cfg(windows)]
     {
         if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
@@ -728,14 +1039,63 @@ fn default_shell() -> String {
     }
 }
 
+/// Inherited host environment values consulted when computing PTY terminal defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InheritedTerminalEnv<'a> {
+    /// Inherited `TERM` value from the host process environment.
+    pub term: Option<&'a str>,
+    /// Inherited `COLORTERM` value from the host process environment.
+    pub colorterm: Option<&'a str>,
+    /// Inherited `TERM_PROGRAM` value from the host process environment.
+    pub term_program: Option<&'a str>,
+    /// Inherited `PI_FORCE_IMAGE_PROTOCOL` value from the host process environment.
+    pub pi_force_image_protocol: Option<&'a str>,
+}
+
+/// Owned snapshot of inherited host terminal environment variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnedInheritedTerminalEnv {
+    /// Inherited `TERM`.
+    pub term: Option<String>,
+    /// Inherited `COLORTERM`.
+    pub colorterm: Option<String>,
+    /// Inherited `TERM_PROGRAM`.
+    pub term_program: Option<String>,
+    /// Inherited `PI_FORCE_IMAGE_PROTOCOL`.
+    pub pi_force_image_protocol: Option<String>,
+}
+
+impl OwnedInheritedTerminalEnv {
+    /// Reads the relevant terminal defaults from the current host process environment.
+    pub fn from_current_process() -> Self {
+        Self {
+            term: std::env::var("TERM").ok(),
+            colorterm: std::env::var("COLORTERM").ok(),
+            term_program: std::env::var("TERM_PROGRAM").ok(),
+            pi_force_image_protocol: std::env::var("PI_FORCE_IMAGE_PROTOCOL").ok(),
+        }
+    }
+
+    /// Borrows this snapshot as [`InheritedTerminalEnv`].
+    pub fn as_ref(&self) -> InheritedTerminalEnv<'_> {
+        InheritedTerminalEnv {
+            term: self.term.as_deref(),
+            colorterm: self.colorterm.as_deref(),
+            term_program: self.term_program.as_deref(),
+            pi_force_image_protocol: self.pi_force_image_protocol.as_deref(),
+        }
+    }
+}
+
 /// Ensures PTY child processes never inherit a missing, empty, or `"dumb"` `TERM`,
-/// defaulting `TERM` to `"xterm-256color"` and `COLORTERM` to `"truecolor"` when unset.
+/// defaulting `TERM` to `"xterm-256color"`, `COLORTERM` to `"truecolor"`,
+/// `TERM_PROGRAM` to `"Lyrel"`, and `PI_FORCE_IMAGE_PROTOCOL` to `"kitty"` ONLY when
+/// caller, profile, and inherited host environment do not specify non-empty values.
 pub fn normalize_pty_terminal_env(
     env: &mut BTreeMap<String, String>,
-    inherited_term: Option<&str>,
-    inherited_colorterm: Option<&str>,
+    inherited: InheritedTerminalEnv<'_>,
 ) {
-    let effective_term = env.get("TERM").map(String::as_str).or(inherited_term);
+    let effective_term = env.get("TERM").map(String::as_str).or(inherited.term);
     let needs_default_term = match effective_term {
         None => true,
         Some(t) => {
@@ -750,10 +1110,26 @@ pub fn normalize_pty_terminal_env(
     let effective_colorterm = env
         .get("COLORTERM")
         .map(String::as_str)
-        .or(inherited_colorterm);
+        .or(inherited.colorterm);
     let needs_default_colorterm = effective_colorterm.is_none_or(|c| c.trim().is_empty());
     if needs_default_colorterm {
         env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
+    }
+
+    let effective_term_program = env
+        .get("TERM_PROGRAM")
+        .map(String::as_str)
+        .or(inherited.term_program);
+    if effective_term_program.is_none_or(|v| v.trim().is_empty()) {
+        env.insert("TERM_PROGRAM".to_owned(), "Lyrel".to_owned());
+    }
+
+    let effective_pi_proto = env
+        .get("PI_FORCE_IMAGE_PROTOCOL")
+        .map(String::as_str)
+        .or(inherited.pi_force_image_protocol);
+    if effective_pi_proto.is_none_or(|v| v.trim().is_empty()) {
+        env.insert("PI_FORCE_IMAGE_PROTOCOL".to_owned(), "kitty".to_owned());
     }
 }
 
@@ -826,14 +1202,36 @@ mod tests {
     }
 
     #[test]
-    fn normalize_pty_terminal_env_replaces_missing_empty_or_dumb_term() {
+    fn normalize_pty_terminal_env_replaces_missing_empty_or_dumb_term_and_sets_agent_defaults() {
         let mut missing = BTreeMap::new();
-        normalize_pty_terminal_env(&mut missing, None, None);
-        assert_eq!(missing.get("TERM").map(String::as_str), Some("xterm-256color"));
-        assert_eq!(missing.get("COLORTERM").map(String::as_str), Some("truecolor"));
+        normalize_pty_terminal_env(&mut missing, InheritedTerminalEnv::default());
+        assert_eq!(
+            missing.get("TERM").map(String::as_str),
+            Some("xterm-256color")
+        );
+        assert_eq!(
+            missing.get("COLORTERM").map(String::as_str),
+            Some("truecolor")
+        );
+        assert_eq!(
+            missing.get("TERM_PROGRAM").map(String::as_str),
+            Some("Lyrel")
+        );
+        assert_eq!(
+            missing.get("PI_FORCE_IMAGE_PROTOCOL").map(String::as_str),
+            Some("kitty")
+        );
 
         let mut inherited_dumb = BTreeMap::new();
-        normalize_pty_terminal_env(&mut inherited_dumb, Some("dumb"), None);
+        normalize_pty_terminal_env(
+            &mut inherited_dumb,
+            InheritedTerminalEnv {
+                term: Some("dumb"),
+                colorterm: None,
+                term_program: Some("CustomHostTerm"),
+                pi_force_image_protocol: Some("none"),
+            },
+        );
         assert_eq!(
             inherited_dumb.get("TERM").map(String::as_str),
             Some("xterm-256color")
@@ -842,12 +1240,25 @@ mod tests {
             inherited_dumb.get("COLORTERM").map(String::as_str),
             Some("truecolor")
         );
+        // Non-empty inherited host values must NOT be overwritten.
+        assert!(!inherited_dumb.contains_key("TERM_PROGRAM"));
+        assert!(!inherited_dumb.contains_key("PI_FORCE_IMAGE_PROTOCOL"));
 
         let mut explicit_dumb = BTreeMap::from([
             ("TERM".to_owned(), "dumb".to_owned()),
             ("COLORTERM".to_owned(), "24bit".to_owned()),
+            ("TERM_PROGRAM".to_owned(), "MyProfileTerm".to_owned()),
+            ("PI_FORCE_IMAGE_PROTOCOL".to_owned(), "none".to_owned()),
         ]);
-        normalize_pty_terminal_env(&mut explicit_dumb, Some("xterm-256color"), Some("truecolor"));
+        normalize_pty_terminal_env(
+            &mut explicit_dumb,
+            InheritedTerminalEnv {
+                term: Some("xterm-256color"),
+                colorterm: Some("truecolor"),
+                term_program: None,
+                pi_force_image_protocol: None,
+            },
+        );
         assert_eq!(
             explicit_dumb.get("TERM").map(String::as_str),
             Some("xterm-256color")
@@ -856,22 +1267,70 @@ mod tests {
             explicit_dumb.get("COLORTERM").map(String::as_str),
             Some("24bit")
         );
+        assert_eq!(
+            explicit_dumb.get("TERM_PROGRAM").map(String::as_str),
+            Some("MyProfileTerm")
+        );
+        assert_eq!(
+            explicit_dumb
+                .get("PI_FORCE_IMAGE_PROTOCOL")
+                .map(String::as_str),
+            Some("none")
+        );
 
-        let mut explicit_empty = BTreeMap::from([("TERM".to_owned(), "  ".to_owned())]);
-        normalize_pty_terminal_env(&mut explicit_empty, Some("xterm-256color"), Some("24bit"));
+        let mut explicit_empty = BTreeMap::from([
+            ("TERM".to_owned(), "  ".to_owned()),
+            ("TERM_PROGRAM".to_owned(), "".to_owned()),
+            ("PI_FORCE_IMAGE_PROTOCOL".to_owned(), "  ".to_owned()),
+        ]);
+        normalize_pty_terminal_env(
+            &mut explicit_empty,
+            InheritedTerminalEnv {
+                term: Some("xterm-256color"),
+                colorterm: Some("24bit"),
+                term_program: Some("  "),
+                pi_force_image_protocol: Some(""),
+            },
+        );
         assert_eq!(
             explicit_empty.get("TERM").map(String::as_str),
             Some("xterm-256color")
         );
         assert!(!explicit_empty.contains_key("COLORTERM"));
+        assert_eq!(
+            explicit_empty.get("TERM_PROGRAM").map(String::as_str),
+            Some("Lyrel")
+        );
+        assert_eq!(
+            explicit_empty
+                .get("PI_FORCE_IMAGE_PROTOCOL")
+                .map(String::as_str),
+            Some("kitty")
+        );
 
         let mut custom = BTreeMap::from([("TERM".to_owned(), "screen-256color".to_owned())]);
-        normalize_pty_terminal_env(&mut custom, Some("dumb"), Some("24bit"));
+        normalize_pty_terminal_env(
+            &mut custom,
+            InheritedTerminalEnv {
+                term: Some("dumb"),
+                colorterm: Some("24bit"),
+                term_program: None,
+                pi_force_image_protocol: None,
+            },
+        );
         assert_eq!(
             custom.get("TERM").map(String::as_str),
             Some("screen-256color")
         );
         assert!(!custom.contains_key("COLORTERM"));
+        assert_eq!(
+            custom.get("TERM_PROGRAM").map(String::as_str),
+            Some("Lyrel")
+        );
+        assert_eq!(
+            custom.get("PI_FORCE_IMAGE_PROTOCOL").map(String::as_str),
+            Some("kitty")
+        );
     }
 
     #[test]
@@ -972,7 +1431,8 @@ mod tests {
             .expect("spawn child tree");
 
         // Resize twice: changed dimensions + redundant no-op.
-        mgr.resize(&term.terminal_id, 100, 32).expect("resize 100x32");
+        mgr.resize(&term.terminal_id, 100, 32)
+            .expect("resize 100x32");
         mgr.resize(&term.terminal_id, 100, 32).expect("noop resize");
         let info = mgr.get(&term.terminal_id).expect("info");
         assert_eq!((info.cols, info.rows), (100, 32));

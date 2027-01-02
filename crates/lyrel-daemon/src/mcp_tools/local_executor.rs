@@ -398,6 +398,10 @@ impl LiveCatalogRuntime {
                 .exec_capture_terminal(&args)
                 .await
                 .map_err(ToolCallError::ExecutionFailed),
+            "get_terminal_command_output" => self
+                .exec_get_terminal_command_output(&args)
+                .await
+                .map_err(ToolCallError::ExecutionFailed),
             "run_schedule_once" => {
                 let id = req_str(&args, "id").map_err(ToolCallError::ExecutionFailed)?;
                 let res = self
@@ -1506,6 +1510,22 @@ impl LiveCatalogRuntime {
             "terminalId": tid,
             "lines": lines,
             "totalLines": total_lines,
+        }))
+    }
+
+    async fn exec_get_terminal_command_output(&self, args: &Value) -> Result<Value, String> {
+        let tid = req_str(args, "terminalId")?;
+        let res = self
+            .terminals
+            .get_command_output(tid)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "terminalId": tid,
+            "output": res.output,
+            "exitCode": res.exit_code,
+            "running": res.running,
+            "truncated": res.truncated,
         }))
     }
 

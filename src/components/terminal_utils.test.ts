@@ -3,16 +3,24 @@ import {
   AI_CLI_TERMINAL_PRESETS,
   applyStickyCtrl,
   applyStickyModifiers,
+  blockedKindIcon,
   detectBracketedPasteMode,
   detectTerminalLinks,
   encodeAccessoryKey,
   encodeTerminalPaste,
   escapePathForShell,
   extractFileDropPaths,
+  extractTerminalProgramStatus,
   fileUriToLocalPath,
   findTerminalMatches,
+  formatCompactCwdLabel,
   formatDroppedPaths,
+  formatProgramStatusTooltip,
+  normalizeBlockedKind,
+  normalizeProgramProgress,
+  parseTerminalChangedPayload,
   resolveAccessoryBarLayout,
+  resolveInheritedTerminalCwd,
   resolveShellKind,
   selectSurvivingTerminals,
   stepFindIndex,
@@ -167,4 +175,142 @@ test("OS file drop URI decoding, Windows shell escaping, bracketed paste, and fi
   );
   expect(recovered.tabs.map((t) => t.terminalId)).toEqual(["live_1", "live_2"]);
   expect(recovered.active?.terminalId).toBe("live_2");
+});
+
+test("parseTerminalChangedPayload, resolveInheritedTerminalCwd, and formatCompactCwdLabel handle OSC 7 / 9;9 updates and clears", () => {
+  const updated = parseTerminalChangedPayload(
+    JSON.stringify({
+      terminalId: "term_1",
+      removed: false,
+      terminal: {
+        terminalId: "term_1",
+        title: "pwsh",
+        cwd: "C:\\Users\\dev\\repo\\packages\\app",
+        alive: true,
+      },
+    }),
+  );
+  expect(updated?.removed).toBe(false);
+  expect(updated?.terminal?.terminalId).toBe("term_1");
+  expect(updated?.terminal?.cwd).toBe("C:\\Users\\dev\\repo\\packages\\app");
+
+  // Omitted `cwd` inside `terminal` payload represents an explicitly cleared directory (OSC 7 empty).
+  const cleared = parseTerminalChangedPayload(
+    JSON.stringify({
+      terminalId: "term_1",
+      removed: false,
+      terminal: {
+        terminalId: "term_1",
+        title: "pwsh",
+        alive: true,
+      },
+    }),
+  );
+  expect(cleared?.terminal?.cwd).toBeNull();
+  expect(parseTerminalChangedPayload("not-json")).toBeNull();
+  expect(parseTerminalChangedPayload(null)).toBeNull();
+
+  // Inherited CWD prefers active non-empty synced cwd, falling back safely to workspace root.
+  expect(resolveInheritedTerminalCwd("C:\\Users\\dev\\repo\\sub", "C:\\Users\\dev\\repo")).toBe(
+    "C:\\Users\\dev\\repo\\sub",
+  );
+  expect(resolveInheritedTerminalCwd("  /repo/sub  ", "/repo")).toBe("/repo/sub");
+  expect(resolveInheritedTerminalCwd(null, "/repo")).toBe("/repo");
+  expect(resolveInheritedTerminalCwd("", "/repo")).toBe("/repo");
+  expect(resolveInheritedTerminalCwd("   ", "/repo")).toBe("/repo");
+
+  // Compact directory labels stay readable for deep Windows/POSIX paths and roots.
+  expect(formatCompactCwdLabel("C:\\Users\\dev\\repo\\packages\\app")).toBe("…/packages/app");
+  expect(formatCompactCwdLabel("/Users/dev/repo/src")).toBe("…/repo/src");
+  expect(formatCompactCwdLabel("/tmp")).toBe("/tmp");
+  expect(formatCompactCwdLabel("/")).toBe("/");
+  expect(formatCompactCwdLabel("C:\\")).toBe("C:\\");
+  expect(formatCompactCwdLabel(null)).toBeNull();
+  expect(formatCompactCwdLabel("   ")).toBeNull();
+});
+
+test("OSC 7501 program status helpers parse, validate, clear, and format tooltips cleanly", () => {
+  const working = parseTerminalChangedPayload(
+    JSON.stringify({
+      terminalId: "term_ps",
+      removed: false,
+      terminal: {
+        terminalId: "term_ps",
+        title: "cargo",
+        cwd: "/repo",
+        alive: true,
+        activityState: "working",
+        requiresAttention: false,
+        programApp: "cargo",
+        progress: 42,
+        statusTitle: "Workspace build",
+        statusMessage: "Compiling lyrel-daemon",
+      },
+    }),
+  );
+  expect(working?.terminal?.programApp).toBe("cargo");
+  expect(working?.terminal?.blockedKind).toBeNull();
+  expect(working?.terminal?.progress).toBe(42);
+  expect(working?.terminal?.statusTitle).toBe("Workspace build");
+  expect(working?.terminal?.statusMessage).toBe("Compiling lyrel-daemon");
+  expect(working?.terminal?.attentionReason).toBeNull();
+
+  const blocked = parseTerminalChangedPayload(
+    JSON.stringify({
+      terminalId: "term_ps",
+      removed: false,
+      terminal: {
+        terminalId: "term_ps",
+        title: "claude",
+        cwd: "/repo",
+        alive: true,
+        activityState: "idle",
+        requiresAttention: true,
+        attentionReason: "needs_input",
+        programApp: "claude-code",
+        blockedKind: "permission",
+        statusTitle: "Tool approval",
+        statusMessage: "Allow running cargo test?",
+      },
+    }),
+  );
+  expect(blocked?.terminal?.blockedKind).toBe("permission");
+  expect(blocked?.terminal?.progress).toBeNull();
+  const summary = extractTerminalProgramStatus(blocked?.terminal);
+  expect(summary?.blockedKind).toBe("permission");
+  expect(formatProgramStatusTooltip(summary, "Permission")).toBe(
+    "claude-code · Permission · Tool approval — Allow running cargo test?",
+  );
+
+  // Omitted optional OSC 7501 fields resolve to null so Clear / PromptStart / Reset clears stale UI state.
+  const cleared = parseTerminalChangedPayload(
+    JSON.stringify({
+      terminalId: "term_ps",
+      removed: false,
+      terminal: {
+        terminalId: "term_ps",
+        title: "zsh",
+        cwd: "/repo",
+        alive: true,
+        activityState: "idle",
+        requiresAttention: false,
+      },
+    }),
+  );
+  expect(cleared?.terminal?.programApp).toBeNull();
+  expect(cleared?.terminal?.blockedKind).toBeNull();
+  expect(cleared?.terminal?.progress).toBeNull();
+  expect(cleared?.terminal?.statusTitle).toBeNull();
+  expect(cleared?.terminal?.statusMessage).toBeNull();
+  expect(extractTerminalProgramStatus(cleared?.terminal)).toBeNull();
+
+  // Icon mapping and defensive validation bounds.
+  expect(blockedKindIcon("permission")).toBe("shield-alert");
+  expect(blockedKindIcon("question")).toBe("help-circle");
+  expect(blockedKindIcon("auth")).toBe("lock");
+  expect(normalizeBlockedKind("unknown")).toBeNull();
+  expect(normalizeProgramProgress(0)).toBe(0);
+  expect(normalizeProgramProgress(100)).toBe(100);
+  expect(normalizeProgramProgress(-1)).toBeNull();
+  expect(normalizeProgramProgress(101)).toBeNull();
 });

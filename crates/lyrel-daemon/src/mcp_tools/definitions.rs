@@ -558,6 +558,19 @@ pub(crate) fn default_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ext_tool_def(
+            "get_terminal_command_output",
+            ToolGroup::Orchestration,
+            DaemonPermission::WorkspaceRead,
+            "Retrieve the clean output, exit code, running state, and truncation status of the most recent OSC 133 command zone in a terminal session.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "terminalId": { "type": "string" }
+                },
+                "required": ["terminalId"]
+            }),
+        ),
+        ext_tool_def(
             "send_terminal_keys",
             ToolGroup::Orchestration,
             DaemonPermission::WorkspaceWrite,

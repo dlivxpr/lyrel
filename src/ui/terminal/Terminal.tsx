@@ -1,11 +1,11 @@
 import { colorScheme, reduceMotion, token, type JSX } from "nsh";
 import { t } from "nsh/i18n";
-import {
-  Terminal as BaseTerminal,
-  type TerminalPalette,
-  type TerminalProps as BaseTerminalProps,
-  type TerminalRef,
+import type {
+  TerminalPalette,
+  TerminalProps as BaseTerminalProps,
+  TerminalRef,
 } from "nsh/base";
+import { RioTerminalSurface } from "lyrel-native";
 
 export type { TerminalPalette, TerminalRef };
 
@@ -92,7 +92,8 @@ export function buildTerminalPalette(isDark: boolean = colorScheme() === "dark")
 }
 
 /**
- * Shared 1:1 wrapper around `nsh/base` `Terminal`.
+ * Shared 1:1 wrapper around `RioTerminalSurface` (`nsh/base` `Terminal` with `rio-vt`
+ * injected via `TerminalEmulatorFactory`, zero-copy Kitty graphics, CSI-u keys, and DEC 1004).
  * Business panes must compose this wrapper instead of importing `nsh/base` directly.
  */
 export function Terminal(props: TerminalProps): JSX.Element {
@@ -100,7 +101,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
   const effectivePalette = () => props.palette ?? buildTerminalPalette();
 
   return (
-    <BaseTerminal
+    <RioTerminalSurface
       {...props}
       scrollback={props.scrollback ?? 10_000}
       sendComposing={false}

@@ -35,6 +35,107 @@ pub const OUTBOUND_TAGS: &[&str] = &[
     "terminal_attention_required",
 ];
 
+/// Lyrel-owned `lyrel.terminal.*` extension inbound wire tags (excluded from Paseo `v0.22.4` parity sets).
+pub const EXTENSION_INBOUND_TAGS: &[&str] = &["lyrel.terminal.command_output.request"];
+
+/// Lyrel-owned `lyrel.terminal.*` extension outbound wire tags (excluded from Paseo `v0.22.4` parity sets).
+pub const EXTENSION_OUTBOUND_TAGS: &[&str] = &["lyrel.terminal.command_output.response"];
+
+/// Request payload for `lyrel.terminal.command_output.request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCommandOutputRequest {
+    /// Target terminal identifier.
+    pub terminal_id: String,
+    /// Correlating request identifier.
+    pub request_id: String,
+}
+
+/// Payload for `lyrel.terminal.command_output.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCommandOutputResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Target terminal identifier.
+    pub terminal_id: String,
+    /// Clean output text of the most recent OSC 133 **Command zone**, or `None` if unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Exit code reported by OSC 133 `D` when finished, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Whether the most recent command is currently still running.
+    pub running: bool,
+    /// Whether the output was truncated by scrollback eviction.
+    pub truncated: bool,
+}
+
+/// Inbound Lyrel-owned `lyrel.terminal.*` extension Session RPC messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum TerminalExtensionsInbound {
+    /// `lyrel.terminal.command_output.request`
+    #[serde(rename = "lyrel.terminal.command_output.request")]
+    CommandOutputRequest(TerminalCommandOutputRequest),
+}
+
+impl TerminalExtensionsInbound {
+    /// Returns the exact dotted `lyrel.terminal.*` wire tag for this message.
+    pub const fn wire_type(&self) -> &'static str {
+        match self {
+            Self::CommandOutputRequest(_) => "lyrel.terminal.command_output.request",
+        }
+    }
+}
+
+/// Outbound Lyrel-owned `lyrel.terminal.*` extension Session RPC messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum TerminalExtensionsOutbound {
+    /// `lyrel.terminal.command_output.response`
+    #[serde(rename = "lyrel.terminal.command_output.response")]
+    CommandOutputResponse {
+        /// Response payload.
+        payload: TerminalCommandOutputResponsePayload,
+    },
+}
+
+impl TerminalExtensionsOutbound {
+    /// Returns the exact dotted `lyrel.terminal.*` wire tag for this message.
+    pub const fn wire_type(&self) -> &'static str {
+        match self {
+            Self::CommandOutputResponse { .. } => "lyrel.terminal.command_output.response",
+        }
+    }
+}
+
+/// Decodes a Lyrel-owned `lyrel.terminal.*` inbound extension message, returning `Ok(None)` for unrelated tags.
+pub fn decode_extension_inbound(
+    tag: &str,
+    raw_json: &str,
+) -> Result<Option<TerminalExtensionsInbound>, WireDecodeError> {
+    if !EXTENSION_INBOUND_TAGS.contains(&tag) {
+        return Ok(None);
+    }
+    let msg: TerminalExtensionsInbound = serde_json::from_str(raw_json)
+        .map_err(|err| WireDecodeError::malformed(err.to_string()))?;
+    Ok(Some(msg))
+}
+
+/// Decodes a Lyrel-owned `lyrel.terminal.*` outbound extension message, returning `Ok(None)` for unrelated tags.
+pub fn decode_extension_outbound(
+    tag: &str,
+    raw_json: &str,
+) -> Result<Option<TerminalExtensionsOutbound>, WireDecodeError> {
+    if !EXTENSION_OUTBOUND_TAGS.contains(&tag) {
+        return Ok(None);
+    }
+    let msg: TerminalExtensionsOutbound = serde_json::from_str(raw_json)
+        .map_err(|err| WireDecodeError::malformed(err.to_string()))?;
+    Ok(Some(msg))
+}
+
 /// Request payload for `list_terminals_request`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -427,4 +528,62 @@ pub(super) fn decode_outbound(
         _ => return Ok(None),
     };
     Ok(Some(msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extension_tags::validate_lyrel_extension_tag;
+    use crate::session::{ALL_INBOUND_TAGS, ALL_OUTBOUND_TAGS};
+
+    #[test]
+    fn terminal_extension_tags_are_valid_and_excluded_from_paseo_parity_sets() {
+        for tag in EXTENSION_INBOUND_TAGS {
+            assert!(validate_lyrel_extension_tag(tag).is_ok(), "bad tag: {tag}");
+            assert!(!ALL_INBOUND_TAGS.contains(tag));
+        }
+        for tag in EXTENSION_OUTBOUND_TAGS {
+            assert!(validate_lyrel_extension_tag(tag).is_ok(), "bad tag: {tag}");
+            assert!(!ALL_OUTBOUND_TAGS.contains(tag));
+        }
+    }
+
+    #[test]
+    fn roundtrips_terminal_command_output_extension_messages() {
+        let req = TerminalExtensionsInbound::CommandOutputRequest(TerminalCommandOutputRequest {
+            terminal_id: "term_1".to_owned(),
+            request_id: "req_cmd_1".to_owned(),
+        });
+        assert_eq!(req.wire_type(), "lyrel.terminal.command_output.request");
+        let raw_req = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            decode_extension_inbound("lyrel.terminal.command_output.request", &raw_req).unwrap(),
+            Some(req)
+        );
+        assert_eq!(
+            decode_extension_inbound(
+                "capture_terminal_request",
+                r#"{"type":"capture_terminal_request"}"#
+            )
+            .unwrap(),
+            None
+        );
+
+        let resp = TerminalExtensionsOutbound::CommandOutputResponse {
+            payload: TerminalCommandOutputResponsePayload {
+                request_id: "req_cmd_1".to_owned(),
+                terminal_id: "term_1".to_owned(),
+                output: Some("build ok".to_owned()),
+                exit_code: Some(0),
+                running: false,
+                truncated: false,
+            },
+        };
+        assert_eq!(resp.wire_type(), "lyrel.terminal.command_output.response");
+        let raw_resp = serde_json::to_string(&resp).unwrap();
+        assert_eq!(
+            decode_extension_outbound("lyrel.terminal.command_output.response", &raw_resp).unwrap(),
+            Some(resp)
+        );
+    }
 }

@@ -11,6 +11,7 @@ import {
 } from "../automation/workflows";
 import { BrowserTabPane } from "../browser";
 import { TerminalPane } from "../components/TerminalPane";
+import type { TerminalProgramStatusSummary } from "../components/terminal_utils";
 import type { DraftOptionSelection, SubagentTrackItem } from "../composer";
 import type { RichComposerHandle } from "../composer/RichComposer";
 import {
@@ -184,6 +185,7 @@ export interface WorkspacePaneRendererContext {
       terminalId?: string;
       profileId?: string;
       title?: string;
+      cwd?: string;
       autoCreateCommand?: string;
       autoCreateArgs?: readonly string[];
       preserveActive?: boolean;
@@ -191,8 +193,18 @@ export interface WorkspacePaneRendererContext {
     _unused?: undefined,
     splitPlacement?: "right" | "bottom",
   ) => void;
-  bindTerminalTabIdentity: (tabId: string, terminalId: string, title?: string) => void;
+  bindTerminalTabIdentity: (
+    tabId: string,
+    terminalId: string,
+    title?: string,
+    cwd?: string | null,
+  ) => void;
   updateTerminalTabTitle: (tabId: string, title: string) => void;
+  updateTerminalTabCwd: (tabId: string, cwd: string | null) => void;
+  updateTerminalTabProgramStatus: (
+    tabId: string,
+    summary: TerminalProgramStatusSummary | null,
+  ) => void;
   openBrowserTab: (url?: string, profileId?: string) => void;
   openUtilityTab: (
     kind: "diff" | "branches" | "forge" | "scripts" | "workflows",
@@ -378,6 +390,7 @@ export function renderWorkspaceMainTabBody(
           hostId={ws.hostId}
           workspaceId={ws.workspaceId}
           cwd={ws.cwd}
+          initialCwd={tab.cwd}
           initialTerminalId={tab.terminalId}
           initialProfileId={tab.profileId}
           autoCreate={!tab.terminalId}
@@ -387,11 +400,17 @@ export function renderWorkspaceMainTabBody(
           showToolbar={false}
           onClose={() => ctx.closeTab(tab.id, { skipHistory: true })}
           onTerminalAttached={(term) =>
-            ctx.bindTerminalTabIdentity(tab.id, term.terminalId, term.title)
+            ctx.bindTerminalTabIdentity(tab.id, term.terminalId, term.title, term.cwd)
           }
           onTitleChange={(title) => ctx.updateTerminalTabTitle(tab.id, title)}
-          onSplitTerminal={(direction) =>
-            ctx.openTerminalTab(undefined, undefined, direction === "down" ? "bottom" : "right")
+          onCwdChange={(cwd) => ctx.updateTerminalTabCwd(tab.id, cwd)}
+          onProgramStatusChange={(summary) => ctx.updateTerminalTabProgramStatus(tab.id, summary)}
+          onSplitTerminal={(direction, inheritedCwd) =>
+            ctx.openTerminalTab(
+              { cwd: inheritedCwd },
+              undefined,
+              direction === "down" ? "bottom" : "right",
+            )
           }
           onWorkspaceLinkJump={(link) =>
             ctx.openEditorTab(link.path, {

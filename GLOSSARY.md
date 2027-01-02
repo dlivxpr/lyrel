@@ -214,6 +214,14 @@ _Avoid_: Console, Shell window
 A named shell command template available when launching a new **Terminal** or **Workspace**.
 _Avoid_: Bare "Profile"
 
+**Command zone**:
+A semantic boundary within a **Terminal**'s output separating one shell prompt, user command input, and its resulting output so the **Terminal** can report command completion and retrieve that command's output cleanly.
+_Avoid_: Prompt block, Shell marker
+
+**Program status**:
+A structured operational state—such as working, blocked awaiting confirmation, completed, or errored, optionally with progress and context—reported directly by a program running inside a **Terminal**, taking precedence over shell-inferred command activity.
+_Avoid_: Agent status, Terminal badge
+
 **Workspace script**:
 A named project command declared for a **Workspace**, typed either as a finite script or as a long-running **Service**.
 _Avoid_: Service (when referring to both types together)

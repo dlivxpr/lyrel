@@ -96,8 +96,9 @@ use crate::dto::usage_daemon::{
 use crate::error::{CODE_INVALID_ARGUMENT, coded_error};
 use crate::runtime::host_registry::core;
 use crate::terminal_bridge::{
-    CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
-    TerminalResizeIntentKind, TerminalStreamEventDto, TerminalSubscribeResultDto,
+    CreateTerminalInputDto, TerminalActivityDto, TerminalCommandOutputDto, TerminalInfoDto,
+    TerminalProfileDto, TerminalResizeIntentKind, TerminalStreamEventDto,
+    TerminalSubscribeResultDto,
 };
 use crate::timeline_reducer::{PaneFindResultDto, TimelineBatchDto};
 use crate::workflow_validator::WorkflowYamlValidationDto;
@@ -835,6 +836,17 @@ impl HostApi {
         Self::resize_terminal_impl(this, terminal_id, rows, cols, intent).await
     }
 
+    /// Synchronizes the active semantic terminal color palette (`TerminalClientMessage::Palette`)
+    /// so the backend **Terminal worker** answers `OSC 10/11/12` queries with live theme colors.
+    pub async fn send_terminal_palette(
+        this: Instance<Self>,
+        terminal_id: String,
+        default_colors: Value,
+        intent: Option<String>,
+    ) -> Result<(), String> {
+        Self::send_terminal_palette_impl(this, terminal_id, default_colors, intent).await
+    }
+
     /// Kills a managed **Terminal** (`kill_terminal_request`).
     pub async fn kill_terminal(
         this: Instance<Self>,
@@ -852,6 +864,15 @@ impl HostApi {
         strip_ansi: Option<bool>,
     ) -> Result<String, String> {
         Self::capture_terminal_impl(this, terminal_id, start, end, strip_ansi).await
+    }
+
+    /// Retrieves the clean output, exit code, running flag, and truncation status of the most
+    /// recent OSC 133 **Command zone** (`lyrel.terminal.command_output.request`).
+    pub async fn get_terminal_command_output(
+        this: Instance<Self>,
+        terminal_id: String,
+    ) -> Result<TerminalCommandOutputDto, String> {
+        Self::get_terminal_command_output_impl(this, terminal_id).await
     }
 
     /// Lists available **Terminal profiles** (`lyrel.terminal_profile.list.request`).

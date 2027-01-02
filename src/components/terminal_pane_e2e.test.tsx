@@ -1,3 +1,4 @@
+import { Buffer } from "buffer";
 import { expect, open, test } from "nsh/test";
 import type { LayoutTreeNode } from "nsh/test";
 import os from "os";
@@ -873,4 +874,750 @@ test("Desktop Windows Paseo alignment: floating Find overlay inside viewport wra
   });
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:terminal-find-bar"), { timeout: 5_000 });
+});
+
+test("Desktop 1280x800 OSC 133 Copy Last Command Output: context menu, toolbar button, toolbar menu, and empty-state feedback", async () => {
+  // 1. Populated OSC 133 command output copies clean output to clipboard via context menu, toolbar button, and toolbar menu.
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    clipboard: "INITIAL_CLIPBOARD",
+    reducedMotion: true,
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "C:\\Users\\dev\\repo",
+        workspaceId: "ws_osc133_copy",
+        mockMode: true,
+        reducedMotion: true,
+        mockCommandOutput: {
+          output: "CLEAN_BUILD_LINE_1\nCLEAN_BUILD_LINE_2",
+          exitCode: 0,
+          running: false,
+          truncated: false,
+        },
+      }),
+    },
+  });
+
+  await app.waitFor("id:terminal-pane");
+  await app.waitFor("id:terminal-view");
+  await app.waitUntil(
+    () => app.texts("id:fixture-event-log")[0]?.includes("replayComplete") ?? false,
+    { timeout: 5_000 },
+  );
+
+  // Trigger via right-click ContextMenu.
+  await app.rightClick("id:terminal-viewport-wrapper");
+  await app.waitFor("id:terminal-ctx-copy-last-command-output", { timeout: 5_000 });
+  await app.press("id:terminal-ctx-copy-last-command-output");
+  await app.waitFor("id:terminal-command-output-feedback", { timeout: 5_000 });
+  await app.press("id:fixture-read-clipboard-btn");
+  await app.waitUntil(
+    () => app.texts("id:fixture-clipboard-text")[0] === "clip:CLEAN_BUILD_LINE_1\nCLEAN_BUILD_LINE_2",
+    { timeout: 5_000 },
+  );
+
+  // Dismiss feedback banner cleanly.
+  await app.press("id:terminal-command-output-feedback-dismiss");
+  await app.waitUntil(() => !app.shows("id:terminal-command-output-feedback"), { timeout: 5_000 });
+
+  // Trigger via direct toolbar IconButton (keyboard-accessible button with accessible label).
+  await app.press("id:terminal-copy-last-output-btn");
+  await app.waitFor("id:terminal-command-output-feedback", { timeout: 5_000 });
+  await app.press("id:terminal-command-output-feedback-dismiss");
+  await app.waitUntil(() => !app.shows("id:terminal-command-output-feedback"), { timeout: 5_000 });
+
+  // Trigger via toolbar Actions Menu item.
+  await app.press("id:terminal-actions-menu-btn");
+  await app.waitFor("id:terminal-toolbar-copy-last-command-output", { timeout: 5_000 });
+  await app.press("id:terminal-toolbar-copy-last-command-output");
+  await app.waitFor("id:terminal-command-output-feedback", { timeout: 5_000 });
+
+  // 2. Empty state (no OSC 133 command output yet): surfaces non-blocking feedback and preserves existing clipboard.
+  const emptyApp = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    clipboard: "KEEP_EXISTING_CLIPBOARD",
+    reducedMotion: true,
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "C:\\Users\\dev\\repo",
+        workspaceId: "ws_osc133_empty",
+        mockMode: true,
+        reducedMotion: true,
+        mockCommandOutput: {
+          output: null,
+          exitCode: null,
+          running: false,
+          truncated: false,
+        },
+      }),
+    },
+  });
+
+  await emptyApp.waitFor("id:terminal-pane");
+  await emptyApp.waitFor("id:terminal-view");
+  await emptyApp.waitUntil(
+    () => emptyApp.texts("id:fixture-event-log")[0]?.includes("replayComplete") ?? false,
+    { timeout: 5_000 },
+  );
+
+  await emptyApp.press("id:terminal-copy-last-output-btn");
+  await emptyApp.waitFor("id:terminal-command-output-feedback", { timeout: 5_000 });
+  await emptyApp.waitUntil(
+    () =>
+      emptyApp
+        .texts("id:terminal-command-output-feedback")
+        .some(
+          (s) =>
+            s.includes("No recent command output") || s.includes("暂无可复制的最近命令输出"),
+        ),
+    { timeout: 5_000 },
+  );
+  await emptyApp.press("id:fixture-read-clipboard-btn");
+  await emptyApp.waitUntil(
+    () => emptyApp.texts("id:fixture-clipboard-text")[0] === "clip:KEEP_EXISTING_CLIPBOARD",
+    { timeout: 5_000 },
+  );
+});
+
+test("Desktop Windows TerminalPane E2E: Kitty U=1 image overlay, U+10EEEE masking, Reply suppression, Kitty CSI-u Shift+Enter, DEC 1004 focus, and Find bar coexistence", async () => {
+  const red2x2B64 = Buffer.from([
+    255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+  ]).toString("base64");
+  const kittyReplay =
+    // Kitty a=q probe + DA1 probe (must NOT leak reply bytes to sendTerminalInput)
+    `\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c` +
+    // Kitty U=1 virtual placement + placeholder grid + adjacent searchable text
+    `\x1b_Ga=T,f=32,s=2,v=2,i=42,U=1,c=4,r=2,q=2;${red2x2B64}\x1b\\` +
+    `\x1b[1;1H\x1b[38;2;0;0;42m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{10EEEE}\u{10EEEE}\x1b[0m PI_IMAGE_OK\r\n` +
+    `\x1b[38;2;0;0;42m\u{10EEEE}\u{030D}\u{0305}\u{10EEEE}\u{10EEEE}\u{10EEEE}\x1b[0m\r\n` +
+    `PI_IMAGE_OK second\r\n` +
+    // Enable Kitty keyboard protocol (CSI > 1 u) and DEC 1004 focus reporting
+    `\x1b[>1u\x1b[?1004h`;
+
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    reducedMotion: true,
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "C:\\Users\\dev\\repo",
+        workspaceId: "ws_kitty_e2e",
+        mockMode: true,
+        reducedMotion: true,
+        preseededTerminals: [
+          {
+            terminalId: "term-kitty-1",
+            title: "pi",
+            workspaceId: "ws_kitty_e2e",
+            profileId: "pwsh",
+            alive: true,
+            replayOutput: kittyReplay,
+          },
+        ],
+      }),
+    },
+  });
+
+  await app.waitFor("id:terminal-pane");
+  await app.waitFor("id:terminal-view");
+  await app.waitFor("id:terminal-kitty-image", { timeout: 5_000 });
+  const imgBox = app.layout("id:terminal-kitty-image");
+  expect(imgBox).not.toBeNull();
+  expect(imgBox!.width).toBeGreaterThan(0);
+  expect(imgBox!.height).toBeGreaterThan(0);
+
+  // Screen text has adjacent text and ZERO U+10EEEE / diacritic leakage.
+  await app.waitUntil(() => app.texts().some((s) => s.includes("PI_IMAGE_OK")), {
+    timeout: 5_000,
+  });
+  for (const txt of app.texts()) {
+    expect(txt.includes("\u{10EEEE}")).toBe(false);
+    expect(txt.includes("\u{0305}")).toBe(false);
+    expect(txt.includes("\u{030D}")).toBe(false);
+  }
+
+  // Client suppressed Kitty a=q and DA1 replies (no spurious sendTerminalInput before focus).
+  expect(app.texts("id:fixture-inputs-log")[0]).toBe("inputs:[]");
+
+  // Focusing terminal emits DEC 1004 FocusIn (`\x1b[I`), and Shift+Enter emits Kitty CSI-u (`\x1b[13;2u`).
+  await app.press("id:terminal-view");
+  await app.waitUntil(
+    () => (app.texts("id:fixture-inputs-log")[0] ?? "").includes("\\u001b[I"),
+    { timeout: 5_000 },
+  );
+  await app.keyboard.press("shift+enter");
+  await app.waitUntil(
+    () => (app.texts("id:fixture-inputs-log")[0] ?? "").includes("\\u001b[13;2u"),
+    { timeout: 5_000 },
+  );
+
+  // Opening Find bar via Ctrl+Shift+F blurs terminal (emitting DEC 1004 FocusOut `\x1b[O`)
+  // and Shift+Enter inside Find bar steps matches without leaking into terminal!
+  await app.keyboard.press("ctrl+shift+f");
+  await app.waitFor("id:terminal-find-bar", { timeout: 5_000 });
+  await app.waitUntil(
+    () => (app.texts("id:fixture-inputs-log")[0] ?? "").includes("\\u001b[O"),
+    { timeout: 5_000 },
+  );
+  await app.type("id:terminal-find-input", "PI_IMAGE_OK");
+  await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "1 / 2", {
+    timeout: 5_000,
+  });
+  await app.keyboard.press("shift+enter");
+  await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "2 / 2", {
+    timeout: 5_000,
+  });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:terminal-find-bar"), { timeout: 5_000 });
+});
+
+test("Desktop 1280x800 OSC 7 / 9;9 live CWD sync: toolbar chip updates on terminals_changed, split & new terminal inherit live cwd, and cleared cwd falls back to workspace root", async () => {
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    reducedMotion: true,
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "C:\\Users\\dev\\repo",
+        workspaceId: "ws_cwd_inherit",
+        mockMode: true,
+        reducedMotion: true,
+      }),
+    },
+  });
+
+  await app.waitFor("id:terminal-pane");
+  await app.waitFor("id:terminal-view");
+  await app.waitFor("id:terminal-cwd-chip");
+  await app.waitUntil(
+    () => (app.texts("id:terminal-cwd-chip")[0] ?? "").includes("dev/repo"),
+    { timeout: 5_000 },
+  );
+
+  // Simulate live OSC 7 / OSC 9;9 `terminals_changed` update moving into `packages\web`.
+  await app.press("id:fixture-emit-osc7-cwd-btn");
+  await app.waitUntil(
+    () => (app.texts("id:terminal-cwd-chip")[0] ?? "").includes("packages/web"),
+    { timeout: 5_000 },
+  );
+  await app.waitUntil(
+    () => app.texts("id:fixture-cwd-log")[0] === "cwd:C:\\Users\\dev\\repo\\packages\\web",
+    { timeout: 5_000 },
+  );
+
+  // Split right from toolbar and split down from ContextMenu MUST inherit the live synced cwd!
+  await app.press("id:terminal-split-btn");
+  await app.rightClick("id:terminal-viewport-wrapper");
+  await app.waitFor("id:terminal-ctx-split-down");
+  await app.press("id:terminal-ctx-split-down");
+  await app.waitUntil(
+    () =>
+      app.texts("id:fixture-split-cwds-log")[0] ===
+      "splitCwds:right:C:\\Users\\dev\\repo\\packages\\web,down:C:\\Users\\dev\\repo\\packages\\web",
+    { timeout: 5_000 },
+  );
+
+  // New terminal launched from the active terminal inherits the live synced cwd!
+  await app.press("id:terminal-create-btn");
+  await app.waitUntil(
+    () =>
+      app.texts("id:fixture-created-cwds-log")[0] ===
+      "createdCwds:C:\\Users\\dev\\repo,C:\\Users\\dev\\repo\\packages\\web",
+    { timeout: 5_000 },
+  );
+
+  // Clearing cwd (empty OSC 7 / 9;9) hides the stale chip and falls back split to workspace root!
+  await app.press("id:fixture-emit-clear-cwd-btn");
+  await app.waitUntil(() => !app.shows("id:terminal-cwd-chip"), { timeout: 5_000 });
+  await app.waitUntil(() => app.texts("id:fixture-cwd-log")[0] === "cwd:null", {
+    timeout: 5_000,
+  });
+
+  await app.press("id:terminal-split-btn");
+  await app.waitUntil(
+    () =>
+      app.texts("id:fixture-split-cwds-log")[0] ===
+      "splitCwds:right:C:\\Users\\dev\\repo\\packages\\web,down:C:\\Users\\dev\\repo\\packages\\web,right:C:\\Users\\dev\\repo",
+    { timeout: 5_000 },
+  );
+});
+
+test("Desktop 1280x800 E2E: real daemon + worker OSC 7 / OSC 9;9 live cwd updates TerminalPane chip and split inheritance", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "t04_osc7",
+    label: "OSC7 Host",
+  });
+  const rootDir = daemon.repoRoot!;
+  const subA = `${rootDir}${os.platform() === "windows" ? "\\" : "/"}osc7_virtual_a`;
+  const subB = daemon.home;
+
+  const api = HostRuntime.getApi(daemon.hostId);
+  let createdTerminalId: string | null = null;
+  try {
+    const isWin = os.platform() === "windows";
+    const subAUri = isWin
+      ? `file:///${subA.replace(/\\/g, "/")}`
+      : `file://${subA}`;
+    const launch = isWin
+      ? {
+          command: "powershell.exe",
+          args: [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `$e=[char]27; $b=[char]7; Start-Sleep -Milliseconds 300; [Console]::Write($e + ']7;${subAUri}' + $b); Start-Sleep -Milliseconds 250; [Console]::Write($e + ']9;9;${subB}' + $b); Start-Sleep -Seconds 15`,
+          ],
+        }
+      : {
+          command: "/bin/sh",
+          args: [
+            "-c",
+            `sleep 0.3; printf '\\033]7;${subAUri}\\007'; sleep 0.25; printf '\\033]9;9;${subB}\\007'; sleep 15`,
+          ],
+        };
+
+    const term = await api.createTerminal({
+      cwd: rootDir,
+      name: "OSC7 E2E",
+      command: launch.command,
+      args: launch.args,
+      rows: 24,
+      cols: 100,
+    });
+    createdTerminalId = term.terminalId;
+
+    const app = await open("./TerminalPaneFixture.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      reducedMotion: true,
+      storage: {
+        [FIXTURE_KEY]: JSON.stringify({
+          hostId: daemon.hostId,
+          cwd: rootDir,
+          initialTerminalId: term.terminalId,
+          autoCreate: false,
+          reducedMotion: true,
+        }),
+      },
+    });
+
+    await app.waitFor("id:terminal-pane");
+    await app.waitFor("id:terminal-view");
+    await app.waitFor("id:terminal-cwd-chip", { timeout: 10_000 });
+
+    // Wait for live `terminals_changed` from OSC 9;9 (`subB`) to reach the toolbar chip.
+    const subBLeaf = subB.split(/[\\/]+/).filter(Boolean).pop() ?? subB;
+    await app.waitUntil(
+      () => (app.texts("id:terminal-cwd-chip")[0] ?? "").includes(subBLeaf),
+      { timeout: 15_000 },
+    );
+
+    // Trigger split right -> must inherit the live synced `subB` directory!
+    await app.press("id:terminal-split-btn");
+    await app.waitUntil(
+      () => (app.texts("id:fixture-split-cwds-log")[0] ?? "").includes(subB),
+      { timeout: 5_000 },
+    );
+
+    await app.dispose();
+  } finally {
+    if (createdTerminalId) {
+      await api.killTerminal(createdTerminalId).catch(() => {});
+    }
+    api.dispose();
+    await daemon.cleanup();
+  }
+});
+
+test("Desktop 1280x800: TerminalPane syncs semantic palette on subscribe and on light/dark theme toggle", async () => {
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    colorScheme: "light",
+    reducedMotion: true,
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "C:\\Users\\dev\\repo",
+        workspaceId: "ws_palette_sync",
+        mockMode: true,
+        reducedMotion: true,
+      }),
+    },
+  });
+
+  await app.waitFor("id:terminal-pane");
+  await app.waitFor("id:terminal-view");
+
+  const readPalettes = () => {
+    const raw = app.texts("id:fixture-palettes-log")[0] ?? "palettes:[]";
+    return JSON.parse(raw.replace(/^palettes:/, "")) as Array<{
+      terminalId: string;
+      background?: string;
+      foreground?: string;
+      ansiCount: number;
+    }>;
+  };
+
+  // Initial subscribe must automatically send semantic 16-color light palette.
+  await app.waitUntil(() => readPalettes().length >= 1, { timeout: 5_000 });
+  const initial = readPalettes()[0]!;
+  expect(initial.terminalId).toBe("mock-term-1");
+  expect(initial.ansiCount).toBe(16);
+  expect(initial.background).toBeTruthy();
+  expect(initial.foreground).toBeTruthy();
+
+  // Switch to dark theme -> automatically sends updated dark semantic palette with distinct bg/fg.
+  const countBeforeDark = readPalettes().length;
+  await app.press("id:fixture-dark-theme-btn");
+  await app.setColorScheme("dark");
+  await app.waitUntil(() => readPalettes().length > countBeforeDark, { timeout: 5_000 });
+  const afterDark = readPalettes()[readPalettes().length - 1]!;
+  expect(afterDark.ansiCount).toBe(16);
+  expect(afterDark.background).not.toBe(initial.background);
+
+  // Switch back to light theme -> syncs light semantic palette again.
+  const countBeforeLight = readPalettes().length;
+  await app.press("id:fixture-light-theme-btn");
+  await app.setColorScheme("light");
+  await app.waitUntil(() => readPalettes().length > countBeforeLight, { timeout: 5_000 });
+  const afterLight = readPalettes()[readPalettes().length - 1]!;
+  expect(afterLight.background).toBe(initial.background);
+});
+
+test("Desktop 1280x800 E2E: real daemon + worker restores live Kitty U=1 & direct images across TerminalPane remount and syncs live theme palette", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "t03_kitty_pal",
+    label: "Kitty Palette Host",
+  });
+  const rootDir = daemon.repoRoot!;
+  const api = HostRuntime.getApi(daemon.hostId);
+  let createdTerminalId: string | null = null;
+  try {
+    const isWin = os.platform() === "windows";
+    const launch = isWin
+      ? {
+          command: "powershell.exe",
+          args: [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            concatPsKittyScript(),
+          ],
+        }
+      : {
+          command: "/bin/sh",
+          args: [
+            "-c",
+            "printf '\\033_Ga=t,f=32,s=2,v=2,t=d,i=11,q=2;/wAA//8AAP//AAD//wAA/w==\\033\\\\'; " +
+              "printf '\\033_Ga=p,U=1,i=11,p=1,c=3,r=2,q=2\\033\\\\'; " +
+              "printf '\\033[38;5;11;58;5;1m\\364\\216\\273\\256\\314\\205\\314\\205\\364\\216\\273\\256\\314\\205\\314\\215\\033[0m KITTY_E2E_OK\\r\\n'; " +
+              "printf '\\033[5;2H\\033_Ga=T,f=32,s=2,v=2,t=d,i=12,p=2,c=3,r=2,C=1,q=2;AAD//wAA//8AAP//AAD//w==\\033\\\\'; " +
+              "sleep 20",
+          ],
+        };
+
+    const term = await api.createTerminal({
+      cwd: rootDir,
+      name: "Kitty E2E",
+      command: launch.command,
+      args: launch.args,
+      rows: 24,
+      cols: 100,
+    });
+    createdTerminalId = term.terminalId;
+
+    const app = await open("./TerminalPaneFixture.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      colorScheme: "light",
+      reducedMotion: true,
+      storage: {
+        [FIXTURE_KEY]: JSON.stringify({
+          hostId: daemon.hostId,
+          cwd: rootDir,
+          initialTerminalId: term.terminalId,
+          autoCreate: false,
+          reducedMotion: true,
+        }),
+      },
+    });
+
+    await app.waitFor("id:terminal-pane");
+    await app.waitFor("id:terminal-view");
+    await app.waitUntil(() => app.texts().some((s) => s.includes("KITTY_E2E_OK")), {
+      timeout: 15_000,
+    });
+    await app.waitFor("id:terminal-kitty-image", { timeout: 10_000 });
+    for (const visible of app.texts()) {
+      expect(visible.includes("\u{10EEEE}")).toBe(false);
+    }
+
+    // Unmount and remount TerminalPane (simulating tab switch / reconnect -> full replay snapshot).
+    await app.press("id:fixture-toggle-pane-btn");
+    await app.waitUntil(() => !app.shows("id:terminal-view"), { timeout: 5_000 });
+    await app.press("id:fixture-toggle-pane-btn");
+    await app.waitFor("id:terminal-view", { timeout: 10_000 });
+    await app.waitUntil(() => app.texts().some((s) => s.includes("KITTY_E2E_OK")), {
+      timeout: 15_000,
+    });
+    // Kitty image MUST automatically restore from the worker's full reconnect PNG snapshot!
+    await app.waitFor("id:terminal-kitty-image", { timeout: 10_000 });
+    const restoredBox = app.layout("id:terminal-kitty-image");
+    expect(restoredBox).not.toBeNull();
+    expect(restoredBox!.width).toBeGreaterThan(0);
+    expect(restoredBox!.height).toBeGreaterThan(0);
+    for (const visible of app.texts()) {
+      expect(visible.includes("\u{10EEEE}")).toBe(false);
+    }
+
+    await app.dispose();
+  } finally {
+    if (createdTerminalId) {
+      await api.killTerminal(createdTerminalId).catch(() => {});
+    }
+    api.dispose();
+    await daemon.cleanup();
+  }
+});
+
+function concatPsKittyScript(): string {
+  return [
+    "$e=[char]27;",
+    "[Console]::Write($e + '_Ga=t,f=32,s=2,v=2,t=d,i=11,q=2;/wAA//8AAP//AAD//wAA/w==' + $e + '\\');",
+    "[Console]::Write($e + '_Ga=p,U=1,i=11,p=1,c=3,r=2,q=2' + $e + '\\');",
+    "$ph=[char]::ConvertFromUtf32(0x10EEEE); $d0=[char]0x0305; $d1=[char]0x030D;",
+    "[Console]::Write($e + '[38;5;11;58;5;1m' + $ph + $d0 + $d0 + $ph + $d0 + $d1 + $e + '[0m KITTY_E2E_OK' + \"`r`n\");",
+    "[Console]::Write($e + '[5;2H' + $e + '_Ga=T,f=32,s=2,v=2,t=d,i=12,p=2,c=3,r=2,C=1,q=2;AAD//wAA//8AAP//AAD//w==' + $e + '\\');",
+    "[Console]::Out.Flush();",
+    "Start-Sleep -Seconds 20;",
+  ].join(" ");
+}
+
+test("Desktop 1280x800: TerminalPane renders OSC 7501 progress, blocked-reason hints, and background tab indicators cleanly", async () => {
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    colorScheme: "dark",
+    reducedMotion: true,
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "C:\\Users\\dev\\repo",
+        workspaceId: "ws_osc7501_ui",
+        mockMode: true,
+        reducedMotion: true,
+        preseededTerminals: [
+          { terminalId: "term-ps-1", title: "Agent Shell" },
+          { terminalId: "term-ps-2", title: "Build Shell" },
+        ],
+      }),
+    },
+  });
+
+  await app.waitFor("id:terminal-pane");
+  await app.waitFor("id:terminal-view");
+  await app.waitFor("id:terminal-tab-term-ps-1");
+  await app.waitFor("id:terminal-tab-term-ps-2");
+
+  // 1. Working with 42% progress renders compact toolbar progress + active tab progress.
+  await app.press("id:fixture-ps-working-btn");
+  await app.waitFor("id:terminal-program-progress");
+  expect(app.texts("id:terminal-program-progress").join(" ")).toContain("42%");
+  await app.waitFor("id:terminal-tab-progress-term-ps-1");
+  expect(app.texts("id:terminal-tab-progress-term-ps-1").join(" ")).toContain("42%");
+  expect(app.shows("id:terminal-program-blocked-hint")).toBe(false);
+
+  // 2. Blocked(permission) + 60% renders permission hint + progress and hides duplicate generic attention pill.
+  await app.press("id:fixture-ps-blocked-perm-btn");
+  await app.waitFor("id:terminal-program-blocked-hint");
+  expect(app.texts("id:terminal-program-blocked-hint").join(" ")).toContain("Permission");
+  expect(app.texts("id:terminal-program-progress").join(" ")).toContain("60%");
+  expect(app.shows("id:terminal-attention-pill")).toBe(false);
+  await app.waitFor("id:terminal-tab-blocked-term-ps-1");
+
+  // 3. Blocked(question) updates hint label and clears progress when omitted.
+  await app.press("id:fixture-ps-blocked-question-btn");
+  await app.waitUntil(
+    () => app.texts("id:terminal-program-blocked-hint").join(" ").includes("Question"),
+    { timeout: 5_000 },
+  );
+  expect(app.shows("id:terminal-program-progress")).toBe(false);
+
+  // 4. Blocked(auth) updates hint label.
+  await app.press("id:fixture-ps-blocked-auth-btn");
+  await app.waitUntil(
+    () => app.texts("id:terminal-program-blocked-hint").join(" ").includes("Auth"),
+    { timeout: 5_000 },
+  );
+
+  // 5. Background tab (`term-ps-2`) receives blocked + 85% progress update without switching active tab.
+  await app.press("id:fixture-ps-bg-tab-btn");
+  await app.waitFor("id:terminal-tab-blocked-term-ps-2");
+  await app.waitFor("id:terminal-tab-progress-term-ps-2");
+  expect(app.texts("id:terminal-tab-progress-term-ps-2").join(" ")).toContain("85%");
+
+  // 6. Clearing OSC 7501 status removes both blocked hint and progress cleanly.
+  await app.press("id:fixture-ps-clear-btn");
+  await app.waitUntil(() => !app.shows("id:terminal-program-blocked-hint"), { timeout: 5_000 });
+  expect(app.shows("id:terminal-program-progress")).toBe(false);
+  expect(app.shows("id:terminal-tab-blocked-term-ps-1")).toBe(false);
+  expect(app.shows("id:terminal-tab-progress-term-ps-1")).toBe(false);
+
+  await app.dispose();
+});
+
+test("Desktop 1280x800 E2E: real daemon + worker drives live OSC 7501 progress and blocked hints in TerminalPane toolbar", async () => {
+  const daemon = await startIsolatedDaemon({
+    hostIdPrefix: "t06_osc7501",
+    label: "OSC 7501 Host",
+  });
+  const rootDir = daemon.repoRoot!;
+  const api = HostRuntime.getApi(daemon.hostId);
+  let createdTerminalId: string | null = null;
+  try {
+    const isWin = os.platform() === "windows";
+    // Base64: "Build" -> "QnVpbGQ=", "Running" -> "UnVubmluZw==", "Allow?" -> "QWxsb3c/".
+    const launch = isWin
+      ? {
+          command: "powershell.exe",
+          args: [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$e=[char]27; $b=[char]7; " +
+              "Start-Sleep -Milliseconds 350; " +
+              "[Console]::Write($e + ']7501;state=working:app=cargo:progress=65:title=QnVpbGQ=:msg=UnVubmluZw==' + $b); " +
+              "Start-Sleep -Milliseconds 450; " +
+              "[Console]::Write($e + ']7501;state=blocked:kind=permission:app=claude-code:msg=QWxsb3c/' + $b); " +
+              "Start-Sleep -Seconds 20",
+          ],
+        }
+      : {
+          command: "/bin/sh",
+          args: [
+            "-c",
+            "sleep 0.35; " +
+              "printf '\\033]7501;state=working:app=cargo:progress=65:title=QnVpbGQ=:msg=UnVubmluZw==\\007'; " +
+              "sleep 0.45; " +
+              "printf '\\033]7501;state=blocked:kind=permission:app=claude-code:msg=QWxsb3c/\\007'; " +
+              "sleep 20",
+          ],
+        };
+
+    const term = await api.createTerminal({
+      cwd: rootDir,
+      name: "OSC7501 E2E",
+      command: launch.command,
+      args: launch.args,
+      rows: 24,
+      cols: 100,
+    });
+    createdTerminalId = term.terminalId;
+
+    const app = await open("./TerminalPaneFixture.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      colorScheme: "light",
+      reducedMotion: true,
+      storage: {
+        [FIXTURE_KEY]: JSON.stringify({
+          hostId: daemon.hostId,
+          cwd: rootDir,
+          initialTerminalId: term.terminalId,
+          autoCreate: false,
+          reducedMotion: true,
+        }),
+      },
+    });
+
+    await app.waitFor("id:terminal-pane");
+    await app.waitFor("id:terminal-view");
+
+    // Live OSC 7501 blocked(permission) arrives via worker -> daemon -> HostApi -> TerminalPane toolbar!
+    await app.waitFor("id:terminal-program-blocked-hint", { timeout: 15_000 });
+    expect(app.texts("id:terminal-program-blocked-hint").join(" ")).toContain("Permission");
+
+    await app.dispose();
+  } finally {
+    if (createdTerminalId) {
+      await api.killTerminal(createdTerminalId).catch(() => {});
+    }
+    api.dispose();
+    await daemon.cleanup();
+  }
+});
+
+test("Desktop 1280x800: focused TerminalPane suppresses incoming finished attention while preserving unfocused finished and focused needs_input", async () => {
+  const app = await open("./TerminalPaneFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    colorScheme: "dark",
+    reducedMotion: true,
+    storage: {
+      [FIXTURE_KEY]: JSON.stringify({
+        hostId: "mock",
+        cwd: "C:\\Users\\dev\\repo",
+        workspaceId: "ws_focus_finished_suppression",
+        mockMode: true,
+        reducedMotion: true,
+        preseededTerminals: [{ terminalId: "term-focus-1", title: "Shell" }],
+      }),
+    },
+  });
+
+  await app.waitFor("id:terminal-pane");
+  await app.waitFor("id:terminal-view");
+
+  // 1. Unfocused terminal shows incoming `finished` attention pill and does not auto-ack.
+  await app.press("id:fixture-attn-finished-btn");
+  await app.waitFor("id:terminal-attention-pill");
+  expect(app.texts("id:terminal-attention-pill").join(" ")).toContain("Finished");
+  expect(app.texts("id:fixture-focus-ack-count").join(" ")).toContain("focusAck:0");
+
+  // 2. Focus the terminal (clears prior attention, increments focusAck -> 1).
+  await app.press("id:terminal-claim-size-btn");
+  await app.waitUntil(() => !app.shows("id:terminal-attention-pill"), { timeout: 5_000 });
+  await app.waitUntil(
+    () => app.texts("id:terminal-guard-badge").join(" ").includes("Terminal keys active"),
+    { timeout: 5_000 },
+  );
+  await app.waitUntil(
+    () => app.texts("id:fixture-focus-ack-count").join(" ").includes("focusAck:1"),
+    { timeout: 5_000 },
+  );
+
+  // 3. While focused, incoming `finished` attention is suppressed and auto-acknowledged via focusTerminal.
+  await app.press("id:fixture-attn-finished-btn");
+  await app.waitUntil(
+    () => app.texts("id:fixture-focus-ack-count").join(" ").includes("focusAck:2"),
+    { timeout: 5_000 },
+  );
+  expect(app.shows("id:terminal-attention-pill")).toBe(false);
+
+  // 4. While focused, incoming `needs_input` attention is NOT suppressed.
+  await app.press("id:fixture-attn-needs-input-btn");
+  await app.waitFor("id:terminal-attention-pill");
+  expect(app.texts("id:terminal-attention-pill").join(" ")).toContain("Needs input");
+
+  await app.dispose();
 });

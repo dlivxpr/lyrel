@@ -15,7 +15,8 @@ use lyrel_protocol::capabilities::TerminalReplayMode;
 use lyrel_protocol::envelope::DaemonPermission;
 use lyrel_protocol::extension_tags::validate_lyrel_extension_tag;
 use lyrel_protocol::session::terminals::{
-    TerminalClientMessage, TerminalsInbound, TerminalsOutbound,
+    TerminalClientMessage, TerminalCommandOutputResponsePayload, TerminalExtensionsInbound,
+    TerminalExtensionsOutbound, TerminalsInbound, TerminalsOutbound, decode_extension_inbound,
 };
 use lyrel_terminal_worker::coalescer::TerminalOutputCoalescer;
 use lyrel_terminal_worker::framing::{FrameKind, PtyBinaryFrame};
@@ -297,6 +298,8 @@ pub fn spawn_terminal_event_forwarder(
                         Ok(TerminalDaemonEvent::TerminalsChanged {
                             terminal_id,
                             cwd,
+                            previous_cwd,
+                            initial_cwd,
                             workspace_id,
                             terminal,
                             removed,
@@ -304,7 +307,11 @@ pub fn spawn_terminal_event_forwarder(
                             let matched = ws_state.matches_any_list_filter(
                                 cwd.as_deref(),
                                 workspace_id.as_deref(),
-                            ) || ws_state.slot_for_terminal(&terminal_id).is_some();
+                            ) || previous_cwd.as_deref().is_some_and(|prev| {
+                                ws_state.matches_any_list_filter(Some(prev), workspace_id.as_deref())
+                            }) || initial_cwd.as_deref().is_some_and(|init| {
+                                ws_state.matches_any_list_filter(Some(init), workspace_id.as_deref())
+                            }) || ws_state.slot_for_terminal(&terminal_id).is_some();
                             if matched {
                                 send_session_json_pub(
                                     &sender,
@@ -630,6 +637,74 @@ pub fn try_handle_lyrel_terminal_extension(
                 }
             }
         }
+        "lyrel.terminal.command_output.request" => {
+            if !authz
+                .allows_permission_for(DaemonPermission::WorkspaceRead, &ResourceTarget::Global)
+            {
+                send_rpc_error_pub(
+                    sender,
+                    &request_id,
+                    Some(tag),
+                    "permission_denied",
+                    "Missing workspace read permission",
+                );
+                return true;
+            }
+            let raw_str = raw_json.to_string();
+            let req = match decode_extension_inbound(tag, &raw_str) {
+                Ok(Some(TerminalExtensionsInbound::CommandOutputRequest(req)))
+                    if !req.terminal_id.is_empty() =>
+                {
+                    req
+                }
+                Ok(_) => {
+                    send_rpc_error_pub(
+                        sender,
+                        &request_id,
+                        Some(tag),
+                        "invalid_message",
+                        "Missing required 'terminalId'",
+                    );
+                    return true;
+                }
+                Err(err) => {
+                    send_rpc_error_pub(
+                        sender,
+                        &request_id,
+                        Some(tag),
+                        "invalid_message",
+                        &err.to_string(),
+                    );
+                    return true;
+                }
+            };
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                match state.terminals.get_command_output(&req.terminal_id).await {
+                    Ok(res) => send_session_json_pub(
+                        &sender,
+                        &TerminalExtensionsOutbound::CommandOutputResponse {
+                            payload: TerminalCommandOutputResponsePayload {
+                                request_id: req.request_id,
+                                terminal_id: req.terminal_id,
+                                output: res.output,
+                                exit_code: res.exit_code,
+                                running: res.running,
+                                truncated: res.truncated,
+                            },
+                        },
+                    ),
+                    Err(err) => send_rpc_error_pub(
+                        &sender,
+                        &req.request_id,
+                        Some("lyrel.terminal.command_output.request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                }
+            });
+        }
         _ => {
             send_rpc_error_pub(
                 sender,
@@ -725,19 +800,25 @@ pub fn handle_terminals_message(
                 rows,
                 cols,
             };
+            let default_colors = req.default_colors;
             let state = Arc::clone(state);
             let sender = sender.clone();
             tokio::spawn(async move {
                 match state.terminals.create_terminal(params).await {
-                    Ok(terminal) => send_session_json_pub(
-                        &sender,
-                        &TerminalsOutbound::CreateTerminalResponse {
-                            payload: json!({
-                                "requestId": req.request_id,
-                                "terminal": terminal,
-                            }),
-                        },
-                    ),
+                    Ok(terminal) => {
+                        if let Some(ref palette) = default_colors {
+                            let _ = state.terminals.set_palette(&terminal.terminal_id, palette);
+                        }
+                        send_session_json_pub(
+                            &sender,
+                            &TerminalsOutbound::CreateTerminalResponse {
+                                payload: json!({
+                                    "requestId": req.request_id,
+                                    "terminal": terminal,
+                                }),
+                            },
+                        );
+                    }
                     Err(err) => send_rpc_error_pub(
                         &sender,
                         &req.request_id,
@@ -883,8 +964,22 @@ pub fn handle_terminals_message(
                     );
                 }
             }
-            TerminalClientMessage::Mouse { .. } | TerminalClientMessage::Palette { .. } => {
-                // Mouse/palette metadata accepted without disconnecting clients.
+            TerminalClientMessage::Palette { default_colors, .. } => {
+                if let Err(err) = state
+                    .terminals
+                    .set_palette(&req.terminal_id, &default_colors)
+                {
+                    send_rpc_error_pub(
+                        sender,
+                        "",
+                        Some("terminal_input"),
+                        err.code(),
+                        &err.to_string(),
+                    );
+                }
+            }
+            TerminalClientMessage::Mouse { .. } => {
+                // Mouse metadata accepted without disconnecting clients.
             }
         },
         TerminalsInbound::KillTerminalRequest(req) => {

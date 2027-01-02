@@ -13,6 +13,21 @@ import { t } from "nsh/i18n";
 import { draftStore } from "../composer/draft_store";
 import type { DockAreaLayout, DockAreaRef, IconName } from "../ui";
 
+/** Structured OSC 7501 **Program status** blocked reason kind. */
+export type TerminalBlockedKind = "permission" | "question" | "auth";
+
+/** Compact aggregated OSC 7501 **Program status** summary for terminal tabs and toolbars. */
+export interface TerminalProgramStatusSummary {
+  readonly activityState?: string;
+  readonly requiresAttention?: boolean;
+  readonly attentionReason?: string | null;
+  readonly programApp?: string | null;
+  readonly blockedKind?: TerminalBlockedKind | null;
+  readonly progress?: number | null;
+  readonly statusMessage?: string | null;
+  readonly statusTitle?: string | null;
+}
+
 /**
  * Returns `true` when `rawUrl`'s authority hostname is NOT strictly a loopback address
  * (`localhost`, `127.0.0.1`, `::1`, or `[::1]`).
@@ -104,6 +119,8 @@ export type WorkspaceTabItem =
       readonly title: string;
       readonly terminalId?: string;
       readonly terminalIds?: readonly string[];
+      readonly cwd?: string;
+      readonly programStatus?: TerminalProgramStatusSummary | null;
       readonly profileId?: string;
       readonly autoCreateCommand?: string;
       readonly autoCreateArgs?: readonly string[];

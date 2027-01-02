@@ -75,6 +75,18 @@ pub struct TerminalInfoDto {
     pub requires_attention: bool,
     /// Attention reason (`"finished"` or `"needs_input"`), if any.
     pub attention_reason: Option<String>,
+    /// Exit code reported by the most recent OSC 133 `D` command finish, if any.
+    pub last_exit_code: Option<i32>,
+    /// Optional stable program identifier from the primary OSC 7501 **Program status** record.
+    pub program_app: Option<String>,
+    /// Optional blocked reason (`"permission"`, `"question"`, or `"auth"`) from OSC 7501.
+    pub blocked_kind: Option<String>,
+    /// Optional progress percentage (`0..=100`) from the primary OSC 7501 record.
+    pub progress: Option<u32>,
+    /// Optional human-readable status message from the primary OSC 7501 record.
+    pub status_message: Option<String>,
+    /// Optional short status title from the primary OSC 7501 record.
+    pub status_title: Option<String>,
     /// Owning WS source ID for size arbitration, if any.
     pub size_owner: Option<u64>,
 }
@@ -151,6 +163,32 @@ pub struct TerminalActivityDto {
     pub last_activity_at: Option<String>,
     /// Last raw hook event name, if recorded.
     pub last_event: Option<String>,
+    /// Exit code reported by the most recent OSC 133 `D` command finish, if any.
+    pub last_exit_code: Option<i32>,
+    /// Optional stable program identifier from the primary OSC 7501 **Program status** record.
+    pub program_app: Option<String>,
+    /// Optional blocked reason (`"permission"`, `"question"`, or `"auth"`) from OSC 7501.
+    pub blocked_kind: Option<String>,
+    /// Optional progress percentage (`0..=100`) from the primary OSC 7501 record.
+    pub progress: Option<u32>,
+    /// Optional human-readable status message from the primary OSC 7501 record.
+    pub status_message: Option<String>,
+    /// Optional short status title from the primary OSC 7501 record.
+    pub status_title: Option<String>,
+}
+
+/// Clean output and status snapshot for the most recent OSC 133 **Command zone**
+/// (`lyrel.terminal.command_output.response`).
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct TerminalCommandOutputDto {
+    /// Clean output text of the most recent command zone (excluding prompt and input), or `null` if unavailable.
+    pub output: Option<String>,
+    /// Exit code reported by OSC 133 `D` when the command finished, if available.
+    pub exit_code: Option<i32>,
+    /// Whether the most recent command is currently still running.
+    pub running: bool,
+    /// Whether the command output was truncated because the prompt was evicted from scrollback.
+    pub truncated: bool,
 }
 
 /// Stream event delivered from Rust's single-writer terminal bridge to TSX listeners.
@@ -590,6 +628,13 @@ fn req_str(v: &Value, key: &str) -> String {
     opt_str(v, key).unwrap_or_default()
 }
 
+fn opt_progress(v: &Value, key: &str) -> Option<u32> {
+    v.get(key)
+        .and_then(Value::as_u64)
+        .filter(|&n| n <= 100)
+        .map(|n| n as u32)
+}
+
 pub fn parse_terminal_info(v: &Value) -> TerminalInfoDto {
     TerminalInfoDto {
         terminal_id: req_str(v, "terminalId"),
@@ -611,6 +656,15 @@ pub fn parse_terminal_info(v: &Value) -> TerminalInfoDto {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         attention_reason: opt_str(v, "attentionReason"),
+        last_exit_code: v
+            .get("lastExitCode")
+            .and_then(Value::as_i64)
+            .map(|n| n as i32),
+        program_app: opt_str(v, "programApp"),
+        blocked_kind: opt_str(v, "blockedKind"),
+        progress: opt_progress(v, "progress"),
+        status_message: opt_str(v, "statusMessage"),
+        status_title: opt_str(v, "statusTitle"),
         size_owner: v.get("sizeOwner").and_then(Value::as_u64),
     }
 }
@@ -695,12 +749,31 @@ pub fn parse_terminal_activity(resp: &Value) -> TerminalActivityDto {
         attention_reason: opt_str(act, "attentionReason"),
         last_activity_at: opt_str(act, "lastActivityAt"),
         last_event: opt_str(act, "lastEvent"),
+        last_exit_code: act
+            .get("lastExitCode")
+            .and_then(Value::as_i64)
+            .map(|n| n as i32),
+        program_app: opt_str(act, "programApp"),
+        blocked_kind: opt_str(act, "blockedKind"),
+        progress: opt_progress(act, "progress"),
+        status_message: opt_str(act, "statusMessage"),
+        status_title: opt_str(act, "statusTitle"),
     }
 }
 
 pub fn parse_capture_output(resp: &Value) -> String {
     let p = payload_of(resp);
     opt_str(p, "output").unwrap_or_default()
+}
+
+pub fn parse_terminal_command_output(resp: &Value) -> TerminalCommandOutputDto {
+    let p = payload_of(resp);
+    TerminalCommandOutputDto {
+        output: opt_str(p, "output"),
+        exit_code: p.get("exitCode").and_then(Value::as_i64).map(|n| n as i32),
+        running: p.get("running").and_then(Value::as_bool).unwrap_or(false),
+        truncated: p.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+    }
 }
 
 #[cfg(test)]
@@ -997,5 +1070,124 @@ mod tests {
         });
         assert_eq!(end[0].kind, "replayComplete");
         assert_eq!(end[0].data.as_deref(), Some("surviving scrollback\r\n"));
+    }
+
+    #[test]
+    fn parses_terminal_command_output_response_and_last_exit_code() {
+        let resp = serde_json::json!({
+            "type": "lyrel.terminal.command_output.response",
+            "payload": {
+                "requestId": "req_1",
+                "terminalId": "term_1",
+                "output": "line1\nline2",
+                "exitCode": 127,
+                "running": false,
+                "truncated": true
+            }
+        });
+        assert_eq!(
+            parse_terminal_command_output(&resp),
+            TerminalCommandOutputDto {
+                output: Some("line1\nline2".to_owned()),
+                exit_code: Some(127),
+                running: false,
+                truncated: true,
+            }
+        );
+
+        let empty_resp = serde_json::json!({
+            "type": "lyrel.terminal.command_output.response",
+            "payload": {
+                "requestId": "req_2",
+                "terminalId": "term_1",
+                "running": false,
+                "truncated": false
+            }
+        });
+        assert_eq!(
+            parse_terminal_command_output(&empty_resp),
+            TerminalCommandOutputDto {
+                output: None,
+                exit_code: None,
+                running: false,
+                truncated: false,
+            }
+        );
+
+        let info = parse_terminal_info(&serde_json::json!({
+            "terminalId": "term_1",
+            "title": "zsh",
+            "rows": 24,
+            "cols": 80,
+            "createdAt": "2027-01-01T00:00:00.000Z",
+            "alive": true,
+            "latestRevision": 12,
+            "activityState": "idle",
+            "requiresAttention": true,
+            "attentionReason": "finished",
+            "lastExitCode": 42
+        }));
+        assert_eq!(info.last_exit_code, Some(42));
+        assert_eq!(info.program_app, None);
+        assert_eq!(info.blocked_kind, None);
+        assert_eq!(info.progress, None);
+        assert_eq!(info.status_message, None);
+        assert_eq!(info.status_title, None);
+    }
+
+    #[test]
+    fn parses_osc7501_program_status_summary_fields_on_info_and_activity_dtos() {
+        let info = parse_terminal_info(&serde_json::json!({
+            "terminalId": "term_ps",
+            "title": "cargo",
+            "rows": 24,
+            "cols": 80,
+            "createdAt": "2027-01-02T00:00:00.000Z",
+            "alive": true,
+            "latestRevision": 21,
+            "activityState": "idle",
+            "requiresAttention": true,
+            "attentionReason": "needs_input",
+            "programApp": "claude-code",
+            "blockedKind": "permission",
+            "progress": 64,
+            "statusTitle": "Approve tool",
+            "statusMessage": "Allow running cargo test?"
+        }));
+        assert_eq!(info.program_app.as_deref(), Some("claude-code"));
+        assert_eq!(info.blocked_kind.as_deref(), Some("permission"));
+        assert_eq!(info.progress, Some(64));
+        assert_eq!(info.status_title.as_deref(), Some("Approve tool"));
+        assert_eq!(
+            info.status_message.as_deref(),
+            Some("Allow running cargo test?")
+        );
+
+        let act = parse_terminal_activity(&serde_json::json!({
+            "payload": {
+                "terminalId": "term_ps",
+                "activity": {
+                    "terminalId": "term_ps",
+                    "state": "working",
+                    "requiresAttention": false,
+                    "programApp": "cargo",
+                    "progress": 100,
+                    "statusTitle": "Workspace build",
+                    "statusMessage": "Linking binary"
+                }
+            }
+        }));
+        assert_eq!(act.program_app.as_deref(), Some("cargo"));
+        assert_eq!(act.blocked_kind, None);
+        assert_eq!(act.progress, Some(100));
+        assert_eq!(act.status_title.as_deref(), Some("Workspace build"));
+        assert_eq!(act.status_message.as_deref(), Some("Linking binary"));
+
+        // Out-of-range progress (> 100) is defensively ignored as None.
+        let bad_prog = parse_terminal_info(&serde_json::json!({
+            "terminalId": "term_bad",
+            "progress": 150
+        }));
+        assert_eq!(bad_prog.progress, None);
     }
 }

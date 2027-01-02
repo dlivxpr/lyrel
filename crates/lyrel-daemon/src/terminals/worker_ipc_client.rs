@@ -31,6 +31,8 @@ pub(super) struct PendingWaiters {
     pub(super) kill: VecDeque<oneshot::Sender<Result<ControlMessage, TerminalServiceError>>>,
     pub(super) set_title: VecDeque<oneshot::Sender<Result<ControlMessage, TerminalServiceError>>>,
     pub(super) set_caps: VecDeque<oneshot::Sender<Result<ControlMessage, TerminalServiceError>>>,
+    pub(super) command_output:
+        VecDeque<oneshot::Sender<Result<ControlMessage, TerminalServiceError>>>,
     pub(super) shutdown: VecDeque<oneshot::Sender<Result<ControlMessage, TerminalServiceError>>>,
     pending_replays: BTreeMap<u32, VecDeque<mpsc::UnboundedSender<ReplayStreamItem>>>,
     active_replays: BTreeMap<u32, mpsc::UnboundedSender<ReplayStreamItem>>,
@@ -45,6 +47,7 @@ impl PendingWaiters {
             kill: VecDeque::new(),
             set_title: VecDeque::new(),
             set_caps: VecDeque::new(),
+            command_output: VecDeque::new(),
             shutdown: VecDeque::new(),
             pending_replays: BTreeMap::new(),
             active_replays: BTreeMap::new(),
@@ -76,6 +79,9 @@ impl PendingWaiters {
         for tx in self.set_caps.drain(..) {
             let _ = tx.send(mk());
         }
+        for tx in self.command_output.drain(..) {
+            let _ = tx.send(mk());
+        }
         for tx in self.shutdown.drain(..) {
             let _ = tx.send(mk());
         }
@@ -98,6 +104,7 @@ impl PendingWaiters {
 
 pub(super) struct WorkerConnection {
     pub(super) record_id: String,
+    pub(super) pid: u32,
     pub(super) class: VersionClass,
     writer: Mutex<IpcStream>,
     reader_handle: IpcStream,
@@ -182,6 +189,7 @@ impl WorkerConnection {
 
         let conn = Arc::new(Self {
             record_id: record.record_id.clone(),
+            pid: record.pid,
             class,
             writer: Mutex::new(stream),
             reader_handle,
@@ -436,6 +444,61 @@ impl WorkerConnection {
                     svc.update_title(&terminal_id, title, revision);
                 }
             }
+            ControlMessage::TerminalCwdChanged {
+                terminal_id,
+                terminal_slot: _,
+                cwd,
+                revision,
+            } => {
+                if let Some(svc) = service_weak.upgrade() {
+                    svc.update_cwd(&terminal_id, cwd, revision);
+                }
+            }
+            ControlMessage::TerminalCommandEvent {
+                terminal_id,
+                terminal_slot: _,
+                phase,
+                exit_code,
+                duration_ms: _,
+                revision,
+            } => {
+                if let Some(svc) = service_weak.upgrade() {
+                    svc.handle_command_event(&terminal_id, phase, exit_code, revision);
+                }
+            }
+            ControlMessage::TerminalProgramStatus {
+                terminal_id,
+                terminal_slot: _,
+                event,
+                revision,
+            } => {
+                if let Some(svc) = service_weak.upgrade() {
+                    svc.handle_program_status(&terminal_id, event, revision);
+                }
+            }
+            ControlMessage::GetCommandOutputResult {
+                terminal_id,
+                output,
+                exit_code,
+                running,
+                truncated,
+            } => {
+                if let Some(tx) = self
+                    .waiters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .command_output
+                    .pop_front()
+                {
+                    let _ = tx.send(Ok(ControlMessage::GetCommandOutputResult {
+                        terminal_id,
+                        output,
+                        exit_code,
+                        running,
+                        truncated,
+                    }));
+                }
+            }
             ControlMessage::Error { code, message } => {
                 let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
                 // Deliver worker error to the oldest waiting RPC queue (never silently swallow).
@@ -452,6 +515,8 @@ impl WorkerConnection {
                 } else if let Some(tx) = w.kill.pop_front() {
                     let _ = tx.send(err());
                 } else if let Some(tx) = w.set_title.pop_front() {
+                    let _ = tx.send(err());
+                } else if let Some(tx) = w.command_output.pop_front() {
                     let _ = tx.send(err());
                 } else if let Some(tx) = w.list.pop_front() {
                     let _ = tx.send(err());
@@ -536,6 +601,7 @@ impl WorkerConnection {
         terminal_slot: u32,
         chunked: bool,
         max_history_lines: Option<usize>,
+        plain: bool,
     ) -> Result<mpsc::UnboundedReceiver<ReplayStreamItem>, TerminalServiceError> {
         let (tx, rx) = mpsc::unbounded_channel();
         {
@@ -549,6 +615,7 @@ impl WorkerConnection {
             terminal_id: terminal_id.to_owned(),
             chunked: Some(chunked),
             max_history_lines,
+            plain,
         }) {
             let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(q) = w.pending_replays.get_mut(&terminal_slot) {

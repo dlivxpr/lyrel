@@ -5,6 +5,7 @@ import {
   computed,
   effect,
   platform,
+  reduceMotion,
   signal,
   Text,
   untracked,
@@ -25,6 +26,12 @@ import {
 } from "../actions";
 import type { RichComposerHandle } from "../composer/RichComposer";
 import type { SubagentTrackItem } from "../composer";
+import {
+  blockedKindIcon,
+  formatBlockedKindLabel,
+  formatProgramStatusTooltip,
+  type TerminalProgramStatusSummary,
+} from "./terminal_utils";
 import { isRemoteHostUrl } from "../browser";
 import {
   clearPreservedEditorDraft,
@@ -73,9 +80,12 @@ import {
   Menu,
   MenuItem,
   MenuSeparator,
+  motionDuration,
+  motionReducedDuration,
   ResizablePanel,
   ResizablePanelGroup,
   Spinner,
+  Tooltip,
   type DockAreaLayout,
   type DockAreaRef,
 } from "../ui";
@@ -625,6 +635,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       terminalId?: string;
       profileId?: string;
       title?: string;
+      cwd?: string;
       autoCreateCommand?: string;
       autoCreateArgs?: readonly string[];
       preserveActive?: boolean;
@@ -653,12 +664,14 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     const id = opts?.terminalId
       ? `terminal:${opts.terminalId}`
       : `terminal:new:${Date.now()}:${++nextTerminalSeq}`;
+    const trimmedCwd = opts?.cwd?.trim();
     const tab: WorkspaceTabItem = {
       id,
       kind: "terminal",
       title: opts?.title ?? t("terminal.title"),
       terminalId: opts?.terminalId,
       terminalIds: opts?.terminalId ? [opts.terminalId] : undefined,
+      cwd: trimmedCwd && trimmedCwd.length > 0 ? trimmedCwd : undefined,
       profileId: opts?.profileId,
       autoCreateCommand: opts?.autoCreateCommand,
       autoCreateArgs: opts?.autoCreateArgs,
@@ -694,6 +707,14 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     selectPanelAcrossCommit(key, id, guardSeq);
   };
 
+  const activeTerminalLiveCwd = (): string | undefined => {
+    const current = untracked(() => activeTab());
+    if (current?.kind === "terminal" && current.cwd?.trim()) {
+      return current.cwd.trim();
+    }
+    return undefined;
+  };
+
   const splitActiveTabSide = () => {
     const current = activeTab();
     if (!current || !dockRef) {
@@ -709,6 +730,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       id,
       kind: "terminal",
       title: t("terminal.title"),
+      cwd: current.cwd?.trim() || undefined,
     };
     const key = wsKey();
     const prevTabs = untracked(() => getWorkspaceTabItems(key));
@@ -728,7 +750,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   };
 
   const splitTerminalSide = () => {
-    openTerminalTab(undefined, undefined, "right");
+    openTerminalTab({ cwd: activeTerminalLiveCwd() }, undefined, "right");
   };
 
   const updateTerminalTabTitle = (tabId: string, title: string) => {
@@ -749,7 +771,52 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     });
   };
 
-  const bindTerminalTabIdentity = (tabId: string, terminalId: string, title?: string) => {
+  const updateTerminalTabCwd = (tabId: string, cwd: string | null) => {
+    const nextCwd = cwd?.trim() || undefined;
+    const key = wsKey();
+    updateWorkspaceTabItems((prev) => {
+      const list = prev[key] ?? [];
+      let changed = false;
+      const updated = list.map((item) => {
+        if (item.id === tabId && item.kind === "terminal" && item.cwd !== nextCwd) {
+          changed = true;
+          return { ...item, cwd: nextCwd };
+        }
+        return item;
+      });
+      return changed ? { ...prev, [key]: updated } : prev;
+    });
+  };
+
+  const updateTerminalTabProgramStatus = (
+    tabId: string,
+    summary: TerminalProgramStatusSummary | null,
+  ) => {
+    const key = wsKey();
+    updateWorkspaceTabItems((prev) => {
+      const list = prev[key] ?? [];
+      let changed = false;
+      const updated = list.map((item) => {
+        if (item.id === tabId && item.kind === "terminal") {
+          const prevStr = JSON.stringify(item.programStatus ?? null);
+          const nextStr = JSON.stringify(summary);
+          if (prevStr !== nextStr) {
+            changed = true;
+            return { ...item, programStatus: summary };
+          }
+        }
+        return item;
+      });
+      return changed ? { ...prev, [key]: updated } : prev;
+    });
+  };
+
+  const bindTerminalTabIdentity = (
+    tabId: string,
+    terminalId: string,
+    title?: string,
+    cwd?: string | null,
+  ) => {
     const key = wsKey();
     updateWorkspaceTabItems((prev) => {
       const list = prev[key] ?? [];
@@ -759,11 +826,17 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           const knownIds = item.terminalIds ?? (item.terminalId ? [item.terminalId] : []);
           const nextIds = knownIds.includes(terminalId) ? knownIds : [...knownIds, terminalId];
           const nextTitle = title && title.trim().length > 0 ? title : item.title;
-          if (item.terminalId === terminalId && item.title === nextTitle && nextIds === knownIds) {
+          const nextCwd = cwd !== undefined ? cwd?.trim() || undefined : item.cwd;
+          if (
+            item.terminalId === terminalId &&
+            item.title === nextTitle &&
+            item.cwd === nextCwd &&
+            nextIds === knownIds
+          ) {
             return item;
           }
           changed = true;
-          return { ...item, terminalId, terminalIds: nextIds, title: nextTitle };
+          return { ...item, terminalId, terminalIds: nextIds, title: nextTitle, cwd: nextCwd };
         }
         return item;
       });
@@ -1337,6 +1410,8 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     openTerminalTab,
     bindTerminalTabIdentity,
     updateTerminalTabTitle,
+    updateTerminalTabCwd,
+    updateTerminalTabProgramStatus,
     openBrowserTab,
     openUtilityTab,
     nextDiffFocusNonce: () => ++nextDiffFocusNonce,
@@ -1446,7 +1521,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     props.onDockRefChange?.(ref, {
                       splitActiveSide: splitActiveTabSide,
                       splitTerminalSide,
-                      openTerminal: () => openTerminalTab(),
+                      openTerminal: () => openTerminalTab({ cwd: activeTerminalLiveCwd() }),
                       showNewTabMenu: () => {
                         if (newTabMenuTimer !== null) clearTimeout(newTabMenuTimer);
                         newTabMenuTimer = setTimeout(() => {
@@ -1567,6 +1642,28 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     if (!tab) return <View />;
                     const liveTab = () =>
                       currentTabs().find((item) => item.id === panel) ?? tab;
+                    const terminalTabCwd = () => {
+                      const cur = liveTab();
+                      return cur.kind === "terminal" ? (cur.cwd?.trim() ?? "") : "";
+                    };
+                    const terminalTabStatus = () => {
+                      const cur = liveTab();
+                      return cur.kind === "terminal" ? (cur.programStatus ?? null) : null;
+                    };
+                    const terminalTabTooltip = () => {
+                      const parts: string[] = [];
+                      const ps = terminalTabStatus();
+                      if (ps) {
+                        const blockedLabel = ps.blockedKind
+                          ? formatBlockedKindLabel(ps.blockedKind)
+                          : null;
+                        const statusText = formatProgramStatusTooltip(ps, blockedLabel);
+                        if (statusText) parts.push(statusText);
+                      }
+                      const cwdText = terminalTabCwd();
+                      if (cwdText) parts.push(t("terminal.cwdTooltip", { cwd: cwdText }));
+                      return parts.join("\n");
+                    };
                     const tabCount = () => currentTabs().length;
                     const canRename = tab.kind === "agent" || tab.kind === "terminal";
                     let lastFileTabPressAt = 0;
@@ -1576,6 +1673,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                         trigger={
                           <View
                             testID={`workspace-tab-${tab.id}`}
+                            tooltip={
+                              tab.kind === "terminal" ? (
+                                <Tooltip placement="bottom" disabled={!terminalTabTooltip()}>
+                                  {() => terminalTabTooltip()}
+                                </Tooltip>
+                              ) : undefined
+                            }
                             onAuxClick={(e) => {
                               if (e.button === "middle") {
                                 closeTab(tab.id);
@@ -1604,7 +1708,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                                 lastFileTabPressAt = now;
                               }
                             }}
-                            class={`h-7 min-w-14 shrink flex-row items-center gap-1 rounded-md px-2 ${
+                            class={`relative h-7 min-w-14 shrink flex-row items-center gap-1 overflow-hidden rounded-md px-2 ${
                               tabCount() >= 5 ? "max-w-[136px]" : "max-w-40"
                             } ${
                               active
@@ -1626,6 +1730,47 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                               >
                                 {() => liveTab().title}
                               </Text>
+                              {() => {
+                                const ps = terminalTabStatus();
+                                if (!ps) return null;
+                                const blocked = ps.blockedKind ?? null;
+                                const blockedText = blocked
+                                  ? formatBlockedKindLabel(blocked)
+                                  : null;
+                                const progress = typeof ps.progress === "number" ? ps.progress : null;
+                                if (!blocked && progress === null) return null;
+                                const blockedA11y =
+                                  blocked && blockedText
+                                    ? (formatProgramStatusTooltip(ps, blockedText) ??
+                                      t("terminal.programStatus.blockedA11y", {
+                                        reason: blockedText,
+                                      }))
+                                    : undefined;
+                                return (
+                                  <View class="shrink-0 flex-row items-center gap-1">
+                                    {blocked ? (
+                                      <View
+                                        testID={`workspace-terminal-tab-blocked-${tab.id}`}
+                                        accessibilityLabel={blockedA11y}
+                                      >
+                                        <Icon
+                                          name={blockedKindIcon(blocked)}
+                                          size="xs"
+                                          tone="warning"
+                                        />
+                                      </View>
+                                    ) : null}
+                                    {progress !== null ? (
+                                      <Text
+                                        testID={`workspace-terminal-tab-progress-${tab.id}`}
+                                        class="text-xs font-medium tabular-nums text-muted-foreground"
+                                      >
+                                        {t("terminal.programStatus.progressLabel", { progress })}
+                                      </Text>
+                                    ) : null}
+                                  </View>
+                                );
+                              }}
                               {() =>
                                 tab.kind === "editor" &&
                                 (tab.filePath
@@ -1644,6 +1789,28 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                                 ) : null
                               }
                             </View>
+                            {() => {
+                              const ps = terminalTabStatus();
+                              const progress =
+                                ps && typeof ps.progress === "number" ? ps.progress : null;
+                              if (progress === null) return null;
+                              return (
+                                <View
+                                  testID={`workspace-terminal-tab-progress-bar-${tab.id}`}
+                                  class={
+                                    ps?.blockedKind
+                                      ? "absolute bottom-0 left-0 h-0.5 bg-warning"
+                                      : "absolute bottom-0 left-0 h-0.5 bg-primary"
+                                  }
+                                  style={{
+                                    width: `${progress}%`,
+                                    transitionDuration: reduceMotion()
+                                      ? motionReducedDuration.instant
+                                      : motionDuration.fast,
+                                  }}
+                                />
+                              );
+                            }}
                             <IconButton
                               testID={`workspace-tab-close-${tab.id}`}
                               icon="x"
@@ -1825,7 +1992,9 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                           testID="workspace-tab-more-split-down"
                           icon="rows-2"
                           shortcut={workspaceShortcutLabel(COMMAND_IDS.dockToggleBottom)}
-                          onSelect={() => openTerminalTab(undefined, undefined, "bottom")}
+                          onSelect={() =>
+                            openTerminalTab({ cwd: activeTerminalLiveCwd() }, undefined, "bottom")
+                          }
                         >
                           {t("workspace.tabs.actions.splitDown")}
                         </MenuItem>
@@ -1979,7 +2148,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     <MenuItem
                       icon="terminal"
                       shortcut={formatShortcutLabel("mod+j")}
-                      onSelect={() => openTerminalTab()}
+                      onSelect={() => openTerminalTab({ cwd: activeTerminalLiveCwd() })}
                     >
                       {t("terminal.title")}
                     </MenuItem>
@@ -2002,7 +2171,11 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                       <MenuItem
                         icon="terminal"
                         onSelect={() =>
-                          openTerminalTab({ profileId: profile.id, title: profile.label })
+                          openTerminalTab({
+                            profileId: profile.id,
+                            title: profile.label,
+                            cwd: activeTerminalLiveCwd(),
+                          })
                         }
                       >
                         {profile.label}
@@ -2097,7 +2270,12 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               hasClosedTab={currentClosedTabs().length > 0}
               profiles={terminalProfiles()}
               onNewAgent={(provider) => void createNewAgentTab(provider)}
-              onOpenTerminal={(opts) => openTerminalTab(opts)}
+              onOpenTerminal={(opts) =>
+                openTerminalTab({
+                  ...opts,
+                  cwd: activeTerminalLiveCwd(),
+                })
+              }
               onOpenDiff={() => openUtilityTab("diff", t("shell.dock.diffTab"))}
               onOpenBrowser={() => openBrowserTab()}
               onReopenClosedTab={() => reopenClosedTab()}
