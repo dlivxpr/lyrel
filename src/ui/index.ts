@@ -265,6 +265,8 @@ export {
   type TooltipProps,
 } from "./overlays";
 export {
+  BRAND_ICON_ASSETS,
+  BrandMark,
   FILE_ICON_ASSETS,
   FileIcon,
   Icon,
@@ -274,6 +276,9 @@ export {
   resolveBuiltinProviderIcon,
   resolveFileIconKind,
   validateProviderSvg,
+  type BrandMarkProps,
+  type BrandMarkSize,
+  type BrandMarkVariant,
   type BuiltinProviderIconName,
   type FileIconKind,
   type FileIconProps,

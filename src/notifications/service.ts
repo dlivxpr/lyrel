@@ -33,6 +33,28 @@ import {
   type PushBridgeStatusDto,
   type TerminalAttentionEventDto,
 } from "lyrel-native";
+import appIconAsset from "../../assets/brand/app-icon.png";
+import trayColorIcon from "../../assets/brand/tray-color.svg";
+import trayColorUnreadIcon from "../../assets/brand/tray-color-unread.svg";
+import trayTemplateIcon from "../../assets/brand/tray-template.svg";
+import trayTemplateUnreadIcon from "../../assets/brand/tray-template-unread.svg";
+
+/** Static system tray icon assets matching macOS template and Windows/Linux color rules. */
+export const TRAY_ICON_ASSETS = {
+  template: trayTemplateIcon,
+  templateUnread: trayTemplateUnreadIcon,
+  color: trayColorIcon,
+  colorUnread: trayColorUnreadIcon,
+} satisfies Record<string, ImageAsset>;
+
+/** Selects the platform-appropriate tray icon for the current OS and unread count. */
+export function resolveTrayIcon(os: string, unread: number): ImageAsset {
+  const hasUnread = unread > 0;
+  if (os === "macos") {
+    return hasUnread ? trayTemplateUnreadIcon : trayTemplateIcon;
+  }
+  return hasUnread ? trayColorUnreadIcon : trayColorIcon;
+}
 import {
   isAccessDeniedError,
   parseClientError,
@@ -399,6 +421,7 @@ export function createNotificationService(
     // Platform rule: Windows notification area shows icon + tooltip/menu only (never rely on `title`).
     // Platform rule: Linux panels report `bounds: null` on click, which `onShowMainWindow` handles safely.
     const trayOptions: TrayOptions = {
+      icon: resolveTrayIcon(hint.os, unread),
       tooltip: buildTrayTooltip(unread),
       menu: buildTrayMenu(unread, onShowMainWindow, onQuitApp),
       onClick: () => {
@@ -406,9 +429,11 @@ export function createNotificationService(
       },
       onMenuOpen: () => {
         try {
+          const currentUnread = unreadCountSignal();
           tray.set({
-            tooltip: buildTrayTooltip(unreadCountSignal()),
-            menu: buildTrayMenu(unreadCountSignal(), onShowMainWindow, onQuitApp),
+            icon: resolveTrayIcon(hint.os, currentUnread),
+            tooltip: buildTrayTooltip(currentUnread),
+            menu: buildTrayMenu(currentUnread, onShowMainWindow, onQuitApp),
             onClick: () => onShowMainWindow(),
           });
         } catch {
@@ -545,6 +570,8 @@ export function createNotificationService(
     if (!input.id.trim() || !input.title.trim()) return false;
 
     const sanitizedIcon = sanitizeNotificationIcon(input.icon);
+    const resolvedIcon =
+      input.icon === undefined ? (isDesktop ? appIconAsset : undefined) : sanitizedIcon;
     const sanitizedActions = sanitizeNotificationActions(input.actions);
 
     const payload: ShowNotificationOptions = prefs.hidePreviews
@@ -558,7 +585,7 @@ export function createNotificationService(
           title: input.title,
           ...(input.body !== undefined ? { body: input.body } : {}),
           silent: input.silent ?? false,
-          ...(sanitizedIcon !== undefined ? { icon: sanitizedIcon } : {}),
+          ...(resolvedIcon !== undefined ? { icon: resolvedIcon } : {}),
           ...(sanitizedActions !== undefined ? { actions: sanitizedActions } : {}),
         };
 

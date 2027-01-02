@@ -3,6 +3,7 @@
   "id": "io.github.dlivxpr.lyrel",
   "version": "0.1.0",
   "build": 1,
+  "icon": "assets/brand/app-icon.png",
   "theme": "theme.json",
   "singleInstance": true,
   "schemes": ["lyrel", "paseo"],

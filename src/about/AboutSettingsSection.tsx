@@ -15,6 +15,7 @@ import { draftStore } from "../composer/draft_store";
 import { parseClientError } from "../runtime/errors";
 import {
   AlertDialog,
+  BrandMark,
   Button,
   SettingsCard,
   SettingsDetailRow,
@@ -426,6 +427,22 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
       {/* Section 1: About */}
       <SettingsSection title={t("settings.about.title")}>
         <SettingsCard testID={`${baseId()}-version-card`}>
+          <View class="flex-row items-center gap-3.5 border-b border-border px-4 py-3.5">
+            <BrandMark
+              testID={`${baseId()}-brand-mark`}
+              variant="badge"
+              size="lg"
+              accessibilityLabel="Lyrel"
+            />
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="truncate text-base font-semibold tracking-tight text-foreground">
+                {info().name ?? "Lyrel"}
+              </Text>
+              <Text class="truncate font-mono text-xs text-muted-foreground">
+                {info().id ?? "io.github.dlivxpr.lyrel"}
+              </Text>
+            </View>
+          </View>
           <SettingsRow
             label={t("settings.about.appVersion")}
             hint={appVersionHint()}

@@ -4,7 +4,7 @@ This document defines the release engineering workflow for **Lyrel** (NSH `0.12.
 
 ## 1. Confirmed Application ID & Unified Version
 
-`nsh.json` uses the confirmed reverse-domain Application ID **`io.github.dlivxpr.lyrel`** and unified version **`0.1.0`** (matching the root Cargo workspace and `ext/lyrel-native/Cargo.toml`).
+`nsh.json` uses the confirmed reverse-domain Application ID **`io.github.dlivxpr.lyrel`**, unified version **`0.1.0`** (matching the root Cargo workspace and `ext/lyrel-native/Cargo.toml`), and the master opaque app icon **`assets/brand/app-icon.png`** (`1024×1024` 24-bit RGB, zero alpha channel). Repository branding banners and the `1280×640` GitHub social preview live beside it in `assets/brand/`.
 
 - Keep client (`nsh.json`) and backend sidecar (`crates/lyrel-cli` / workspace) versions strictly aligned on every release; `DesktopDaemon.inspectSidecarUpdate` refuses mismatched sidecars (`sidecarMismatch`).
 - If the Application ID ever migrates in the future, list earlier IDs under `updater.replaces` in `nsh.json` and update `docs/release/fdroid-metadata.template.yml`.
@@ -160,7 +160,7 @@ Starting with NSH `0.12.0`, self-hosted Web builds support signed client extensi
 
 | Target | Host OS & Prerequisites | Command | Signing / Notes |
 | --- | --- | --- | --- |
-| iOS | macOS + Xcode + Apple Developer certs | `nsh package --target ios --sign "<identity>" --profile "<file.mobileprovision>"` | Signed `.ipa` (unsigned `.app` if `--sign` omitted). Keep certs/profiles strictly out of git. **Opaque icon check (NSH `0.12.0`):** verify the app icon has no transparent alpha pixels before archiving/uploading to App Store Connect. |
+| iOS | macOS + Xcode + Apple Developer certs | `nsh package --target ios --sign "<identity>" --profile "<file.mobileprovision>"` | Signed `.ipa` (unsigned `.app` if `--sign` omitted). Keep certs/profiles strictly out of git. **Opaque icon check (NSH `0.12.0`):** `assets/brand/app-icon.png` is exported as `1024×1024` `Format24bppRgb` (zero alpha channel) for App Store Connect compliance; re-verify after any icon replacement. |
 | Android | Host with Android SDK/NDK + keystore | `nsh package --target android --format apk\|aab --keystore "<path>" --key-alias "<alias>"` | Pass password via `NSH_KEYSTORE_PASSWORD` env var (never commit keystores or passwords). Default ABIs: `arm64-v8a`, `armeabi-v7a`. **Tree-shaking/trimming (NSH `0.12.0`):** install the optional `android-link-kit` component to enable Android package trimming/tree-shaking during `nsh package --target android`. |
 
 ### 5.1 Optional Android F-Droid Reproducible Source Build

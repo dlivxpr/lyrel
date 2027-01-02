@@ -122,7 +122,7 @@ body { margin: 0; min-height: 100vh; display: grid; place-items: center; backgro
 h1 { margin: 0 0 0.75rem; font-size: 1.375rem; }
 p { margin: 0.5rem 0; line-height: 1.5; color: #c7ccd6; }
 code { background: #232833; padding: 0.1rem 0.35rem; border-radius: 4px; color: #e5e7eb; }
-.status { margin-top: 1rem; font-size: 0.9rem; color: #93c5fd; }
+.status { margin-top: 1rem; font-size: 0.9rem; color: #f2927a; }
 "#;
 
     let app_js = r#"const el = document.getElementById("status");
@@ -134,7 +134,7 @@ if (el) {
 }
 "#;
 
-    let favicon_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#161920"/><path d="M10 8v16h12v-3.5h-8.5V8H10z" fill="#93c5fd"/></svg>"##;
+    let favicon_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="bg" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FF6E4A"/><stop offset="55%" stop-color="#D93E46"/><stop offset="100%" stop-color="#9E223F"/></linearGradient></defs><rect width="32" height="32" rx="7" fill="url(#bg)"/><path d="M7.5 23.2 C11.2 25 15.8 21.8 18.2 15.8 C19.8 11.4 19.6 7.8 17.2 6.8 C14.8 5.8 12.2 8 11.8 12 C11.2 17.2 13.8 22.8 18.2 24.4 C20.8 25.4 23.2 24.6 24.6 22.8" stroke="#FFFDF9" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"##;
 
     format!(
         "pub const EMBEDDED_WEB_IS_FALLBACK: bool = true;\n\

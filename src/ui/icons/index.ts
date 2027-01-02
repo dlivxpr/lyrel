@@ -1,4 +1,11 @@
 export {
+  BRAND_ICON_ASSETS,
+  BrandMark,
+  type BrandMarkProps,
+  type BrandMarkSize,
+  type BrandMarkVariant,
+} from "./BrandMark";
+export {
   Icon,
   LUCIDE_ICONS,
   type IconName,

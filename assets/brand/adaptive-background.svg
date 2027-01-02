@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="108" viewBox="0 0 108 108" fill="none">
+  <defs>
+    <linearGradient id="adaptive-ember-bg" x1="0" y1="0" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6E4A"/>
+      <stop offset="52%" stop-color="#D93E46"/>
+      <stop offset="100%" stop-color="#9E223F"/>
+    </linearGradient>
+  </defs>
+  <rect width="108" height="108" fill="url(#adaptive-ember-bg)"/>
+</svg>

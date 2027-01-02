@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/readme-banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/readme-banner-light.svg" />
+    <img alt="Lyrel — Native, cross-platform Agentic Development Environment" src="assets/brand/readme-banner-light.svg" width="480" />
+  </picture>
+</p>
+
 # Lyrel
 
 English | [简体中文](README.zh-CN.md)
@@ -10,6 +18,7 @@ Lyrel is a cross-platform Agentic Development Environment (ADE) rebuilt on [NSH]
 
 ```text
 App.tsx                 Thin NSH application shell (mount + top-level window)
+assets/brand/           Ember Ribbon app icon (1024×1024 opaque PNG), adaptive/tray SVGs, README banners, social preview
 src/                    TSX UI modules, stores, routes, onboarding, diagnostics, and about/updater views
 ext/lyrel-native/       Standalone Rust nshm crate (wasm32-compatible bridges, DesktopDaemon, PushBridge, DiagnosticsExporter)
 crates/

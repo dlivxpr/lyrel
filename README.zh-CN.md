@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/readme-banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/readme-banner-light.svg" />
+    <img alt="Lyrel — 原生跨平台 Agentic Development Environment" src="assets/brand/readme-banner-light.svg" width="480" />
+  </picture>
+</p>
+
 # Lyrel
 
 [English](README.md) | 简体中文
@@ -10,6 +18,7 @@ Lyrel 是基于 [NSH](https://nsh.dev)（`0.12.0`）与纯 Rust（edition `2024`
 
 ```text
 App.tsx                 薄应用壳层（mount 与顶层窗口）
+assets/brand/           Ember Ribbon 品牌资产（1024×1024 不透明主图标、Android 自适应与托盘 SVG、README 头图与社交预览图）
 src/                    TSX 界面模块、store、路由、Onboarding、诊断与 About/Updater 视图
 ext/lyrel-native/       独立 Rust nshm crate（兼容 wasm32 的桥接、DesktopDaemon、PushBridge、DiagnosticsExporter）
 crates/

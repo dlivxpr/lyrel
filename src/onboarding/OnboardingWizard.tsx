@@ -4,6 +4,7 @@ import { t } from "nsh/i18n";
 import { parseClientError } from "../runtime/errors";
 import {
   Badge,
+  BrandMark,
   Button,
   currentDensity,
   Dialog,
@@ -298,9 +299,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
       {!isMobile() ? (
         <View class="w-[200px] shrink-0 border-r border-border bg-surface-1 p-3">
           <View class="mb-4 flex-row items-center gap-2 px-2 py-2">
-            <View class="size-5 items-center justify-center rounded-md bg-primary">
-              <Icon name="sparkles" size="xs" tone="primary-foreground" />
-            </View>
+            <BrandMark testID={`${baseId()}-brand-mark`} variant="badge" size="sm" />
             <Text role="header" class="truncate text-sm font-medium text-foreground">
               {t("onboarding.setup.title")}
             </Text>
@@ -315,7 +314,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
             <View class="gap-1 px-5 py-4">
               <View class="flex-row flex-wrap items-center justify-between gap-2">
                 <View class="flex-row items-center gap-2">
-                  <Icon name="sparkles" size="md" tone="primary" />
+                  <BrandMark testID={`${baseId()}-brand-mark-mobile`} variant="badge" size="md" />
                   <Text role="header" class="text-base font-semibold text-foreground">
                     {t("onboarding.setup.title")}
                   </Text>

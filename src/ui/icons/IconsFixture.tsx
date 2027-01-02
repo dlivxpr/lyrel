@@ -1,5 +1,6 @@
 import { mount, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
+import { BrandMark } from "./BrandMark";
 import { FileIcon } from "./FileIcon";
 import { Icon } from "./Icon";
 import { ProviderIcon } from "./ProviderIcon";
@@ -48,6 +49,8 @@ function IconsFixture() {
 
   return (
     <View class="flex-1 gap-2 bg-background p-4">
+      <BrandMark testID="brand-mark-badge" variant="badge" size="lg" accessibilityLabel="Lyrel badge" />
+      <BrandMark testID="brand-mark-mono" variant="mark" size="md" tone="foreground" accessibilityLabel="Lyrel mark" />
       <Icon testID="icon-check" name="check" size="md" tone="success" accessibilityLabel="Done" />
       <FileIcon testID="file-rs" fileName="ext/lyrel-native/src/lib.rs" size="md" accessibilityLabel="Rust file" />
       <FileIcon testID="file-folder" fileName="src" isFolder size="md" accessibilityLabel="Folder" />

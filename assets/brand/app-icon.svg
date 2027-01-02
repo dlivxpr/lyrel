@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="ember-bg" x1="0" y1="0" x2="1024" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6E4A"/>
+      <stop offset="52%" stop-color="#D93E46"/>
+      <stop offset="100%" stop-color="#9E223F"/>
+    </linearGradient>
+    <linearGradient id="ribbon-shadow" x1="400" y1="680" x2="545" y2="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFDF9"/>
+      <stop offset="58%" stop-color="#F6DFDA"/>
+      <stop offset="100%" stop-color="#D8ACA8"/>
+    </linearGradient>
+    <filter id="soft-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="20" flood-color="#5B0E1D" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#ember-bg)"/>
+  <g filter="url(#soft-shadow)">
+    <!-- Back sweep: lower-left tail sweeping up into top arch -->
+    <path d="M235 724 C320 778 446 728 524 584 C582 478 594 374 560 320 C542 290 508 282 480 294"
+          stroke="url(#ribbon-shadow)" stroke-width="84" stroke-linecap="butt" stroke-linejoin="round" fill="none"/>
+    <!-- Front sweep: arching over top, descending across the tail into right curl -->
+    <path d="M560 320 C530 278 470 282 440 338 C394 424 402 586 474 686 C530 762 630 776 708 712"
+          stroke="#FFFDF9" stroke-width="84" stroke-linecap="butt" stroke-linejoin="round" fill="none"/>
+  </g>
+</svg>

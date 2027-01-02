@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="108" viewBox="0 0 108 108" fill="none">
+  <!-- Safe 66dp circle is centered at (54,54), spanning roughly [21..87] -->
+  <path d="M35.5 69.5 C41.5 73.2 50 69.6 55.4 59.6 C59.4 52.2 60.2 44.8 57.8 41 C56.6 39 54.4 38.4 52.4 39.2"
+        stroke="#F6DFDA" stroke-width="6.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M57.8 41 C55.6 38 51.6 38.2 49.6 42 C46.4 48 47 59.2 52 66.2 C56 71.8 63 72.8 68.5 68.2"
+        stroke="#FFFDF9" stroke-width="6.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>

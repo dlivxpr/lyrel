@@ -18,6 +18,7 @@ import {
 } from "./presence";
 import {
   createNotificationService,
+  TRAY_ICON_ASSETS,
   type NotificationsAdapter,
   type TrayAdapter,
 } from "./service";
@@ -442,7 +443,7 @@ test("cold-start deep-link guard queues notification press until Directory is re
 });
 
 test("desktop service shows local notifications, respects hidePreviews, sets badge, and manages Tray without Windows title", async () => {
-  const shown: Array<{ id: string; title: string; body?: string | null }> = [];
+  const shown: Array<{ id: string; title: string; body?: string | null; icon?: unknown }> = [];
   const badges: number[] = [];
   const trayCalls: Array<Record<string, unknown> | null> = [];
   const pressListeners: Array<(p: { id: string }) => void> = [];
@@ -452,7 +453,7 @@ test("desktop service shows local notifications, respects hidePreviews, sets bad
     permission: async () => "granted",
     requestPermission: async () => "granted",
     show: async (opts) => {
-      shown.push({ id: opts.id, title: opts.title, body: opts.body });
+      shown.push({ id: opts.id, title: opts.title, body: opts.body, icon: opts.icon });
       return true;
     },
     close: async () => {},
@@ -500,8 +501,9 @@ test("desktop service shows local notifications, respects hidePreviews, sets bad
   });
   expect(shown.length).toBe(1);
   expect(shown[0].body).toBe("Sensitive diff at C:/secret/repo");
+  expect(shown[0].icon).toBeDefined();
 
-  // Enabling hidePreviews strips body preview before local display.
+  // Enabling hidePreviews strips body preview and icon before local display.
   await service.updatePreferences({ hidePreviews: true });
   await service.showLocalNotification({
     id: "agent:host_1:ag_6",
@@ -509,6 +511,7 @@ test("desktop service shows local notifications, respects hidePreviews, sets bad
     body: "Secret prompt contents",
   });
   expect(shown[1].body).toBeUndefined();
+  expect(shown[1].icon).toBeUndefined();
   expect(shown[1].title).not.toContain("Sensitive title");
 
   // Badge and optional Tray toggle on Windows (must NOT rely on `title` runs).
@@ -520,9 +523,17 @@ test("desktop service shows local notifications, respects hidePreviews, sets bad
   expect(trayCalls.length).toBeGreaterThan(0);
   const lastTray = trayCalls[trayCalls.length - 1]!;
   expect(lastTray.title).toBeUndefined();
+  expect(lastTray.icon).toBe(TRAY_ICON_ASSETS.colorUnread);
   expect(String(lastTray.tooltip)).toContain("3");
+
+  // Clearing unread count swaps back to idle color tray icon.
+  await service.setUnreadCount(0);
+  expect(trayCalls[trayCalls.length - 1]!.icon).toBe(TRAY_ICON_ASSETS.color);
+
+  // Restore unread count before null-bounds click test.
+  await service.setUnreadCount(3);
   // Simulate Linux-safe null bounds tray click.
-  (lastTray.onClick as (ev: { bounds: null }) => void)({ bounds: null });
+  (trayCalls[trayCalls.length - 1]!.onClick as (ev: { bounds: null }) => void)({ bounds: null });
   expect(focusCalls).toBe(1);
 
   // Disabling Tray removes icon cleanly.
@@ -536,6 +547,39 @@ test("desktop service shows local notifications, respects hidePreviews, sets bad
   expect(routed).toEqual([{ kind: "agent", hostId: "host_1", agentId: "ag_5" }]);
 
   service.stop();
+});
+
+test("macOS tray uses monochrome template SVG variants for idle and unread states", async () => {
+  const trayCalls: Array<Record<string, unknown> | null> = [];
+  const macService = createNotificationService({
+    platform: { desktop: true, os: "macos" },
+    trayAvailable: true,
+    persistPreferences: false,
+    initialPreferences: { ...DEFAULT_NOTIFICATION_PREFERENCES, trayEnabled: true },
+    notifications: {
+      permission: async () => "granted",
+      requestPermission: async () => "granted",
+      show: async () => true,
+      close: async () => {},
+      closeAll: async () => {},
+      setBadge: async () => {},
+      onPress: () => () => {},
+    },
+    tray: {
+      set: (opts) => {
+        trayCalls.push(opts as unknown as Record<string, unknown> | null);
+      },
+    },
+  });
+
+  macService.start();
+  expect(trayCalls.length).toBeGreaterThan(0);
+  expect(trayCalls[trayCalls.length - 1]!.icon).toBe(TRAY_ICON_ASSETS.template);
+
+  await macService.setUnreadCount(2);
+  expect(trayCalls[trayCalls.length - 1]!.icon).toBe(TRAY_ICON_ASSETS.templateUnread);
+
+  macService.stop();
 });
 
 test("service surfaces ERR_ACCESS_DENIED for PermissionGuidance and degrades cleanly on Web", async () => {
@@ -650,17 +694,17 @@ test("showLocalNotification forwards NSH 0.12 actions and icon and drops empty e
     ],
   });
 
-  // Legacy callers omitting icon/actions keep clean payloads without undefined keys.
+  // Desktop callers omitting icon receive the default Lyrel brand icon; actions stay omitted.
   await service.showLocalNotification({
     id: "agent:host_1:ag_10",
     title: "Done",
   });
-  expect(shown[1]).toEqual({
+  expect(shown[1]).toMatchObject({
     id: "agent:host_1:ag_10",
     title: "Done",
     silent: false,
   });
-  expect("icon" in shown[1]).toBe(false);
+  expect(shown[1].icon).toBeDefined();
   expect("actions" in shown[1]).toBe(false);
 
   // Explicit null icon / empty actions array are omitted.

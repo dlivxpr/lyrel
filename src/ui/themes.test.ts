@@ -7,6 +7,7 @@ import {
 } from "./identity-colors";
 import {
   buildNshThemeForPreset,
+  contrastRatio,
   deriveBorderFocus,
   deriveBorderLadder,
   deriveNeutralFills,
@@ -57,7 +58,10 @@ test("PRESET_THEME_OPTIONS exposes all 9 theme presets with valid NSH token tabl
   expect(systemDark.background).toBe("#000000");
   expect(darkPreset.background).toBe("#181b1a");
   expect(pureBlackDark.background).toBe("#000000");
-  expect(light.primary).toBe("#20744a");
+  expect(light.primary).toBe("#c44d34");
+  expect(contrastRatio(String(light.primary), String(light["primary-foreground"]))).toBeGreaterThanOrEqual(4.5);
+  expect(contrastRatio(String(systemDark["brand-accent-bright"]), String(systemDark.background))).toBeGreaterThanOrEqual(4.5);
+  expect(contrastRatio(String(darkPreset["brand-accent-bright"]), String(darkPreset.background))).toBeGreaterThanOrEqual(4.5);
   expect(light["surface-hover"]).not.toBe("#ffffff");
   expect(darkPreset["surface-4"]).toBe("#595b5b");
   expect(systemDark["surface-4"]).toBe("#454545");

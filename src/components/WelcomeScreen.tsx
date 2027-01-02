@@ -2,6 +2,7 @@ import { cleanup, Clipboard, openUrl, Scroll, signal, Text, View, windowSize, ty
 import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
+  BrandMark,
   Button,
   currentDensity,
   Icon,
@@ -123,11 +124,12 @@ export function WelcomeScreen(props: WelcomeScreenProps): JSX.Element {
           <View class="w-full max-w-[420px] flex-1 justify-center">
             {/* Hero */}
             <View class="mb-8 items-center">
-              <View
-                class={`items-center justify-center rounded-2xl bg-primary ${isCompactShort() ? "size-12" : "size-[72px]"}`}
-              >
-                <Icon name="sparkles" size="lg" tone="primary-foreground" />
-              </View>
+              <BrandMark
+                testID="welcome-brand-mark"
+                variant="badge"
+                size={isCompactShort() ? "lg" : "xl"}
+                accessibilityLabel="Lyrel"
+              />
               <Text
                 role="header"
                 class="mt-6 text-center text-3xl font-medium tracking-tight text-foreground"

@@ -95,6 +95,8 @@ test("ProviderIcon rejects every malicious SVG class across TSX -> lyrel-native 
   });
 
   await app.waitFor("id:icon-check");
+  expect(app.accessibility("id:brand-mark-badge")?.label).toBe("Lyrel badge");
+  expect(app.accessibility("id:brand-mark-mono")?.label).toBe("Lyrel mark");
   expect(app.accessibility("id:icon-check")?.label).toBe("Done");
   expect(app.accessibility("id:file-rs")?.label).toBe("Rust file");
   expect(app.accessibility("id:file-folder")?.label).toBe("Folder");

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="tray-ember-bg" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6E4A"/>
+      <stop offset="55%" stop-color="#D93E46"/>
+      <stop offset="100%" stop-color="#9E223F"/>
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="5.5" fill="url(#tray-ember-bg)"/>
+  <path d="M5.8 16.8 C8.5 18 11.7 15.8 13.4 11.6 C14.6 8.6 14.4 6 12.8 5.2 C11.2 4.5 9.3 6 9 8.8 C8.6 12.4 10.5 16.2 13.6 17.4 C15.4 18.1 17.1 17.5 18.2 16.4"
+        stroke="#FFFDF9" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
